@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-11-26
+updated: 2026-11-28
 verified: 2026-11-26
 dreamed: 2026-11-25
 by: codex/GPT-6
@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.3.1 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-26
 
 ## Now
+The canvas no longer shows output-size labels on selected dependencies. [Operator clarifications on retry](threads/operator-clarifications-on-retry.md) are deferred.
+
 [v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1) shipped the themed timeline filters and Brief `optional` switch. All four archives matched SHA256SUMS, and Homebrew installed 0.3.1. [Browser and release verification](threads/checkbox-theme-restyle.md)
 Release history and the checks behind each feature are in the [log](log.md).
 **2026-11-25:** the built-in codex harness runs with `-s danger-full-access` (D15). Under `workspace-write` `.git` is read-only and the network is off, so headless codex could neither fetch nor commit. A live `zori run` codex task committed and reached GitHub, shipped in v0.2.3. Devin runs with `--permission-mode dangerous --respect-workspace-trust false` (personal store), OpenCode with `--auto` on first run and resume (v0.2.4); coddy has no rights switch and can do everything.

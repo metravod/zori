@@ -172,7 +172,6 @@ select.inp { padding: 0 4px; }
 .edge-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
 .edge-hit:hover + .edge { stroke-width: 2.6; }
 .ah { fill: #6e7a87; } .ah.st-sel { fill: var(--blue); } .ah.st-running { fill: var(--amber); } .ah.st-failed { fill: var(--red); } .ah.st-draft { fill: var(--cyan); } .ah.st-stale { fill: var(--purple); }
-.elabel { position: absolute; z-index: 3; animation: fade .12s; transform: translate(-50%, -50%); padding: 1px 6px; border: 1px solid var(--line-2); border-radius: 4px; background: var(--bg-1); color: var(--dim); font-size: 10px; white-space: nowrap; pointer-events: none; }
 
 .card { position: absolute; width: 236px; height: 134px; padding: 10px 12px 0; border: 1.5px solid var(--c); border-radius: 9px; cursor: grab; user-select: none;
   background: linear-gradient(180deg, color-mix(in srgb, var(--c) 7%, var(--card)), var(--card) 55%);

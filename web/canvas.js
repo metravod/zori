@@ -20,7 +20,6 @@ const outP = (n) => [n.x + W, n.y + H / 2];
 const inP = (n) => [n.x, n.y + H / 2];
 const bez = ([x1, y1], [x2, y2]) => { const dx = Math.max(50, Math.abs(x2 - x1) * 0.5); return [x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2]; };
 const d = (b) => `M${b[0]},${b[1]} C${b[2]},${b[3]} ${b[4]},${b[5]} ${b[6]},${b[7]}`;
-const at = (b, t) => { const u = 1 - t, f = (i) => u * u * u * b[i] + 3 * u * u * t * b[i + 2] + 3 * u * t * t * b[i + 4] + t * t * t * b[i + 6]; return [f(0), f(1)]; };
 
 function hitNode(ns, wx, wy, except) {
   return ns.find((n) => n.id !== except && wx >= n.x - 28 && wx <= n.x + W && wy >= n.y - 10 && wy <= n.y + H + 10);
@@ -200,12 +199,6 @@ export function Canvas({ s }) {
       </svg>
       ${ns.map((n) => html`<${Card} key=${n.id} n=${n} sel=${s.sel.includes(n.id)} single=${single === n.id} spark=${s.spark[n.id]}
           target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${portDown} />`)}
-      ${es.map(([a, b]) => {
-        const A = byId[a], hot = s.sel.includes(a) || s.sel.includes(b) || (s.selEdge && s.selEdge[0] === a && s.selEdge[1] === b);
-        if (!hot || A.draft) return null;
-        const [x, y] = at(bez(outP(A), inP(byId[b])), 0.5);
-        return html`<div class="elabel cv-ui" style=${{ left: x, top: y }}>${a} · ${size(A.output?.length || 0)}</div>`;
-      })}
     </div>
     ${!empty && html`<div class="cv-head cv-ui">
       <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span><span>·</span>
