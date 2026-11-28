@@ -71,6 +71,7 @@ fn build_router(state: std::sync::Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/web/*file", get(web_file))
+        .route("/api/settings", get(settings::get).patch(settings::patch))
         .route("/api/chats", post(start_chat))
         .route("/api/runs", get(list_runs).post(boot))
         .route("/api/runs/:id", get(get_run))

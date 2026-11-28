@@ -53,7 +53,10 @@ pipelines live.
 
 The console is laid out like an IDE: the graph canvas sits in the middle and
 tool-window buttons on the edges open panels (click again to close, drag a
-panel's edge to resize, **⌥1–⌥9** toggle them):
+panel's edge to resize, **⌥1–⌥9** toggle them). The top bar shows the current
+**project folder** — the default working directory for new nodes and planner
+chats. Click it to change the folder at any time; the setting persists across
+restarts.
 
 | strip | windows |
 |---|---|
@@ -83,8 +86,10 @@ selects several cards, ⌫ deletes, ⌘Z undoes local edits, **F** fits the view
 or finished run and **Run N new** adds it — it starts as soon as its inputs are
 done, and a pending node wired to it waits for it instead of being skipped.
 Wire, unwire or delete nodes that are not working; a finished node whose inputs
-change goes stale. The edited graph is saved as `<run dir>/flow.yml`, so a
-restart reloads it, and saved pipelines are never rewritten.
+change goes stale. New nodes inherit the current project folder as their
+working directory; change it per-node in the **Brief** tab. The edited graph is
+saved as `<run dir>/flow.yml`, so a restart reloads it, and saved pipelines
+are never rewritten.
 
 After a turn finishes, send a follow-up in the Node panel to resume the same
 Coddy, Codex or OpenCode session. A changed output marks downstream tasks
@@ -187,10 +192,10 @@ unanswered question on a waiting node. Each ID accepts one answer.
 
 ### Plan with the supermodel
 
-Open **Planner** (⌥8), pick the planner model from your fleet and, optionally,
-the project folder, then describe the job (**⌘↵** sends). The planner receives
-the canvas and, when a run is open, its node statuses and artifact directory,
-so the same conversation can explain why a task failed. When it proposes a
+Open **Planner** (⌥8), pick the planner model from your fleet, then describe
+the job (**⌘↵** sends). The planner receives the canvas and, when a run is
+open, its node statuses and artifact directory, so the same conversation can
+explain why a task failed. When it proposes a
 graph, the proposal card offers **Place on canvas** — new nodes land as drafts
 next to what is already there, also inside a live run — or **Run as new run**.
 Earlier conversations stay in the Planner's selector.

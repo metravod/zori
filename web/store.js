@@ -3,7 +3,7 @@
 // drafts. Drafts become real nodes on "Run": in a run via POST /patch, with no
 // run open (compose mode) via POST /api/flows/boot.
 import { useEffect, useReducer } from './vendor/preact-htm.js';
-import { layout, wouldCycle, uniqueId, serverTask, freeSpot } from './graph.js';
+import { layout, wouldCycle, uniqueId, serverTask, freeSpot, proposedTask } from './graph.js';
 
 const subs = new Set();
 const blankFlow = () => ({ name: 'new-flow', tasks: [] });
@@ -11,6 +11,7 @@ export let S = {
   runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
   drafts: {}, pos: {}, spark: {}, logs: [],
   harnesses: [], models: {}, fleet: [], pipelines: [],
+  settings: null, settingsLoading: false, settingsError: null,
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
   left: 'runs', bottom: null, right: null, size: { left: 268, bottom: 232, right: 420 },
@@ -86,8 +87,12 @@ export const urgent = () => attention().filter((a) => a.kind === 'question' || (
 
 // ── bootstrapping ──────────────────────────────────────────────────────────
 export async function boot() {
-  const [harnesses, fleet] = await Promise.all([api('/api/harnesses'), api('/api/fleet')]).catch((e) => (fail(e), [[], { models: [] }]));
-  set({ harnesses, fleet: fleet.models || [] });
+  const [harnesses, fleet, settings] = await Promise.all([
+    api('/api/harnesses').catch((e) => (fail(e), [])),
+    api('/api/fleet').catch((e) => (fail(e), { models: [] })),
+    api('/api/settings').catch((e) => { set({ settingsError: e.message }); fail(e); return null; }),
+  ]);
+  set({ harnesses, fleet: fleet.models || [], settings });
   refreshRuns();
   refreshPipelines();
   setInterval(refreshRuns, 5000);
@@ -95,6 +100,18 @@ export async function boot() {
   const runs = S.runs.filter((r) => !r.chat_title);
   if (want) openRun(want);
   else if (runs[0]?.status === 'running') openRun(runs[0].run_id);
+}
+export async function saveSettings(rawPath) {
+  if (S.settingsLoading) throw new Error('Project folder is already being saved');
+  set({ settingsLoading: true });
+  try {
+    const settings = await api('/api/settings', { default_cwd: rawPath }, 'PATCH');
+    set({ settings, settingsError: null, settingsLoading: false });
+    return settings.default_cwd;
+  } catch (e) {
+    set({ settingsLoading: false });
+    throw e;
+  }
 }
 export async function refreshRuns() {
   try { set({ runs: await api('/api/runs') }); } catch { /* the next tick retries */ }
@@ -202,8 +219,10 @@ export function addNode({ harness, model, x, y, from, id }) {
   const nid = id || uniqueId(short ? `${harness}-${short}` : harness, new Set(all.map((n) => n.id)));
   y = freeSpot(all, x, y);
   const task = { id: nid, harness, model: model || null, in: '', depends_on: from ? [from] : [], x, y, born: Date.now() };
+  const cwd = S.settings?.default_cwd;
+  if (cwd) task.cwd = cwd;
   if (S.runId) set({ drafts: { ...S.drafts, [nid]: task } });
-  else set({ flow: { ...S.flow, tasks: [...S.flow.tasks, { id: nid, harness, model: model || null, in: '', depends_on: from ? [from] : [], born: task.born }] }, pos: { ...S.pos, [nid]: { x, y } } });
+  else set({ flow: { ...S.flow, tasks: [...S.flow.tasks, { ...task }] }, pos: { ...S.pos, [nid]: { x, y } } });
   set({ sel: [nid], right: 'node' });
   return nid;
 }
@@ -318,7 +337,14 @@ export async function savePipeline() {
   } catch (e) { fail(e); }
 }
 export async function rerun(id, task) {
-  try { set({ snap: await api(`/api/runs/${enc(S.runId)}/rerun`, { node: id, task: task ? serverTask(task) : undefined }) }); toast(`${id}: rerunning`); } catch (e) { fail(e); }
+  const runId = S.runId;
+  try {
+    const snap = await api(`/api/runs/${enc(runId)}/rerun`, { node: id, task: task ? serverTask(task) : undefined });
+    const flow = await api(`/api/runs/${enc(runId)}/flow`);
+    if (S.runId === runId) set({ snap, flow });
+    toast(`${id}: rerunning`);
+    return true;
+  } catch (e) { fail(e); return false; }
 }
 export async function rerunStale() {
   try { set({ snap: await api(`/api/runs/${enc(S.runId)}/rerun-stale`, {}) }); toast('Rerunning stale nodes'); } catch (e) { fail(e); }
@@ -340,10 +366,10 @@ export async function retryOn(id, harness, model) {
 // ── planner (chat with the supermodel) ─────────────────────────────────────
 let chatEs = null;
 const canvasGraph = () => ({ ...S.flow, tasks: nodes().map((n) => serverTask({ ...n.task, x: n.x, y: n.y })) });
-export async function plannerSend(text, harness, model, cwd) {
+export async function plannerSend(text, harness, model) {
   try {
     if (!S.chat) {
-      const { run_id } = await api('/api/chats', { harness, model, prompt: text, cwd: cwd || undefined, graph: canvasGraph(), attached_run: S.runId || undefined });
+      const { run_id } = await api('/api/chats', { harness, model, prompt: text, graph: canvasGraph(), attached_run: S.runId || undefined });
       openChat(run_id);
     } else {
       const chat = S.chatSnap?.nodes?.chat;
@@ -365,26 +391,32 @@ export function applyProposal(p) {
   const spec = p.spec;
   if (!spec?.tasks) return;
   remember();
-  const have = new Set(nodes().map((n) => n.id));
+  const existing = Object.fromEntries(nodes().map((n) => [n.id, n]));
+  const have = new Set(Object.keys(existing));
+  const defaultCwd = S.settings?.default_cwd;
   const fresh = spec.tasks.filter((t) => !have.has(t.id));
   if (!S.runId && !S.flow.tasks.length) {
-    set({ flow: { ...spec, tasks: spec.tasks.map((t) => ({ ...t, born: Date.now() })) }, pos: layout(spec.tasks) });
+    const tasks = spec.tasks.map((t) => proposedTask(t, defaultCwd, null));
+    set({ flow: { ...spec, tasks: tasks.map((t) => ({ ...t, born: Date.now() })) }, pos: layout(tasks) });
   } else {
     const all = [...nodes().map((n) => ({ id: n.id, depends_on: n.depends_on, pos: { x: n.x, y: n.y } })), ...fresh];
     const pos = layout(all);
-    fresh.forEach((t, i) => setTimeout(() => {
+    fresh.forEach((t) => {
       const feeds = spec.tasks.filter((u) => have.has(u.id) && (u.depends_on || []).includes(t.id)).map((u) => u.id);
-      const task = { ...t, depends_on: t.depends_on || [], feeds, x: pos[t.id].x, y: pos[t.id].y, born: Date.now() };
+      const task = proposedTask(t, defaultCwd, null);
+      Object.assign(task, { depends_on: task.depends_on || [], feeds, x: pos[t.id].x, y: pos[t.id].y, born: Date.now() });
       if (S.runId) set({ drafts: { ...S.drafts, [t.id]: task } });
       else set({ flow: { ...S.flow, tasks: [...S.flow.tasks, task] }, pos: { ...S.pos, [t.id]: pos[t.id] } });
-    }, i * 200));
-    setTimeout(() => import('./canvas.js').then((c) => c.fitView()), fresh.length * 200 + 80);
+      if (!S.runId && feeds.length) set({ flow: { ...S.flow, tasks: S.flow.tasks.map((u) => feeds.includes(u.id)
+        ? { ...u, depends_on: [...new Set([...(u.depends_on || []), t.id])] } : u) } });
+    });
+    setTimeout(() => import('./canvas.js').then((c) => c.fitView()), 80);
   }
   toast(fresh.length ? `Placed ${fresh.length} node${fresh.length > 1 ? 's' : ''} — Run when ready` : 'Nothing new in the proposal');
 }
 export async function runProposal(p) {
   try {
-    const r = await api(`/api/runs/${enc(S.chat)}/run-proposal`, { node: 'chat', hash: p.hash, flow: p.spec });
+    const r = await api(`/api/runs/${enc(S.chat)}/run-proposal`, { node: 'chat', hash: p.hash, flow: { ...p.spec, tasks: p.spec.tasks.map((t) => serverTask(proposedTask(t, S.settings?.default_cwd, null))) } });
     toast(`Started ${r.run_id}`);
     await refreshRuns();
     openRun(r.run_id);

@@ -58,8 +58,25 @@ export function serverTask(t) {
   const { feeds, born, newEdge, x, y, ...task } = t;
   if (x != null && y != null) task.pos = { x: Math.round(x), y: Math.round(y) };
   if (task.model == null || task.model === '') delete task.model;
+  if (task.cwd == null || task.cwd === '') delete task.cwd;
   if (!task.depends_on?.length) delete task.depends_on;
   if (task.in == null) task.in = '';
+  return task;
+}
+
+// Resolve cwd for a node coming from a planner proposal.
+// When merging onto existing nodes, preserve the existing node's cwd.
+// For new nodes: use the proposal's own cwd if present, otherwise defaultCwd.
+export function proposedTask(spec, defaultCwd, existingNode) {
+  const task = { ...spec };
+  if (existingNode) {
+    const existing = existingNode.task ?? existingNode;
+    if (existing.cwd != null) task.cwd = existing.cwd;
+    else delete task.cwd;
+    return task;
+  }
+  if (!task.cwd && defaultCwd) task.cwd = defaultCwd;
+  if (task.cwd == null || task.cwd === '') delete task.cwd;
   return task;
 }
 

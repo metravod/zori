@@ -1,6 +1,6 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
-import { S, set, useStore, boot, toggle, attention, urgent, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline } from './store.js';
+import { S, set, useStore, boot, toggle, attention, urgent, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
 import { Canvas, fitView, siblings, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, STATUS, dur, clock, size, runSecs, nowSecs } from './icons.js';
@@ -48,11 +48,35 @@ function Title({ s }) {
     ? html`<input class="inp title-in" autoFocus value=${s.flow.name} onInput=${(e) => set({ flow: { ...S.flow, name: e.target.value } })} onBlur=${() => setEdit(false)} onKeyDown=${(e) => e.key === 'Enter' && setEdit(false)} />`
     : html`<h1 class="editable" title="Rename" onClick=${() => setEdit(true)}>${s.flow.name} <span class="dim">✎</span></h1>`;
 }
+function FolderPicker({ cwd, onSave, onClose }) {
+  const [value, setValue] = useState(cwd || '');
+  const [error, setError] = useState('');
+  const ref = useRef();
+  const pending = useRef(false);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => ref.current?.focus(), []);
+  const close = () => { if (!pending.current) onClose?.(); };
+  const submit = async () => {
+    if (!value.trim() || pending.current) return;
+    pending.current = true; setSaving(true); setError('');
+    try { await onSave(value); onClose?.(); } catch (e) { setError(e.message || String(e)); }
+    finally { pending.current = false; setSaving(false); }
+  };
+  return html`<div class="scrim" onPointerDown=${close}>
+    <div class="picker" style=${{ marginTop: 120 }} onPointerDown=${(e) => e.stopPropagation()}>
+      <div class="pk-in"><${Icon} n="folder" s=${14} /><input ref=${ref} disabled=${saving} placeholder="Project folder (absolute path)…" value=${value} onInput=${(e) => { setValue(e.target.value); setError(''); }} onKeyDown=${(e) => { if (e.key === 'Enter') submit(); if (e.key === 'Escape') close(); }} /></div>
+      ${error && html`<div class="empty sm err">${error}</div>`}
+      <div class="row-in pad"><button class="btn pri" disabled=${!value.trim() || saving} onClick=${submit}><${Icon} n="check" s=${11} /> Save</button>
+        ${onClose && html`<button class="btn" disabled=${saving} onClick=${close}>Cancel</button>`}</div>
+    </div></div>`;
+}
 function Top({ s }) {
   const ns = nodes(s).filter((n) => !n.draft), done = ns.filter((n) => n.status === 'done').length;
   const t0 = s.snap?.created_at, live = s.snap?.status === 'running';
   const elapsed = t0 ? (live ? nowSecs() : s.snap.updated_at) - t0 : 0;
   const u = attention().length, dr = draftCount(), stale = ns.filter((n) => n.status === 'stale').length;
+  const cwd = s.settings?.default_cwd;
+  const [showPicker, setShowPicker] = useState(false);
   return html`<header class="top">
     <div class="logo">ZORI<i /></div>
     <div class="run-t"><div class="crumb">${s.runId ? (s.snap?.status || 'loading') + ' run' : 'draft canvas'} ›</div><${Title} s=${s} /></div>
@@ -60,6 +84,7 @@ function Top({ s }) {
       <span class="sep" /><span><${Icon} n="clock" s=${13} /> ${clock(Math.max(0, elapsed))}</span>
       <span class="sep" /><span class=${'conn c-' + s.conn}>● ${s.conn}</span></div>`}
     <span class="grow" />
+    <button class="btn" title="Project folder" onClick=${() => setShowPicker(true)}><${Icon} n="folder" s=${12} /> ${cwd || 'Choose project folder'}</button>
     ${dr > 0 && html`<button class="btn go" onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     ${!s.runId && dr > 0 && html`<button class="btn" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /> Save</button>`}
     ${stale > 0 && html`<button class="btn" onClick=${rerunStale}><${Icon} n="refresh" s=${13} /> Rerun stale (${stale})</button>`}
@@ -67,6 +92,7 @@ function Top({ s }) {
     <span class="menu-wrap"><button class=${'btn need' + (urgent() ? ' hot' : '')} onClick=${() => set({ inbox: !s.inbox })}><${Icon} n="user" s=${13} /> ${u} need you <${Icon} n="chevD" s=${11} /></button>
       ${s.inbox && html`<div class="dropdown" onPointerLeave=${() => set({ inbox: false })}><div class="dd-h"><${Icon} n="inbox" s=${13} /> Attention inbox (${u})</div><${InboxList} s=${s} /></div>`}</span>
     <button class="btn kbd-btn" onClick=${() => set({ palette: '' })}><kbd>⌘K</kbd> Commands</button>
+    ${showPicker && html`<${FolderPicker} cwd=${cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setShowPicker(false)} />`}
   </header>`;
 }
 
@@ -158,8 +184,10 @@ function Compare({ s }) {
 
 function App() {
   const s = useStore();
+  const [bootPickerOpen, setBootPickerOpen] = useState(false);
   useEffect(() => { const u = urgent(); const name = s.snap?.flow_name || s.flow.name; document.title = u ? `(${u}) zori · ${name}` : `zori · ${name}`; });
   useEffect(() => { const t = setInterval(() => S.snap?.status === 'running' && set({}), 1000); return () => clearInterval(t); }, []);
+  useEffect(() => { if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true); }, [s.settings?.default_cwd]);
   return html`<div class=${'app' + (s.drag ? ' dragging' : '')}>
     <${Top} s=${s} />
     <div class="main">
@@ -177,6 +205,7 @@ function App() {
     ${s.palette != null && html`<${Palette} s=${s} />`}
     ${s.quick && html`<${QuickAdd} q=${s.quick} />`}
     ${s.toast && html`<div class=${'toast t-' + s.toast.kind} key=${s.toast.at}>${s.toast.text}</div>`}
+    ${bootPickerOpen && html`<${FolderPicker} cwd=${''} onSave=${(v) => saveSettings(v).then(() => setBootPickerOpen(false))} onClose=${null} />`}
   </div>`;
 }
 

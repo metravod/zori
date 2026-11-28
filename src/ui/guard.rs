@@ -8,7 +8,7 @@ use super::*;
 /// browser. Browsers send `Host` and `Origin` faithfully, so checking both
 /// closes that hole without introducing a CORS requirement: absent `Origin`
 /// (curl, CLI, same-origin navigations) keeps working; only clearly foreign
-/// origins on state-changing (POST) requests are rejected.
+/// origins on POST and PATCH requests are rejected.
 ///
 /// Built once from the bound [`SocketAddr`]: a loopback bind accepts the
 /// loopback names (with any port); an explicit non-loopback bind *additionally*
@@ -18,7 +18,7 @@ use super::*;
 #[derive(Clone, Debug)]
 pub(super) struct AllowedHosts {
     /// Lowercased host names, port already stripped, that may appear in
-    /// `Host` (and, on POST, in `Origin`).
+    /// `Host` (and, on POST or PATCH, in `Origin`).
     names: Vec<String>,
 }
 
@@ -43,7 +43,7 @@ impl AllowedHosts {
     }
 
     /// Test a raw `Origin` header value ("http://127.0.0.1:8787"). Only ever
-    /// called on POST; `null` (sandboxed/file contexts) is foreign and fails.
+    /// called on POST or PATCH; `null` (sandboxed/file contexts) is foreign and fails.
     pub(super) fn allows_origin(&self, origin: &str) -> bool {
         let Some(rest) = origin.split_once("://").map(|(_, r)| r) else {
             return false;
@@ -77,7 +77,7 @@ pub(super) fn normalize_host(value: &str) -> String {
 /// Review F10: outermost layer on every route. A `Host` we did not derive
 /// from the bind is a 400 (the request is not addressed to us at all —
 /// typically a rebinding attempt); a foreign `Origin` on a state-changing
-/// POST is a 403. Reads are never Origin-checked, so the SSE event stream
+/// POST or PATCH is a 403. Reads are never Origin-checked, so the SSE event stream
 /// (`GET /api/runs/:id/events`) and normal navigation are unaffected.
 pub(super) async fn boundary_guard(
     State(state): State<std::sync::Arc<AppState>>,
@@ -94,7 +94,7 @@ pub(super) async fn boundary_guard(
         Some(_) => return deny(StatusCode::BAD_REQUEST, "Host not allowed"),
         None => return deny(StatusCode::BAD_REQUEST, "missing Host header"),
     }
-    if req.method() == Method::POST {
+    if matches!(*req.method(), Method::POST | Method::PATCH) {
         if let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
             if !state.allowed_hosts.allows_origin(origin) {
                 return deny(StatusCode::FORBIDDEN, "Origin not allowed");

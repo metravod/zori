@@ -8,7 +8,8 @@ pub(super) struct ChatRequest {
     pub(super) model: String,
     pub(super) prompt: String,
     /// Project folder for the planner (the builder's "launch directory").
-    /// Absent/empty → the classic chat shape: an isolated per-task work dir.
+    /// Absent → the personal default, or an isolated per-task work dir if
+    /// unset. An explicitly empty value still requests the isolated work dir.
     /// When given, the chat flow gets `cwd:` + `workspace: flow`, so the agent
     /// process runs IN the folder from the very first message and every
     /// continuation resumes there.
@@ -45,7 +46,7 @@ Boundaries (never break these under any circumstances):
 
 GRAPH FORMAT. Once the composition is agreed, emit the FULL graph as a single block tagged `zori-flow` (triple backtick + the word zori-flow, YAML only inside). One such block = one proposal; complete, not a fragment and not a diff. Add nothing after the block. A block without this tag zori will not see and will not offer to run.
 
-CANVAS. A valid graph from a zori block lands on the canvas next to the chat by itself — do not write it to a file. The operator edits it by hand: moves nodes, changes models and parameters, draws more dependencies, and runs it with the button — exactly what is on the canvas is what runs. If the next turn sends you a \"The current graph on the canvas\" block — that is the graph in front of the operator, possibly edited by hand. Build the new graph from it and preserve the operator's edits (models, parameters, dependencies); do not reproduce pos coordinates — they are layout only. When a graph change is agreed, return the FULL graph as one zori-flow block. Answer a question about the run in plain text.";
+CANVAS. A valid graph from a zori block lands on the canvas next to the chat by itself — do not write it to a file. The operator edits it by hand: moves nodes, changes models and parameters, draws more dependencies, and runs it with the button — exactly what is on the canvas is what runs. If the next turn sends you a \"The current graph on the canvas\" block — that is the graph in front of the operator, possibly edited by hand. Build the new graph from it and preserve the operator's edits (models, parameters including each task's cwd, dependencies); do not reproduce pos coordinates — they are layout only. When a graph change is agreed, return the FULL graph as one zori-flow block. Answer a question about the run in plain text.";
 
 /// Point the planner to the selected run even when its working directory is
 /// another project. Read fresh artifacts when answering follow-up questions.
@@ -87,12 +88,12 @@ pub(super) async fn start_chat(
     // The project folder resolves BEFORE anything is booted: a typo'd path
     // must come back as one clear error, not as a run whose agent quietly
     // spawns somewhere odd.
-    let project_dir = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => None,
-        Some(raw) => Some(
-            resolve_project_dir(raw).map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?,
-        ),
-    };
+    let cwd = chat_cwd(req.cwd.as_deref(), settings::load().default_cwd);
+    let project_dir = cwd
+        .as_deref()
+        .map(resolve_project_dir)
+        .transpose()
+        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
     // The hard response protocol lives in `out:`, which the runner renders as
     // the closing `# Output` block on every attempt — so it re-arms each turn,
     // and a steered continuation is held to it as firmly as the first reply.
@@ -130,24 +131,58 @@ pub(super) async fn start_chat(
     Ok(Json(json!({"run_id": id})))
 }
 
+/// The folder a NEW chat runs in, before resolution: an explicit non-empty
+/// `cwd` from the request wins (the operator chose it for this chat); an
+/// explicitly empty value keeps the classic isolated per-task work dir;
+/// an absent field falls back to the personal default the picker saved.
+/// [`resolve_project_dir`] then turns whichever string survived into an
+/// absolute, enterable directory.
+pub(super) fn chat_cwd(explicit: Option<&str>, stored: Option<String>) -> Option<String> {
+    match explicit.map(str::trim) {
+        Some("") => None,
+        Some(raw) => Some(raw.to_owned()),
+        None => stored,
+    }
+}
+
 /// Resolve the operator-typed project folder to an absolute, reachable
-/// directory. `~` expands and an existing path canonicalises
-/// ([`crate::artifacts::absolute`]); the metadata check is what actually
-/// proves the folder is usable, and its error names both the typed value and
-/// the resolved one so a typo is obvious in the console.
+/// directory. Expand `~`, canonicalise the path and check that the process can
+/// enter the directory before recording it in settings or starting a chat.
 pub(super) fn resolve_project_dir(raw: &str) -> Result<std::path::PathBuf, String> {
-    let abs = crate::artifacts::absolute(std::path::Path::new(raw));
-    match std::fs::metadata(&abs) {
-        Ok(m) if m.is_dir() => Ok(abs),
-        Ok(_) => Err(format!(
+    if raw.trim().is_empty() {
+        return Err("project folder path is empty".into());
+    }
+    let expanded = crate::artifacts::expand_tilde(Path::new(raw));
+    let unavailable = |path: &Path, e: std::io::Error| {
+        format!("project folder unavailable: {raw} (→ {}): {e}", path.display())
+    };
+    let abs = expanded.canonicalize().map_err(|e| unavailable(&expanded, e))?;
+    let metadata = abs.metadata().map_err(|e| unavailable(&abs, e))?;
+    if !metadata.is_dir() {
+        return Err(format!(
             "project folder is not a directory: {raw} (→ {})",
             abs.display()
-        )),
-        Err(e) => Err(format!(
-            "project folder unavailable: {raw} (→ {}): {e}",
-            abs.display()
-        )),
+        ));
     }
+    check_directory_access(&abs).map_err(|e| unavailable(&abs, e))?;
+    Ok(abs)
+}
+
+#[cfg(unix)]
+fn check_directory_access(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: path is a live, NUL-terminated string. X_OK checks the search
+    // permission needed to enter a directory, independently of list access.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_directory_access(dir: &Path) -> std::io::Result<()> {
+    std::fs::read_dir(dir).map(|_| ())
 }
 
 /// The synthetic chat flow's YAML, pure so its shape is directly testable.

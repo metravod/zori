@@ -1,6 +1,16 @@
 # Log
 
+- 2026-11-28 · opencode/GLM-5.3 · Independent server review of the settings/planner cwd work: fixed the corrupt-`settings.json` brick (GET degrades to null with a warning, PATCH rebuilds the file — was 500 forever), fixed rerun persistence for run-owned `<run>/flow.yml` graphs (Brief cwd edit now survives restart; found by the client review), added HTTP-status tests for the whole settings contract and the chat-cwd priority ladder; 227 Rust tests + 32 live server checks with a temp HOME and shell probe harness → [thread](threads/console-default-cwd.md)
+
+- 2026-11-28 · codex/GPT-6 · Independently reviewed and fixed console cwd client paths; verified real Chrome → server → harness A/B, proposals and legacy workspaces, 93 web + 224 Rust tests; found rerun persistence defect after graph patch → [review](threads/console-cwd-client-review.md)
+
+- 2026-11-28 · coddy/qwen3.8-flash-next-ru · Implemented console frontend for project-folder settings: boot-time `FolderPicker` modal, top-bar path display with click-to-change, per-node `cwd` field in **Brief** tab, planner chat stripped of duplicate folder input, proposal merge preserving existing-node `cwd`. All client tests green (11 settings, 16 graph, 48 md); Rust suite green (220 tests). Updated `docs/guide.md` and `README.md`. → [thread](threads/console-default-cwd.md)
+
 - 2026-11-28 · opencode/GLM-5.3 · Gave coddy print-mode tasks a live card: the capture loop polls the coddy session store (session.json + tool_calls) every 3 s and feeds the node's activity line, transcript-size bytes and message count, instead of a silent 0-byte card that read as hung; deadline extension stays a separate policy via `Activity::extend`. Unit + capture-loop tests green (221 lib tests). → [thread](threads/coddy-live-activity.md)
+
+- 2026-11-28 · codex/GPT-6 · Added personal project folder settings and verified restart persistence, node and planner process directories, and compatibility with existing flow workspace rules → [verification](threads/console-default-cwd.md)
+
+- 2026-11-28 · codex/GPT-6 · Reviewed account quota sources across the harnesses. The catalog reads Codex directly, and Coddy exposes provider usage over HTTP → [catalog](../docs/guide.md#planner-catalog)
 
 - 2026-11-28 · codex/GPT-6 · Removed dependency-arrow labels from the console and recorded the deferred [retry clarification issue](threads/operator-clarifications-on-retry.md).
 

@@ -202,7 +202,6 @@ function ModelPicker({ harness, model, onPick }) {
 }
 function Brief({ n }) {
   const [edit, setEdit] = useState(null);
-  useEffect(() => setEdit(null), [n.id]);
   const t = n.draft ? n.task : { ...n.task, ...(edit || {}) };
   const up = (patch) => (n.draft ? updateDraft(n.id, patch) : setEdit({ ...(edit || {}), ...patch }));
   return html`<div class="brief">
@@ -215,10 +214,12 @@ function Brief({ n }) {
     <textarea class="inp ta" rows="8" value=${t.in || ''} onInput=${(e) => up({ in: e.target.value })} placeholder="What should this agent do?" />
     <label>Expected output (optional)</label>
     <textarea class="inp ta" rows="2" value=${t.out || ''} onInput=${(e) => up({ out: e.target.value || undefined })} placeholder="e.g. findings only, file:line + fix" />
+    <label>Working directory</label>
+    <input class="inp" value=${t.cwd || ''} placeholder="workspace rule (task directory or flow)" onInput=${(e) => up({ cwd: e.target.value || undefined })} />
     <label class="ck sw"><input type="checkbox" checked=${!!t.optional} onChange=${() => up({ optional: !t.optional })} /> optional (a failure does not fail the run)</label>
     <div class="row-in">${n.draft
       ? html`<button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run this node</button>`
-      : html`<button class="btn pri" disabled=${!edit} onClick=${() => { rerun(n.id, t); setEdit(null); }}><${Icon} n="refresh" s=${12} /> Rerun with changes</button>
+      : html`<button class="btn pri" disabled=${!edit} onClick=${async () => { if (await rerun(n.id, t)) setEdit(null); }}><${Icon} n="refresh" s=${12} /> Rerun with changes</button>
           ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`}</div>
   </div>`;
 }
@@ -256,7 +257,7 @@ export function NodePanel({ s }) {
     <div class="tabs">${['Transcript', 'Brief', 'Output'].map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
     <div class="np-body" ref=${bodyRef}>
       ${tab === 'Transcript' && html`${q && html`<${AskBox} n=${n} q=${q} />`}<${Transcript} n=${n} />`}
-      ${tab === 'Brief' && html`<${Brief} n=${n} />`}
+      ${tab === 'Brief' && html`<${Brief} key=${n.id + ":" + n.draft} n=${n} />`}
       ${tab === 'Output' && (n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
     </div>
     ${n.draft ? html`<div class="steer"><div class="row-in"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim">or ▶ Run all new nodes in the top bar</span></div></div>`
@@ -272,7 +273,6 @@ export function NodePanel({ s }) {
 // ── right: Planner (chat with the supermodel) ──────────────────────────────
 export function Planner({ s }) {
   const [v, setV] = useState('');
-  const [cwd, setCwd] = useState('');
   const chats = s.runs.filter((r) => r.chat_title);
   const agents = s.harnesses.filter((h) => h.is_agent && h.supports_model && h.supports_resume);
   const pick = s.plannerPick || s.fleet.find((f) => agents.some((a) => a.id === f.harness)) || (agents[0] && { harness: agents[0].id, model: '' });
@@ -282,7 +282,7 @@ export function Planner({ s }) {
   const send = () => {
     if (!v.trim()) return;
     if (!s.chat && !pick?.model) return toast('Pick the planner model first', 'warn');
-    plannerSend(v.trim(), pick?.harness, pick?.model, cwd); setV('');
+    plannerSend(v.trim(), pick?.harness, pick?.model); setV('');
   };
   const p = node?.proposal;
   return html`<div class="np"><${Head} title="Planner">
@@ -293,9 +293,7 @@ export function Planner({ s }) {
       <select class="inp" onChange=${(e) => { const [harness, model] = e.target.value.split('\u0001'); set({ plannerPick: { harness, model } }); }}>
         ${s.fleet.filter((f) => agents.some((a) => a.id === f.harness)).map((f) => html`<option value=${f.harness + '\u0001' + f.model} selected=${pick?.harness === f.harness && pick?.model === f.model}>${f.harness} · ${f.model}</option>`)}
         ${!s.fleet.length && html`<option>add models to your fleet first</option>`}
-      </select>
-      <label class="lbl">Project folder (optional)</label>
-      <input class="inp" placeholder="~/projects/my-repo" value=${cwd} onInput=${(e) => setCwd(e.target.value)} /></div>`}
+      </select></div>`}
     <div class="np-body chat" ref=${ref}>
       ${!s.chat && html`<div class="empty">Describe the job. The planner proposes a graph; you place it on the canvas, edit it, run it.</div>`}
       ${(node?.turns || []).map((t) => t.role === 'system' ? null : html`<div class=${'bub ' + (t.role === 'human' ? 'me' : 'ai md')} dangerouslySetInnerHTML=${t.role === 'human' ? undefined : mdHtml(t.text.replace(/```zori-flow[\s\S]*?```/g, '_(graph proposal below)_'))}>${t.role === 'human' ? t.text : null}</div>`)}

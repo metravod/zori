@@ -594,6 +594,28 @@ fn claim_gate_steer_ignores_upstream_but_not_downstream() {
 // agent process as its cwd. These pin the two pure pieces `start_chat`
 // delegates to; the end-to-end cwd (meta.json of both turns) is exercised
 // on a live console below.
+
+// The priority ladder for a NEW chat's folder: an explicit non-empty cwd
+// from the request beats the saved default; an explicitly empty value
+// asks for the classic isolated work dir; an absent field falls back to
+// whatever the picker saved (None on a clean config → isolated too).
+#[test]
+fn chat_cwd_priority_is_explicit_then_saved_default() {
+    let saved = Some("/saved/default".to_string());
+    assert_eq!(
+        chat_cwd(Some("/typed/now"), saved.clone()),
+        Some("/typed/now".to_string()),
+        "the operator's explicit choice wins"
+    );
+    assert_eq!(chat_cwd(Some("  /typed/now  "), saved.clone()), Some("/typed/now".to_string()));
+    assert_eq!(chat_cwd(None, saved.clone()), saved, "no explicit cwd → the saved default");
+    assert_eq!(chat_cwd(None, None), None, "clean config → isolated work dir");
+    // An explicitly empty (or whitespace-only) cwd is a deliberate request
+    // for the isolated dir, not a fallthrough to the default.
+    assert_eq!(chat_cwd(Some(""), saved), None, "explicit empty → isolated, not the default");
+    assert_eq!(chat_cwd(Some("   "), None), None);
+}
+
 fn chat_req(cwd: Option<&str>) -> ChatRequest {
     ChatRequest {
         graph: None, attached_run: None,
@@ -607,6 +629,7 @@ fn chat_req(cwd: Option<&str>) -> ChatRequest {
 
 #[test]
 fn resolve_project_dir_names_the_path_on_every_failure() {
+    assert!(resolve_project_dir("  ").unwrap_err().contains("empty"));
     let tmp = std::env::temp_dir().join(format!(
         "zori-ui-proj-{}-{}",
         std::process::id(),
@@ -739,5 +762,126 @@ tasks:
     let saved = spec(&std::fs::read_to_string(&snap.flow_path).unwrap());
     assert_eq!(saved.tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["producer", "join"]);
     assert_eq!(spec(&std::fs::read_to_string(&path).unwrap()).tasks.len(), 2, "the saved pipeline is untouched");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// A Brief cwd edit on a live run must reach the run's own graph file, not
+// just the in-memory rerun: after a graph patch the run's flow_path is
+// `<run>/flow.yml` (outside flows_root), and the old persistence gate
+// skipped exactly that case — the rerun really launched in the corrected
+// folder while a restart silently resurrected the boot-time spec. Handoff
+// from the client review (2026-11-28). Also pins the whole ladder: the
+// process cwd, the persisted YAML, and the reloaded flow all agree.
+#[tokio::test]
+async fn rerun_fix_persists_to_the_run_owned_flow_file_across_a_restart() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("rerun-persist"));
+    let flows = dir.join("flows");
+    std::fs::create_dir_all(&flows).unwrap();
+    let a = dir.join("a");
+    let b = dir.join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        runs_root: dir.join("runs"),
+        flows_root: flows.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+    });
+    let mut flow = spec(&format!(r#"
+name: rerun-persist
+default_timeout_secs: 8
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+harnesses:
+  probe:
+    command: [sh, -c, 'pwd -P']
+    model_flag: --model
+    prompt_via: stdin
+tasks:
+  - {{id: work, harness: probe, model: m, in: hi, cwd: {}}}
+"#, b.display()));
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let path = flows.join("rerun-persist.yml");
+    std::fs::write(&path, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(path.clone()), vec![], None).await.unwrap();
+    let m = lookup(&state, &run).unwrap();
+    let status = || m.emitter.snapshot().nodes["work"].status;
+    let wait_for = |wanted: TaskStatus| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while status() != wanted {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("work did not reach {wanted:?}"));
+    };
+    wait_for(TaskStatus::Done).await;
+    // A rerun re-runs from scratch, so its nonce is r0 again and the artifact
+    // layer disambiguates with a suffix (r0-2): read attempts by recency,
+    // not by a guessed name.
+    let newest_attempt = || {
+        let tasks = m.emitter.snapshot().out_dir.as_ref().unwrap().join("tasks").join("work");
+        std::fs::read_dir(&tasks).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with('r') || n.starts_with('t')
+            })
+            .max_by_key(|e| e.metadata().unwrap().modified().unwrap())
+            .unwrap()
+            .path()
+    };
+    let ran_in = || {
+        let att = newest_attempt();
+        std::fs::read_to_string(att.join("out.txt")).unwrap().trim().to_string()
+    };
+    assert_eq!(ran_in(), b.canonicalize().unwrap().to_str().unwrap(), "first attempt runs in b");
+
+    // A graph patch moves the run's spec to the run-owned file.
+    let _ack = patch_graph(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(serde_json::from_value(json!({"pos": {"work": {"x": 40.0, "y": 0.0}}})).unwrap()),
+    ).await.unwrap();
+    let snap = m.emitter.snapshot();
+    assert!(snap.flow_path.starts_with(snap.out_dir.as_ref().unwrap()), "patch moved the spec beside the run");
+
+    // The Brief edit: cwd b → a, carried by the rerun request.
+    flow.tasks[0].cwd = Some(a.clone());
+    let fixed = serde_json::to_value(&flow.tasks[0]).unwrap();
+    let rerun_state = state.clone();
+    let _ack = rerun(
+        State(rerun_state),
+        AxPath(run.clone()),
+        Json(RerunReq { node: "work".into(), task: Some(fixed) }),
+    ).await.unwrap();
+    wait_for(TaskStatus::Done).await;
+    assert_eq!(ran_in(), a.canonicalize().unwrap().to_str().unwrap(), "the rerun really runs in a");
+    assert_eq!(
+        newest_attempt().join("meta.json").to_str().and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|m| m["cwd"].as_str().map(str::to_string)),
+        Some(a.canonicalize().unwrap().to_str().unwrap().to_string()),
+        "the rerun attempt's meta cwd is a"
+    );
+    // The correction reached the run-owned file, not only memory…
+    let on_disk = spec(&std::fs::read_to_string(&snap.flow_path).unwrap());
+    assert_eq!(on_disk.tasks[0].cwd.as_deref(), Some(a.as_path()), "the run-owned flow.yml carries the fix");
+    assert_eq!(spec(&std::fs::read_to_string(&path).unwrap()).tasks[0].cwd.as_deref(), Some(b.as_path()), "the pipeline in flows/ keeps its own spec");
+
+    // …so a restart reloads the corrected folder, not the boot-time one.
+    let run_dir = m.emitter.snapshot().out_dir.as_ref().unwrap().clone();
+    let fresh = Arc::new(AppState {
+        runs: Mutex::default(),
+        runs_root: state.runs_root.clone(),
+        flows_root: flows.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+    });
+    let reloaded = load_run(fresh.clone(), &run_dir, &state.runs_root).await.unwrap();
+    let rm = lookup(&fresh, &reloaded).unwrap();
+    assert_eq!(
+        rm.tracked.task("work").unwrap().cwd.as_deref(),
+        Some(a.as_path()),
+        "the restarted run keeps the Brief cwd fix"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

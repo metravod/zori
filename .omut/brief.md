@@ -19,6 +19,10 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 ## Now
 Coddy print-mode tasks now show live activity on their cards: the runner polls coddy's session store for the newest tool call and growing transcript size while stdout is quiet. Stage 2 (streaming turns into the chat) is planned. [Live activity thread](threads/coddy-live-activity.md)
 
+The console now persists the personal project folder across restarts and uses it for new nodes and planner chats. First-boot asks for a folder; the top bar shows it and opens a picker on click. Each node's **Brief** tab exposes its working directory; existing nodes keep theirs when the default changes. Independent Chrome/server/harness review verified A/B process paths and legacy workspace rules; client defects were fixed. An independent server review then fixed the corrupt-settings brick (GET degrades, PATCH rebuilds) and the rerun persistence defect for run-owned graphs; both have Rust regressions. [Project folder verification](threads/console-default-cwd.md)
+
+The [planner catalog](../docs/guide.md#planner-catalog) reads account quotas for Codex. Coddy's provider usage endpoint is a candidate for extending coverage.
+
 The canvas no longer shows output-size labels on selected dependencies. [Operator clarifications on retry](threads/operator-clarifications-on-retry.md) are deferred.
 
 [v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1) shipped the themed timeline filters and Brief `optional` switch. All four archives matched SHA256SUMS, and Homebrew installed 0.3.1. [Browser and release verification](threads/checkbox-theme-restyle.md)

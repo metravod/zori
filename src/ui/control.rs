@@ -313,16 +313,23 @@ pub(super) async fn rerun(
             }
         });
         // Persist the corrected flow so a server restart doesn't lose the fix.
-        // Only for flows that live in the builder's dir: rewriting an arbitrary
-        // path (e.g. a repo example) from a live run would be a surprise write.
+        // Two homes are zori's own to rewrite: the builder's dir, and the run's
+        // graph file (`<run>/flow.yml`, where a live-edited graph persists).
+        // Anything else — a repo example the run was booted from — stays
+        // untouched: rewriting an arbitrary path from a live run would be a
+        // surprise write. (The run-owned file used to be skipped too, so a
+        // patched run's Brief cwd edit reached the process but evaporated on
+        // restart; handoff from the client review, 2026-11-28.)
         let snap = m.emitter.snapshot();
-        let in_flows_dir = snap
-            .flow_path
-            .canonicalize()
-            .ok()
-            .zip(state.flows_root.canonicalize().ok())
-            .is_some_and(|(f, root)| f.starts_with(&root));
-        if in_flows_dir {
+        let within = |root: &Path| {
+            snap.flow_path
+                .canonicalize()
+                .ok()
+                .zip(root.canonicalize().ok())
+                .is_some_and(|(f, r)| f.starts_with(&r))
+        };
+        let ours = within(&state.flows_root) || snap.out_dir.as_deref().is_some_and(within);
+        if ours {
             let persisted = spec_to_yaml(&m.tracked.effective_flow())
                 .map_err(|e| format!("serializing flow: {}", e.1))
                 .and_then(|yaml| {
