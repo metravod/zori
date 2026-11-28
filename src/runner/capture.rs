@@ -171,19 +171,28 @@ pub(super) async fn spawn_captured(
         let out = out_buf.last();
         if out.is_empty() || out.starts_with('{') { err_buf.last() } else { out }
     };
-    let push_progress = |bytes: usize, lines: usize, secs: u64| {
-        let last = activity_line();
-        emitter.mutate(|st| {
-            if let Some(n) = st.nodes.get_mut(node_id) {
-                n.progress.bytes = bytes;
-                n.progress.lines = lines;
-                n.progress.elapsed_secs = secs;
-                if !last.is_empty() {
-                    n.progress.activity = last.clone();
+    // Coddy print-mode keeps its pipes silent until the final answer, so a
+    // live session view (polled every LIVE_SECS) is the only signal while
+    // it works; when present it wins over the pipe view, and the last one
+    // is kept between events so the card never flickers back to zero.
+    let mut session_live: Option<SessionLive> = None;
+    let push_progress =
+        |bytes: usize, lines: usize, secs: u64, session: Option<&SessionLive>| {
+            let (bytes, lines, last) = match session {
+                Some(s) => (s.bytes as usize, s.messages, s.line.clone()),
+                None => (bytes, lines, activity_line()),
+            };
+            emitter.mutate(|st| {
+                if let Some(n) = st.nodes.get_mut(node_id) {
+                    n.progress.bytes = bytes;
+                    n.progress.lines = lines;
+                    n.progress.elapsed_secs = secs;
+                    if !last.is_empty() {
+                        n.progress.activity = last.clone();
+                    }
                 }
-            }
-        });
-    };
+            });
+        };
     let mut live = tokio::time::interval(Duration::from_secs(LIVE_SECS));
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     live.tick().await;
@@ -207,11 +216,17 @@ pub(super) async fn spawn_captured(
             }
             _ = ticker.tick() => {
                 let secs = start.elapsed().as_secs();
-                emitter.emit(RunEvent::Progress(node_id, secs, out_buf.bytes()));
-                push_progress(out_buf.bytes(), out_buf.lines(), secs);
+                // Transcript bytes while a coddy session is the only output;
+                // pipe bytes for every harness that streams.
+                emitter.emit(RunEvent::Progress(node_id, secs,
+                    session_live.as_ref().map_or(out_buf.bytes(), |s| s.bytes as usize)));
+                push_progress(out_buf.bytes(), out_buf.lines(), secs, session_live.as_ref());
             }
             _ = live.tick() => {
-                push_progress(out_buf.bytes(), out_buf.lines(), start.elapsed().as_secs());
+                if let Some(fresh) = activity.as_mut().and_then(|a| a.poll()) {
+                    session_live = Some(fresh);
+                }
+                push_progress(out_buf.bytes(), out_buf.lines(), start.elapsed().as_secs(), session_live.as_ref());
             }
         }
     }
@@ -231,7 +246,7 @@ pub(super) async fn spawn_captured(
     stdout_task.abort();
     stderr_task.abort();
 
-    push_progress(out_buf.bytes(), out_buf.lines(), start.elapsed().as_secs());
+    push_progress(out_buf.bytes(), out_buf.lines(), start.elapsed().as_secs(), None);
 
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();

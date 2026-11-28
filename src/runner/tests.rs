@@ -555,6 +555,96 @@ async fn timeout_kills_a_hung_task_instead_of_hanging() {
     );
 }
 
+/// A coddy print-mode run writes its session store (session.json,
+/// tool_calls/, messages.json) while stdout stays silent until the final
+/// answer. The capture loop must surface that store as the node card's
+/// live line and growing counters — otherwise a healthy 30-minute coddy
+/// task reads as hung ("starting…", 0 bytes, flat spark), which is exactly
+/// how the live kimi-k2.6 run looked on 2026-11-28.
+#[tokio::test]
+async fn coddy_session_store_feeds_the_card_while_stdout_is_silent() {
+    let root = test_runs_root();
+    let sessions_dir = root.join("sessions");
+    let session_dir = sessions_dir.join("sess_live");
+    std::fs::create_dir_all(&session_dir).unwrap();
+
+    // A fake coddy: writes its session store at once, then works quietly
+    // long enough for the 3 s live tick to poll it.
+    let folder = session_dir.display().to_string();
+    let script = format!(
+        r#"
+mkdir -p '{folder}/tool_calls/tc_a'
+printf '%s' '{{"messageCount":3,"messagesModTime":2000000000}}' > '{folder}/session.json'
+printf 'transcript-bytes' > '{folder}/messages.json'
+printf '%s' '{{"version":1,"toolCallId":"functions.edit:1","name":"edit","kind":"edit","status":"completed"}}' > '{folder}/tool_calls/tc_a/meta.json'
+printf '%s' '{{"path":"web/panels.js","oldString":"a","newString":"b"}}' > '{folder}/tool_calls/tc_a/args.json'
+sleep 5
+"#
+    );
+    let tasks = vec![("live".to_string(), "coddy".to_string(), None, false, vec![])];
+    let emitter = Emitter::new(crate::state::RunState::new(
+        "run-live".into(),
+        "live-flow".into(),
+        "test.yml".into(),
+        Some(root.join("run")),
+        vec![vec!["live".into()]],
+        &tasks,
+    ));
+    let mut rx = emitter.subscribe();
+
+    let session = SessionRef::Coddy {
+        sessions_dir: sessions_dir.clone(),
+        session_id: "sess_live".into(),
+    };
+    let argv = vec!["bash".to_string(), "-c".to_string(), script];
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        spawn_captured(
+            "bash",
+            &argv,
+            PromptVia::Stdin,
+            None,
+            None,
+            &[],
+            Duration::from_secs(25),
+            "live",
+            &emitter,
+            Some(Activity::new(Some(&session))),
+            None,
+        ),
+    )
+    .await
+    .expect("capture returns within its own budget")
+    .expect("spawn ok");
+    assert!(
+        out.success,
+        "fake coddy exits cleanly: exit={:?} timed_out={} stderr={}",
+        out.exit_code, out.timed_out, out.stderr
+    );
+
+    // The live tick (3 s) ran before the child exited (5 s): one of the
+    // broadcast snapshots must carry the session view.
+    let mut saw_line = false;
+    let mut saw_counters = false;
+    while let Ok(snap) = rx.try_recv() {
+        if let Some(n) = snap.nodes.get("live") {
+            saw_line |= n.progress.activity == "edit web/panels.js";
+            saw_counters |= n.progress.bytes == 16 && n.progress.lines == 3;
+        }
+    }
+    assert!(saw_line, "no snapshot carried the coddy activity line");
+    assert!(
+        saw_counters,
+        "no snapshot carried the coddy transcript counters (bytes/lines)"
+    );
+    // The quiet final push must not wipe the line the card already shows.
+    let final_view = emitter.snapshot();
+    let n = final_view.nodes.get("live").expect("node present");
+    assert_eq!(n.progress.activity, "edit web/panels.js");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Postmortem bug 1: the live zori-review run showed
 /// `failed` nodes with `error: null` in the manifest — nothing recorded
 /// WHY an attempt failed. A non-zero exit now records the code, a timeout

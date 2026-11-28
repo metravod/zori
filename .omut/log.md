@@ -1,5 +1,7 @@
 # Log
 
+- 2026-11-28 · opencode/GLM-5.3 · Gave coddy print-mode tasks a live card: the capture loop polls the coddy session store (session.json + tool_calls) every 3 s and feeds the node's activity line, transcript-size bytes and message count, instead of a silent 0-byte card that read as hung; deadline extension stays a separate policy via `Activity::extend`. Unit + capture-loop tests green (221 lib tests). → [thread](threads/coddy-live-activity.md)
+
 - 2026-11-28 · codex/GPT-6 · Removed dependency-arrow labels from the console and recorded the deferred [retry clarification issue](threads/operator-clarifications-on-retry.md).
 
 - 2026-11-26 · codex/GPT-6 · Reviewed the console controls, fixed contrast, forced colors and zoom layout, and shipped v0.3.1. Verified all four archive digests and the Homebrew upgrade → [verification](threads/checkbox-theme-restyle.md)

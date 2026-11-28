@@ -32,7 +32,7 @@ use crate::config::{Flow, PromptVia, Task, Workspace};
 use crate::connectors::{self, Connector};
 use crate::dag::{build_plan, ExecutionPlan};
 use crate::state::{Emitter, FlowProposal, ProposalStatus, Role, RunEvent, SessionRef, TaskStatus};
-use crate::watchdog::activity::{Activity, ObservedOutput, EXTENSION};
+use crate::watchdog::activity::{Activity, ObservedOutput, SessionLive, EXTENSION};
 use crate::watchdog::{Attempt, Settings, Verdict};
 
 mod capture;

@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.3.1 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-26
 
 ## Now
+Coddy print-mode tasks now show live activity on their cards: the runner polls coddy's session store for the newest tool call and growing transcript size while stdout is quiet. Stage 2 (streaming turns into the chat) is planned. [Live activity thread](threads/coddy-live-activity.md)
+
 The canvas no longer shows output-size labels on selected dependencies. [Operator clarifications on retry](threads/operator-clarifications-on-retry.md) are deferred.
 
 [v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1) shipped the themed timeline filters and Brief `optional` switch. All four archives matched SHA256SUMS, and Homebrew installed 0.3.1. [Browser and release verification](threads/checkbox-theme-restyle.md)

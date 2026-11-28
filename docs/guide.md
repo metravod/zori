@@ -63,7 +63,10 @@ panel's edge to resize, **⌥1–⌥9** toggle them):
 
 Each card is one task: its status colours the whole border, and it shows the
 time spent, transcript turns, output size, watchdog interventions and the
-agent's current output line. **⌘K** opens a command palette (commands, nodes,
+agent's current output line. Coddy print-mode keeps its pipes quiet until the
+final answer, so while it works the card reads its session store instead: the
+live line names the newest tool call (`edit web/panels.js`) and the size grows
+with the transcript. **⌘K** opens a command palette (commands, nodes,
 runs, "add node: harness · model").
 
 **Building on the canvas.** Drag a harness·model from **Fleet** onto the

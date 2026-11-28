@@ -1125,6 +1125,11 @@ impl TrackedRun {
         env.extend(env_pairs(&conn, task));
 
         let summarizing = matches!(mode, ExecMode::CoddySummary { .. });
+        // Coddy print-mode is silent on stdout while it works, so its session
+        // store feeds the card's live line regardless of deadline policy;
+        // `extend_on_progress` stays what it was — a deadline policy.
+        let coddy_live = matches!(harness_session.as_ref(), Some(SessionRef::Coddy { .. }));
+        let extend = supervision.is_some_and(|s| s.extend_on_progress && conn.is_agent);
         let out = spawn_captured(
             &sp.program,
             &sp.argv,
@@ -1135,8 +1140,7 @@ impl TrackedRun {
             timeout,
             &task.id,
             emitter,
-            supervision.filter(|s| s.extend_on_progress && conn.is_agent)
-                .map(|_| Activity::new(harness_session.as_ref())),
+            (coddy_live || extend).then(|| Activity::new(harness_session.as_ref()).extend(extend)),
             supervision.filter(|s| !summarizing && s.ask && !s.unattended && crate::watchdog::preamble_applies(&conn))
                 .map(|_| conn.id.clone()),
         )
