@@ -1,5 +1,7 @@
 # Log
 
+- 2026-11-29 · coddy/gpt-oss-120b · published v0.4.0 for four targets: release run green on all four after the Linux mtime-tie fix, all four archives matched SHA256SUMS, the macOS arm64 archive reports `zori 0.4.0` and runs the echo smoke flow; the tap's Update Zori run refreshed the formula and `brew upgrade` installed 0.4.0 → [release](https://github.com/metravod/zori/releases/tag/v0.4.0)
+
 - 2026-11-29 · coddy/gpt-oss-120b · the v0.4.0 release build caught a Linux-only defect in the live card: two tool calls sharing one coarse kernel mtime left the card line stale because the newest pick resolved the tie by `read_dir` order; ties now break toward the lexicographically larger `tc_*` name, so the later call wins on every platform; 227 Rust + 3 CLI green → [thread](threads/coddy-live-activity.md)
 
 - 2026-11-28 · opencode/GLM-5.3 · Independent server review of the settings/planner cwd work: fixed the corrupt-`settings.json` brick (GET degrades to null with a warning, PATCH rebuilds the file — was 500 forever), fixed rerun persistence for run-owned `<run>/flow.yml` graphs (Brief cwd edit now survives restart; found by the client review), added HTTP-status tests for the whole settings contract and the chat-cwd priority ladder; 227 Rust tests + 32 live server checks with a temp HOME and shell probe harness → [thread](threads/console-default-cwd.md)

@@ -1,9 +1,9 @@
 ---
 status: active
-updated: 2026-11-28
-verified: 2026-11-26
+updated: 2026-11-29
+verified: 2026-11-29
 dreamed: 2026-11-25
-by: codex/GPT-6
+by: coddy/GPT-5.3
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -13,8 +13,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-11-26
-- [Release v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1), four native archives and SHA256SUMS · how: gh release view v0.3.1 --repo metravod/zori · seen 2026-11-26
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.3.1 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-26
+- [Release v0.4.0](https://github.com/metravod/zori/releases/tag/v0.4.0), four native archives and SHA256SUMS · how: gh release view v0.4.0 --repo metravod/zori · seen 2026-11-29
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.0 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-29
 
 ## Now
 Coddy print-mode tasks now show live activity on their cards: the runner polls coddy's session store for the newest tool call and growing transcript size while stdout is quiet. Stage 2 (streaming turns into the chat) is planned. [Live activity thread](threads/coddy-live-activity.md)
@@ -24,6 +24,8 @@ The console now persists the personal project folder across restarts and uses it
 The [planner catalog](../docs/guide.md#planner-catalog) reads account quotas for Codex. Coddy's provider usage endpoint is a candidate for extending coverage.
 
 The canvas no longer shows output-size labels on selected dependencies. [Operator clarifications on retry](threads/operator-clarifications-on-retry.md) are deferred.
+
+[v0.4.0](https://github.com/metravod/zori/releases/tag/v0.4.0) shipped the coddy live cards and the console project folder with per-node working directories. The release run went green on all four targets only after a Linux-only mtime-tie defect was fixed (the first tag push failed the Linux builds); all four archives matched SHA256SUMS, and Homebrew installed 0.4.0. [Live activity thread](threads/coddy-live-activity.md) · [project folder verification](threads/console-default-cwd.md)
 
 [v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1) shipped the themed timeline filters and Brief `optional` switch. All four archives matched SHA256SUMS, and Homebrew installed 0.3.1. [Browser and release verification](threads/checkbox-theme-restyle.md)
 Release history and the checks behind each feature are in the [log](log.md).
