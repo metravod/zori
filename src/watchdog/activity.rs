@@ -167,6 +167,11 @@ impl Activity {
 /// `"<tool> <target>"` from the newest `tool_calls/tc_*` directory: its
 /// mtime marks the last write, `meta.json` carries the tool name and
 /// `args.json` the target (path, command, query…).
+/// On an mtime tie — the normal case on Linux, where coarse kernel clock
+/// ticks give two fast tool calls the same timestamp — the lexicographically
+/// larger name wins: `tc_*` names grow with the session, so the later call
+/// sorts last. (The Linux release build caught the old `>`-only pick
+/// resolving ties by `read_dir` order.)
 fn newest_tool_call_line(folder: &Path) -> Option<String> {
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(folder.join("tool_calls")).ok()? {
@@ -178,8 +183,13 @@ fn newest_tool_call_line(folder: &Path) -> Option<String> {
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
-            newest = Some((modified, entry.path()));
+        let path = entry.path();
+        let newer = match newest.as_ref() {
+            None => true,
+            Some((t, p)) => modified > *t || (modified == *t && path > *p),
+        };
+        if newer {
+            newest = Some((modified, path));
         }
     }
     let dir = newest?.1;

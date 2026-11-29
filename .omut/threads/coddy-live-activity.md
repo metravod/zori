@@ -50,6 +50,16 @@ rebuilt `zori ui`, and the console must not be restarted while
 `default-working-directory` is mid-flight (known defect: a stop mid-attempt
 counts as a failure and triggers a retry). Check on the next coddy run.
 
+**Linux defect caught by the v0.4.0 release build (fixed same day):**
+`poll_reports_the_newest_tool_call_and_counters` failed on both Linux
+targets — the coarse kernel clock tick gives two fast tool calls the same
+directory mtime, and the `>`-only newest pick resolved the tie by
+`read_dir` order, so the card line stayed stale (in production this was a
+genuine nondeterminism, not only a test flake). The tie now breaks toward
+the lexicographically larger `tc_*` name, which grows with the session, so
+the later call wins deterministically on every platform. The macOS-only
+local suite had passed only because of nanosecond mtimes.
+
 ## Stage 2 — stream turns into the chat (planned, not started)
 
 Same poll, on `messageCount` growth diff `messages.json` by index:
