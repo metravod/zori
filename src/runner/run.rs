@@ -1517,10 +1517,16 @@ impl TrackedRun {
 
         // Record the session handle before spawning, so even a crash keeps the
         // id (the transcript still shows captured stdout; the id survives).
-        if let Some(sess) = &harness_session {
+        let is_devin = conn.id == "devin";
+        if harness_session.is_some() || is_devin {
             emitter.mutate(|st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
-                    n.session = Some(sess.clone());
+                    if let Some(sess) = &harness_session {
+                        n.session = Some(sess.clone());
+                    }
+                    if is_devin {
+                        n.progress = Default::default();
+                    }
                 }
             });
         }
@@ -1536,11 +1542,11 @@ impl TrackedRun {
         env.extend(env_pairs(&conn, task));
 
         let summarizing = matches!(mode, ExecMode::CoddySummary { .. });
-        // Coddy print-mode is silent on stdout while it works, so its session
-        // store feeds the card's live line regardless of deadline policy;
-        // `extend_on_progress` stays what it was — a deadline policy.
+        // Print-mode activity feeds the card independently of deadline policy.
         let coddy_live = matches!(harness_session.as_ref(), Some(SessionRef::Coddy { .. }));
         let extend = supervision.is_some_and(|s| s.extend_on_progress && conn.is_agent);
+        let mut activity = Activity::new(harness_session.as_ref()).extend(extend);
+        let devin_live = is_devin && activity.capture_devin(&attempt_dir, &mut env);
         let out = spawn_captured(
             &sp.program,
             &sp.argv,
@@ -1551,7 +1557,7 @@ impl TrackedRun {
             timeout,
             &task.id,
             emitter,
-            (coddy_live || extend).then(|| Activity::new(harness_session.as_ref()).extend(extend)),
+            (coddy_live || devin_live || extend).then_some(activity),
             supervision
                 .filter(|s| {
                     !summarizing
@@ -1738,13 +1744,17 @@ impl TrackedRun {
                 .get(&task.id)
                 .and_then(|n| n.session.clone())
         });
+        let mut env_keys = env_keys(&conn, task);
+        if devin_live {
+            env_keys.push(DEVIN_LOG_ENV.to_owned());
+        }
         let _ = artifacts::write_meta(
             &attempt_dir,
             &AttemptMeta {
                 harness: conn.id.clone(),
                 model: task.model.clone(),
                 argv: sp.argv.clone(),
-                env_keys: env_keys(&conn, task),
+                env_keys,
                 status: status.label().to_string(),
                 exit_code: out.exit_code,
                 started_at: Some(started_at),
@@ -1791,6 +1801,7 @@ impl TrackedRun {
                 n.status = question_status(n, status, &verdict);
                 n.finished_at = Some(now_secs());
                 n.progress.bytes = out.stdout.len();
+                n.progress.activity_events = None;
             }
         });
         Ok(verdict)

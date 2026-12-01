@@ -13,6 +13,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, ReadBuf};
 
+mod devin;
+pub(crate) use devin::{DevinLive, LOG_ENV as DEVIN_LOG_ENV};
+
 pub(crate) const EXTENSION: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
@@ -67,6 +70,7 @@ pub(crate) struct SessionLive {
 
 pub(crate) struct Activity {
     pub stdout: OutputActivity,
+    devin: Option<devin::DevinActivity>,
     header: Option<PathBuf>,
     previous_write: u64,
     // A resumed session can gain one user message just by starting.
@@ -92,12 +96,22 @@ impl Activity {
         let initial = header.as_deref().and_then(transcript);
         Self {
             stdout: OutputActivity::default(),
+            devin: None,
             previous_write: initial.as_ref().map_or(0, |t| t.messages_mod_time),
             initial_messages: initial.as_ref().map_or(0, |t| t.message_count),
             live_count: initial.as_ref().map_or(0, |t| t.message_count),
             header,
             extend: true,
         }
+    }
+
+    pub fn capture_devin(&mut self, attempt_dir: &Path, env: &mut Vec<(String, String)>) -> bool {
+        self.devin = devin::DevinActivity::capture(attempt_dir, env);
+        self.devin.is_some()
+    }
+
+    pub fn poll_devin(&mut self) -> Option<DevinLive> {
+        self.devin.as_mut()?.poll()
     }
 
     /// Opt out of deadline extensions while keeping live polling. The call
@@ -140,8 +154,7 @@ impl Activity {
 
     /// The card's live view of a Coddy session. Cheap between events (one
     /// ~700 B header read); returns `Some` only when the transcript
-    /// advanced, so the caller keeps the last view between polls. `None`
-    /// for non-Coddy harnesses — their stdout already speaks.
+    /// advanced, so the caller keeps the last view between polls.
     pub fn poll(&mut self) -> Option<SessionLive> {
         let header = self.header.as_deref()?;
         let current = transcript(header)?;

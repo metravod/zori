@@ -147,6 +147,9 @@ pub struct Progress {
     pub bytes: usize,
     pub lines: usize,
     pub elapsed_secs: u64,
+    /// Local activity events while a harness is quiet on stdout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_events: Option<usize>,
     /// The newest human-readable output line (the card's live activity).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub activity: String,

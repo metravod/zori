@@ -68,7 +68,9 @@ function Card({ n, sel, single, target, spark, onDown, onPort }) {
   const fresh = n.born && Date.now() - n.born < 1200;
   const failed = n.status === 'failed';
   const ask = (n.questions || []).some((q) => !q.closed && q.answer == null);
-  const bytes = n.progress?.bytes || n.output?.length || 0;
+  const liveDevin = n.harness === 'devin' && n.status === 'running';
+  const events = n.progress?.activity_events;
+  const bytes = n.progress?.bytes || (!liveDevin && n.output?.length) || 0;
   return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}`}
       style=${{ left: n.x, top: n.y }} onPointerDown=${(e) => onDown(e, n)} onDblClick=${(e) => { e.stopPropagation(); focusNode(n.id); }}>
     ${single && html`<div class="card-tools" onPointerDown=${(e) => e.stopPropagation()}>
@@ -86,8 +88,10 @@ function Card({ n, sel, single, target, spark, onDown, onPort }) {
     <div class="card-sub">${n.harness} · ${n.model || 'default model'}${n.optional ? html` · <em>optional</em>` : ''}</div>
     <div class="card-metrics">
       <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n))}</span><i />
-      <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span><i />
-      <span title="output">${size(bytes)}</span>
+      <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span>
+      ${liveDevin && events != null
+        ? html`<i /><span title="session activity">${events} ${events === 1 ? 'event' : 'events'}</span>`
+        : (!liveDevin || bytes > 0) && html`<i /><span title="output">${size(bytes)}</span>`}
       ${(n.nudges || []).length > 0 && html`<i /><span title="watchdog interventions" class="nud">⚑ ${n.nudges.length}</span>`}
     </div>
     <div class="card-act" title=${activityOf(n)}>${failed ? '>' : '▸'} ${activityOf(n)}</div>

@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-01 · codex/GPT-6 · Added live Devin session activity to the console card. The card counts tool and transcript events during the attempt and shows the final answer size at completion. Verified through the console API with local Devin 3000.15.14 on an initial turn and a follow-up, plus 232 Rust and 93 web checks. → [Devin activity capture](../src/watchdog/activity/devin.rs)
+
 - 2026-12-01 · devin/swe-2.1-high · removed the experimental zcode harness: built-in connector, provider-config discovery, env-override special case, catalog/fleet/model/docs/style references and zcode-only tests deleted; the pre-existing rustfmt drift was committed separately first. Verified: fmt/clippy clean, 228+3 tests green; no live zcode probe — the experiment is closed → [connectors](../src/connectors.rs), [guide](../docs/guide.md)
 
 - 2026-12-01 · devin/swe-2-high · released v0.4.3 (`zori update` self-update): bump to 0.4.3, tag pushed, release run green on all four targets on the first attempt; all archives published, linux x86_64 archive verified against SHA256SUMS and installed by hand over `/srv/dev/tools/local/bin/zori` — `zori --version` 0.4.3, `zori update --check` reports up to date, smoke-echo flow 5/5 done. Tap picks it up on its daily run → [release](https://github.com/metravod/zori/releases/tag/v0.4.3), [run](https://github.com/metravod/zori/actions/runs/46637181576)

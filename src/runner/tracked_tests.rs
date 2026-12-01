@@ -462,6 +462,68 @@ tasks:
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_activity_reaches_running_node_without_polluting_its_reply() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-activity"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: devin-activity
+harnesses:
+  devin:
+    transcript_chat: true
+    command:
+      - sh
+      - -c
+      - |
+        printf '%s\n' \
+          '2026-12-01T12:38:46Z INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 0 message nodes for session test' \
+          '2026-12-01T12:38:46Z INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 2 message nodes for session test' \
+          '2026-12-01T12:38:47Z INFO chisel_core::translator: Permission decision for tool read: auto-decided Some(Allow) by cog' \
+          > "$CHISEL_PURE_ACP_STDERR" || exit 7
+        sleep 5
+        printf 'review complete\n'
+tasks:
+  - {id: swe, harness: devin, in: review this}
+  - {id: join, harness: echo, in: compare, depends_on: [swe]}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let mut snapshots = em.subscribe();
+    let worker = tokio::spawn({
+        let em = em.clone();
+        async move { tr.run_all(&em).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = snapshots.recv().await.unwrap();
+            let node = &snapshot.nodes["swe"];
+            if node.progress.activity_events.is_some() {
+                assert_eq!(node.status, TaskStatus::Running);
+                assert_eq!(node.progress.activity_events, Some(2));
+                assert_eq!(node.progress.activity, "Last tool: read");
+                assert_eq!(node.progress.bytes, 0);
+                assert!(node.output.is_empty());
+                break;
+            }
+            assert_ne!(node.status, TaskStatus::Failed);
+        }
+    })
+    .await
+    .expect("Devin's activity is visible before it replies");
+    worker.await.unwrap();
+    let snapshot = em.snapshot();
+    let node = &snapshot.nodes["swe"];
+    assert_eq!(node.status, TaskStatus::Done);
+    assert_eq!(node.progress.activity_events, None);
+    assert_eq!(node.output, "review complete\n");
+    assert!(node.stderr.is_empty());
+    assert!(snapshot.nodes["join"].output.contains(&node.output));
+    assert!(!dir.join("run/tasks/swe/r0/.devin-activity.log").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `prompt_via: file` substitutes the prompt-file path into argv, but the
 /// runs root is often relative (`zori-runs`) while the child's cwd is the
 /// task work dir — a relative path makes the CLI exit before it reads the

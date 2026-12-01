@@ -183,8 +183,10 @@ async function onSnapshot(id, snap) {
     if (p && p.status !== n.status) logs.push([now(), n.status, `[${n.id}] ${n.status}${n.status === 'failed' ? ' — ' + (n.stderr || '').split('\n')[0] : ''}`]);
     if (p && (n.nudges?.length || 0) > (p.nudges?.length || 0)) logs.push([now(), 'watch', `[${n.id}] watchdog intervened`]);
     if (n.status === 'running') {
-      const delta = Math.max(0, (n.progress?.bytes || 0) - (p?.progress?.bytes || 0));
-      spark[n.id] = [...(spark[n.id] || []).slice(-43), delta];
+      const delta = n.progress?.activity_events != null
+        ? n.progress.activity_events - (p?.progress?.activity_events || 0)
+        : (n.progress?.bytes || 0) - (p?.progress?.bytes || 0);
+      spark[n.id] = [...(spark[n.id] || []).slice(-43), Math.max(0, delta)];
     }
   }
   const known = new Set(S.flow.tasks.map((t) => t.id));

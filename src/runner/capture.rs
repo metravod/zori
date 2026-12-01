@@ -197,17 +197,21 @@ pub(super) async fn spawn_captured(
     // it works; when present it wins over the pipe view, and the last one
     // is kept between events so the card never flickers back to zero.
     let mut session_live: Option<SessionLive> = None;
-    let push_progress = |bytes: usize, lines: usize, secs: u64, session: Option<&SessionLive>| {
+    let mut devin_live: Option<DevinLive> = None;
+    let push_progress = |secs: u64, session: Option<&SessionLive>, devin: Option<&DevinLive>| {
         let (bytes, lines, last) = match session {
             Some(s) => (s.bytes as usize, s.messages, s.line.clone()),
-            None => (bytes, lines, activity_line()),
+            None => (out_buf.bytes(), out_buf.lines(), activity_line()),
         };
         emitter.mutate(|st| {
             if let Some(n) = st.nodes.get_mut(node_id) {
                 n.progress.bytes = bytes;
                 n.progress.lines = lines;
                 n.progress.elapsed_secs = secs;
-                if !last.is_empty() {
+                if let Some(d) = devin {
+                    n.progress.activity_events = Some(d.events);
+                    n.progress.activity.clone_from(&d.line);
+                } else if !last.is_empty() {
                     n.progress.activity = last.clone();
                 }
             }
@@ -244,13 +248,18 @@ pub(super) async fn spawn_captured(
                 // pipe bytes for every harness that streams.
                 emitter.emit(RunEvent::Progress(node_id, secs,
                     session_live.as_ref().map_or(out_buf.bytes(), |s| s.bytes as usize)));
-                push_progress(out_buf.bytes(), out_buf.lines(), secs, session_live.as_ref());
+                push_progress(secs, session_live.as_ref(), devin_live.as_ref());
             }
             _ = live.tick() => {
-                if let Some(fresh) = activity.as_mut().and_then(|a| a.poll()) {
-                    session_live = Some(fresh);
+                if let Some(activity) = &mut activity {
+                    if let Some(fresh) = activity.poll() {
+                        session_live = Some(fresh);
+                    }
+                    if let Some(fresh) = activity.poll_devin() {
+                        devin_live = Some(fresh);
+                    }
                 }
-                push_progress(out_buf.bytes(), out_buf.lines(), start.elapsed().as_secs(), session_live.as_ref());
+                push_progress(start.elapsed().as_secs(), session_live.as_ref(), devin_live.as_ref());
             }
         }
     }
@@ -275,12 +284,7 @@ pub(super) async fn spawn_captured(
     stdout_task.abort();
     stderr_task.abort();
 
-    push_progress(
-        out_buf.bytes(),
-        out_buf.lines(),
-        start.elapsed().as_secs(),
-        None,
-    );
+    push_progress(start.elapsed().as_secs(), None, devin_live.as_ref());
 
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();
