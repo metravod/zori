@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-01 · devin/swe-2-high · released v0.4.6 (Claude Code, pi and Qwen Code harnesses): pushed main (8 commits incl. the three harness merges and the verification record), bumped to 0.4.6 on `release/0.4.6`, fast-forwarded main, tagged and pushed `v0.4.6`. Release run green on all four targets on the first attempt; all four archives match SHA256SUMS and the linux x86_64 binary reports `zori 0.4.6`. Tap picks it up on its daily run → [release](https://github.com/metravod/zori/releases/tag/v0.4.6), [run](https://github.com/metravod/zori/actions/runs/46739264478)
+
 - 2026-12-01 · codex/GPT-6 · Integrated the Claude Code, pi and Qwen Code harnesses. Format, clippy, 260 Rust tests and 93 web checks passed. Claude Code 2.1.333 completed a live `ASK` and resume flow and fed the result downstream. Planner reported `NOT installed` for all three when their executable paths were unavailable. → [Harness verification](threads/harness-verification.md)
 
 - 2026-12-01 · codex/GPT-6 · Added the Qwen Code harness on `harness/qwen-code`. Verified first runs, downstream output, steering and restored history with Qwen Code 0.29.1 and a local model stub. Checked model discovery and the planner's missing-binary label. → [Harness guide](../docs/guide.md#model-selection-differs-per-cli--read-this)
