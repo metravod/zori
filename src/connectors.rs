@@ -1,13 +1,13 @@
 //! Harness connectors: how a task becomes an argv + stdin for a CLI agent.
 //!
-//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode —
+//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode, qwen —
 //! plus an `echo` harness used by smoke tests and `zori run --dry-run` so the
 //! DAG can be exercised without spending any model tokens. Every connector is
 //! overridable from config (see `HarnessOverride`) and via env vars, because
 //! entrypoints in particular live inside .app bundles and may move.
 //!
 //! Capability note: model selection is NOT uniform. `coddy --model`,
-//! `codex exec -m` and `opencode run --model` take a per-run model; plumbing
+//! `codex exec -m`, `opencode run --model` and `qwen --model` take a per-run model; plumbing
 //! harnesses do not. `supports_model` makes that explicit rather than silently
 //! dropping the user's `model:` value.
 
@@ -65,15 +65,26 @@ const ENV_BIN: &[(&str, &str)] = &[
     ("coddy", "ZORI_CODDY_BIN"),
     ("codex", "ZORI_CODEX_BIN"),
     ("opencode", "ZORI_OPENCODE_BIN"),
+    ("qwen", "ZORI_QWEN_BIN"),
 ];
 const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
+const QWEN_APPROVAL_FLAGS: &[&str] = &["--approval-mode", "--yolo", "-y"];
+const QWEN_OUTPUT_FLAGS: &[&str] = &["--output-format", "-o"];
+const QWEN_SESSION_FLAGS: &[&str] = &[
+    "--resume",
+    "-r",
+    "--continue",
+    "-c",
+    "--session-id",
+    "--fork-session",
+];
 
 /// Built-in connector ids in stable display order. `zori harnesses` and the
 /// console's `/api/harnesses` iterate this instead of re-listing ids (the UI
 /// briefly shipped a second, already-stale copy — the opencode connector was
 /// missing from `/api/harnesses` while present everywhere else).
 pub fn builtin_ids() -> &'static [&'static str] {
-    &["prompt", "coddy", "codex", "opencode", "echo"]
+    &["prompt", "coddy", "codex", "opencode", "qwen", "echo"]
 }
 
 /// The operator's personal harness store: `~/.zori/harnesses.yml`, a map of
@@ -243,6 +254,26 @@ fn builtin(id: &str) -> Option<Connector> {
             env: BTreeMap::new(),
             is_agent: true,
         },
+        "qwen" => Connector {
+            transcript_chat: false,
+            id: id.into(),
+            command: vec!["qwen".into()],
+            model_flag: Some("--model".into()),
+            cwd_flag: None,
+            // Qwen reads headless prompts from stdin, including prompts starting with '-'.
+            prompt_via: PromptVia::Stdin,
+            prompt_arg: None,
+            prompt_file_flag: None,
+            prompt_file_args: vec![],
+            supports_model: true,
+            extra_args: vec!["--approval-mode=yolo".into()],
+            replaceable_flags: QWEN_APPROVAL_FLAGS
+                .iter()
+                .map(|flag| (*flag).into())
+                .collect(),
+            env: BTreeMap::new(),
+            is_agent: true,
+        },
         "echo" => Connector {
             transcript_chat: false,
             id: id.into(),
@@ -399,6 +430,13 @@ fn apply_override(c: &mut Connector, o: &HarnessOverride) {
     }
     if !o.prompt_file_args.is_empty() {
         c.prompt_file_args = o.prompt_file_args.clone();
+    }
+    if c.id == "qwen"
+        && o.extra_args
+            .iter()
+            .any(|arg| flag_in_group(arg, QWEN_APPROVAL_FLAGS))
+    {
+        c.extra_args = strip_flag_group(&c.extra_args, QWEN_APPROVAL_FLAGS);
     }
     c.extra_args.extend(o.extra_args.iter().cloned());
     if !o.replaceable_flags.is_empty() {
@@ -586,6 +624,11 @@ pub fn plan(
         .unwrap_or_else(|| conn.id.clone());
     let mut full = conn.command.clone();
     full.extend(argv);
+    if conn.id == "qwen" {
+        // Qwen uses the first repeated output-format option. Leave this flag
+        // to track_args so task or profile arguments cannot hide the stream.
+        full = strip_flag_group(&full, QWEN_OUTPUT_FLAGS);
+    }
 
     Ok(SpawnPlan {
         program,
@@ -605,14 +648,19 @@ fn flag_in_group(tok: &str, group: &[impl AsRef<str>]) -> bool {
 
 /// Drop every occurrence of a single-value flag group from `base`, along with
 /// the value that follows it, so a task's own occurrence is the only one the
-/// CLI sees. A bare match (`-s`) consumes the next token as its value; an
+/// CLI sees. A bare match (`-s`) consumes the next token if it is a value; an
 /// `=`-form (`--sandbox=read-only`) carries its own value.
-fn strip_flag_group(base: &[String], group: &[String]) -> Vec<String> {
+fn strip_flag_group(base: &[String], group: &[impl AsRef<str>]) -> Vec<String> {
     let mut out = Vec::with_capacity(base.len());
     let mut it = base.iter().peekable();
     while let Some(tok) = it.next() {
+        if tok == "--" {
+            out.push(tok.clone());
+            out.extend(it.cloned());
+            break;
+        }
         if flag_in_group(tok, group) {
-            if !tok.contains('=') {
+            if !tok.contains('=') && it.peek().is_some_and(|value| !value.starts_with('-')) {
                 it.next(); // skip the value token that follows the bare flag
             }
             continue;
@@ -673,6 +721,7 @@ pub fn track_args(
         // the reply. The default human format would put the session id nowhere
         // and decorate stdout with spinner lines.
         "opencode" => vec!["--format".into(), "json".into()],
+        "qwen" => vec!["--output-format".into(), "stream-json".into()],
         // Echo needs nothing (the exec layer scripts it); other harnesses are
         // tracked opaquely and not steerable.
         _ => vec![],
@@ -700,15 +749,12 @@ pub fn insert_track_args(argv: &mut Vec<String>, track: Vec<String>) {
 }
 
 /// Build the argv that resumes a node's agent session with a new human prompt.
-/// Supports the two steerable families; anything else is an honest error so the
-/// UI disables the input box rather than spawning a command that silently
-/// starts a *fresh* session (which would look like steering but forget).
 pub fn resume_plan(
     conn: &Connector,
     session: &crate::state::SessionRef,
     prompt: &str,
     cwd: Option<&std::path::Path>,
-    task_args: &[String],
+    task: &Task,
 ) -> Result<SpawnPlan> {
     match session {
         crate::state::SessionRef::Coddy {
@@ -735,7 +781,7 @@ pub fn resume_plan(
             full.push("-no-stdin".into());
             // Set the mode for this invocation even if the stored session
             // predates the default. The task can narrow the mode on both paths.
-            if let Some(permission_args) = last_value_flag(task_args, CODDY_PERMISSION_FLAGS)
+            if let Some(permission_args) = last_value_flag(&task.args, CODDY_PERMISSION_FLAGS)
                 .or_else(|| last_value_flag(&conn.extra_args, CODDY_PERMISSION_FLAGS))
             {
                 full.extend_from_slice(permission_args);
@@ -804,7 +850,8 @@ pub fn resume_plan(
             // Permissions are per process, not stored in the session: carry
             // the first run's effective `--auto` (the task's own, else the
             // built-in) or a follow-up could not run a single `ask` tool.
-            let own: Vec<String> = task_args
+            let own: Vec<String> = task
+                .args
                 .iter()
                 .filter(|a| flag_in_group(a, &conn.replaceable_flags))
                 .cloned()
@@ -831,6 +878,20 @@ pub fn resume_plan(
                 stdin_prompt: None,
                 file_prompt: None,
             })
+        }
+        crate::state::SessionRef::Qwen { session_id } => {
+            if session_id.trim().is_empty() {
+                bail!("qwen session id is blank; this session cannot be resumed");
+            }
+            // Qwen restores the conversation, but can revert to the configured
+            // default model without the first run's --model. Reuse task options
+            // for model, auth and permissions on the follow-up.
+            let mut sp = plan(conn, task, prompt, cwd)?;
+            sp.argv = strip_flag_group(&sp.argv, QWEN_SESSION_FLAGS);
+            let mut track = track_args(conn, "", Path::new(""));
+            track.extend(["--resume".into(), session_id.clone()]);
+            insert_track_args(&mut sp.argv, track);
+            Ok(sp)
         }
         crate::state::SessionRef::Echo => {
             // Handled by the exec layer (a canned reply, no process). Reaching
@@ -920,7 +981,11 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexEvent {
 /// True when a harness family can be steered through the console. Drives the
 /// UI (input box enabled) and gates `resume_plan`.
 pub fn steerable(conn: &Connector) -> bool {
-    conn.transcript_chat || matches!(conn.id.as_str(), "coddy" | "codex" | "opencode" | "echo")
+    conn.transcript_chat
+        || matches!(
+            conn.id.as_str(),
+            "coddy" | "codex" | "opencode" | "qwen" | "echo"
+        )
 }
 
 /// A parsed view of `opencode run --format json` output: the resume key plus
@@ -1013,6 +1078,95 @@ pub fn parse_opencode_jsonl(stdout: &str) -> OpencodeEvent {
     ev
 }
 
+/// Full assistant messages and the terminal result from Qwen's stream-json.
+#[derive(Debug, Default)]
+pub struct QwenEvent {
+    pub session_id: Option<String>,
+    pub agent_texts: Vec<String>,
+    /// Offset of the final assistant message within the reply.
+    pub final_message_start: usize,
+    pub result_received: bool,
+    pub result_text: Option<String>,
+    pub error: Option<String>,
+}
+
+pub fn parse_qwen_jsonl(stdout: &str) -> QwenEvent {
+    let mut ev = QwenEvent::default();
+    for line in stdout.lines().map(str::trim).filter(|s| s.starts_with('{')) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let kind = value["type"].as_str();
+        if !matches!(kind, Some("system" | "assistant" | "result"))
+            || value["parent_tool_use_id"].is_string()
+        {
+            continue;
+        }
+        let id = value["session_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
+        if ev
+            .session_id
+            .as_deref()
+            .zip(id)
+            .is_some_and(|(a, b)| a != b)
+        {
+            continue;
+        }
+        let subtype = value["subtype"].as_str();
+        match kind {
+            Some("system") if matches!(subtype, Some("init" | "session_start")) => {
+                ev.session_id = ev.session_id.or_else(|| id.map(str::to_owned));
+            }
+            Some("assistant") => {
+                ev.session_id = ev.session_id.or_else(|| id.map(str::to_owned));
+                let start = ev.agent_texts.len();
+                ev.agent_texts.extend(
+                    value["message"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|block| block["type"].as_str() == Some("text"))
+                        .filter_map(|block| block["text"].as_str())
+                        .filter(|text| !text.trim().is_empty())
+                        .map(str::to_owned),
+                );
+                if ev.agent_texts.len() > start {
+                    ev.final_message_start = start;
+                }
+            }
+            Some("result") => {
+                let is_error = value["is_error"].as_bool() == Some(true)
+                    || subtype.is_some_and(|s| s == "error" || s.starts_with("error_"));
+                if is_error {
+                    // A startup failure may report a generated ID before any session exists.
+                    ev.error = Some(
+                        value["error"]["message"]
+                            .as_str()
+                            .or_else(|| value["error"].as_str())
+                            .or_else(|| value["result"].as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("Qwen Code stream error")
+                            .to_owned(),
+                    );
+                } else if value["is_error"].as_bool() == Some(false) || subtype == Some("success") {
+                    ev.session_id = ev.session_id.or_else(|| id.map(str::to_owned));
+                    ev.result_text = value["result"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                } else {
+                    continue;
+                }
+                ev.result_received = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    ev
+}
+
 #[cfg(test)]
 mod resume_tests {
     use super::*;
@@ -1046,6 +1200,173 @@ mod resume_tests {
     }
 
     #[test]
+    fn qwen_keeps_task_options_on_resume_and_delivers_prompts_on_stdin() {
+        let mut conn = builtin("qwen").unwrap();
+        apply_env_bin(&mut conn, "/opt/qwen".into());
+        assert!(steerable(&conn));
+        let mut task = plain_task("t", "qwen");
+        task.model = Some("local-model".into());
+        let mut first = plan(&conn, &task, "-first", None).unwrap();
+        assert_eq!(first.stdin_prompt.as_deref(), Some("-first"));
+        assert!(first.argv.contains(&"--approval-mode=yolo".to_owned()));
+        insert_track_args(&mut first.argv, track_args(&conn, "", Path::new("")));
+        assert_eq!(
+            first.argv,
+            [
+                "/opt/qwen",
+                "--model",
+                "local-model",
+                "--approval-mode=yolo",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+
+        task.args = ["--approval-mode", "plan", "--auth-type", "openai"]
+            .map(str::to_owned)
+            .into();
+        let mut first = plan(&conn, &task, "-first", None).unwrap();
+        insert_track_args(&mut first.argv, track_args(&conn, "", Path::new("")));
+        let session = SessionRef::Qwen {
+            session_id: "session-1".into(),
+        };
+        let resumed = resume_plan(&conn, &session, "-follow-up", None, &task).unwrap();
+        assert_eq!(resumed.program, "/opt/qwen");
+        assert_eq!(resumed.stdin_prompt.as_deref(), Some("-follow-up"));
+        assert_eq!(
+            first.argv,
+            [
+                "/opt/qwen",
+                "--model",
+                "local-model",
+                "--approval-mode",
+                "plan",
+                "--auth-type",
+                "openai",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+        let mut expected = first.argv;
+        expected.extend(["--resume".into(), "session-1".into()]);
+        assert_eq!(resumed.argv, expected);
+        let blank = SessionRef::Qwen {
+            session_id: " ".into(),
+        };
+        assert!(resume_plan(&conn, &blank, "hi", None, &task)
+            .unwrap_err()
+            .to_string()
+            .contains("blank"));
+    }
+
+    #[test]
+    fn qwen_parses_a_recorded_cli_stream() {
+        // Qwen Code 0.29.1 with a local OpenAI-compatible stub. The cwd was redacted.
+        let ev = parse_qwen_jsonl(include_str!("../tests/fixtures/qwen-stream.jsonl"));
+        assert_eq!(
+            ev.session_id.as_deref(),
+            Some("7c6e0772-0ed5-4a53-adf8-e130447ec692")
+        );
+        assert_eq!(ev.agent_texts, ["ZORI-QWEN-FIRST"]);
+        assert_eq!(ev.result_text.as_deref(), Some("ZORI-QWEN-FIRST"));
+        assert!(ev.result_received);
+        assert!(ev.error.is_none());
+    }
+
+    #[test]
+    fn qwen_reserves_tracking_flags_and_applies_the_narrowest_approval_override() {
+        let mut conn = builtin("qwen").unwrap();
+        apply_override(
+            &mut conn,
+            &HarnessOverride {
+                extra_args: ["-y", "--sandbox", "docker", "-o", "text"]
+                    .map(str::to_owned)
+                    .into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(conn.extra_args, ["-y", "--sandbox", "docker", "-o", "text"]);
+        let mut task = plain_task("t", "qwen");
+        task.args = ["--approval-mode=plan", "--continue", "--output-format=json"]
+            .map(str::to_owned)
+            .into();
+        let session = SessionRef::Qwen {
+            session_id: "session-1".into(),
+        };
+        let mut first = plan(&conn, &task, "first", None).unwrap();
+        insert_track_args(&mut first.argv, track_args(&conn, "", Path::new("")));
+        assert_eq!(
+            first.argv,
+            [
+                "qwen",
+                "--sandbox",
+                "docker",
+                "--approval-mode=plan",
+                "--continue",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+        let resumed = resume_plan(&conn, &session, "follow-up", None, &task).unwrap();
+        assert_eq!(
+            resumed.argv,
+            [
+                "qwen",
+                "--sandbox",
+                "docker",
+                "--approval-mode=plan",
+                "--output-format",
+                "stream-json",
+                "--resume",
+                "session-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn qwen_ignores_noise_partial_events_tools_and_other_sessions() {
+        let ev = parse_qwen_jsonl(
+            r#"
+warning
+42
+{broken
+{"type":"system","subtype":"session_start","session_id":" "}
+{"type":"unknown","session_id":"unrelated"}
+{"type":"assistant","session_id":"real","message":{"content":[{"type":"text","text":"first"}]}}
+{"type":"assistant","session_id":"other","message":{"content":[{"type":"text","text":"wrong session"}]}}
+{"type":"assistant","session_id":"real","parent_tool_use_id":"toolu","message":{"content":[{"type":"text","text":"subagent"}]}}
+{"type":"stream_event","session_id":"real","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}
+{"type":"user","session_id":"real","message":{"content":[{"type":"text","text":"tool output"}]}}
+{"type":"assistant","session_id":"real","message":{"content":[null,{"type":"thinking","text":"reasoning"},{"type":"text","text":false},{"type":"tool_use","text":"tool"},{"type":"text","text":"last"},{"type":"text","text":"message"}]}}
+{"type":"result","session_id":"real","is_error":false}
+"#,
+        );
+        assert_eq!(ev.session_id.as_deref(), Some("real"));
+        assert_eq!(ev.agent_texts, ["first", "last", "message"]);
+        assert_eq!(ev.final_message_start, 1);
+        assert!(ev.result_received);
+        assert!(ev.error.is_none());
+    }
+
+    #[test]
+    fn qwen_reports_result_failure_without_a_phantom_session() {
+        let ev = parse_qwen_jsonl(
+            r#"{"type":"result","subtype":"error_during_execution","session_id":"generated","is_error":true,"error":{"message":"Not authorized"}}"#,
+        );
+        assert!(ev.result_received);
+        assert!(ev.session_id.is_none());
+        assert_eq!(ev.error.as_deref(), Some("Not authorized"));
+        assert!(ev.agent_texts.is_empty());
+        let ev = parse_qwen_jsonl(
+            r#"{"type":"system","subtype":"init","session_id":"saved"}
+{"type":"result","session_id":"saved","is_error":true}"#,
+        );
+        assert_eq!(ev.session_id.as_deref(), Some("saved"));
+        assert_eq!(ev.error.as_deref(), Some("Qwen Code stream error"));
+        assert!(!parse_qwen_jsonl("stopped\n{").result_received);
+    }
+
+    #[test]
     fn track_args_per_harness() {
         let sd = std::path::Path::new("/tmp/run1/sessions");
         let coddy = builtin("coddy").unwrap();
@@ -1076,7 +1397,14 @@ mod resume_tests {
             sessions_dir: std::path::PathBuf::from("/tmp/run1/sessions"),
             session_id: "sess_alpha".into(),
         };
-        let p = resume_plan(&conn, &sess, "and again but shorter", None, &[]).unwrap();
+        let p = resume_plan(
+            &conn,
+            &sess,
+            "and again but shorter",
+            None,
+            &plain_task("t", "coddy"),
+        )
+        .unwrap();
         let a = argv_str(&p);
         assert!(a.contains("-session-id sess_alpha"), "{a}");
         assert!(a.contains("-sessions-dir /tmp/run1/sessions"), "{a}");
@@ -1092,7 +1420,14 @@ mod resume_tests {
             sessions_dir: "/tmp/r".into(),
             session_id: "s".into(),
         };
-        let p = resume_plan(&conn, &sess, "hi", Some(std::path::Path::new("/work")), &[]).unwrap();
+        let p = resume_plan(
+            &conn,
+            &sess,
+            "hi",
+            Some(Path::new("/work")),
+            &plain_task("t", "coddy"),
+        )
+        .unwrap();
         let a = argv_str(&p);
         assert!(a.contains("--cwd /work"), "{a}");
     }
@@ -1103,7 +1438,14 @@ mod resume_tests {
         let sess = SessionRef::Codex {
             thread_id: "tid-123".into(),
         };
-        let p = resume_plan(&conn, &sess, "clarify please", None, &[]).unwrap();
+        let p = resume_plan(
+            &conn,
+            &sess,
+            "clarify please",
+            None,
+            &plain_task("t", "codex"),
+        )
+        .unwrap();
         let a = argv_str(&p);
         assert!(a.contains("exec resume"), "{a}");
         assert!(a.contains("--json"), "{a}");
@@ -1126,9 +1468,10 @@ mod resume_tests {
         let o = SessionRef::Opaque {
             detail: "unsupported".into(),
         };
-        assert!(resume_plan(&conn, &o, "x", None, &[]).is_err());
+        let task = plain_task("t", "coddy");
+        assert!(resume_plan(&conn, &o, "x", None, &task).is_err());
         let e = SessionRef::Echo;
-        assert!(resume_plan(&conn, &e, "x", None, &[]).is_err());
+        assert!(resume_plan(&conn, &e, "x", None, &task).is_err());
     }
 
     // Review (minor): a blank resume key must be refused, not spliced. The CLI
@@ -1146,7 +1489,7 @@ mod resume_tests {
             thread_id: "   ".into(),
         };
         for s in [empty, blank] {
-            let e = resume_plan(&conn, &s, "x", None, &[])
+            let e = resume_plan(&conn, &s, "x", None, &plain_task("t", "codex"))
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -1162,7 +1505,7 @@ mod resume_tests {
             },
             "x",
             None,
-            &[],
+            &plain_task("t", "opencode"),
         )
         .unwrap_err()
         .to_string();
@@ -1217,7 +1560,14 @@ mod resume_tests {
         let sess = SessionRef::Opencode {
             session_id: "ses_abc123".into(),
         };
-        let p = resume_plan(&conn, &sess, "and now shorter", None, &[]).unwrap();
+        let p = resume_plan(
+            &conn,
+            &sess,
+            "and now shorter",
+            None,
+            &plain_task("t", "opencode"),
+        )
+        .unwrap();
         let a = argv_str(&p);
         assert!(a.contains("run"), "keeps the run subcommand: {a}");
         assert!(a.contains("--format json"), "{a}");
@@ -1398,7 +1748,7 @@ mod tests {
             conn.extra_args.extend(g(harness_args));
             let t = task("t", "coddy", task_args);
             let first = plan(&conn, &t, "hi", None).unwrap();
-            let resumed = resume_plan(&conn, &session, "more", None, &t.args).unwrap();
+            let resumed = resume_plan(&conn, &session, "more", None, &t).unwrap();
             for spawn in [first, resumed] {
                 assert_eq!(
                     last_value_flag(&spawn.argv, CODDY_PERMISSION_FLAGS).unwrap(),
@@ -1463,7 +1813,7 @@ mod tests {
         let sess = crate::state::SessionRef::Opencode {
             session_id: "ses_1".into(),
         };
-        let r = resume_plan(&conn, &sess, "more", None, &[]).unwrap();
+        let r = resume_plan(&conn, &sess, "more", None, &task("t", "opencode", &[])).unwrap();
         assert_eq!(count_flag(&r.argv, &["--auto"]), 1, "{:?}", r.argv);
         assert_eq!(
             r.argv.last().map(String::as_str),
@@ -1471,7 +1821,6 @@ mod tests {
             "prompt stays last: {:?}",
             r.argv
         );
-        let narrowed = g(&["--auto=false"]);
         let p = plan(&conn, &task("t", "opencode", &["--auto=false"]), "hi", None).unwrap();
         assert_eq!(count_flag(&p.argv, &["--auto"]), 1, "{:?}", p.argv);
         assert!(
@@ -1479,7 +1828,14 @@ mod tests {
             "{:?}",
             p.argv
         );
-        let r = resume_plan(&conn, &sess, "more", None, &narrowed).unwrap();
+        let r = resume_plan(
+            &conn,
+            &sess,
+            "more",
+            None,
+            &task("t", "opencode", &["--auto=false"]),
+        )
+        .unwrap();
         assert!(
             r.argv.contains(&"--auto=false".to_string()) && !r.argv.contains(&"--auto".to_string()),
             "{:?}",

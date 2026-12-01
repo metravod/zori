@@ -270,6 +270,18 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             "connection lost",
             false,
         ),
+        (
+            "qwen",
+            r#"{"type":"assistant","session_id":"sid","message":{"content":[{"type":"text","text":"Partial result"}]}}"#,
+            "before its result",
+            false,
+        ),
+        (
+            "qwen",
+            r#"{"type":"result","is_error":true,"error":{"message":"Qwen authentication failed"}}"#,
+            "Qwen authentication failed",
+            false,
+        ),
     ];
     for (harness, stream, reason, resume) in cases {
         let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-watchdog-stream"));

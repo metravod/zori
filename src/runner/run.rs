@@ -1474,7 +1474,7 @@ impl TrackedRun {
                 )
             }
             ExecMode::Resume(session, human) => {
-                let sp = connectors::resume_plan(&conn, session, human, Some(&cwd), &task.args)?;
+                let sp = connectors::resume_plan(&conn, session, human, Some(&cwd), task)?;
                 // Reuse the stored session handle (context must persist).
                 (sp, Some(session.clone()), human.clone())
             }
@@ -1627,6 +1627,26 @@ impl TrackedRun {
                     )
                 }
             }
+            "qwen" => {
+                let mut ev = connectors::parse_qwen_jsonl(&out.stdout);
+                let error = ev.error.or_else(|| {
+                    (!ev.result_received && out.success)
+                        .then(|| "Qwen Code stream ended before its result".to_owned())
+                });
+                let sess = ev
+                    .session_id
+                    .map(|session_id| SessionRef::Qwen { session_id });
+                if ev.agent_texts.is_empty() {
+                    ev.agent_texts.extend(ev.result_text);
+                }
+                let final_reply = ev.agent_texts[ev.final_message_start..].join("\n\n");
+                (
+                    ev.agent_texts.join("\n\n"),
+                    Some(final_reply),
+                    sess.or(harness_session),
+                    error,
+                )
+            }
             _ => (out.stdout.clone(), None, harness_session, None),
         };
         let facts = Attempt {
@@ -1733,7 +1753,7 @@ impl TrackedRun {
         let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
         let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
         if (fail_reason.is_some() || accepted_warning.is_some())
-            && matches!(conn.id.as_str(), "codex" | "opencode")
+            && matches!(conn.id.as_str(), "codex" | "opencode" | "qwen")
         {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }

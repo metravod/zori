@@ -129,6 +129,8 @@ pub enum SessionRef {
     /// opencode: the `ses_…` id captured from `opencode run --format json`'s
     /// `sessionID`; `opencode run -s <id>` continues it with full context.
     Opencode { session_id: String },
+    /// Qwen Code resumes the project-scoped `session_id` from stream-json.
+    Qwen { session_id: String },
     /// The `echo` harness: a scripted fake session, keyed by task id. Steering
     /// it just appends turns and replies with a canned echo — no model, which
     /// is what lets the whole steering path be tested in CI.

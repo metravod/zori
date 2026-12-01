@@ -101,6 +101,7 @@ async fn inspect(id: &str, ov: Option<&HarnessOverride>) -> Harness {
         "coddy" => "Coddy CLI coding agent. Selects a configured provider/model and resumes by session ID.",
         "codex" => "Codex CLI coding agent. Runs tasks in a workspace sandbox by default and resumes a thread.",
         "opencode" => "OpenCode CLI coding agent. Uses provider/model IDs and supports session resume.",
+        "qwen" => "Qwen Code CLI coding agent. Uses configured provider models and resumes project sessions by ID.",
         "prompt" => "Static input for downstream tasks. Emits the rendered prompt.",
         "echo" => "Echoes its input. Intended for testing flows.",
         _ => "Flow-defined harness.",
@@ -169,6 +170,7 @@ async fn inspect(id: &str, ov: Option<&HarnessOverride>) -> Harness {
                 match id {
                     "coddy" => "coddy config",
                     "codex" => "codex debug models",
+                    "qwen" => "Qwen Code user settings",
                     _ => "opencode models",
                 }
             });

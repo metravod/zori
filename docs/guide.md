@@ -218,6 +218,7 @@ pos: {id: {x, y}}}` and applies it atomically.
 | coddy | ✅ | `coddy -p <prompt> --model <id> --cwd <dir>` (models in `~/.coddy/config.yaml`) |
 | codex | ✅ | `codex exec -m <id> -C <dir>` (default in `~/.codex/config.toml`) |
 | opencode | ✅ | `opencode run --model <id> "<prompt>"` — ids are `provider/model[#variant]` (`opencode models` lists yours); unknown ids fail loudly |
+| qwen | ✅ | `printf '%s' "<prompt>" \| qwen --model <id> --output-format stream-json` · resume with `--resume <id>` in the same project |
 
 Coddy runs with `--permission-mode bypass` on first runs and follow-up turns. A task can choose a narrower mode for both, for example `args: ["--permission-mode", "accept_edits"]`.
 
@@ -225,11 +226,15 @@ Codex runs with `-s danger-full-access`. Its `workspace-write` sandbox keeps `.g
 
 OpenCode runs with `--auto`: a non-interactive run rejects every permission your `opencode.json` sets to `ask`, since it cannot prompt. A task turns it off with `args: ["--auto=false"]`.
 
-Version 0.1 supports Coddy, Codex and OpenCode for headless model runs. Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN` or `ZORI_OPENCODE_BIN` to select another executable.
+Qwen Code runs with `--approval-mode=yolo` on first runs and follow-up turns. A task can narrow approvals with `args: ["--approval-mode", "plan"]`. Zori sets the output format and selects the session on follow-up turns. Qwen needs chat recording enabled to resume.
+
+Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN`, `ZORI_OPENCODE_BIN` or `ZORI_QWEN_BIN` to select another executable.
 
 For the harnesses that do honour `model:`, zori can show you the *real* list
 instead of a hand-kept table: `zori models` (also available in the console's Fleet panel) pulls each catalog live — from coddy's
-`config.yaml`, from `codex debug models`, from `opencode models`. A custom
+`config.yaml`, from `codex debug models`, from `opencode models` and from
+Qwen Code's user `settings.json` (`modelProviders` and `model.name`). Qwen's
+interactive `/model` picker can also include provider presets and project settings. A custom
 harness becomes listable by giving its override a `models_cmd`: an argv whose
 stdout is one model id per line.
 
