@@ -39,7 +39,7 @@ On a first run the file contains the reviewer's instruction followed by a `# bri
 
 ## Use your agents
 
-Install and sign in to the CLI you want to use. Zori can run **Codex**, **Coddy**, **OpenCode** and **pi**, each with its own provider configuration. To try one, change the `reviewer` harness in the example from `echo` to `codex`. Set `workspace: flow` on a task that needs the current checkout. By default each task starts in its own isolated working directory; the console asks for a project folder on first boot and uses it for new nodes and planner chats. Real agent calls use the account configured in that CLI.
+Install and sign in to the CLI you want to use. Zori can run **Codex**, **Coddy**, **OpenCode**, **Claude Code**, **pi** and **Qwen Code**, each with its own provider configuration. To try one, change the `reviewer` harness in the example from `echo` to `codex`. Set `workspace: flow` on a task that needs the current checkout. By default each task starts in its own isolated working directory; the console asks for a project folder on first boot and uses it for new nodes and planner chats. Real agent calls use the account configured in that CLI.
 
 The [parallel review example](examples/fanout-review.yml) sends one brief to Codex and Coddy, then passes both reports to a third task. From the repository root:
 

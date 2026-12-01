@@ -5,7 +5,7 @@
 //!   model, out, depends_on }`, per the owner's brief.
 //! - `dag`: level-based plan ported from zymi-core (D1: scheduler only, not
 //!   the event-sourced engine).
-//! - `connectors`: coddy / codex / opencode built-ins plus user overrides;
+//! - `connectors`: built-in harnesses and user overrides;
 //!   models selected per run where the CLI supports it.
 //! - `artifacts`: the single owner of the on-disk run layout — per-task
 //!   attempt dirs, the manifest, checksums.

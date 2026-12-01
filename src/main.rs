@@ -3,7 +3,7 @@
 //!   zori run <flow.yml> [--input k=v]... [--dry-run]
 //!
 //! The flow file is YAML describing tasks wired into a DAG. Each task runs one
-//! prompt through one CLI harness (coddy/codex/opencode/claude/echo) with a
+//! prompt through one CLI harness with a
 //! chosen model. Run artifacts land under `zori-runs/` (override:
 //! `ZORI_RUNS_ROOT`).
 
@@ -61,7 +61,7 @@ enum Command {
     /// List the models a harness reports on this machine. With no harness,
     /// lists every model-capable built-in.
     Models {
-        /// Harness id (coddy, codex, opencode, …). Omit for all.
+        /// Harness id, as listed by `zori harnesses`. Omit for all.
         harness: Option<String>,
     },
     /// Update this binary to the latest GitHub release. Homebrew installs

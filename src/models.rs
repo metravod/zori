@@ -16,6 +16,7 @@
 //!   each row becomes `provider/model`, the `model:` form zori splits into
 //!   `--provider`/`--model`. The default is `defaultProvider`/`defaultModel`
 //!   from pi's `settings.json`.
+//! - **qwen** — reads the user settings for configured providers and the default.
 //! - **custom harnesses** — a `models_cmd` override (any argv whose stdout is
 //!   one model id per line) makes them listable too.
 //! - **echo / prompt** — no per-run model (`supports_model: false`), so there
@@ -99,6 +100,7 @@ pub async fn list_models(conn: &Connector, ov: Option<&HarnessOverride>) -> Resu
         "opencode" => opencode_models(conn).await,
         "claude" => claude_models(conn).await,
         "pi" => pi_models(conn).await,
+        "qwen" => qwen_models(conn).await,
         _ if !conn.supports_model => bail!(
             "harness '{}' has no per-run model selection, so there is nothing to list",
             conn.id
@@ -374,6 +376,54 @@ fn parse_pi_default(bytes: &[u8]) -> Option<String> {
             None => model.to_owned(),
         },
     )
+}
+
+async fn qwen_models(conn: &Connector) -> Result<ModelList> {
+    let path = env_path(conn, "QWEN_HOME")
+        .or_else(|| env_path(conn, "HOME").map(|h| h.join(".qwen")))
+        .context("cannot locate Qwen Code settings")?
+        .join("settings.json");
+    let text = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut list = qwen_entries(&text).with_context(|| format!("parsing {}", path.display()))?;
+    list.source = format!("Qwen Code user settings {}", path.display());
+    Ok(list)
+}
+
+fn qwen_entries(text: &str) -> Result<ModelList> {
+    let mut text = text.trim_start_matches('\u{feff}').to_owned();
+    json_strip_comments::strip(&mut text)?;
+    let settings: serde_json::Value = serde_json::from_str(&text)?;
+    let default = settings["model"]["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned);
+    let mut metadata = BTreeMap::new();
+    let providers = settings["modelProviders"].as_object();
+    for provider in providers.into_iter().flat_map(|p| p.values()) {
+        for model in provider.as_array().into_iter().flatten() {
+            if let Some(id) = model["id"].as_str().filter(|id| !id.trim().is_empty()) {
+                metadata.entry(id.to_owned()).or_insert_with(|| ModelInfo {
+                    display_name: model["name"].as_str().map(str::to_owned),
+                    context_tokens: model["generationConfig"]["contextWindowSize"].as_u64(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    if let Some(id) = &default {
+        metadata.entry(id.clone()).or_default();
+    }
+    Ok(ModelList {
+        harness: "qwen".into(),
+        models: metadata.keys().cloned().collect(),
+        metadata,
+        default,
+        source: String::new(),
+    })
 }
 
 fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -693,6 +743,34 @@ mod tests {
         assert!(claude_model_list(
             r#"{"type":"control_response","response":{"subtype":"error","request_id":"zori-models"}}"#
         ).is_err());
+    }
+
+    #[test]
+    fn qwen_lists_user_configured_models_and_default() {
+        let list = qwen_entries(
+            r#"{
+                // User settings may have comments.
+                "model": { "name": "default" },
+                "modelProviders": {
+                    "openai": [
+                        { "id": "local/model", "name": "Local", "baseUrl": "http://localhost/v1",
+                          "generationConfig": { "contextWindowSize": 32000 } },
+                        { "id": "local/model" },
+                        { "id": " " }
+                    ],
+                    "anthropic": [{ "id": "custom" }]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(list.models, ["custom", "default", "local/model"]);
+        assert_eq!(list.default.as_deref(), Some("default"));
+        assert_eq!(
+            list.metadata["local/model"].display_name.as_deref(),
+            Some("Local")
+        );
+        assert_eq!(list.metadata["local/model"].context_tokens, Some(32000));
+        assert!(qwen_entries("{}").unwrap().models.is_empty());
     }
 
     #[test]

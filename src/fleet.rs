@@ -233,7 +233,7 @@ mod tests {
     // A user-defined harness with no model_flag resolves as an agent, but its
     // `model:` has no flag to ride — the fleet's whole identity is the
     // (harness, model) pair, so saving one must be refused here, not failed
-    // at boot. Pins the same contract the zcode entry used to (D5, closed).
+    // at boot.
     #[test]
     fn validate_rejects_an_agent_without_a_model_flag() {
         let mut personal = BTreeMap::new();

@@ -103,6 +103,7 @@ async fn inspect(id: &str, ov: Option<&HarnessOverride>) -> Harness {
         "opencode" => "OpenCode CLI coding agent. Uses provider/model IDs and supports session resume.",
         "claude" => "Claude Code CLI coding agent. Accepts model aliases or IDs and resumes by session ID.",
         "pi" => "Pi coding agent CLI. Takes provider/model pairs and resumes by session ID.",
+        "qwen" => "Qwen Code CLI coding agent. Uses configured provider models and resumes project sessions by ID.",
         "prompt" => "Static input for downstream tasks. Emits the rendered prompt.",
         "echo" => "Echoes its input. Intended for testing flows.",
         _ => "Flow-defined harness.",
@@ -173,6 +174,7 @@ async fn inspect(id: &str, ov: Option<&HarnessOverride>) -> Harness {
                     "codex" => "codex debug models",
                     "claude" => "Claude Code SDK initialize",
                     "pi" => "pi --list-models",
+                    "qwen" => "Qwen Code user settings",
                     _ => "opencode models",
                 }
             });
