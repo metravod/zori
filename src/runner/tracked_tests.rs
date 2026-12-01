@@ -270,6 +270,19 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             "connection lost",
             false,
         ),
+        (
+            "claude",
+            r#"{"type":"system","subtype":"init","session_id":"claude-id"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Partial result"}]}}"#,
+            "before result",
+            false,
+        ),
+        (
+            "claude",
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["model unavailable"]}"#,
+            "model unavailable",
+            false,
+        ),
     ];
     for (harness, stream, reason, resume) in cases {
         let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-watchdog-stream"));

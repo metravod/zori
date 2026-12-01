@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
+The Claude Code harness supports streamed replies, live model discovery and native session resume. Verified with Haiku in a terminal flow and through console steering on the harness branch. [Claude Code harness](threads/claude-harness.md)
+
 CI gates every push to main and every PR: `cargo fmt --check`, clippy `-D warnings`, `cargo test` and the web unit suites — a regression surfaces before a release tag, not at it. [CI workflow](../.github/workflows/ci.yml)
 
 `zori update` self-updates non-Homebrew installs: latest tag from the GitHub API, archive verified against `SHA256SUMS`, staged `--version` smoke test, atomic rename over the exe; brew-managed exes (resolve into `Cellar/`) are told to `brew upgrade`. `--check` reports only, `--force` reinstalls. Shipped in [v0.4.3](https://github.com/metravod/zori/releases/tag/v0.4.3) — the local install was updated to it by hand (archive verified against SHA256SUMS); future upgrades go through the command itself.
