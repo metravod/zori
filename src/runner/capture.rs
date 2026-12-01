@@ -139,6 +139,11 @@ pub(super) async fn spawn_captured(
                     publish_questions(emitter, &question_node, &text, &mut None);
                 }
             }
+            "pi" => {
+                for text in connectors::parse_pi_jsonl(line).agent_texts {
+                    publish_questions(emitter, &question_node, &text, &mut None);
+                }
+            }
             _ => publish_questions(emitter, &question_node, line, &mut plain_text_fence),
         }
     }));
@@ -183,7 +188,7 @@ pub(super) async fn spawn_captured(
     ticker.tick().await;
 
     // The card's live line: the newest human-readable output, preferring
-    // stdout unless it is a JSON event stream (codex, opencode).
+    // stdout unless it is a JSON event stream (codex, opencode, pi).
     let activity_line = || {
         let out = out_buf.last();
         if out.is_empty() || out.starts_with('{') {

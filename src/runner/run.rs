@@ -1422,6 +1422,18 @@ impl TrackedRun {
                         sessions_dir: self.sessions_dir.clone(),
                         session_id: sid,
                     })
+                } else if conn.id == "pi" {
+                    // pi: same fixed-id + isolated-dir scheme as coddy; the
+                    // JSON header confirms the id after the run.
+                    let sid = new_coddy_session_id(&emitter.snapshot().run_id, &task.id);
+                    connectors::insert_track_args(
+                        &mut sp.argv,
+                        connectors::track_args(&conn, &sid, &self.sessions_dir),
+                    );
+                    Some(SessionRef::Pi {
+                        sessions_dir: self.sessions_dir.clone(),
+                        session_id: sid,
+                    })
                 } else if conn.transcript_chat {
                     Some(SessionRef::Transcript {
                         attempt: nonce.clone(),
@@ -1627,6 +1639,32 @@ impl TrackedRun {
                     )
                 }
             }
+            "pi" => {
+                let ev = connectors::parse_pi_jsonl(&out.stdout);
+                // pi creates a fresh session (with only a stderr warning) when
+                // `--session-id` matches nothing in this cwd: a resume that
+                // silently forgot the conversation must not pass as a steer.
+                let lost = matches!(mode, ExecMode::Resume(..))
+                    && out.stderr.contains("No project session found with id");
+                let error = if lost {
+                    Some("pi did not find the session to resume and started a new one".to_owned())
+                } else {
+                    ev.error.or_else(|| {
+                        (!ev.completed && (ev.session_id.is_some() || ev.final_text.is_some()))
+                            .then(|| "pi stream ended before agent_end".to_owned())
+                    })
+                };
+                let sess = match (harness_session, ev.session_id) {
+                    (Some(SessionRef::Pi { sessions_dir, .. }), Some(session_id)) => {
+                        Some(SessionRef::Pi {
+                            sessions_dir,
+                            session_id,
+                        })
+                    }
+                    (sess, _) => sess,
+                };
+                (ev.agent_texts.join("\n\n"), ev.final_text, sess, error)
+            }
             _ => (out.stdout.clone(), None, harness_session, None),
         };
         let facts = Attempt {
@@ -1733,7 +1771,7 @@ impl TrackedRun {
         let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
         let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
         if (fail_reason.is_some() || accepted_warning.is_some())
-            && matches!(conn.id.as_str(), "codex" | "opencode")
+            && matches!(conn.id.as_str(), "codex" | "opencode" | "pi")
         {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }

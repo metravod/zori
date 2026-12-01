@@ -129,6 +129,14 @@ pub enum SessionRef {
     /// opencode: the `ses_…` id captured from `opencode run --format json`'s
     /// `sessionID`; `opencode run -s <id>` continues it with full context.
     Opencode { session_id: String },
+    /// pi: a session created under an isolated `--session-dir` with a fixed
+    /// `--session-id`; the same pair reopens it with full context.
+    Pi {
+        /// The `--session-dir` root that isolates this run.
+        sessions_dir: PathBuf,
+        /// The fixed `--session-id` (echoed in the JSON-mode session header).
+        session_id: String,
+    },
     /// The `echo` harness: a scripted fake session, keyed by task id. Steering
     /// it just appends turns and replies with a canned echo — no model, which
     /// is what lets the whole steering path be tested in CI.
