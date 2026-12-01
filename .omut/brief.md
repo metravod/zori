@@ -37,7 +37,7 @@ The canvas no longer shows output-size labels on selected dependencies. [Operato
 
 [v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1) shipped the themed timeline filters and Brief `optional` switch. All four archives matched SHA256SUMS, and Homebrew installed 0.3.1. [Browser and release verification](threads/checkbox-theme-restyle.md)
 Release history and the checks behind each feature are in the [log](log.md).
-**2026-11-25:** the built-in codex harness runs with `-s danger-full-access` (D15). Under `workspace-write` `.git` is read-only and the network is off, so headless codex could neither fetch nor commit. A live `zori run` codex task committed and reached GitHub, shipped in v0.2.3. Devin runs with `--permission-mode dangerous --respect-workspace-trust false` (personal store), OpenCode with `--auto` on first run and resume (v0.2.4); coddy has no rights switch and can do everything.
+**2026-12-01:** Coddy runs with `--permission-mode bypass` on first runs and follow-ups under D15. Tasks can set `ask` or `accept_edits`. Codex uses `-s danger-full-access` and resumes with the stored policy. OpenCode carries `--auto` across turns, and Devin gets `--permission-mode dangerous --respect-workspace-trust false` from the personal store. [Harness permissions](../docs/guide.md#model-selection-differs-per-cli--read-this)
 **Verified 2026-11-26:** F1 (D13) is merged into main: the CLI and console drive `TrackedRun` and share its watchdog, questions and process spawn path; `zori run` retries, nudges and answers `ASK:` on a TTY, unattended with redirected stdin. Live coddy+opencode fan-out/join gave the same result under `zori run` and the console. [F1 verification](threads/f1-one-engine.md)
 **2026-11-26:** F2 is merged too: `src/runner/` (10 modules) and `src/ui/` (9 modules) split off their former 4931/3034-line files as a verified pure move. [review](threads/code-review-2026-11-24.md)
 **2026-11-26:** The embedded console now uses the live run API for its canvas, comparison, inbox and timeline. [Guide](../docs/guide.md)
@@ -49,6 +49,6 @@ Release history and the checks behind each feature are in the [log](log.md).
 
 ## Next
 - Redo F4 (history comments) and the remaining review work on main. [Follow-ups](threads/one-engine-followups.md)
-- Add a switch for agents' permission mode (D15): bypass stays the default, but a user can turn the dangerous mode off for every harness at once (personal setting, per flow, per task), mapped to each CLI's own flag (codex `-s`, Devin `--permission-mode`, opencode `--auto`; coddy has none).
+- Add a switch for agents' permission mode (D15) at the personal, flow, and task levels. Map it to each CLI's own flag.
 - Validate the planner proposal and rerun interactions in a browser with installed agents.
 - Implement the agreed worktree design for parallel edits. See the [thread](threads/worktree-isolation.md).

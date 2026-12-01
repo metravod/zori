@@ -219,6 +219,8 @@ pos: {id: {x, y}}}` and applies it atomically.
 | codex | ✅ | `codex exec -m <id> -C <dir>` (default in `~/.codex/config.toml`) |
 | opencode | ✅ | `opencode run --model <id> "<prompt>"` — ids are `provider/model[#variant]` (`opencode models` lists yours); unknown ids fail loudly |
 
+Coddy runs with `--permission-mode bypass` on first runs and follow-up turns. A task can choose a narrower mode for both, for example `args: ["--permission-mode", "accept_edits"]`.
+
 Codex runs with `-s danger-full-access`. Its `workspace-write` sandbox keeps `.git` read-only and the network off, so a headless agent can neither fetch nor commit. A task narrows it with its own `args`, e.g. a reviewer with `args: ["-s", "read-only"]`; the task's `-s` replaces the built-in one.
 
 OpenCode runs with `--auto`: a non-interactive run rejects every permission your `opencode.json` sets to `ask`, since it cannot prompt. A task turns it off with `args: ["--auto=false"]`.
