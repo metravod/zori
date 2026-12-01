@@ -1145,17 +1145,6 @@ impl TrackedRun {
             let verdict = question_verdict(emitter, &task.id, verdict, true, supervision.is_some_and(|s| s.unattended));
             let error = verdict_failure(&verdict);
             let status = if error.is_some() { TaskStatus::Failed } else { TaskStatus::Done };
-            emitter.mutate(|st| {
-                if let Some(n) = st.nodes.get_mut(&task.id) {
-                    n.session = Some(SessionRef::Echo);
-                    n.turns.push(crate::state::Turn { role: Role::Agent, text: reply.clone(), ts: now_secs() });
-                    n.output = reply.clone();
-                    n.status = question_status(n, status, &verdict);
-                    n.stderr = error.clone().unwrap_or_default();
-                    n.exit_code = Some(0);
-                    n.finished_at = Some(now_secs());
-                }
-            });
             let _ = tokio::fs::write(attempt_dir.join("prompt.txt"), &reply).await;
             let _ = tokio::fs::write(attempt_dir.join("out.txt"), &reply).await;
             let _ = tokio::fs::write(attempt_dir.join("err.txt"), error.as_deref().unwrap_or("")).await;
@@ -1182,7 +1171,7 @@ impl TrackedRun {
                 &nonce,
                 AttemptRecord {
                     status: status.label().to_string(),
-                    error,
+                    error: error.clone(),
                     exit_code: Some(0),
                     started_at: Some(started_at),
                     ended_at: Some(now_secs()),
@@ -1195,6 +1184,19 @@ impl TrackedRun {
                     }),
                 },
             );
+            // Terminal status flips only after the attempt dir is complete —
+            // same artifact-before-status ordering as the process path below.
+            emitter.mutate(|st| {
+                if let Some(n) = st.nodes.get_mut(&task.id) {
+                    n.session = Some(SessionRef::Echo);
+                    n.turns.push(crate::state::Turn { role: Role::Agent, text: reply.clone(), ts: now_secs() });
+                    n.output = reply.clone();
+                    n.status = question_status(n, status, &verdict);
+                    n.stderr = error.clone().unwrap_or_default();
+                    n.exit_code = Some(0);
+                    n.finished_at = Some(now_secs());
+                }
+            });
             return Ok(verdict);
         }
 
@@ -1438,40 +1440,23 @@ impl TrackedRun {
             out.stderr.clone()
         };
 
-        emitter.mutate(|st| {
-            if let Some(n) = st.nodes.get_mut(&task.id) {
-                if resolved_session.is_some() {
-                    n.session = resolved_session.clone();
-                }
-                n.turns.push(crate::state::Turn { role: Role::Agent, text: agent_reply.clone(), ts: now_secs() });
-                if let Some(warning) = &accepted_warning {
-                    n.turns.push(crate::state::Turn { role: Role::System,
-                        text: format!("[watchdog] Final answer accepted. OpenCode reported after the step finished: {warning}"),
-                        ts: now_secs() });
-                }
-                n.output = agent_reply.clone();
-                n.stderr = stderr_final.clone();
-                n.exit_code = out.exit_code;
-                n.status = question_status(n, status, &verdict);
-                n.finished_at = Some(now_secs());
-                n.progress.bytes = out.stdout.len();
-            }
-        });
-
         // Persist the full captured text, including on timeout:
         // one directory per attempt under the task's subtree, plus the
         // manifest record with the session handle a fork would need to resume.
+        // Artifacts go down BEFORE the terminal status flips: a node reporting
+        // Done/Failed while its meta.json is still missing lets a consumer that
+        // wakes on the status read a half-written attempt dir (caught as a
+        // rare flake on the macos-15-intel release runner, where the rerun
+        // test's meta read raced the atomic rename).
         let ended_at = now_secs();
         let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
         let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
         if (fail_reason.is_some() || accepted_warning.is_some()) && matches!(conn.id.as_str(), "codex" | "opencode") {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }
-        let session = emitter
-            .snapshot()
-            .nodes
-            .get(&task.id)
-            .and_then(|n| n.session.clone());
+        let session = resolved_session.clone().or_else(|| {
+            emitter.snapshot().nodes.get(&task.id).and_then(|n| n.session.clone())
+        });
         let _ = artifacts::write_meta(
             &attempt_dir,
             &AttemptMeta {
@@ -1508,6 +1493,25 @@ impl TrackedRun {
                 }),
             },
         );
+        emitter.mutate(|st| {
+            if let Some(n) = st.nodes.get_mut(&task.id) {
+                if resolved_session.is_some() {
+                    n.session = resolved_session.clone();
+                }
+                n.turns.push(crate::state::Turn { role: Role::Agent, text: agent_reply.clone(), ts: now_secs() });
+                if let Some(warning) = &accepted_warning {
+                    n.turns.push(crate::state::Turn { role: Role::System,
+                        text: format!("[watchdog] Final answer accepted. OpenCode reported after the step finished: {warning}"),
+                        ts: now_secs() });
+                }
+                n.output = agent_reply.clone();
+                n.stderr = stderr_final.clone();
+                n.exit_code = out.exit_code;
+                n.status = question_status(n, status, &verdict);
+                n.finished_at = Some(now_secs());
+                n.progress.bytes = out.stdout.len();
+            }
+        });
         Ok(verdict)
     }
 }
