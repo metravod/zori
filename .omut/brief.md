@@ -17,7 +17,7 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.0 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-29
 
 ## Now
-`zori update` self-updates non-Homebrew installs: latest tag from the GitHub API, archive verified against `SHA256SUMS`, staged `--version` smoke test, atomic rename over the exe; brew-managed exes (resolve into `Cellar/`) are told to `brew upgrade`. `--check` reports only, `--force` reinstalls. Verified live: `--force` pulled official v0.4.2 and swapped it in.
+`zori update` self-updates non-Homebrew installs: latest tag from the GitHub API, archive verified against `SHA256SUMS`, staged `--version` smoke test, atomic rename over the exe; brew-managed exes (resolve into `Cellar/`) are told to `brew upgrade`. `--check` reports only, `--force` reinstalls. Shipped in [v0.4.3](https://github.com/metravod/zori/releases/tag/v0.4.3) — the local install was updated to it by hand (archive verified against SHA256SUMS); future upgrades go through the command itself.
 
 The console can stop a run or a single node: `POST /api/runs/:id/stop` bumps a stop-epoch and fires per-node flags; in-flight attempts kill their process group and settle `Stopped` keeping the session handle (steer resumes it), pending nodes settle `Stopped` without spawning. Verified: clippy clean, all tests green, live e2e through `zori ui`. [Stop thread](threads/stop-run-button.md)
 
