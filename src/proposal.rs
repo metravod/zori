@@ -326,8 +326,8 @@ pub fn content_hash(s: &str) -> String {
 /// models`, and the slow, flaky part) — it reports only what resolving a
 /// connector and checking PATH tell us for free: whether the CLI exists,
 /// whether it takes a `model:` per run, whether zori can steer it. That single
-/// fact («zcode is not installed, opencode cannot take a model») is the whole
-/// class of dead-node bugs the last chat run hit.
+/// fact («a harness is missing or cannot take a model») is the whole class of
+/// dead-node bugs the last chat run hit.
 pub fn harness_brief() -> Option<String> {
     use crate::connectors;
     let mut rows: Vec<String> = Vec::new();

@@ -101,7 +101,6 @@ async fn inspect(id: &str, ov: Option<&HarnessOverride>) -> Harness {
         "coddy" => "Coddy CLI coding agent. Selects a configured provider/model and resumes by session ID.",
         "codex" => "Codex CLI coding agent. Runs tasks in a workspace sandbox by default and resumes a thread.",
         "opencode" => "OpenCode CLI coding agent. Uses provider/model IDs and supports session resume.",
-        "zcode" => "ZCode print-mode agent. The current connector relies on the model configured in ZCode.",
         "prompt" => "Static input for downstream tasks. Emits the rendered prompt.",
         "echo" => "Echoes its input. Intended for testing flows.",
         _ => "Flow-defined harness.",
@@ -137,15 +136,6 @@ async fn inspect(id: &str, ov: Option<&HarnessOverride>) -> Harness {
             .command
             .first()
             .map(|cmd| executable_found(cmd, conn.env.get("PATH")));
-        if id == "zcode" && conn.command.first().is_some_and(|s| s == "node") {
-            entry.executable_found = Some(
-                entry.executable_found == Some(true)
-                    && conn
-                        .command
-                        .get(1)
-                        .is_some_and(|script| Path::new(script).is_file()),
-            );
-        }
     }
     if !conn.supports_model {
         entry.discovery = "fixed";

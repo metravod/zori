@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.0 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-29
 
 ## Now
+The experimental zcode harness is out of the tree: built-ins, provider-config discovery, catalog/fleet/docs/styles and zcode-only tests removed; the pre-existing rustfmt drift was normalised in a separate commit first. Verified by fmt/clippy and 228+3 tests; no live probe — the experiment is closed.
+
 `zori update` self-updates non-Homebrew installs: latest tag from the GitHub API, archive verified against `SHA256SUMS`, staged `--version` smoke test, atomic rename over the exe; brew-managed exes (resolve into `Cellar/`) are told to `brew upgrade`. `--check` reports only, `--force` reinstalls. Shipped in [v0.4.3](https://github.com/metravod/zori/releases/tag/v0.4.3) — the local install was updated to it by hand (archive verified against SHA256SUMS); future upgrades go through the command itself.
 
 The console can stop a run or a single node: `POST /api/runs/:id/stop` bumps a stop-epoch and fires per-node flags; in-flight attempts kill their process group and settle `Stopped` keeping the session handle (steer resumes it), pending nodes settle `Stopped` without spawning. Verified: clippy clean, all tests green, live e2e through `zori ui`. [Stop thread](threads/stop-run-button.md)
@@ -47,6 +49,6 @@ Release history and the checks behind each feature are in the [log](log.md).
 
 ## Next
 - Redo F4 (history comments) and the remaining review work on main. [Follow-ups](threads/one-engine-followups.md)
-- Add a switch for agents' permission mode (D15): bypass stays the default, but a user can turn the dangerous mode off for every harness at once (personal setting, per flow, per task), mapped to each CLI's own flag (codex `-s`, Devin `--permission-mode`, opencode `--auto`, zcode `--mode`; coddy has none).
+- Add a switch for agents' permission mode (D15): bypass stays the default, but a user can turn the dangerous mode off for every harness at once (personal setting, per flow, per task), mapped to each CLI's own flag (codex `-s`, Devin `--permission-mode`, opencode `--auto`; coddy has none).
 - Validate the planner proposal and rerun interactions in a browser with installed agents.
 - Implement the agreed worktree design for parallel edits. See the [thread](threads/worktree-isolation.md).

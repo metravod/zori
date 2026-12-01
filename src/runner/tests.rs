@@ -1028,8 +1028,8 @@ async fn happy_path_captures_output_for_downstream() {
     );
 }
 
-/// Regression for the first real `issue-planning` run: a best-effort branch
-/// (the zcode reviewer, which fails in print mode) used to skip the whole
+/// Regression for the first real `issue-planning` run: a best-effort reviewer
+/// branch (an experimental harness that fails in print mode) used to skip the
 /// join via strict cascade. With `optional: true` on the branch, the join
 /// must still run and see an honest "did not complete" gap instead of its
 /// output or a hard `${steps.a.output}` error.

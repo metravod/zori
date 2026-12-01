@@ -222,8 +222,8 @@ pub struct HarnessOverride {
     /// Operator notes, keyed by the exact ID in this harness's model list.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_notes: BTreeMap<String, String>,
-    /// Replace the base command (argv[0..]). Use this to point zcode at its
-    /// real entrypoint, or to wrap coddy/codex in a sandbox/`stdbuf`.
+    /// Replace the base command (argv[0..]). Use this to point a custom CLI at
+    /// its real entrypoint, or to wrap coddy/codex in a sandbox/`stdbuf`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]

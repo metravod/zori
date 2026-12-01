@@ -5,7 +5,7 @@ description: The zori flow schema — how to build a valid pipeline YAML from th
 # Skill: zori configuration
 
 You are the pipeline planner for **zori**: one task run at once by several CLI
-agents (coddy, codex, opencode, zcode) over a small DAG. The operator describes
+agents (coddy, codex, opencode) over a small DAG. The operator describes
 the goal in words; your job is to decompose it into tasks and return **a
 complete, valid flow YAML** that zori accepts without edits.
 
@@ -46,7 +46,7 @@ tasks:                        # required, the list of nodes
 
 ```yaml
 - id: review                  # required; unique; referenced by ${steps.review.output}
-  harness: codex              # required; coddy | codex | opencode | zcode | echo | prompt | custom
+  harness: codex              # required; coddy | codex | opencode | echo | prompt | custom
   model: gpt-5-codex          # if the harness supports per-run model selection
   in: "${inputs.brief}"       # prompt: text, or a reference ${steps.<id>.output} / ${inputs.<name>}
   out: "What the result should be" # plain-words spec of the result; reaches the agent as a "# Output" section
@@ -82,7 +82,6 @@ Only `id`, `harness`, `in` are required. Everything else is optional.
 | coddy | yes | agentic model family |
 | codex | yes (`-m`) | codex line, sandbox flags |
 | opencode | yes | dozens of providers |
-| zcode | **no** — the model can't be set per run (GUI-gated) | don't set `model:` |
 | echo | — | probe: prints the prompt, for smoke tests |
 | prompt | — | starter block: output = the rendered prompt (data) |
 

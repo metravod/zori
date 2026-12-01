@@ -12,7 +12,7 @@
 //! - **opencode** — `opencode models` prints one `provider/model` id per line.
 //! - **custom harnesses** — a `models_cmd` override (any argv whose stdout is
 //!   one model id per line) makes them listable too.
-//! - **zcode / echo** — no per-run model (`supports_model: false`), so there
+//! - **echo / prompt** — no per-run model (`supports_model: false`), so there
 //!   is nothing to list and we say so rather than inventing a list.
 //!
 //! Everything CLI-backed runs under a hard timeout with `kill_on_drop`, so a

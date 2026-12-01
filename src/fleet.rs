@@ -216,12 +216,6 @@ mod tests {
             validate(&[pick("definitely-not-a-connector", "x")]).is_err(),
             "unknown harness"
         );
-        // zcode is an agent but has no per-run model flag (D5): the fleet is
-        // exactly the wrong place for it.
-        assert!(
-            validate(&[pick("zcode", "x")]).is_err(),
-            "zcode cannot take a model"
-        );
     }
 
     // The save/load round-trip must never touch the operator's real ~/.zori:

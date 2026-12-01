@@ -3,7 +3,7 @@
 //!   zori run <flow.yml> [--input k=v]... [--dry-run]
 //!
 //! The flow file is YAML describing tasks wired into a DAG. Each task runs one
-//! prompt through one CLI harness (coddy/codex/zcode/opencode/echo) with a
+//! prompt through one CLI harness (coddy/codex/opencode/echo) with a
 //! chosen model. Run artifacts land under `zori-runs/` (override:
 //! `ZORI_RUNS_ROOT`).
 

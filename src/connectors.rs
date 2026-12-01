@@ -1,15 +1,14 @@
 //! Harness connectors: how a task becomes an argv + stdin for a CLI agent.
 //!
-//! Built-ins cover the CLIs the owner drives — coddy, codex, zcode, opencode —
+//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode —
 //! plus an `echo` harness used by smoke tests and `zori run --dry-run` so the
 //! DAG can be exercised without spending any model tokens. Every connector is
 //! overridable from config (see `HarnessOverride`) and via env vars, because
 //! entrypoints in particular live inside .app bundles and may move.
 //!
 //! Capability note: model selection is NOT uniform. `coddy --model`,
-//! `codex exec -m` and `opencode run --model` take a per-run model; the
-//! bundled zcode CLI has no such flag (its model is a per-session `/model`
-//! setting). `supports_model` makes that explicit rather than silently
+//! `codex exec -m` and `opencode run --model` take a per-run model; plumbing
+//! harnesses do not. `supports_model` makes that explicit rather than silently
 //! dropping the user's `model:` value.
 
 use std::collections::BTreeMap;
@@ -24,7 +23,7 @@ use crate::config::{HarnessOverride, PromptVia, Task};
 pub struct Connector {
     pub transcript_chat: bool,
     pub id: String,
-    /// Base argv before per-task flags (e.g. `["coddy"]`, or the zcode entry).
+    /// Base argv before per-task flags (e.g. `["coddy"]`).
     pub command: Vec<String>,
     /// Flag carrying the model, or `None` when the harness cannot pick per run.
     pub model_flag: Option<String>,
@@ -65,107 +64,15 @@ pub struct Connector {
 const ENV_BIN: &[(&str, &str)] = &[
     ("coddy", "ZORI_CODDY_BIN"),
     ("codex", "ZORI_CODEX_BIN"),
-    ("zcode", "ZORI_ZCODE_BIN"),
     ("opencode", "ZORI_OPENCODE_BIN"),
 ];
-
-/// The zcode CLI lives inside the application bundle; it is not on PATH today.
-/// Verified on this machine via `node .../zcode.cjs --help` → `zcode 0.17.1`.
-const ZCODE_ENTRY: &str = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
-
-/// Locate the bundled ZCode provider config and hand it to the CLI via env.
-///
-/// The bundled `zcode.cjs` resolves its builtin provider config relative to
-/// itself (`<bundle>/provider/zcode-builtin.json`), which does not exist: the
-/// real file lives under `~/.zcode/v2/runtime/provider/<os>/<arch>/<ver>/<hash>/zcode-builtin.json`
-/// and the ZCode *app* injects `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` when it
-/// spawns the CLI. Without it, a bare CLI run dies instantly with
-/// `无法定位 CLI ZCode Built-in Provider Config`. So we do what the app does:
-/// discover the newest matching file and set the var. `ZORI_ZCODE_BUILTIN_CONFIG`
-/// overrides the discovery (e.g. after a ZCode upgrade changes the layout).
-fn zcode_provider_env() -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    let override_path = std::env::var("ZORI_ZCODE_BUILTIN_CONFIG")
-        .ok()
-        .filter(|p| !p.is_empty());
-    let found = match override_path {
-        Some(p) => Some(std::path::PathBuf::from(p)),
-        None => discover_zcode_builtin_config(),
-    };
-    if let Some(path) = found {
-        env.insert(
-            "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".to_string(),
-            path.display().to_string(),
-        );
-    }
-    env
-}
-
-fn discover_zcode_builtin_config() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let root = std::path::Path::new(&home).join(".zcode/v2/runtime/provider");
-    discover_under(&root)
-}
-
-/// Recursively collect every directory *directly* containing a
-/// `zcode-builtin.json` under `root`, returning the newest by mtime.
-///
-/// The provider tree's depth is NOT stable across ZCode versions, so a
-/// fixed-depth walk is wrong. Two layouts are real on this machine's family:
-///
-/// - `<os>/<arch>/<version>/<hash>/` (four levels under `provider/`), and
-/// - `<os>-<arch>/<version>/<hash>/` — os and arch *merged* into one dir, so
-///   the file sits one level shallower (three levels under `provider/`).
-///
-/// This machine ships the merged form:
-/// `~/.zcode/v2/runtime/provider/darwin-aarch64/3.18.2/endpoint-…/zcode-builtin.json`.
-/// The previous fixed 4-level walk therefore never landed on a dir holding the
-/// file, discovery returned `None`, `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` was
-/// never set, and every zcode task died in <1s with
-/// `无法定位 CLI ZCode Built-in Provider Config` — including my own print-mode
-/// and app-server legs. Matching on the file's presence to a bounded depth
-/// covers both layouts without assuming which one the app uses. Newest-by-mtime
-/// keeps the stale version dirs (e.g. `0.0.0-dev`, an old `3.17.2`) from
-/// shadowing the one ZCode is actually running.
-fn discover_under(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    // Bounded so a symlink cycle can never spin: the real tree is at most a
-    // handful of levels deep, and depth 8 is far past it.
-    const MAX_DEPTH: u32 = 8;
-    fn walk(
-        dir: &std::path::Path,
-        depth: u32,
-        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
-    ) {
-        let file = dir.join("zcode-builtin.json");
-        if let Ok(meta) = std::fs::metadata(&file) {
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                *best = Some((mtime, file));
-            }
-        }
-        if depth == 0 {
-            return;
-        }
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, depth - 1, best);
-                }
-            }
-        }
-    }
-    let mut best = None;
-    walk(root, MAX_DEPTH, &mut best);
-    best.map(|(_, p)| p)
-}
 
 /// Built-in connector ids in stable display order. `zori harnesses` and the
 /// console's `/api/harnesses` iterate this instead of re-listing ids (the UI
 /// briefly shipped a second, already-stale copy — the opencode connector was
 /// missing from `/api/harnesses` while present everywhere else).
 pub fn builtin_ids() -> &'static [&'static str] {
-    &["prompt", "coddy", "codex", "zcode", "opencode", "echo"]
+    &["prompt", "coddy", "codex", "opencode", "echo"]
 }
 
 /// The operator's personal harness store: `~/.zori/harnesses.yml`, a map of
@@ -295,28 +202,6 @@ fn builtin(id: &str) -> Option<Connector> {
             env: BTreeMap::new(),
             is_agent: true,
         },
-        "zcode" => Connector {
-            transcript_chat: false,
-            id: id.into(),
-            command: vec!["node".into(), ZCODE_ENTRY.into()],
-            model_flag: None,
-            cwd_flag: Some("--cwd".into()),
-            prompt_via: PromptVia::Arg,
-            prompt_arg: Some("-p".into()),
-            prompt_file_flag: Some("-p".into()),
-            prompt_file_args: vec![],
-            // Bundled zcode CLI has no per-run --model; model is per-session.
-            supports_model: false,
-            // --mode default for --prompt is `yolo`; we leave that to the
-            // operator's task `args` rather than silently escalating rights.
-            extra_args: vec![],
-            replaceable_flags: vec![],
-            // The bundled CLI can't find its own provider config (see
-            // zcode_provider_env); without this every zcode task dies in
-            // under a second with 无法定位 CLI ZCode Built-in Provider Config.
-            env: zcode_provider_env(),
-            is_agent: true,
-        },
         // OpenCode: `opencode run` is a one-shot non-interactive driver. The
         // prompt is a trailing positional; stdout carries exactly the agent's
         // reply in the default format (spinner/tool noise goes to stderr), so
@@ -376,18 +261,8 @@ fn builtin(id: &str) -> Option<Connector> {
 /// Replace a built-in's executable while keeping the CLI contract baked into
 /// its base argv: codex needs `exec`, opencode needs `run` (review F02 —
 /// the old code collapsed the whole command to `[bin]` and silently broke
-/// both). zcode is the special case: its CLI is a node script, so an
-/// override pointing at a `.cjs`/`.js` keeps the `node` launcher, while a
-/// native binary replaces the whole argv (the old documented contract).
-fn apply_env_bin(conn: &mut Connector, id: &str, bin: String) {
-    if id == "zcode" {
-        conn.command = if bin.ends_with(".cjs") || bin.ends_with(".js") {
-            vec!["node".into(), bin]
-        } else {
-            vec![bin]
-        };
-        return;
-    }
+/// both).
+fn apply_env_bin(conn: &mut Connector, bin: String) {
     let tail: Vec<String> = conn.command.iter().skip(1).cloned().collect();
     let mut cmd = vec![bin];
     cmd.extend(tail);
@@ -434,7 +309,7 @@ pub fn resolve_with(
         if let Some((_, key)) = ENV_BIN.iter().find(|(name, _)| *name == id) {
             if let Ok(raw) = std::env::var(key) {
                 let bin = normalize_env_bin(key, id, &raw)?;
-                apply_env_bin(conn, id, bin);
+                apply_env_bin(conn, bin);
             }
         }
     }
@@ -494,12 +369,6 @@ fn user_defined(id: &str, o: &HarnessOverride) -> Result<Connector> {
 /// Apply an override on top of any connector (built-in or user-defined):
 /// a `Some(..)` field replaces, `extra_args` append, `env` merges per key.
 fn apply_override(c: &mut Connector, o: &HarnessOverride) {
-    // Native session protocols take precedence.
-    if c.id == "zcode" {
-        if let Some(enabled) = o.transcript_chat {
-            c.transcript_chat = enabled;
-        }
-    }
     if let Some(cmd) = &o.command {
         if !cmd.is_empty() {
             c.command = cmd.clone();
@@ -619,8 +488,8 @@ pub fn plan(
     if task.model.is_some() && !conn.supports_model {
         bail!(
             "task '{}': harness '{}' does not support per-run model selection \
-             (got model: {:?}). Set the model out-of-band (e.g. zcode /model), \
-             add a model_flag via a harness override, or drop `model:`.",
+             (got model: {:?}). Set the model out-of-band, add a model_flag \
+             via a harness override, or drop `model:`.",
             task.id,
             conn.id,
             task.model.as_deref().unwrap_or("")
@@ -1234,7 +1103,7 @@ mod resume_tests {
     fn opaque_and_echo_are_not_spliced_by_resume_plan() {
         let conn = builtin("coddy").unwrap();
         let o = SessionRef::Opaque {
-            detail: "zcode".into(),
+            detail: "unsupported".into(),
         };
         assert!(resume_plan(&conn, &o, "x", None, &[]).is_err());
         let e = SessionRef::Echo;
@@ -1288,7 +1157,15 @@ mod resume_tests {
         assert!(steerable(&builtin("codex").unwrap()));
         assert!(steerable(&builtin("opencode").unwrap()));
         assert!(steerable(&builtin("echo").unwrap()));
-        assert!(!steerable(&builtin("zcode").unwrap()));
+        let custom = user_defined(
+            "custom",
+            &HarnessOverride {
+                command: Some(vec!["true".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!steerable(&custom));
     }
 
     #[test]
@@ -1592,11 +1469,11 @@ mod tests {
     #[test]
     fn env_bin_keeps_the_cli_subcommand_contract() {
         let mut c = builtin("codex").unwrap();
-        apply_env_bin(&mut c, "codex", "/opt/dev/codex".into());
+        apply_env_bin(&mut c, "/opt/dev/codex".into());
         assert_eq!(c.command, g(&["/opt/dev/codex", "exec"]), "{:?}", c.command);
 
         let mut c = builtin("opencode").unwrap();
-        apply_env_bin(&mut c, "opencode", "/opt/dev/opencode".into());
+        apply_env_bin(&mut c, "/opt/dev/opencode".into());
         assert_eq!(
             c.command,
             g(&["/opt/dev/opencode", "run"]),
@@ -1606,22 +1483,8 @@ mod tests {
 
         // coddy has no subcommand: argv[0] alone is the whole contract.
         let mut c = builtin("coddy").unwrap();
-        apply_env_bin(&mut c, "coddy", "/opt/dev/coddy".into());
+        apply_env_bin(&mut c, "/opt/dev/coddy".into());
         assert_eq!(c.command, g(&["/opt/dev/coddy"]), "{:?}", c.command);
-
-        // zcode is the documented special case: the bundled CLI is a node
-        // script (keep the launcher), a native binary replaces argv wholesale.
-        let mut c = builtin("zcode").unwrap();
-        apply_env_bin(&mut c, "zcode", "/opt/dev/zcode.cjs".into());
-        assert_eq!(
-            c.command,
-            g(&["node", "/opt/dev/zcode.cjs"]),
-            "{:?}",
-            c.command
-        );
-        let mut c = builtin("zcode").unwrap();
-        apply_env_bin(&mut c, "zcode", "/opt/dev/zcode".into());
-        assert_eq!(c.command, g(&["/opt/dev/zcode"]), "{:?}", c.command);
     }
 
     // Review F02: `ZORI_CODEX_BIN=""` used to launch an empty executable and
@@ -1844,84 +1707,6 @@ mod tests {
             strip_flag_group(&g(&["--sandbox=r"]), &grp),
             Vec::<String>::new()
         );
-    }
-
-    // --- provider-config discovery: the bug that made every zcode leg die ---
-
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static FIXTURE_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    /// Build a throwaway provider tree under a fresh temp dir and return it.
-    fn fixture_root(tag: &str) -> std::path::PathBuf {
-        let n = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("zori-disc-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    /// Write a `zcode-builtin.json` at `root/rel`, stamping an explicit mtime
-    /// so newest-by-mtime is deterministic (no sleep-based races).
-    fn plant(root: &std::path::Path, rel: &str, mtime_secs: u64) -> std::path::PathBuf {
-        let dir = root.join(rel);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("zcode-builtin.json");
-        std::fs::write(&file, b"{}").unwrap();
-        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs);
-        std::fs::File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-        file
-    }
-
-    // The layout this machine actually ships: os and arch MERGED into one dir,
-    // so the file sits three levels under provider/. The old fixed 4-deep walk
-    // missed this and returned None -> instant crash. Regression guard.
-    #[test]
-    fn discovery_finds_merged_os_arch_layout() {
-        let root = fixture_root("merged");
-        let want = plant(
-            &root,
-            "darwin-aarch64/3.18.2/endpoint-78d7c3bef4024722642626fe3669a799",
-            1_000,
-        );
-        assert_eq!(discover_under(&root).as_deref(), Some(want.as_path()));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    // The other documented layout (os and arch separate) must still work —
-    // the fix is layout-agnostic, not a patch tuned to one machine.
-    #[test]
-    fn discovery_finds_split_os_arch_layout() {
-        let root = fixture_root("split");
-        let want = plant(&root, "darwin/aarch64/3.18.2/hash-abc", 1_000);
-        assert_eq!(discover_under(&root).as_deref(), Some(want.as_path()));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    // Newest by mtime wins, so a stale `0.0.0-dev` / old-version dir cannot
-    // shadow the provider config ZCode is actually running.
-    #[test]
-    fn discovery_picks_newest_by_mtime() {
-        let root = fixture_root("newest");
-        plant(&root, "darwin-aarch64/0.0.0-dev/endpoint-old", 100); // stale
-        let current = plant(&root, "darwin-aarch64/3.18.2/endpoint-new", 900); // newest
-        plant(&root, "darwin-aarch64/3.17.2/endpoint-mid", 500); // older release
-        assert_eq!(discover_under(&root).as_deref(), Some(current.as_path()));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    // No provider dir at all => None (so zcode_provider_env simply omits the
-    // env var and the failure surfaces at the CLI, not as a bogus path).
-    #[test]
-    fn discovery_returns_none_when_absent() {
-        let root = fixture_root("empty");
-        assert_eq!(discover_under(&root), None);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // ---- the personal harness store (~/.zori/harnesses.yml) ----------------

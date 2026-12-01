@@ -5,8 +5,8 @@
 //!   model, out, depends_on }`, per the owner's brief.
 //! - `dag`: level-based plan ported from zymi-core (D1: scheduler only, not
 //!   the event-sourced engine).
-//! - `connectors`: coddy / codex / zcode built-ins plus user overrides; models
-//!   selected per run where the CLI supports it (D1: zcode has no `--model`).
+//! - `connectors`: coddy / codex / opencode built-ins plus user overrides;
+//!   models selected per run where the CLI supports it.
 //! - `artifacts`: the single owner of the on-disk run layout — per-task
 //!   attempt dirs, the manifest, checksums.
 //! - `runner`: our own driver, spawning a child per task, level by level.
