@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::HarnessOverride;
+
 /// One pick: a model on a harness. The *pair* is the identity — the same
 /// model id on two harnesses (a proxy and a native CLI) is two picks.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -90,6 +92,16 @@ pub fn save(entries: &[FleetEntry]) -> anyhow::Result<()> {
 /// catalogs are slow, flaky and TTL-cached, and the Model field already lets
 /// an operator type an id the CLI has not advertised.
 pub fn validate(entries: &[FleetEntry]) -> anyhow::Result<Vec<FleetEntry>> {
+    validate_with(entries, &crate::connectors::personal_harnesses())
+}
+
+/// The pure half of [`validate`], on an explicit personal store (test seam,
+/// same principle as [`crate::connectors::resolve_with`]): a unit test must
+/// not depend on the machine's real `~/.zori/harnesses.yml`.
+fn validate_with(
+    entries: &[FleetEntry],
+    personal: &BTreeMap<String, HarnessOverride>,
+) -> anyhow::Result<Vec<FleetEntry>> {
     let mut out: Vec<FleetEntry> = Vec::new();
     for entry in entries {
         let harness = entry.harness.trim();
@@ -99,7 +111,7 @@ pub fn validate(entries: &[FleetEntry]) -> anyhow::Result<Vec<FleetEntry>> {
                 "a fleet entry needs both a harness and a model (got '{harness}' / '{model}')"
             );
         }
-        let conn = crate::connectors::resolve(harness, None)
+        let conn = crate::connectors::resolve_with(harness, None, personal)
             .map_err(|e| anyhow::anyhow!("harness '{harness}': {e:#}"))?;
         if !conn.is_agent {
             anyhow::bail!("harness '{harness}' is not an agent");
@@ -215,6 +227,29 @@ mod tests {
         assert!(
             validate(&[pick("definitely-not-a-connector", "x")]).is_err(),
             "unknown harness"
+        );
+    }
+
+    // A user-defined harness with no model_flag resolves as an agent, but its
+    // `model:` has no flag to ride — the fleet's whole identity is the
+    // (harness, model) pair, so saving one must be refused here, not failed
+    // at boot. Pins the same contract the zcode entry used to (D5, closed).
+    #[test]
+    fn validate_rejects_an_agent_without_a_model_flag() {
+        let mut personal = BTreeMap::new();
+        personal.insert(
+            "flagless".into(),
+            HarnessOverride {
+                command: Some(vec!["true".into()]),
+                ..Default::default()
+            },
+        );
+        let e = validate_with(&[pick("flagless", "some-model")], &personal)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("cannot take a per-run model"),
+            "agent without model_flag must be rejected loudly: {e}"
         );
     }
 
