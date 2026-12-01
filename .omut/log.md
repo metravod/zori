@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-01 · codex/GPT-6 · Integrated the Claude Code, pi and Qwen Code harnesses. Format, clippy, 260 Rust tests and 93 web checks passed. Claude Code 2.1.333 completed a live `ASK` and resume flow and fed the result downstream. Planner reported `NOT installed` for all three when their executable paths were unavailable. → [Harness verification](threads/harness-verification.md)
+
 - 2026-12-01 · codex/GPT-6 · Added the Qwen Code harness on `harness/qwen-code`. Verified first runs, downstream output, steering and restored history with Qwen Code 0.29.1 and a local model stub. Checked model discovery and the planner's missing-binary label. → [Harness guide](../docs/guide.md#model-selection-differs-per-cli--read-this)
 
 - 2026-12-01 · opencode/glm-5.3 · Closed the zcode-drop review follow-ups: new CI workflow (fmt --check, clippy -D warnings, cargo test, web suites) on every push to main and PR; restored the fleet coverage lost with the zcode assert — a user-defined harness without `model_flag` is now rejected by `validate` via the new `validate_with` seam (mirrors `resolve_with`); dropped the closed zcode paragraph from the brief's "Now" (history stays here). Verified: cargo fmt --check clean, clippy -D warnings exit 0, 231+3 tests green incl. the new one, and the [first CI run on main](https://github.com/metravod/zori/actions/runs/46678106276) went green on the push itself (99661fd) — web suites passed on the runner; node is absent in this session. → [CI](../.github/workflows/ci.yml), [fleet](../src/fleet.rs)

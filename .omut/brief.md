@@ -3,7 +3,7 @@ status: active
 updated: 2026-12-01
 verified: 2026-12-01
 dreamed: 2026-11-25
-by: opencode/glm-5.3
+by: codex/GPT-6
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -17,11 +17,7 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
-Branch `harness/pi` passed review with pi 1.7.0 and a local model endpoint. The console reopened a saved conversation with its original history. The runner verifies the session ID, waits for `agent_settled`, and passes the final assistant reply downstream. [pi review](threads/pi-harness.md)
-
-The Claude Code harness supports streamed replies, live model discovery and native session resume. Verified with Haiku in a terminal flow and through console steering on the harness branch. [Claude Code harness](threads/claude-harness.md)
-
-The `harness/qwen-code` branch adds Qwen Code to the catalog and supports headless runs and steering by session ID. Verified with Qwen Code 0.29.1 and a local model stub. [Harness guide](../docs/guide.md#model-selection-differs-per-cli--read-this)
+Claude Code, pi and Qwen Code are built into main with model selection, streamed replies and session resume. A live Claude Code smoke on the merged code verified `ASK`, session resume and downstream output. The pi and Qwen Code branch reviews exercised their CLIs with local model stubs. [Harness verification](threads/harness-verification.md)
 
 CI gates every push to main and every PR: `cargo fmt --check`, clippy `-D warnings`, `cargo test` and the web unit suites — a regression surfaces before a release tag, not at it. [CI workflow](../.github/workflows/ci.yml)
 
@@ -54,6 +50,7 @@ Release history and the checks behind each feature are in the [log](log.md).
 **Known defect:** stopping `zori ui` mid-attempt counts as a failure, starts a retry and leaves `state.json` non-terminal. See the [thread](threads/stale-status-after-dead-attempt.md).
 
 ## Next
+- Smoke-test pi and Qwen Code through `zori` with configured providers after installing any missing CLI. Verify model discovery, a first turn and console steering. [Harness verification](threads/harness-verification.md)
 - Redo F4 (history comments) and the remaining review work on main. [Follow-ups](threads/one-engine-followups.md)
 - Add a switch for agents' permission mode (D15) at the personal, flow, and task levels. Map it to each CLI's own flag.
 - Validate the planner proposal and rerun interactions in a browser with installed agents.
