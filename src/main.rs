@@ -19,7 +19,11 @@ use zori::runner;
 use zori::state::{Emitter, RunEvent, RunState, RunStatus, TaskStatus};
 
 #[derive(Parser)]
-#[command(name = "zori", version, about = "Run a task across several CLI coding agents as a small DAG")]
+#[command(
+    name = "zori",
+    version,
+    about = "Run a task across several CLI coding agents as a small DAG"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -115,11 +119,17 @@ async fn real() -> Result<()> {
             for id in zori::connectors::all_ids() {
                 let c = zori::connectors::resolve(&id, None)?;
                 let src = if personal_ids.contains_key(&id) {
-                    if zori::connectors::builtin_ids().contains(&id.as_str()) { "builtin+personal" } else { "personal" }
+                    if zori::connectors::builtin_ids().contains(&id.as_str()) {
+                        "builtin+personal"
+                    } else {
+                        "personal"
+                    }
                 } else {
                     "builtin"
                 };
-                let found = c.command.first()
+                let found = c
+                    .command
+                    .first()
                     .map(|cmd| zori::catalog::executable_found(cmd, c.env.get("PATH")))
                     .unwrap_or(false);
                 println!(
@@ -177,7 +187,8 @@ async fn real() -> Result<()> {
             // block wins per id on top of them.
             let mut overrides = zori::connectors::personal_harnesses();
             if let Some(path) = flow {
-                let yaml = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+                let yaml = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
                 overrides.extend(serde_yaml::from_str::<Flow>(&yaml)?.harnesses);
             }
             let catalog = zori::catalog::discover(&overrides).await;
@@ -231,7 +242,11 @@ async fn real() -> Result<()> {
             }
             Ok(())
         }
-        Command::Run { flow: path, inputs, dry_run } => {
+        Command::Run {
+            flow: path,
+            inputs,
+            dry_run,
+        } => {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading flow {}", path.display()))?;
             let flow: Flow = serde_yaml::from_str(&text)
@@ -246,10 +261,16 @@ async fn real() -> Result<()> {
             run_in_terminal(flow, plan, path, &inputs, interactive).await
         }
         Command::Update { check, force } => zori::update::run(check, force),
-        Command::Ui { flow, inputs, bind, runs_root, flows_root } => {
-            let addr: SocketAddr = bind
-                .parse()
-                .with_context(|| format!("invalid --bind '{bind}' (want ADDR:PORT, e.g. 127.0.0.1:8787)"))?;
+        Command::Ui {
+            flow,
+            inputs,
+            bind,
+            runs_root,
+            flows_root,
+        } => {
+            let addr: SocketAddr = bind.parse().with_context(|| {
+                format!("invalid --bind '{bind}' (want ADDR:PORT, e.g. 127.0.0.1:8787)")
+            })?;
             zori::ui::start(addr, runs_root, flows_root, flow, inputs).await
         }
     }

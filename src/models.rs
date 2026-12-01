@@ -151,7 +151,10 @@ async fn codex_models(conn: &Connector) -> Result<ModelList> {
     // Best-effort default: CODEX_HOME (or ~/.codex) config.toml, top-level key.
     // Async read (review, minor): same blocking-worker concern as coddy_models.
     let default = match codex_config_path(conn) {
-        Some(p) => tokio::fs::read_to_string(p).await.ok().and_then(|t| parse_codex_default(&t)),
+        Some(p) => tokio::fs::read_to_string(p)
+            .await
+            .ok()
+            .and_then(|t| parse_codex_default(&t)),
         None => None,
     };
     Ok(ModelList {
@@ -249,7 +252,10 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> Result<(Ve
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 8 * 1024];
     loop {
-        let n = pipe.read(&mut chunk).await.context("reading model listing output")?;
+        let n = pipe
+            .read(&mut chunk)
+            .await
+            .context("reading model listing output")?;
         if n == 0 {
             break;
         }
@@ -295,10 +301,13 @@ async fn run_capture(argv: &[String], env: &BTreeMap<String, String>) -> Result<
         );
         Ok::<_, anyhow::Error>((so?, se?))
     };
-    let ((out_bytes, out_over), (err_bytes, err_over)) = timeout(FETCH_TIMEOUT, read_both)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("`{}` timed out after {}s", argv.join(" "), FETCH_TIMEOUT.as_secs())
+    let ((out_bytes, out_over), (err_bytes, err_over)) =
+        timeout(FETCH_TIMEOUT, read_both).await.map_err(|_| {
+            anyhow::anyhow!(
+                "`{}` timed out after {}s",
+                argv.join(" "),
+                FETCH_TIMEOUT.as_secs()
+            )
         })??;
     if out_over || err_over {
         // The CLI printed more than a reasonable model list can be — kill it
@@ -314,7 +323,11 @@ async fn run_capture(argv: &[String], env: &BTreeMap<String, String>) -> Result<
     let status = timeout(FETCH_TIMEOUT, child.wait())
         .await
         .map_err(|_| {
-            anyhow::anyhow!("`{}` timed out after {}s", argv.join(" "), FETCH_TIMEOUT.as_secs())
+            anyhow::anyhow!(
+                "`{}` timed out after {}s",
+                argv.join(" "),
+                FETCH_TIMEOUT.as_secs()
+            )
         })?
         .with_context(|| format!("waiting for `{prog}`"))?;
     if !status.success() {
@@ -324,8 +337,12 @@ async fn run_capture(argv: &[String], env: &BTreeMap<String, String>) -> Result<
     }
     // Strict UTF-8: a corrupt byte is a broken model id, not a warning. Refuse
     // the whole listing rather than hand the dropdown a name with U+FFFD in it.
-    String::from_utf8(out_bytes)
-        .with_context(|| format!("`{}` listed models with non-UTF-8 bytes on stdout", argv.join(" ")))
+    String::from_utf8(out_bytes).with_context(|| {
+        format!(
+            "`{}` listed models with non-UTF-8 bytes on stdout",
+            argv.join(" ")
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -95,7 +95,9 @@ pub fn validate(entries: &[FleetEntry]) -> anyhow::Result<Vec<FleetEntry>> {
         let harness = entry.harness.trim();
         let model = entry.model.trim();
         if harness.is_empty() || model.is_empty() {
-            anyhow::bail!("a fleet entry needs both a harness and a model (got '{harness}' / '{model}')");
+            anyhow::bail!(
+                "a fleet entry needs both a harness and a model (got '{harness}' / '{model}')"
+            );
         }
         let conn = crate::connectors::resolve(harness, None)
             .map_err(|e| anyhow::anyhow!("harness '{harness}': {e:#}"))?;
@@ -105,7 +107,10 @@ pub fn validate(entries: &[FleetEntry]) -> anyhow::Result<Vec<FleetEntry>> {
         if !conn.supports_model {
             anyhow::bail!("harness '{harness}' cannot take a per-run model");
         }
-        let clean = FleetEntry { harness: harness.to_string(), model: model.to_string() };
+        let clean = FleetEntry {
+            harness: harness.to_string(),
+            model: model.to_string(),
+        };
         if !out.contains(&clean) {
             out.push(clean);
         }
@@ -139,16 +144,28 @@ pub fn brief_for(fleet: &[FleetEntry]) -> Option<String> {
     }
     let mut by_harness: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for e in fleet {
-        by_harness.entry(e.harness.as_str()).or_default().push(e.model.as_str());
+        by_harness
+            .entry(e.harness.as_str())
+            .or_default()
+            .push(e.model.as_str());
     }
     let rows: Vec<String> = by_harness
         .iter()
         .map(|(h, models)| {
-            let installed = crate::connectors::resolve(h, None).ok().and_then(|c| {
-                c.command.first().map(|cmd| (cmd.clone(), c.env.get("PATH").cloned()))
-            }).map(|(cmd, path)| crate::catalog::executable_found(&cmd, path.as_ref()))
+            let installed = crate::connectors::resolve(h, None)
+                .ok()
+                .and_then(|c| {
+                    c.command
+                        .first()
+                        .map(|cmd| (cmd.clone(), c.env.get("PATH").cloned()))
+                })
+                .map(|(cmd, path)| crate::catalog::executable_found(&cmd, path.as_ref()))
                 .unwrap_or(false);
-            let marker = if installed { "" } else { " — NOT installed on this machine; do not use" };
+            let marker = if installed {
+                ""
+            } else {
+                " — NOT installed on this machine; do not use"
+            };
             format!("- **{h}**{marker}: {}", models.join(", "))
         })
         .collect();
@@ -164,7 +181,10 @@ mod tests {
     use super::*;
 
     fn pick(h: &str, m: &str) -> FleetEntry {
-        FleetEntry { harness: h.into(), model: m.into() }
+        FleetEntry {
+            harness: h.into(),
+            model: m.into(),
+        }
     }
 
     #[test]
@@ -175,18 +195,33 @@ mod tests {
             pick("coddy", "neuraldeep/kimi-k2.6"),
         ])
         .unwrap();
-        assert_eq!(got, vec![pick("coddy", "neuraldeep/kimi-k2.6"), pick("codex", "gpt-6.2-sol")]);
+        assert_eq!(
+            got,
+            vec![
+                pick("coddy", "neuraldeep/kimi-k2.6"),
+                pick("codex", "gpt-6.2-sol")
+            ]
+        );
     }
 
     #[test]
     fn validate_rejects_empty_and_non_agent() {
         assert!(validate(&[pick("coddy", "")]).is_err(), "empty model");
         assert!(validate(&[pick("", "m")]).is_err(), "empty harness");
-        assert!(validate(&[pick("echo", "x")]).is_err(), "echo is not an agent");
-        assert!(validate(&[pick("definitely-not-a-connector", "x")]).is_err(), "unknown harness");
+        assert!(
+            validate(&[pick("echo", "x")]).is_err(),
+            "echo is not an agent"
+        );
+        assert!(
+            validate(&[pick("definitely-not-a-connector", "x")]).is_err(),
+            "unknown harness"
+        );
         // zcode is an agent but has no per-run model flag (D5): the fleet is
         // exactly the wrong place for it.
-        assert!(validate(&[pick("zcode", "x")]).is_err(), "zcode cannot take a model");
+        assert!(
+            validate(&[pick("zcode", "x")]).is_err(),
+            "zcode cannot take a model"
+        );
     }
 
     // The save/load round-trip must never touch the operator's real ~/.zori:
@@ -206,7 +241,10 @@ mod tests {
         std::fs::write(
             &file,
             serde_json::to_string_pretty(&FileShape {
-                models: vec![pick("coddy", "neuraldeep/kimi-k2.6"), pick("codex", "gpt-6.2-sol")],
+                models: vec![
+                    pick("coddy", "neuraldeep/kimi-k2.6"),
+                    pick("codex", "gpt-6.2-sol"),
+                ],
             })
             .unwrap(),
         )
@@ -224,7 +262,10 @@ mod tests {
         assert!(load_from(&dir.join("absent.json")).is_empty());
         let bad = dir.join("bad.json");
         std::fs::write(&bad, "{ not json").unwrap();
-        assert!(load_from(&bad).is_empty(), "malformed fleet is ignored, not fatal");
+        assert!(
+            load_from(&bad).is_empty(),
+            "malformed fleet is ignored, not fatal"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -236,8 +277,14 @@ mod tests {
         ];
         let text = brief_for(&fleet).unwrap();
         assert!(text.contains("# Model fleet"), "carries its heading");
-        assert!(text.contains("**definitely-not-a-cli** — NOT installed"), "flags a vanished CLI: {text}");
-        assert!(text.contains("some/model, other/model"), "groups one harness's models on one row");
+        assert!(
+            text.contains("**definitely-not-a-cli** — NOT installed"),
+            "flags a vanished CLI: {text}"
+        );
+        assert!(
+            text.contains("some/model, other/model"),
+            "groups one harness's models on one row"
+        );
         assert!(brief_for(&[]).is_none(), "no fleet → no section at all");
     }
 }

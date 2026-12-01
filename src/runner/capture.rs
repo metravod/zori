@@ -46,7 +46,9 @@ where
 }
 
 async fn read_stream_with<S: tokio::io::AsyncRead + Unpin>(
-    stream: S, buf: SharedBuf, mut on_line: impl FnMut(&str),
+    stream: S,
+    buf: SharedBuf,
+    mut on_line: impl FnMut(&str),
 ) {
     let mut reader = BufReader::new(stream).lines();
     while let Ok(Some(line)) = reader.next_line().await {
@@ -108,8 +110,14 @@ pub(super) async fn spawn_captured(
         .with_context(|| format!("spawning '{program}': {}", render_argv(argv)))?;
     let group = GroupRegistration::register(child.id());
 
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout handle"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr handle"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("no stdout handle"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("no stderr handle"))?;
     let out_buf = SharedBuf::default();
     let err_buf = SharedBuf::default();
     let observer = question_harness.map(|harness| (emitter.clone(), harness));
@@ -117,7 +125,9 @@ pub(super) async fn spawn_captured(
     let question_node = node_id.to_owned();
     let mut plain_text_fence = None;
     let mut stdout_task = tokio::spawn(read_stream_with(stdout, out_buf.clone(), move |line| {
-        let Some((emitter, harness)) = &observer else { return };
+        let Some((emitter, harness)) = &observer else {
+            return;
+        };
         match harness.as_str() {
             "codex" => {
                 for text in connectors::parse_codex_jsonl(line).agent_messages {
@@ -142,7 +152,10 @@ pub(super) async fn spawn_captured(
     let mut stopped = false;
 
     {
-        let mut si = child.stdin.take().ok_or_else(|| anyhow!("no stdin handle"))?;
+        let mut si = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("no stdin handle"))?;
         if matches!(prompt_via, PromptVia::Stdin) {
             let text = stdin_prompt.unwrap_or("");
             tokio::select! {
@@ -173,30 +186,33 @@ pub(super) async fn spawn_captured(
     // stdout unless it is a JSON event stream (codex, opencode).
     let activity_line = || {
         let out = out_buf.last();
-        if out.is_empty() || out.starts_with('{') { err_buf.last() } else { out }
+        if out.is_empty() || out.starts_with('{') {
+            err_buf.last()
+        } else {
+            out
+        }
     };
     // Coddy print-mode keeps its pipes silent until the final answer, so a
     // live session view (polled every LIVE_SECS) is the only signal while
     // it works; when present it wins over the pipe view, and the last one
     // is kept between events so the card never flickers back to zero.
     let mut session_live: Option<SessionLive> = None;
-    let push_progress =
-        |bytes: usize, lines: usize, secs: u64, session: Option<&SessionLive>| {
-            let (bytes, lines, last) = match session {
-                Some(s) => (s.bytes as usize, s.messages, s.line.clone()),
-                None => (bytes, lines, activity_line()),
-            };
-            emitter.mutate(|st| {
-                if let Some(n) = st.nodes.get_mut(node_id) {
-                    n.progress.bytes = bytes;
-                    n.progress.lines = lines;
-                    n.progress.elapsed_secs = secs;
-                    if !last.is_empty() {
-                        n.progress.activity = last.clone();
-                    }
-                }
-            });
+    let push_progress = |bytes: usize, lines: usize, secs: u64, session: Option<&SessionLive>| {
+        let (bytes, lines, last) = match session {
+            Some(s) => (s.bytes as usize, s.messages, s.line.clone()),
+            None => (bytes, lines, activity_line()),
         };
+        emitter.mutate(|st| {
+            if let Some(n) = st.nodes.get_mut(node_id) {
+                n.progress.bytes = bytes;
+                n.progress.lines = lines;
+                n.progress.elapsed_secs = secs;
+                if !last.is_empty() {
+                    n.progress.activity = last.clone();
+                }
+            }
+        });
+    };
     let mut live = tokio::time::interval(Duration::from_secs(LIVE_SECS));
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     live.tick().await;
@@ -241,7 +257,10 @@ pub(super) async fn spawn_captured(
 
     let timeout = deadline.duration_since(timer_start);
     if timed_out {
-        emitter.emit(RunEvent::Notice(node_id, &format!("TIMED OUT after {}s — killing group", timeout.as_secs())));
+        emitter.emit(RunEvent::Notice(
+            node_id,
+            &format!("TIMED OUT after {}s — killing group", timeout.as_secs()),
+        ));
     }
     if timed_out || stopped {
         group.kill_group().await;
@@ -256,7 +275,12 @@ pub(super) async fn spawn_captured(
     stdout_task.abort();
     stderr_task.abort();
 
-    push_progress(out_buf.bytes(), out_buf.lines(), start.elapsed().as_secs(), None);
+    push_progress(
+        out_buf.bytes(),
+        out_buf.lines(),
+        start.elapsed().as_secs(),
+        None,
+    );
 
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();
@@ -264,7 +288,9 @@ pub(super) async fn spawn_captured(
     let (success, exit_code) = if timed_out || stopped {
         (false, None)
     } else {
-        let st = exit_res.unwrap().with_context(|| format!("waiting on '{node_id}'"))?;
+        let st = exit_res
+            .unwrap()
+            .with_context(|| format!("waiting on '{node_id}'"))?;
         (st.success(), st.code())
     };
 

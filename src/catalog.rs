@@ -265,9 +265,18 @@ mod tests {
     async fn invalid_connector_is_not_advertised_as_an_agent() {
         let h = inspect("no-such-harness", None).await;
         assert_eq!(h.discovery, "invalid_connector");
-        assert!(!h.is_agent, "an unresolvable harness must not claim to be an agent");
-        assert!(!h.supports_model && !h.supports_resume, "and no capabilities either");
-        assert_eq!(h.executable_found, None, "nothing was probed on the failure path");
+        assert!(
+            !h.is_agent,
+            "an unresolvable harness must not claim to be an agent"
+        );
+        assert!(
+            !h.supports_model && !h.supports_resume,
+            "and no capabilities either"
+        );
+        assert_eq!(
+            h.executable_found, None,
+            "nothing was probed on the failure path"
+        );
         assert!(h.models.is_empty());
     }
 

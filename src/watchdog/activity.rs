@@ -197,7 +197,8 @@ fn newest_tool_call_line(folder: &Path) -> Option<String> {
     struct Meta {
         name: String,
     }
-    let name = serde_json::from_slice::<Meta>(&std::fs::read(dir.join("meta.json")).ok()?).ok()?
+    let name = serde_json::from_slice::<Meta>(&std::fs::read(dir.join("meta.json")).ok()?)
+        .ok()?
         .name;
     match tool_target(&dir.join("args.json")) {
         Some(target) => Some(format!("{name} {target}")),
@@ -374,7 +375,11 @@ mod tests {
         )
         .unwrap();
         let live = a.poll().expect("second event reports");
-        assert!(live.line.starts_with("read web/a/very/long/path/"), "line: {}", live.line);
+        assert!(
+            live.line.starts_with("read web/a/very/long/path/"),
+            "line: {}",
+            live.line
+        );
         assert!(live.line.ends_with('…'), "clipped, got: {}", live.line);
         assert_eq!(live.messages, 6);
         std::fs::remove_dir_all(dir).unwrap();

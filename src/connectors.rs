@@ -71,8 +71,7 @@ const ENV_BIN: &[(&str, &str)] = &[
 
 /// The zcode CLI lives inside the application bundle; it is not on PATH today.
 /// Verified on this machine via `node .../zcode.cjs --help` → `zcode 0.17.1`.
-const ZCODE_ENTRY: &str =
-    "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
+const ZCODE_ENTRY: &str = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
 
 /// Locate the bundled ZCode provider config and hand it to the CLI via env.
 ///
@@ -86,7 +85,9 @@ const ZCODE_ENTRY: &str =
 /// overrides the discovery (e.g. after a ZCode upgrade changes the layout).
 fn zcode_provider_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let override_path = std::env::var("ZORI_ZCODE_BUILTIN_CONFIG").ok().filter(|p| !p.is_empty());
+    let override_path = std::env::var("ZORI_ZCODE_BUILTIN_CONFIG")
+        .ok()
+        .filter(|p| !p.is_empty());
     let found = match override_path {
         Some(p) => Some(std::path::PathBuf::from(p)),
         None => discover_zcode_builtin_config(),
@@ -130,7 +131,11 @@ fn discover_under(root: &std::path::Path) -> Option<std::path::PathBuf> {
     // Bounded so a symlink cycle can never spin: the real tree is at most a
     // handful of levels deep, and depth 8 is far past it.
     const MAX_DEPTH: u32 = 8;
-    fn walk(dir: &std::path::Path, depth: u32, best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>) {
+    fn walk(
+        dir: &std::path::Path,
+        depth: u32,
+        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
+    ) {
         let file = dir.join("zcode-builtin.json");
         if let Ok(meta) = std::fs::metadata(&file) {
             let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -395,7 +400,9 @@ fn apply_env_bin(conn: &mut Connector, id: &str, bin: String) {
 fn normalize_env_bin(key: &str, id: &str, raw: &str) -> Result<String> {
     let bin = raw.trim();
     if bin.is_empty() {
-        bail!("{key} is set but empty — refusing to launch harness '{id}' with an empty executable");
+        bail!(
+            "{key} is set but empty — refusing to launch harness '{id}' with an empty executable"
+        );
     }
     Ok(bin.to_string())
 }
@@ -489,7 +496,9 @@ fn user_defined(id: &str, o: &HarnessOverride) -> Result<Connector> {
 fn apply_override(c: &mut Connector, o: &HarnessOverride) {
     // Native session protocols take precedence.
     if c.id == "zcode" {
-        if let Some(enabled) = o.transcript_chat { c.transcript_chat = enabled; }
+        if let Some(enabled) = o.transcript_chat {
+            c.transcript_chat = enabled;
+        }
     }
     if let Some(cmd) = &o.command {
         if !cmd.is_empty() {
@@ -532,18 +541,51 @@ fn compose_over(flow: &HarnessOverride, personal: &HarnessOverride) -> HarnessOv
     env.extend(flow.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     HarnessOverride {
         transcript_chat: flow.transcript_chat.or(personal.transcript_chat),
-        description: flow.description.clone().or_else(|| personal.description.clone()),
-        model_notes: if flow.model_notes.is_empty() { personal.model_notes.clone() } else { flow.model_notes.clone() },
+        description: flow
+            .description
+            .clone()
+            .or_else(|| personal.description.clone()),
+        model_notes: if flow.model_notes.is_empty() {
+            personal.model_notes.clone()
+        } else {
+            flow.model_notes.clone()
+        },
         command: flow.command.clone().or_else(|| personal.command.clone()),
-        model_flag: flow.model_flag.clone().or_else(|| personal.model_flag.clone()),
+        model_flag: flow
+            .model_flag
+            .clone()
+            .or_else(|| personal.model_flag.clone()),
         cwd_flag: flow.cwd_flag.clone().or_else(|| personal.cwd_flag.clone()),
         prompt_via: flow.prompt_via.or(personal.prompt_via),
-        prompt_arg: flow.prompt_arg.clone().or_else(|| personal.prompt_arg.clone()),
-        extra_args: personal.extra_args.iter().cloned().chain(flow.extra_args.iter().cloned()).collect(),
-        prompt_file_flag: flow.prompt_file_flag.clone().or_else(|| personal.prompt_file_flag.clone()),
-        prompt_file_args: if flow.prompt_file_args.is_empty() { personal.prompt_file_args.clone() } else { flow.prompt_file_args.clone() },
-        models_cmd: if flow.models_cmd.is_empty() { personal.models_cmd.clone() } else { flow.models_cmd.clone() },
-        replaceable_flags: if flow.replaceable_flags.is_empty() { personal.replaceable_flags.clone() } else { flow.replaceable_flags.clone() },
+        prompt_arg: flow
+            .prompt_arg
+            .clone()
+            .or_else(|| personal.prompt_arg.clone()),
+        extra_args: personal
+            .extra_args
+            .iter()
+            .cloned()
+            .chain(flow.extra_args.iter().cloned())
+            .collect(),
+        prompt_file_flag: flow
+            .prompt_file_flag
+            .clone()
+            .or_else(|| personal.prompt_file_flag.clone()),
+        prompt_file_args: if flow.prompt_file_args.is_empty() {
+            personal.prompt_file_args.clone()
+        } else {
+            flow.prompt_file_args.clone()
+        },
+        models_cmd: if flow.models_cmd.is_empty() {
+            personal.models_cmd.clone()
+        } else {
+            flow.models_cmd.clone()
+        },
+        replaceable_flags: if flow.replaceable_flags.is_empty() {
+            personal.replaceable_flags.clone()
+        } else {
+            flow.replaceable_flags.clone()
+        },
         env,
     }
 }
@@ -568,7 +610,12 @@ pub struct SpawnPlan {
 ///
 /// Returns Err if the task sets `model:` on a harness that cannot honour it —
 /// surfacing the mismatch loudly beats silently ignoring the user's intent.
-pub fn plan(conn: &Connector, task: &Task, prompt: &str, cwd_flag: Option<&Path>) -> Result<SpawnPlan> {
+pub fn plan(
+    conn: &Connector,
+    task: &Task,
+    prompt: &str,
+    cwd_flag: Option<&Path>,
+) -> Result<SpawnPlan> {
     if task.model.is_some() && !conn.supports_model {
         bail!(
             "task '{}': harness '{}' does not support per-run model selection \
@@ -636,7 +683,10 @@ pub fn plan(conn: &Connector, task: &Task, prompt: &str, cwd_flag: Option<&Path>
     // not two. Without this, a read-only reviewer got both `-s danger-full-access`
     // and `-s read-only`, working only by clap last-wins luck.
     let extra: Vec<String> = if !conn.replaceable_flags.is_empty()
-        && task.args.iter().any(|a| flag_in_group(a, &conn.replaceable_flags))
+        && task
+            .args
+            .iter()
+            .any(|a| flag_in_group(a, &conn.replaceable_flags))
     {
         strip_flag_group(&conn.extra_args, &conn.replaceable_flags)
     } else {
@@ -673,7 +723,9 @@ pub fn plan(conn: &Connector, task: &Task, prompt: &str, cwd_flag: Option<&Path>
 /// `=`-form (e.g. `--sandbox=read-only`). Members are aliases of one
 /// single-value flag, so matching any one treats it as that flag.
 fn flag_in_group(tok: &str, group: &[String]) -> bool {
-    group.iter().any(|f| tok == f || tok.starts_with(&format!("{f}=")))
+    group
+        .iter()
+        .any(|f| tok == f || tok.starts_with(&format!("{f}=")))
 }
 
 /// Drop every occurrence of a single-value flag group from `base`, along with
@@ -715,7 +767,11 @@ fn strip_flag_group(base: &[String], group: &[String]) -> Vec<String> {
 /// Appended after the normal `plan()` argv. The fixed `session_id` and isolated
 /// `sessions_dir` are supplied by the caller (the run manager) so each node's
 /// session is unambiguously reopenable.
-pub fn track_args(conn: &Connector, session_id: &str, sessions_dir: &std::path::Path) -> Vec<String> {
+pub fn track_args(
+    conn: &Connector,
+    session_id: &str,
+    sessions_dir: &std::path::Path,
+) -> Vec<String> {
     match conn.id.as_str() {
         // Coddy stores the run as a print-run we can reopen by id; isolate it so
         // a sibling task in the same cwd can never be the "most recent".
@@ -772,7 +828,10 @@ pub fn resume_plan(
     task_args: &[String],
 ) -> Result<SpawnPlan> {
     match session {
-        crate::state::SessionRef::Coddy { sessions_dir, session_id } => {
+        crate::state::SessionRef::Coddy {
+            sessions_dir,
+            session_id,
+        } => {
             // Reopen-or-create by the fixed id under the isolated dir. `-p`
             // carries the new turn; `-no-stdin` so stray stdin never attaches.
             let mut full = conn.command.clone(); // ["coddy"] or env override
@@ -792,7 +851,11 @@ pub fn resume_plan(
             full.push(sessions_dir.display().to_string());
             full.push("-no-stdin".into());
             Ok(SpawnPlan {
-                program: conn.command.first().cloned().unwrap_or_else(|| "coddy".into()),
+                program: conn
+                    .command
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "coddy".into()),
                 argv: full,
                 stdin_prompt: None,
                 file_prompt: None,
@@ -822,7 +885,11 @@ pub fn resume_plan(
             // Resume takes the prompt as a trailing positional argument.
             full.push(prompt.to_string());
             Ok(SpawnPlan {
-                program: conn.command.first().cloned().unwrap_or_else(|| "codex".into()),
+                program: conn
+                    .command
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "codex".into()),
                 argv: full,
                 stdin_prompt: None,
                 file_prompt: None,
@@ -847,16 +914,29 @@ pub fn resume_plan(
             // Permissions are per process, not stored in the session: carry
             // the first run's effective `--auto` (the task's own, else the
             // built-in) or a follow-up could not run a single `ask` tool.
-            let own: Vec<String> = task_args.iter().filter(|a| flag_in_group(a, &conn.replaceable_flags)).cloned().collect();
+            let own: Vec<String> = task_args
+                .iter()
+                .filter(|a| flag_in_group(a, &conn.replaceable_flags))
+                .cloned()
+                .collect();
             if own.is_empty() {
-                full.extend(conn.extra_args.iter().filter(|a| flag_in_group(a, &conn.replaceable_flags)).cloned());
+                full.extend(
+                    conn.extra_args
+                        .iter()
+                        .filter(|a| flag_in_group(a, &conn.replaceable_flags))
+                        .cloned(),
+                );
             } else {
                 full.extend(own);
             }
             // The prompt is a trailing positional argument.
             full.push(prompt.to_string());
             Ok(SpawnPlan {
-                program: conn.command.first().cloned().unwrap_or_else(|| "opencode".into()),
+                program: conn
+                    .command
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "opencode".into()),
                 argv: full,
                 stdin_prompt: None,
                 file_prompt: None,
@@ -867,7 +947,9 @@ pub fn resume_plan(
             // here means a caller forgot to special-case echo.
             bail!("echo sessions are steered without spawning; not a connector error")
         }
-        crate::state::SessionRef::Transcript { .. } => bail!("transcript follow-ups require the saved task prompt"),
+        crate::state::SessionRef::Transcript { .. } => {
+            bail!("transcript follow-ups require the saved task prompt")
+        }
         crate::state::SessionRef::Opaque { detail } => {
             bail!("this session cannot be steered ({detail})")
         }
@@ -900,7 +982,12 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexEvent {
         match val.get("type").and_then(|t| t.as_str()) {
             Some("turn.failed") | Some("error") => {
                 let message = val.pointer("/error/message").or_else(|| val.get("message"));
-                ev.error = Some(message.and_then(|v| v.as_str()).unwrap_or("Codex stream error").to_owned());
+                ev.error = Some(
+                    message
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Codex stream error")
+                        .to_owned(),
+                );
             }
             // Codex may report a disconnect and then reconnect successfully.
             Some("turn.started") => {
@@ -916,13 +1003,19 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexEvent {
                 // codex `thread.started` carrying `""` used to record Some(""),
                 // which resume_plan then handed to `codex exec resume ""`. Only
                 // a non-blank id counts; otherwise keep looking.
-                if let Some(id) = val.get("thread_id").and_then(|t| t.as_str()).filter(|s| !s.trim().is_empty()) {
+                if let Some(id) = val
+                    .get("thread_id")
+                    .and_then(|t| t.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
                     ev.thread_id = Some(id.to_string());
                 }
             }
             Some("item.completed") => {
                 let item = val.get("item");
-                if item.and_then(|i| i.get("type")).and_then(|t| t.as_str()) == Some("agent_message") {
+                if item.and_then(|i| i.get("type")).and_then(|t| t.as_str())
+                    == Some("agent_message")
+                {
                     if let Some(text) = item.and_then(|i| i.get("text")).and_then(|t| t.as_str()) {
                         ev.agent_messages.push(text.to_string());
                     }
@@ -980,16 +1073,23 @@ pub fn parse_opencode_jsonl(stdout: &str) -> OpencodeEvent {
             }
             Some("text" | "tool_use") => ev.stopped = false,
             Some("step_finish") => {
-                ev.stopped = ev.step_open && val.pointer("/part/reason").and_then(|v| v.as_str()) == Some("stop");
+                ev.stopped = ev.step_open
+                    && val.pointer("/part/reason").and_then(|v| v.as_str()) == Some("stop");
                 ev.step_open = false;
             }
             _ => {}
         }
         if val.get("type").and_then(|v| v.as_str()) == Some("error") {
-            let message = val.pointer("/error/data/message").or_else(|| val.pointer("/error/message"))
+            let message = val
+                .pointer("/error/data/message")
+                .or_else(|| val.pointer("/error/message"))
                 .or_else(|| val.pointer("/error/name"));
-            let message = message.and_then(|v| v.as_str()).unwrap_or("OpenCode stream error");
-            if ev.stopped && message.starts_with("Cancelled a request for input this run cannot answer: ") {
+            let message = message
+                .and_then(|v| v.as_str())
+                .unwrap_or("OpenCode stream error");
+            if ev.stopped
+                && message.starts_with("Cancelled a request for input this run cannot answer: ")
+            {
                 ev.late_input_error = Some(message.to_owned());
             } else {
                 ev.error = Some(message.to_owned());
@@ -1001,7 +1101,11 @@ pub fn parse_opencode_jsonl(stdout: &str) -> OpencodeEvent {
             // (is_none() guard) so the genuine ses_… on a later line was never
             // picked up, and resume_plan would have run `-s ""`. Skip blanks
             // and keep looking.
-            if let Some(id) = val.get("sessionID").and_then(|t| t.as_str()).filter(|s| !s.trim().is_empty()) {
+            if let Some(id) = val
+                .get("sessionID")
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
                 ev.session_id = Some(id.to_string());
             }
         }
@@ -1106,7 +1210,9 @@ mod resume_tests {
     #[test]
     fn codex_resume_is_by_id_without_sandbox_or_model() {
         let conn = builtin("codex").unwrap();
-        let sess = SessionRef::Codex { thread_id: "tid-123".into() };
+        let sess = SessionRef::Codex {
+            thread_id: "tid-123".into(),
+        };
         let p = resume_plan(&conn, &sess, "clarify please", None, &[]).unwrap();
         let a = argv_str(&p);
         assert!(a.contains("exec resume"), "{a}");
@@ -1116,7 +1222,10 @@ mod resume_tests {
         assert!(a.ends_with("clarify please"), "{a}");
         // The two footguns proven by the spike: resume must NOT carry -s or -m.
         assert!(!a.contains(" -s "), "resume must not carry -s: {a}");
-        assert!(!a.contains("danger-full-access"), "no default sandbox on resume: {a}");
+        assert!(
+            !a.contains("danger-full-access"),
+            "no default sandbox on resume: {a}"
+        );
         assert!(!a.contains(" -m "), "no model flag on resume: {a}");
         assert_eq!(p.program, "codex");
     }
@@ -1124,7 +1233,9 @@ mod resume_tests {
     #[test]
     fn opaque_and_echo_are_not_spliced_by_resume_plan() {
         let conn = builtin("coddy").unwrap();
-        let o = SessionRef::Opaque { detail: "zcode".into() };
+        let o = SessionRef::Opaque {
+            detail: "zcode".into(),
+        };
         assert!(resume_plan(&conn, &o, "x", None, &[]).is_err());
         let e = SessionRef::Echo;
         assert!(resume_plan(&conn, &e, "x", None, &[]).is_err());
@@ -1138,17 +1249,37 @@ mod resume_tests {
     #[test]
     fn resume_plan_refuses_a_blank_thread_or_session_id() {
         let conn = builtin("codex").unwrap();
-        let empty = SessionRef::Codex { thread_id: "".into() };
-        let blank = SessionRef::Codex { thread_id: "   ".into() };
+        let empty = SessionRef::Codex {
+            thread_id: "".into(),
+        };
+        let blank = SessionRef::Codex {
+            thread_id: "   ".into(),
+        };
         for s in [empty, blank] {
-            let e = resume_plan(&conn, &s, "x", None, &[]).unwrap_err().to_string();
-            assert!(e.contains("blank"), "codex blank id must be refused loudly: {e}");
+            let e = resume_plan(&conn, &s, "x", None, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("blank"),
+                "codex blank id must be refused loudly: {e}"
+            );
         }
         let conn = builtin("opencode").unwrap();
-        let e = resume_plan(&conn, &SessionRef::Opencode { session_id: "".into() }, "x", None, &[])
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("blank"), "opencode blank id must be refused loudly: {e}");
+        let e = resume_plan(
+            &conn,
+            &SessionRef::Opencode {
+                session_id: "".into(),
+            },
+            "x",
+            None,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("blank"),
+            "opencode blank id must be refused loudly: {e}"
+        );
     }
 
     #[test]
@@ -1185,18 +1316,22 @@ mod resume_tests {
     #[test]
     fn opencode_resume_is_by_session_id_with_json() {
         let conn = builtin("opencode").unwrap();
-        let sess = SessionRef::Opencode { session_id: "ses_abc123".into() };
+        let sess = SessionRef::Opencode {
+            session_id: "ses_abc123".into(),
+        };
         let p = resume_plan(&conn, &sess, "and now shorter", None, &[]).unwrap();
         let a = argv_str(&p);
         assert!(a.contains("run"), "keeps the run subcommand: {a}");
         assert!(a.contains("--format json"), "{a}");
         assert!(a.contains("-s ses_abc123"), "{a}");
-        assert!(a.ends_with("and now shorter"), "prompt is the positional: {a}");
+        assert!(
+            a.ends_with("and now shorter"),
+            "prompt is the positional: {a}"
+        );
         // The session carries its model; resume must not re-specify --model.
         assert!(!a.contains("--model"), "no model flag on resume: {a}");
         assert_eq!(p.program, "opencode");
     }
-
 
     #[test]
     fn opencode_jsonl_parses_session_and_texts_in_order() {
@@ -1223,9 +1358,7 @@ not json at all
         assert!(ev.agent_texts.is_empty());
         // A second sessionID (should not happen in one run) never overwrites
         // the first — the handle stays the session we started steering.
-        let ev = parse_opencode_jsonl(
-            "{\"sessionID\":\"ses_one\"}\n{\"sessionID\":\"ses_two\"}\n",
-        );
+        let ev = parse_opencode_jsonl("{\"sessionID\":\"ses_one\"}\n{\"sessionID\":\"ses_two\"}\n");
         assert_eq!(ev.session_id.as_deref(), Some("ses_one"));
     }
 
@@ -1243,14 +1376,19 @@ not json at all
 ";
         let ev = parse_codex_jsonl(sample);
         assert_eq!(ev.thread_id.as_deref(), Some("01a1-uuid"));
-        assert_eq!(ev.agent_messages, vec!["OK".to_string(), "done".to_string()]);
+        assert_eq!(
+            ev.agent_messages,
+            vec!["OK".to_string(), "done".to_string()]
+        );
     }
 
     #[test]
     fn recovered_codex_stream_keeps_the_successful_turn() {
-        let ev = parse_codex_jsonl(r#"{"type":"error","message":"connection lost"}
+        let ev = parse_codex_jsonl(
+            r#"{"type":"error","message":"connection lost"}
 {"type":"item.completed","item":{"type":"agent_message","text":"Done"}}
-{"type":"turn.completed"}"#);
+{"type":"turn.completed"}"#,
+        );
         assert!(ev.turn_completed && ev.error.is_none());
         assert_eq!(ev.agent_messages, ["Done"]);
     }
@@ -1268,7 +1406,10 @@ not json at all
     #[test]
     fn codex_jsonl_ignores_a_blank_thread_id() {
         let only_blank = parse_codex_jsonl("{\"type\":\"thread.started\",\"thread_id\":\"\"}");
-        assert_eq!(only_blank.thread_id, None, "a blank thread_id must not settle");
+        assert_eq!(
+            only_blank.thread_id, None,
+            "a blank thread_id must not settle"
+        );
         let blank_then_real = parse_codex_jsonl(
             "{\"type\":\"thread.started\",\"thread_id\":\"\"}\n\
              {\"type\":\"thread.started\",\"thread_id\":\"01a1-real\"}",
@@ -1281,11 +1422,15 @@ not json at all
     // The parser now skips blanks and keeps looking.
     #[test]
     fn opencode_jsonl_skips_a_blank_session_id_and_finds_the_real_one() {
-        let only_blank = parse_opencode_jsonl("{\"type\":\"text\",\"sessionID\":\"\",\"part\":{\"type\":\"text\",\"text\":\"x\"}}");
-        assert_eq!(only_blank.session_id, None, "a blank sessionID must not lock the slot");
-        let blank_then_real = parse_opencode_jsonl(
-            "{\"sessionID\":\"\"}\n{\"sessionID\":\"ses_real\"}\n",
+        let only_blank = parse_opencode_jsonl(
+            "{\"type\":\"text\",\"sessionID\":\"\",\"part\":{\"type\":\"text\",\"text\":\"x\"}}",
         );
+        assert_eq!(
+            only_blank.session_id, None,
+            "a blank sessionID must not lock the slot"
+        );
+        let blank_then_real =
+            parse_opencode_jsonl("{\"sessionID\":\"\"}\n{\"sessionID\":\"ses_real\"}\n");
         assert_eq!(blank_then_real.session_id.as_deref(), Some("ses_real"));
     }
 }
@@ -1298,7 +1443,7 @@ mod tests {
 
     fn task(id: &str, harness: &str, args: &[&str]) -> Task {
         Task {
-           skills: vec![],
+            skills: vec![],
             watchdog: None,
             id: id.into(),
             harness: harness.into(),
@@ -1332,8 +1477,19 @@ mod tests {
     #[test]
     fn codex_sandbox_is_replaced_not_duplicated() {
         let c = builtin("codex").unwrap();
-        let p = plan(&c, &task("review", "codex", &["-s", "read-only"]), "hi", None).unwrap();
-        assert_eq!(count_flag(&p.argv, &["-s", "--sandbox"]), 1, "one -s: {:?}", p.argv);
+        let p = plan(
+            &c,
+            &task("review", "codex", &["-s", "read-only"]),
+            "hi",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            count_flag(&p.argv, &["-s", "--sandbox"]),
+            1,
+            "one -s: {:?}",
+            p.argv
+        );
         assert!(p.argv.iter().any(|t| t == "read-only"), "{:?}", p.argv);
         assert!(
             !p.argv.iter().any(|t| t == "danger-full-access"),
@@ -1345,7 +1501,13 @@ mod tests {
     // No task override => the built-in policy is still there, exactly once.
     #[test]
     fn codex_default_sandbox_kept_once() {
-        let p = plan(&builtin("codex").unwrap(), &task("r", "codex", &[]), "hi", None).unwrap();
+        let p = plan(
+            &builtin("codex").unwrap(),
+            &task("r", "codex", &[]),
+            "hi",
+            None,
+        )
+        .unwrap();
         assert_eq!(count_flag(&p.argv, &["-s", "--sandbox"]), 1, "{:?}", p.argv);
     }
 
@@ -1357,16 +1519,31 @@ mod tests {
         let conn = builtin("opencode").unwrap();
         let p = plan(&conn, &task("t", "opencode", &[]), "hi", None).unwrap();
         assert_eq!(count_flag(&p.argv, &["--auto"]), 1, "{:?}", p.argv);
-        let sess = crate::state::SessionRef::Opencode { session_id: "ses_1".into() };
+        let sess = crate::state::SessionRef::Opencode {
+            session_id: "ses_1".into(),
+        };
         let r = resume_plan(&conn, &sess, "more", None, &[]).unwrap();
         assert_eq!(count_flag(&r.argv, &["--auto"]), 1, "{:?}", r.argv);
-        assert_eq!(r.argv.last().map(String::as_str), Some("more"), "prompt stays last: {:?}", r.argv);
+        assert_eq!(
+            r.argv.last().map(String::as_str),
+            Some("more"),
+            "prompt stays last: {:?}",
+            r.argv
+        );
         let narrowed = g(&["--auto=false"]);
         let p = plan(&conn, &task("t", "opencode", &["--auto=false"]), "hi", None).unwrap();
         assert_eq!(count_flag(&p.argv, &["--auto"]), 1, "{:?}", p.argv);
-        assert!(p.argv.contains(&"--auto=false".to_string()) && !p.argv.contains(&"--auto".to_string()), "{:?}", p.argv);
+        assert!(
+            p.argv.contains(&"--auto=false".to_string()) && !p.argv.contains(&"--auto".to_string()),
+            "{:?}",
+            p.argv
+        );
         let r = resume_plan(&conn, &sess, "more", None, &narrowed).unwrap();
-        assert!(r.argv.contains(&"--auto=false".to_string()) && !r.argv.contains(&"--auto".to_string()), "{:?}", r.argv);
+        assert!(
+            r.argv.contains(&"--auto=false".to_string()) && !r.argv.contains(&"--auto".to_string()),
+            "{:?}",
+            r.argv
+        );
     }
 
     // Contract (review minor): resume is pinned by `codex_resume_is_by_id_…`
@@ -1389,7 +1566,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             p.argv,
-            g(&["codex", "exec", "-m", "gpt-5-codex", "-C", "/work", "do the thing", "-s", "danger-full-access"]),
+            g(&[
+                "codex",
+                "exec",
+                "-m",
+                "gpt-5-codex",
+                "-C",
+                "/work",
+                "do the thing",
+                "-s",
+                "danger-full-access"
+            ]),
             "{:?}",
             p.argv
         );
@@ -1410,7 +1597,12 @@ mod tests {
 
         let mut c = builtin("opencode").unwrap();
         apply_env_bin(&mut c, "opencode", "/opt/dev/opencode".into());
-        assert_eq!(c.command, g(&["/opt/dev/opencode", "run"]), "{:?}", c.command);
+        assert_eq!(
+            c.command,
+            g(&["/opt/dev/opencode", "run"]),
+            "{:?}",
+            c.command
+        );
 
         // coddy has no subcommand: argv[0] alone is the whole contract.
         let mut c = builtin("coddy").unwrap();
@@ -1421,7 +1613,12 @@ mod tests {
         // script (keep the launcher), a native binary replaces argv wholesale.
         let mut c = builtin("zcode").unwrap();
         apply_env_bin(&mut c, "zcode", "/opt/dev/zcode.cjs".into());
-        assert_eq!(c.command, g(&["node", "/opt/dev/zcode.cjs"]), "{:?}", c.command);
+        assert_eq!(
+            c.command,
+            g(&["node", "/opt/dev/zcode.cjs"]),
+            "{:?}",
+            c.command
+        );
         let mut c = builtin("zcode").unwrap();
         apply_env_bin(&mut c, "zcode", "/opt/dev/zcode".into());
         assert_eq!(c.command, g(&["/opt/dev/zcode"]), "{:?}", c.command);
@@ -1433,10 +1630,16 @@ mod tests {
     fn empty_env_bin_is_refused_with_the_variable_name() {
         let err = normalize_env_bin("ZORI_CODEX_BIN", "codex", "   ").unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("ZORI_CODEX_BIN"), "must name the variable: {msg}");
+        assert!(
+            msg.contains("ZORI_CODEX_BIN"),
+            "must name the variable: {msg}"
+        );
         assert!(msg.contains("empty"), "must say why: {msg}");
         // A real path survives trimming.
-        assert_eq!(normalize_env_bin("ZORI_CODEX_BIN", "codex", " /x/codex ").unwrap(), "/x/codex");
+        assert_eq!(
+            normalize_env_bin("ZORI_CODEX_BIN", "codex", " /x/codex ").unwrap(),
+            "/x/codex"
+        );
     }
 
     // Review F02: `prompt_via: file` without a flag silently wrote a prompt
@@ -1448,8 +1651,14 @@ mod tests {
         c.prompt_via = PromptVia::File;
         let err = plan(&c, &task("t", "opencode", &[]), "hi", None).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("prompt_file_flag"), "must say what to set: {msg}");
-        assert!(msg.contains("prompt_via"), "must name the offending mode: {msg}");
+        assert!(
+            msg.contains("prompt_file_flag"),
+            "must say what to set: {msg}"
+        );
+        assert!(
+            msg.contains("prompt_via"),
+            "must name the offending mode: {msg}"
+        );
     }
 
     // …and once the flag is declared, the prompt goes to a file and the path
@@ -1462,8 +1671,15 @@ mod tests {
         let p = plan(&c, &task("t", "opencode", &[]), "hello", None).unwrap();
         assert_eq!(p.file_prompt.as_deref(), Some("hello"));
         assert!(p.argv.iter().any(|t| t == "--prompt-file"), "{:?}", p.argv);
-        assert!(p.argv.iter().any(|t| t == "__ZORI_PROMPT_FILE__"), "{:?}", p.argv);
-        assert!(p.stdin_prompt.is_none(), "file mode must not also feed stdin");
+        assert!(
+            p.argv.iter().any(|t| t == "__ZORI_PROMPT_FILE__"),
+            "{:?}",
+            p.argv
+        );
+        assert!(
+            p.stdin_prompt.is_none(),
+            "file mode must not also feed stdin"
+        );
     }
 
     // Devin's `-p` is both its print-mode switch and its `prompt_arg`; a
@@ -1473,13 +1689,30 @@ mod tests {
     fn file_prompt_keeps_print_mode_args_before_the_flag() {
         let mut c = user_defined("devin", &devin_like()).unwrap();
         let arg = plan(&c, &task("t", "devin", &[]), "hello", None).unwrap();
-        assert_eq!(arg.argv.iter().filter(|t| *t == "-p").count(), 1, "{:?}", arg.argv);
-        assert!(!arg.argv.iter().any(|t| t == "--prompt-file"), "{:?}", arg.argv);
+        assert_eq!(
+            arg.argv.iter().filter(|t| *t == "-p").count(),
+            1,
+            "{:?}",
+            arg.argv
+        );
+        assert!(
+            !arg.argv.iter().any(|t| t == "--prompt-file"),
+            "{:?}",
+            arg.argv
+        );
         c.prompt_via = PromptVia::File;
         let file = plan(&c, &task("t", "devin", &[]), "hello", None).unwrap();
         let at = file.argv.iter().position(|t| t == "--prompt-file").unwrap();
-        assert_eq!(&file.argv[at - 1..at + 2], ["-p", "--prompt-file", "__ZORI_PROMPT_FILE__"]);
-        assert_eq!(file.argv.iter().filter(|t| *t == "-p").count(), 1, "{:?}", file.argv);
+        assert_eq!(
+            &file.argv[at - 1..at + 2],
+            ["-p", "--prompt-file", "__ZORI_PROMPT_FILE__"]
+        );
+        assert_eq!(
+            file.argv.iter().filter(|t| *t == "-p").count(),
+            1,
+            "{:?}",
+            file.argv
+        );
     }
 
     // Review F02: a positional prompt beginning with '-' was passed straight
@@ -1490,16 +1723,34 @@ mod tests {
     fn dash_prompt_cannot_masquerade_as_a_flag() {
         let c = builtin("codex").unwrap(); // prompt_arg None => positional
         let p = plan(&c, &task("t", "coddy", &["--json"]), "-rm", None).unwrap();
-        let dash = p.argv.iter().rposition(|t| t == "--").expect("terminator present");
-        assert_eq!(p.argv.len(), dash + 2, "prompt is the last arg after --: {:?}", p.argv);
+        let dash = p
+            .argv
+            .iter()
+            .rposition(|t| t == "--")
+            .expect("terminator present");
+        assert_eq!(
+            p.argv.len(),
+            dash + 2,
+            "prompt is the last arg after --: {:?}",
+            p.argv
+        );
         assert_eq!(p.argv[dash + 1], "-rm");
-        let json = p.argv.iter().position(|t| t == "--json").expect("task arg kept");
+        let json = p
+            .argv
+            .iter()
+            .position(|t| t == "--json")
+            .expect("task arg kept");
         assert!(json < dash, "task args stay before --: {:?}", p.argv);
         // A normal prompt keeps the old, terminator-free shape: positional,
         // followed by the built-in flags exactly where they always were.
         let plain = plan(&c, &task("t", "codex", &[]), "hello", None).unwrap();
         assert!(!plain.argv.iter().any(|t| t == "--"), "{:?}", plain.argv);
-        assert_eq!(plain.argv, g(&["codex", "exec", "hello", "-s", "danger-full-access"]), "{:?}", plain.argv);
+        assert_eq!(
+            plain.argv,
+            g(&["codex", "exec", "hello", "-s", "danger-full-access"]),
+            "{:?}",
+            plain.argv
+        );
     }
 
     // Review M5: the tracked executor appended track_args blindly, so on a
@@ -1510,14 +1761,34 @@ mod tests {
     fn track_args_merge_before_the_terminator() {
         let c = builtin("codex").unwrap();
         let mut p = plan(&c, &task("t", "codex", &[]), "-rm", None).unwrap();
-        let dash_before = p.argv.iter().rposition(|t| t == "--").expect("terminator present");
+        let dash_before = p
+            .argv
+            .iter()
+            .rposition(|t| t == "--")
+            .expect("terminator present");
         insert_track_args(&mut p.argv, vec!["--json".into()]);
-        let dash = p.argv.iter().rposition(|t| t == "--").expect("terminator survives");
-        assert_eq!(dash, dash_before + 1, "terminator shifts right by the inserted flags");
-        let json = p.argv.iter().position(|t| t == "--json").expect("flag added");
-        assert!(json < dash, "track flags stay on the flags side: {:?}", p.argv);
+        let dash = p
+            .argv
+            .iter()
+            .rposition(|t| t == "--")
+            .expect("terminator survives");
+        assert_eq!(
+            dash,
+            dash_before + 1,
+            "terminator shifts right by the inserted flags"
+        );
+        let json = p
+            .argv
+            .iter()
+            .position(|t| t == "--json")
+            .expect("flag added");
+        assert!(
+            json < dash,
+            "track flags stay on the flags side: {:?}",
+            p.argv
+        );
         assert_eq!(p.argv.len(), dash_before + 3); // +flag, prompt still last
-        // No terminator: plain append, same shape as before the fix.
+                                                   // No terminator: plain append, same shape as before the fix.
         let mut q = plan(&c, &task("t", "codex", &[]), "hello", None).unwrap();
         insert_track_args(&mut q.argv, vec!["--json".into()]);
         assert_eq!(q.argv.last().map(String::as_str), Some("--json"));
@@ -1531,7 +1802,13 @@ mod tests {
     // The `--sandbox=value` form counts as re-specifying the flag too.
     #[test]
     fn codex_sandbox_eq_form_replaces() {
-        let p = plan(&builtin("codex").unwrap(), &task("r", "codex", &["--sandbox=read-only"]), "hi", None).unwrap();
+        let p = plan(
+            &builtin("codex").unwrap(),
+            &task("r", "codex", &["--sandbox=read-only"]),
+            "hi",
+            None,
+        )
+        .unwrap();
         assert_eq!(count_flag(&p.argv, &["-s", "--sandbox"]), 1, "{:?}", p.argv);
         assert!(
             !p.argv.iter().any(|t| t == "danger-full-access"),
@@ -1543,7 +1820,13 @@ mod tests {
     // A non-replaceable built-in flag is never stripped by an unrelated arg.
     #[test]
     fn coddy_keeps_nonreplaceable_extra() {
-        let p = plan(&builtin("coddy").unwrap(), &task("r", "coddy", &["--whatever", "x"]), "hi", None).unwrap();
+        let p = plan(
+            &builtin("coddy").unwrap(),
+            &task("r", "coddy", &["--whatever", "x"]),
+            "hi",
+            None,
+        )
+        .unwrap();
         assert!(p.argv.iter().any(|t| t == "-no-stdin"), "{:?}", p.argv);
     }
 
@@ -1553,8 +1836,14 @@ mod tests {
         assert!(flag_in_group("-s", &grp));
         assert!(flag_in_group("--sandbox=read-only", &grp));
         assert!(!flag_in_group("--foo", &grp));
-        assert_eq!(strip_flag_group(&g(&["-m", "x", "-s", "danger-full-access"]), &grp), g(&["-m", "x"]));
-        assert_eq!(strip_flag_group(&g(&["--sandbox=r"]), &grp), Vec::<String>::new());
+        assert_eq!(
+            strip_flag_group(&g(&["-m", "x", "-s", "danger-full-access"]), &grp),
+            g(&["-m", "x"])
+        );
+        assert_eq!(
+            strip_flag_group(&g(&["--sandbox=r"]), &grp),
+            Vec::<String>::new()
+        );
     }
 
     // --- provider-config discovery: the bug that made every zcode leg die ---
@@ -1565,8 +1854,8 @@ mod tests {
     /// Build a throwaway provider tree under a fresh temp dir and return it.
     fn fixture_root(tag: &str) -> std::path::PathBuf {
         let n = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir()
-            .join(format!("zori-disc-{}-{}-{}", std::process::id(), tag, n));
+        let root =
+            std::env::temp_dir().join(format!("zori-disc-{}-{}-{}", std::process::id(), tag, n));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -1579,8 +1868,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("zcode-builtin.json");
         std::fs::write(&file, b"{}").unwrap();
-        let mtime = std::time::SystemTime::UNIX_EPOCH
-            + std::time::Duration::from_secs(mtime_secs);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs);
         std::fs::File::options()
             .write(true)
             .open(&file)
@@ -1670,9 +1958,15 @@ mod tests {
         .unwrap();
         let map = personal_harnesses_from(&path);
         assert!(map.contains_key("devin"), "the real entry parses");
-        assert!(!map.contains_key("prompt"), "zori's plumbing ids are refused");
+        assert!(
+            !map.contains_key("prompt"),
+            "zori's plumbing ids are refused"
+        );
         std::fs::write(&path, "{ not yaml").unwrap();
-        assert!(personal_harnesses_from(&path).is_empty(), "malformed file is ignored, not fatal");
+        assert!(
+            personal_harnesses_from(&path).is_empty(),
+            "malformed file is ignored, not fatal"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1697,15 +1991,25 @@ mod tests {
         };
         let c = resolve_with("devin", Some(&flow), &personal).unwrap();
         // personal first, flow appended — a flow narrows, never loses the base
-        assert_eq!(c.extra_args, vec!["--permission-mode", "accept-edits", "--cloud"]);
+        assert_eq!(
+            c.extra_args,
+            vec!["--permission-mode", "accept-edits", "--cloud"]
+        );
         // a flow-only id with no personal entry keeps the old contract
         let flow_only = HarnessOverride {
             command: Some(vec!["mycli".into()]),
             ..Default::default()
         };
         let c = resolve_with("mycli", Some(&flow_only), &personal).unwrap();
-        assert_eq!(c.prompt_arg.as_deref(), Some("-p"), "historical -p default preserved");
-        assert!(resolve_with("nope", None, &personal).is_err(), "unknown id still errors");
+        assert_eq!(
+            c.prompt_arg.as_deref(),
+            Some("-p"),
+            "historical -p default preserved"
+        );
+        assert!(
+            resolve_with("nope", None, &personal).is_err(),
+            "unknown id still errors"
+        );
     }
 
     #[test]
@@ -1714,10 +2018,21 @@ mod tests {
         ov.command = Some(vec!["coddy-local".into()]);
         let personal = BTreeMap::from([("coddy".to_string(), ov)]);
         let c = resolve_with("coddy", None, &personal).unwrap();
-        assert_eq!(c.command, vec!["coddy-local"], "personal wins over the built-in");
-        assert_eq!(c.cwd_flag.as_deref(), Some("--cwd"), "unset fields keep the built-in's");
+        assert_eq!(
+            c.command,
+            vec!["coddy-local"],
+            "personal wins over the built-in"
+        );
+        assert_eq!(
+            c.cwd_flag.as_deref(),
+            Some("--cwd"),
+            "unset fields keep the built-in's"
+        );
         // and the flow still wins on top of the personal layer
-        let flow = HarnessOverride { command: Some(vec!["coddy-flow".into()]), ..Default::default() };
+        let flow = HarnessOverride {
+            command: Some(vec!["coddy-flow".into()]),
+            ..Default::default()
+        };
         let c = resolve_with("coddy", Some(&flow), &personal).unwrap();
         assert_eq!(c.command, vec!["coddy-flow"]);
     }

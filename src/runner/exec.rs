@@ -12,18 +12,27 @@ pub(super) enum ExecMode {
     /// watchdog's nudges and canned answers take the same path as a steer).
     Resume(SessionRef, String),
     /// One report-only turn after Coddy exhausted its step budget.
-    CoddySummary { sessions_dir: PathBuf, session_id: String },
+    CoddySummary {
+        sessions_dir: PathBuf,
+        session_id: String,
+    },
 }
 
 /// With supervision disabled only process failures count. A non-resumable
 /// agent gets a fresh attempt when a nudge would otherwise be needed.
-pub(super) fn attempt_verdict(facts: &Attempt, settings: Option<&Settings>, can_resume: bool) -> Verdict {
+pub(super) fn attempt_verdict(
+    facts: &Attempt,
+    settings: Option<&Settings>,
+    can_resume: bool,
+) -> Verdict {
     if facts.success && settings.is_none_or(|s| !s.ask && s.nudges == 0 && s.retry == 0) {
         return Verdict::Ok;
     }
     let verdict = crate::watchdog::judge(facts, settings.is_some_and(|s| s.ask));
     match verdict {
-        Verdict::Nudge(kind) if !can_resume => Verdict::Retry(format!("unfinished reply ({kind:?}), no session to resume")),
+        Verdict::Nudge(kind) if !can_resume => {
+            Verdict::Retry(format!("unfinished reply ({kind:?}), no session to resume"))
+        }
         other => other,
     }
 }

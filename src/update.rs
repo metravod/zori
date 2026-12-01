@@ -53,8 +53,11 @@ pub fn run(check: bool, force: bool) -> Result<()> {
     println!("downloading {asset} …");
 
     let sums = fetch(&agent, &format!("{DOWNLOAD}/{tag}/SHA256SUMS"), 1024 * 1024)?;
-    let want = checksum_for(std::str::from_utf8(&sums).context("SHA256SUMS is not utf-8")?, &asset)
-        .with_context(|| format!("no checksum for {asset} in SHA256SUMS"))?;
+    let want = checksum_for(
+        std::str::from_utf8(&sums).context("SHA256SUMS is not utf-8")?,
+        &asset,
+    )
+    .with_context(|| format!("no checksum for {asset} in SHA256SUMS"))?;
     let archive = fetch(
         &agent,
         &format!("{DOWNLOAD}/{tag}/{asset}"),
@@ -174,8 +177,7 @@ fn install(exe: &Path, binary: &[u8], tag: &str) -> Result<()> {
     ));
 
     let install = |staged: &Path| -> Result<()> {
-        std::fs::write(staged, binary)
-            .with_context(|| format!("writing {}", staged.display()))?;
+        std::fs::write(staged, binary).with_context(|| format!("writing {}", staged.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -190,8 +192,7 @@ fn install(exe: &Path, binary: &[u8], tag: &str) -> Result<()> {
         if !out.status.success() || version.trim() != want {
             bail!("staged binary reports '{version:?}', want '{want}'");
         }
-        std::fs::rename(staged, exe)
-            .with_context(|| format!("replacing {}", exe.display()))?;
+        std::fs::rename(staged, exe).with_context(|| format!("replacing {}", exe.display()))?;
         Ok(())
     };
 
@@ -206,7 +207,11 @@ fn install(exe: &Path, binary: &[u8], tag: &str) -> Result<()> {
 
 /// Loose semver for our `vX.Y.Z` tags — good enough to tell newer from older.
 fn semver(s: &str) -> Result<(u64, u64, u64)> {
-    let core = s.trim_start_matches('v').split(['-', '+']).next().unwrap_or("");
+    let core = s
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
     let mut parts = core.split('.');
     let mut next = || {
         parts

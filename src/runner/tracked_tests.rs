@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 fn echo_task(id: &str, deps: &[&str]) -> Task {
     Task {
-       skills: vec![],
+        skills: vec![],
         watchdog: None,
         id: id.into(),
         harness: "echo".into(),
@@ -18,7 +18,8 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         args: vec![],
         timeout_secs: None,
         optional: false,
-        pos: None, workspace: None,
+        pos: None,
+        workspace: None,
         chat: None,
     }
 }
@@ -65,21 +66,40 @@ fn preview_flow(task: Task) -> Flow {
 // preview must resolve every path ref and reuse the drivers' cwd choice.
 #[test]
 fn dry_preview_resolves_path_refs_and_the_cwd_flag() {
-    let flow = preview_flow(codex_task("rev", "read ${run.dir}/x ${task.dir} ${task.work} ${project.dir}"));
+    let flow = preview_flow(codex_task(
+        "rev",
+        "read ${run.dir}/x ${task.dir} ${task.work} ${project.dir}",
+    ));
     let task = &flow.tasks[0];
     let (ctx, flag) = dry_preview(&flow, task);
     assert!(ctx.run_dir.is_some() && ctx.task_dir.is_some() && ctx.work_dir.is_some());
-    assert!(ctx.project_dir.is_some(), "README: project.dir = flow cwd or zori's own");
+    assert!(
+        ctx.project_dir.is_some(),
+        "README: project.dir = flow cwd or zori's own"
+    );
     let empty: HashMap<String, String> = HashMap::new();
-    for key in ["${run.dir}", "${task.dir}", "${task.work}", "${project.dir}"] {
+    for key in [
+        "${run.dir}",
+        "${task.dir}",
+        "${task.work}",
+        "${project.dir}",
+    ] {
         let r = interpolate(key, &empty, &empty, &ctx).unwrap_or_else(|e| panic!("{key}: {e}"));
         assert!(!r.is_empty(), "{key} rendered empty");
     }
     let flag = flag.expect("workspace: task passes the work dir as a flag");
-    assert!(flag.ends_with("tasks/rev/work"), "flag path: {}", flag.display());
+    assert!(
+        flag.ends_with("tasks/rev/work"),
+        "flag path: {}",
+        flag.display()
+    );
     let conn = connectors::resolve("codex", None).unwrap();
     let sp = connectors::plan(&conn, task, "x", Some(&flag)).unwrap();
-    assert!(sp.argv.windows(2).any(|w| w[0] == "-C"), "codex argv must carry -C: {:?}", sp.argv);
+    assert!(
+        sp.argv.windows(2).any(|w| w[0] == "-C"),
+        "codex argv must carry -C: {:?}",
+        sp.argv
+    );
     // A dry run over the same flow must not error on the path refs (the
     // old shape returned Err("unknown reference '${task.work}'")).
     let plan = plan(&flow).unwrap();
@@ -95,7 +115,10 @@ fn project_dir_falls_back_to_zoris_own_dir() {
     assert_eq!(own, artifacts::absolute(&std::env::current_dir().unwrap()));
     flow.cwd = Some(std::path::PathBuf::from("somewhere"));
     let p = project_dir_of(&flow).unwrap();
-    assert!(p.to_string_lossy().ends_with("somewhere"), "flow cwd wins: {p:?}");
+    assert!(
+        p.to_string_lossy().ends_with("somewhere"),
+        "flow cwd wins: {p:?}"
+    );
 }
 
 /// A two-level echo flow: a → b. Build TrackedRun + initial RunState.
@@ -129,7 +152,19 @@ async fn tracked_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
         "tracked.yml".into(),
         Some(out_dir),
         plan.levels.clone(),
-        &flow.tasks.iter().map(|t| (t.id.clone(), t.harness.clone(), t.model.clone(), t.optional, t.depends_on.clone())).collect::<Vec<_>>(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
     );
     (tr, Emitter::new(state))
 }
@@ -160,15 +195,33 @@ async fn run_all_completes_nodes_in_order() {
 async fn supervised_fixture(dir: &std::path::Path, flow: Flow) -> (TrackedRun, Emitter) {
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
-    let tr = TrackedRun::new(flow.clone(), plan.clone(), &[], out_dir.clone(), dir.join("sessions"))
-        .unwrap();
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap();
     let state = RunState::new(
         "sup-1".into(),
         flow.name.clone(),
         "sup.yml".into(),
         Some(out_dir),
         plan.levels.clone(),
-        &flow.tasks.iter().map(|t| (t.id.clone(), t.harness.clone(), t.model.clone(), t.optional, t.depends_on.clone())).collect::<Vec<_>>(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
     );
     (tr, Emitter::new(state))
 }
@@ -178,31 +231,78 @@ async fn supervised_fixture(dir: &std::path::Path, flow: Flow) -> (TrackedRun, E
 #[tokio::test]
 async fn watchdog_checks_streams_before_unblocking_dependents() {
     let cases = [
-        ("codex", r#"{"type":"thread.started","thread_id":"tid"}"#, "Empty", true),
-        ("codex", r#"{"type":"item.completed","item":{"type":"agent_message","text":"working"}} "#,
-            "before turn.completed", false),
-        ("codex", r#"{"type":"turn.failed","error":{"message":"usage limit exceeded"}}"#,
-            "usage limit exceeded", false),
-        ("codex", r#"{"type":"item.completed","item":{"type":"agent_message","text":"Starting"}}
+        (
+            "codex",
+            r#"{"type":"thread.started","thread_id":"tid"}"#,
+            "Empty",
+            true,
+        ),
+        (
+            "codex",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"working"}} "#,
+            "before turn.completed",
+            false,
+        ),
+        (
+            "codex",
+            r#"{"type":"turn.failed","error":{"message":"usage limit exceeded"}}"#,
+            "usage limit exceeded",
+            false,
+        ),
+        (
+            "codex",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Starting"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"connection lost"}}
-{"type":"turn.completed"}"#, "connection lost", false),
-        ("opencode", r#"{"type":"step_start","sessionID":"sid"}
-{"type":"text","part":{"type":"text","text":"Partial result"}}"#, "before step_finish", false),
-        ("opencode", r#"{"type":"error","error":{"data":{"message":"connection lost"}}}"#,
-            "connection lost", false),
+{"type":"turn.completed"}"#,
+            "connection lost",
+            false,
+        ),
+        (
+            "opencode",
+            r#"{"type":"step_start","sessionID":"sid"}
+{"type":"text","part":{"type":"text","text":"Partial result"}}"#,
+            "before step_finish",
+            false,
+        ),
+        (
+            "opencode",
+            r#"{"type":"error","error":{"data":{"message":"connection lost"}}}"#,
+            "connection lost",
+            false,
+        ),
     ];
     for (harness, stream, reason, resume) in cases {
         let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-watchdog-stream"));
-        let command = vec!["/bin/sh".into(), "-c".into(), "echo \"$1\"".into(), "test".into(), stream.into()];
+        let command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo \"$1\"".into(),
+            "test".into(),
+            stream.into(),
+        ];
         let flow = Flow {
             skills: vec![],
             skills_dirs: vec![],
-            name: "stream".into(), inputs: BTreeMap::new(), cwd: None,
-            default_timeout_secs: Some(10), max_parallel: None, watchdog: None,
-            harnesses: BTreeMap::from([(harness.into(), crate::config::HarnessOverride {
-                command: Some(command), ..Default::default()
-            })]),
-            tasks: vec![Task { harness: harness.into(), ..echo_task("a", &[]) }, echo_task("b", &["a"])],
+            name: "stream".into(),
+            inputs: BTreeMap::new(),
+            cwd: None,
+            default_timeout_secs: Some(10),
+            max_parallel: None,
+            watchdog: None,
+            harnesses: BTreeMap::from([(
+                harness.into(),
+                crate::config::HarnessOverride {
+                    command: Some(command),
+                    ..Default::default()
+                },
+            )]),
+            tasks: vec![
+                Task {
+                    harness: harness.into(),
+                    ..echo_task("a", &[])
+                },
+                echo_task("b", &["a"]),
+            ],
         };
         let (tr, em) = supervised_fixture(&dir, flow).await;
         tr.run_all(&em).await;
@@ -211,8 +311,8 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
         assert_eq!(state.nodes["a"].status, TaskStatus::Failed);
         assert!(state.nodes["a"].stderr.contains(reason));
         assert_eq!(state.nodes["b"].status, TaskStatus::Skipped);
-        let manifest: artifacts::Manifest = serde_json::from_slice(
-            &std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
+        let manifest: artifacts::Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
         let attempts = &manifest.tasks["a"].attempts;
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts.contains_key("r1"), !resume);
@@ -259,8 +359,8 @@ tasks:
     assert!(science.stderr.contains("Web Search"));
     assert_eq!(state.nodes["summary"].status, TaskStatus::Done);
     assert!(state.nodes["summary"].output.contains(&science.output));
-    let manifest: artifacts::Manifest = serde_json::from_slice(
-        &std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_slice(&std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
     let attempts = &manifest.tasks["science"].attempts;
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts["r0"].status, "done");
@@ -272,7 +372,8 @@ tasks:
 #[tokio::test]
 async fn text_cli_waits_for_operator_then_releases_review_and_recovers_old_turn() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("transcript-review"));
-    let flow: Flow = serde_yaml::from_str(r#"
+    let flow: Flow = serde_yaml::from_str(
+        r#"
 name: transcript-review
 harnesses:
   devin:
@@ -312,7 +413,9 @@ harnesses:
 tasks:
   - {id: swe, harness: devin, in: original brief, args: [--permission-mode, auto]}
   - {id: join, harness: echo, in: compare, depends_on: [swe]}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let worker = tokio::spawn({
         let tr = tr.clone();
@@ -323,24 +426,37 @@ tasks:
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let s = em.snapshot();
-                if s.nodes["swe"].status == TaskStatus::Waiting && s.nodes["swe"].questions.len() == i + 1 {
+                if s.nodes["swe"].status == TaskStatus::Waiting
+                    && s.nodes["swe"].questions.len() == i + 1
+                {
                     assert_eq!(s.nodes["join"].status, TaskStatus::Pending);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
-        tr.answer_question(&em, "swe", Some(i + 1), answer, None).unwrap();
+        })
+        .await
+        .unwrap();
+        tr.answer_question(&em, "swe", Some(i + 1), answer, None)
+            .unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(5), worker).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
     let mut state = em.snapshot();
     assert!(state.nodes["join"].output.contains("review complete"));
-    assert!(state.nodes["swe"].questions.iter().all(|q| q.closed && q.answer.is_some()));
+    assert!(state.nodes["swe"]
+        .questions
+        .iter()
+        .all(|q| q.closed && q.answer.is_some()));
     // Older saved runs have the same artifacts, but no session handle.
     state.nodes.get_mut("swe").unwrap().session = None;
     tr.restore_transcript_chats(&mut state);
     let reloaded = Emitter::new(state);
-    tr.steer(&reloaded, "swe", "respond after reload", None).await.unwrap();
+    tr.steer(&reloaded, "swe", "respond after reload", None)
+        .await
+        .unwrap();
     assert_eq!(reloaded.snapshot().nodes["swe"].status, TaskStatus::Done);
     assert_eq!(reloaded.snapshot().nodes["join"].status, TaskStatus::Stale);
     std::fs::remove_dir_all(dir).unwrap();
@@ -363,8 +479,13 @@ async fn file_prompt_path_is_absolute_under_a_relative_run_dir() {
         rel.push("..");
     }
     rel.extend(dir.strip_prefix(Path::new("/")).unwrap().components());
-    assert!(!rel.is_absolute(), "fixture must be relative: {}", rel.display());
-    let flow: Flow = serde_yaml::from_str(r#"
+    assert!(
+        !rel.is_absolute(),
+        "fixture must be relative: {}",
+        rel.display()
+    );
+    let flow: Flow = serde_yaml::from_str(
+        r#"
 name: file-prompt-rel
 harnesses:
   filecli:
@@ -373,7 +494,9 @@ harnesses:
     command: [sh, -c, 'cat "$1"']
 tasks:
   - {id: t, harness: filecli, in: hello-prompt-marker}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let plan = plan(&flow).unwrap();
     let tr = TrackedRun::new(flow, plan, &[], rel.join("run"), dir.join("sessions")).unwrap();
     let state = RunState::new(
@@ -387,7 +510,12 @@ tasks:
     let em = Emitter::new(state);
     tr.run_all(&em).await;
     let state = em.snapshot();
-    assert_eq!(state.nodes["t"].status, TaskStatus::Done, "{:?}", state.nodes["t"].stderr);
+    assert_eq!(
+        state.nodes["t"].status,
+        TaskStatus::Done,
+        "{:?}",
+        state.nodes["t"].stderr
+    );
     assert!(state.nodes["t"].output.contains("hello-prompt-marker"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -395,14 +523,17 @@ tasks:
 #[tokio::test]
 async fn watchdog_extends_quiet_coddy_without_restarting_its_review() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("coddy-extension"));
-    let mut flow: Flow = serde_yaml::from_str(r#"
+    let mut flow: Flow = serde_yaml::from_str(
+        r#"
 name: extension
 default_timeout_secs: 1
 watchdog: {retry: 0}
 tasks:
   - {id: review, harness: coddy, in: review}
   - {id: join, harness: echo, in: summary, depends_on: [review]}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     // Real Coddy print sessions update this header after tool turns.
     // Keep stdout entirely silent until after the configured deadline.
     let script = r#"
@@ -418,19 +549,29 @@ printf '{"messageCount":3,"messagesModTime":%s000000000}' "$(date +%s)" > "$root
 sleep 2
 echo 'final review'
 "#;
-    flow.harnesses.insert("coddy".into(), crate::config::HarnessOverride {
-        command: Some(vec!["sh".into(), "-c".into(), script.into(), "coddy".into()]),
-        ..Default::default()
-    });
+    flow.harnesses.insert(
+        "coddy".into(),
+        crate::config::HarnessOverride {
+            command: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "coddy".into(),
+            ]),
+            ..Default::default()
+        },
+    );
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
     let state = em.snapshot();
     assert_eq!(state.nodes["review"].status, TaskStatus::Done);
     assert!(state.nodes["join"].output.contains("final review"));
-    assert!(state.nodes["review"].turns.iter().any(|t|
-        t.role == Role::System && t.text.contains("Coddy session advanced")));
-    let manifest: artifacts::Manifest = serde_json::from_slice(
-        &std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
+    assert!(state.nodes["review"]
+        .turns
+        .iter()
+        .any(|t| t.role == Role::System && t.text.contains("Coddy session advanced")));
+    let manifest: artifacts::Manifest =
+        serde_json::from_slice(&std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest.tasks["review"].attempts.len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -438,7 +579,8 @@ echo 'final review'
 #[tokio::test]
 async fn watchdog_extends_partial_stdout_but_keeps_idle_and_strict_deadlines() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("output-extension"));
-    let flow: Flow = serde_yaml::from_str(r#"
+    let flow: Flow = serde_yaml::from_str(
+        r#"
 name: output-extension
 default_timeout_secs: 1
 watchdog: {retry: 0}
@@ -451,9 +593,13 @@ tasks:
   - {id: streaming, harness: writer, in: go}
   - {id: strict, harness: writer, in: go, watchdog: {extend_on_progress: false}}
   - {id: idle, harness: stalled, in: go}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let (tr, em) = supervised_fixture(&dir, flow).await;
-    tokio::time::timeout(Duration::from_secs(12), tr.run_all(&em)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(12), tr.run_all(&em))
+        .await
+        .unwrap();
     let state = em.snapshot();
     assert_eq!(state.nodes["streaming"].output.trim(), "partial result");
     assert_eq!(state.nodes["streaming"].status, TaskStatus::Done);
@@ -488,20 +634,40 @@ echo "$sessions_dir/$session" > session
 echo 'I have edited the file and will run tests.'
 echo 'Stopped after 165 steps, the step limit set by agent.max_turns. The task may be unfinished: send a message to let the agent continue, or raise the limit.' >&2
 "#;
-    for (summary, nudges) in [("ok", 1), ("partial", 2), ("cap_again", 2), ("crash", 2), ("off", 0)] {
+    for (summary, nudges) in [
+        ("ok", 1),
+        ("partial", 2),
+        ("cap_again", 2),
+        ("crash", 2),
+        ("off", 0),
+    ] {
         let dir = std::env::temp_dir().join(artifacts::new_run_id("coddy-step-limit"));
-        let mut flow: Flow = serde_yaml::from_str(r#"
+        let mut flow: Flow = serde_yaml::from_str(
+            r#"
 name: step-limit
 tasks:
   - {id: a, harness: coddy, in: implement}
   - {id: b, harness: echo, in: report, depends_on: [a]}
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         flow.tasks[0].env.insert("SUMMARY".into(), summary.into());
-        flow.watchdog = Some(crate::config::Watchdog { nudges: Some(nudges), ..Default::default() });
-        flow.harnesses.insert("coddy".into(), crate::config::HarnessOverride {
-            command: Some(vec!["sh".into(), "-c".into(), script.into(), "coddy".into()]),
+        flow.watchdog = Some(crate::config::Watchdog {
+            nudges: Some(nudges),
             ..Default::default()
         });
+        flow.harnesses.insert(
+            "coddy".into(),
+            crate::config::HarnessOverride {
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    script.into(),
+                    "coddy".into(),
+                ]),
+                ..Default::default()
+            },
+        );
         let (tr, em) = supervised_fixture(&dir, flow).await;
         tr.run_all(&em).await;
         let state = em.snapshot();
@@ -516,8 +682,8 @@ tasks:
                 assert!(state.nodes["a"].output.contains("Tests still pending"));
             }
         }
-        let manifest: artifacts::Manifest = serde_json::from_slice(
-            &std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
+        let manifest: artifacts::Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
         let attempts = &manifest.tasks["a"].attempts;
         assert_eq!(attempts["r0"].exit_code, Some(0));
         assert!(attempts["r0"].error.as_deref().unwrap().contains("165"));
@@ -553,45 +719,70 @@ fi
 echo '{"type":"turn.completed"}'
 "#;
     let harness = crate::config::HarnessOverride {
-        command: Some(vec!["/bin/sh".into(), "-c".into(), script.into(), "probe".into()]),
+        command: Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            script.into(),
+            "probe".into(),
+        ]),
         ..Default::default()
     };
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
-        name: "inline".into(), inputs: BTreeMap::new(), cwd: None,
-        watchdog: None, default_timeout_secs: Some(10), max_parallel: None,
+        name: "inline".into(),
+        inputs: BTreeMap::new(),
+        cwd: None,
+        watchdog: None,
+        default_timeout_secs: Some(10),
+        max_parallel: None,
         harnesses: BTreeMap::from([("codex".into(), harness)]),
-        tasks: vec![Task { harness: "codex".into(), env: BTreeMap::from([
-            ("GATE".into(), gate.display().to_string())
-        ]), ..echo_task("a", &[]) }, echo_task("b", &["a"])],
+        tasks: vec![
+            Task {
+                harness: "codex".into(),
+                env: BTreeMap::from([("GATE".into(), gate.display().to_string())]),
+                ..echo_task("a", &[])
+            },
+            echo_task("b", &["a"]),
+        ],
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let operator = async {
         let mut snapshots = em.subscribe();
         let live = loop {
             let s = em.snapshot();
-            if s.nodes["a"].questions.len() == 2 { break s; }
+            if s.nodes["a"].questions.len() == 2 {
+                break s;
+            }
             snapshots.recv().await.unwrap();
         };
         let q = &live.nodes["a"].questions;
         assert_eq!(live.nodes["a"].status, TaskStatus::Running);
         assert_eq!(q[0].options, ["CSV", "JSON"]);
-        tr.answer_question(&em, "a", Some(q[1].id), "second", None).unwrap();
-        assert!(tr.answer_question(&em, "a", Some(q[1].id), "duplicate", None).is_err());
+        tr.answer_question(&em, "a", Some(q[1].id), "second", None)
+            .unwrap();
+        assert!(tr
+            .answer_question(&em, "a", Some(q[1].id), "duplicate", None)
+            .is_err());
         std::fs::write(&gate, "").unwrap();
         while em.snapshot().nodes["a"].status != TaskStatus::Waiting {
             snapshots.recv().await.unwrap();
         }
         // A subscriber arriving after the stream events still gets the pending question.
         let snap = em.snapshot();
-        assert_eq!(snap.nodes["a"].questions[1].answer.as_deref(), Some("second"));
+        assert_eq!(
+            snap.nodes["a"].questions[1].answer.as_deref(),
+            Some("second")
+        );
         assert_eq!(snap.nodes["b"].status, TaskStatus::Pending);
-        tr.answer_question(&em, "a", Some(q[0].id), "CSV", None).unwrap();
+        tr.answer_question(&em, "a", Some(q[0].id), "CSV", None)
+            .unwrap();
     };
     tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(tr.run_all(&em), operator);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let final_state = em.snapshot();
     assert_eq!(final_state.nodes["a"].output, "Done");
     assert!(final_state.nodes["a"].questions.iter().all(|q| q.closed));
@@ -605,16 +796,30 @@ async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
-        name: "questions".into(), harnesses: BTreeMap::new(), inputs: BTreeMap::new(),
-        cwd: None, default_timeout_secs: None, max_parallel: Some(2), watchdog: None,
-        tasks: ["a", "b"].into_iter().map(|id| Task {
-            skills: vec![],
-            in_field: "ASK: format?".into(), ..echo_task(id, &[])
-        }).collect(),
+        name: "questions".into(),
+        harnesses: BTreeMap::new(),
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: None,
+        max_parallel: Some(2),
+        watchdog: None,
+        tasks: ["a", "b"]
+            .into_iter()
+            .map(|id| Task {
+                skills: vec![],
+                in_field: "ASK: format?".into(),
+                ..echo_task(id, &[])
+            })
+            .collect(),
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let operator = async {
-        while em.snapshot().nodes.values().any(|n| n.status != TaskStatus::Waiting) {
+        while em
+            .snapshot()
+            .nodes
+            .values()
+            .any(|n| n.status != TaskStatus::Waiting)
+        {
             tokio::task::yield_now().await;
         }
         tr.answer(&em, "b", "json").await.unwrap();
@@ -626,7 +831,9 @@ async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(tr.run_all(&em), operator);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(em.snapshot().nodes["a"].output, "yaml");
     assert_eq!(em.snapshot().nodes["b"].output, "json");
     std::fs::remove_dir_all(dir).unwrap();
@@ -660,20 +867,37 @@ async fn watchdog_nudges_a_clipped_reply() {
     tr.run_all(&em).await;
 
     let s = em.snapshot();
-    assert_eq!(s.nodes["a"].status, TaskStatus::Done, "nudge rescued the reply");
+    assert_eq!(
+        s.nodes["a"].status,
+        TaskStatus::Done,
+        "nudge rescued the reply"
+    );
     let roles: Vec<Role> = s.nodes["a"].turns.iter().map(|t| t.role).collect();
-    assert_eq!(roles, vec![Role::Agent, Role::System, Role::Agent], "nudge is a system turn");
-    assert!(s.nodes["a"].turns[1].text.contains("[watchdog]"), "{}", s.nodes["a"].turns[1].text);
-    assert!(s.nodes["a"].output.contains("cut off"), "final output is the nudge reply");
+    assert_eq!(
+        roles,
+        vec![Role::Agent, Role::System, Role::Agent],
+        "nudge is a system turn"
+    );
+    assert!(
+        s.nodes["a"].turns[1].text.contains("[watchdog]"),
+        "{}",
+        s.nodes["a"].turns[1].text
+    );
+    assert!(
+        s.nodes["a"].output.contains("cut off"),
+        "final output is the nudge reply"
+    );
 
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("run/manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
     let nonces: Vec<&String> = manifest.tasks["a"].attempts.keys().collect();
     assert_eq!(nonces.len(), 2, "both attempts recorded: {nonces:?}");
     assert!(nonces.iter().any(|n| n.starts_with('r')), "{nonces:?}");
-    assert!(nonces.iter().any(|n| n.starts_with('t')), "the nudge is a resume attempt: {nonces:?}");
+    assert!(
+        nonces.iter().any(|n| n.starts_with('t')),
+        "the nudge is a resume attempt: {nonces:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -694,7 +918,10 @@ async fn watchdog_parks_ask_and_answer_resumes() {
         max_parallel: Some(1),
         watchdog: None,
         tasks: vec![
-            Task { in_field: "starting\nASK: which report format?".into(), ..echo_task("a", &[]) },
+            Task {
+                in_field: "starting\nASK: which report format?".into(),
+                ..echo_task("a", &[])
+            },
             echo_task("b", &["a"]),
         ],
     };
@@ -718,8 +945,15 @@ async fn watchdog_parks_ask_and_answer_resumes() {
     })
     .await
     .expect("node parks on ASK");
-    assert_eq!(parked.nodes["a"].ask.as_deref(), Some("ASK: which report format?"));
-    assert_eq!(parked.nodes["b"].status, TaskStatus::Pending, "barrier holds the dependent");
+    assert_eq!(
+        parked.nodes["a"].ask.as_deref(),
+        Some("ASK: which report format?")
+    );
+    assert_eq!(
+        parked.nodes["b"].status,
+        TaskStatus::Pending,
+        "barrier holds the dependent"
+    );
     assert_eq!(parked.status, crate::state::RunStatus::Running);
 
     // Answer from the "operator": the human turn lands, the session
@@ -732,8 +966,16 @@ async fn watchdog_parks_ask_and_answer_resumes() {
     assert_eq!(s.nodes["a"].ask, None, "question cleared");
     assert_eq!(s.nodes["a"].output, "format: a short list");
     let roles: Vec<Role> = s.nodes["a"].turns.iter().map(|t| t.role).collect();
-    assert_eq!(roles, vec![Role::Agent, Role::System, Role::Human, Role::Agent], "{roles:?}");
-    assert_eq!(s.nodes["b"].status, TaskStatus::Done, "dependent ran after the answer");
+    assert_eq!(
+        roles,
+        vec![Role::Agent, Role::System, Role::Human, Role::Agent],
+        "{roles:?}"
+    );
+    assert_eq!(
+        s.nodes["b"].status,
+        TaskStatus::Done,
+        "dependent ran after the answer"
+    );
     assert_eq!(s.status, crate::state::RunStatus::Completed);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -756,17 +998,33 @@ async fn watchdog_unattended_auto_answers() {
             unattended: Some(true),
             ..Default::default()
         }),
-        tasks: vec![Task { in_field: "asking\nASK: what should I do?".into(), ..echo_task("a", &[]) }],
+        tasks: vec![Task {
+            in_field: "asking\nASK: what should I do?".into(),
+            ..echo_task("a", &[])
+        }],
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
 
     let s = em.snapshot();
-    assert_eq!(s.nodes["a"].status, TaskStatus::Done, "no parking overnight");
+    assert_eq!(
+        s.nodes["a"].status,
+        TaskStatus::Done,
+        "no parking overnight"
+    );
     assert_eq!(s.nodes["a"].ask, None);
-    let sys: Vec<&str> = s.nodes["a"].turns.iter().filter(|t| t.role == Role::System).map(|t| t.text.as_str()).collect();
+    let sys: Vec<&str> = s.nodes["a"]
+        .turns
+        .iter()
+        .filter(|t| t.role == Role::System)
+        .map(|t| t.text.as_str())
+        .collect();
     assert!(sys.iter().any(|t| t.contains("auto-answering")), "{sys:?}");
-    assert_eq!(s.nodes["a"].output, crate::watchdog::AUTO_ANSWER, "echo replied with the canned answer");
+    assert_eq!(
+        s.nodes["a"].output,
+        crate::watchdog::AUTO_ANSWER,
+        "echo replied with the canned answer"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -805,16 +1063,29 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
 
     let s = em.snapshot();
     assert_eq!(s.nodes["a"].status, TaskStatus::Failed);
-    assert!(s.nodes["a"].turns.iter().any(|t| t.role == Role::System && t.text.contains("exit 1")), "{:?}",
-        s.nodes["a"].turns.iter().map(|t| t.text.clone()).collect::<Vec<_>>());
+    assert!(
+        s.nodes["a"]
+            .turns
+            .iter()
+            .any(|t| t.role == Role::System && t.text.contains("exit 1")),
+        "{:?}",
+        s.nodes["a"]
+            .turns
+            .iter()
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+    );
 
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("run/manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
     let mut nonces: Vec<String> = manifest.tasks["a"].attempts.keys().cloned().collect();
     nonces.sort();
-    assert_eq!(nonces, vec!["r0".to_string(), "r1".to_string()], "exactly one retry: {nonces:?}");
+    assert_eq!(
+        nonces,
+        vec!["r0".to_string(), "r1".to_string()],
+        "exactly one retry: {nonces:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -828,7 +1099,11 @@ async fn tracked_failed_attempt_records_the_reason() {
     harnesses.insert(
         "exit3".to_string(),
         crate::config::HarnessOverride {
-            command: Some(vec!["sh".to_string(), "-c".to_string(), "echo boom >&2; exit 3".to_string()]),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo boom >&2; exit 3".to_string(),
+            ]),
             prompt_via: Some(PromptVia::Stdin),
             ..Default::default()
         },
@@ -848,19 +1123,32 @@ async fn tracked_failed_attempt_records_the_reason() {
         cwd: None,
         default_timeout_secs: Some(20),
         max_parallel: Some(1),
-        tasks: vec![Task { harness: "exit3".into(), in_field: "get to work".into(), ..echo_task("a", &[]) }],
+        tasks: vec![Task {
+            harness: "exit3".into(),
+            in_field: "get to work".into(),
+            ..echo_task("a", &[])
+        }],
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
 
     let s = em.snapshot();
     assert_eq!(s.nodes["a"].status, TaskStatus::Failed);
-    assert!(s.nodes["a"].stderr.contains("boom"), "node stderr kept: {:?}", s.nodes["a"].stderr);
+    assert!(
+        s.nodes["a"].stderr.contains("boom"),
+        "node stderr kept: {:?}",
+        s.nodes["a"].stderr
+    );
 
     let manifest: artifacts::Manifest =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
     let att = &manifest.tasks["a"].attempts["r0"];
-    assert_eq!(att.error.as_deref(), Some("exited with code 3"), "manifest names the exit code");
+    assert_eq!(
+        att.error.as_deref(),
+        Some("exited with code 3"),
+        "manifest names the exit code"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -897,11 +1185,18 @@ async fn tracked_timeout_records_the_reason() {
         cwd: None,
         default_timeout_secs: Some(2),
         max_parallel: Some(1),
-        tasks: vec![Task { harness: "hanger".into(), in_field: "sleepy".into(), ..echo_task("a", &[]) }],
+        tasks: vec![Task {
+            harness: "hanger".into(),
+            in_field: "sleepy".into(),
+            ..echo_task("a", &[])
+        }],
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let finished = tokio::time::timeout(Duration::from_secs(20), tr.run_all(&em)).await;
-    assert!(finished.is_ok(), "run_all must return after its own timeout");
+    assert!(
+        finished.is_ok(),
+        "run_all must return after its own timeout"
+    );
 
     let s = em.snapshot();
     assert_eq!(s.nodes["a"].status, TaskStatus::Failed);
@@ -912,7 +1207,8 @@ async fn tracked_timeout_records_the_reason() {
     );
 
     let manifest: artifacts::Manifest =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
     let att = &manifest.tasks["a"].attempts["r0"];
     assert_eq!(
         att.error.as_deref(),
@@ -920,7 +1216,10 @@ async fn tracked_timeout_records_the_reason() {
         "manifest names the timeout"
     );
     let err = std::fs::read_to_string(dir.join("run/tasks/a/r0/err.txt")).unwrap();
-    assert!(err.starts_with("TIMED OUT after 2s"), "err.txt carries the reason: {err:?}");
+    assert!(
+        err.starts_with("TIMED OUT after 2s"),
+        "err.txt carries the reason: {err:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -943,7 +1242,10 @@ async fn watchdog_ask_timeout_fails_the_node() {
             ..Default::default()
         }),
         tasks: vec![
-            Task { in_field: "ASK: so what?".into(), ..echo_task("a", &[]) },
+            Task {
+                in_field: "ASK: so what?".into(),
+                ..echo_task("a", &[])
+            },
             echo_task("b", &["a"]),
         ],
     };
@@ -951,9 +1253,21 @@ async fn watchdog_ask_timeout_fails_the_node() {
     tr.run_all(&em).await;
 
     let s = em.snapshot();
-    assert_eq!(s.nodes["a"].status, TaskStatus::Failed, "timeout fails the parked node");
-    assert!(s.nodes["a"].stderr.contains("watchdog"), "{}", s.nodes["a"].stderr);
-    assert_eq!(s.nodes["b"].status, TaskStatus::Skipped, "cascade skips the dependent");
+    assert_eq!(
+        s.nodes["a"].status,
+        TaskStatus::Failed,
+        "timeout fails the parked node"
+    );
+    assert!(
+        s.nodes["a"].stderr.contains("watchdog"),
+        "{}",
+        s.nodes["a"].stderr
+    );
+    assert_eq!(
+        s.nodes["b"].status,
+        TaskStatus::Skipped,
+        "cascade skips the dependent"
+    );
     assert_eq!(s.status, crate::state::RunStatus::Failed);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -975,21 +1289,46 @@ async fn prompt_block_runs_scripted_and_feeds_dependents() {
         default_timeout_secs: Some(20),
         max_parallel: Some(1),
         tasks: vec![
-            Task { harness: "prompt".into(), in_field: "Shared task text".into(), ..echo_task("prompt", &[]) },
-            Task { depends_on: vec!["prompt".into()], ..echo_task("worker", &["prompt"]) },
+            Task {
+                harness: "prompt".into(),
+                in_field: "Shared task text".into(),
+                ..echo_task("prompt", &[])
+            },
+            Task {
+                depends_on: vec!["prompt".into()],
+                ..echo_task("worker", &["prompt"])
+            },
         ],
     };
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
-    let tr = TrackedRun::new(flow.clone(), plan.clone(), &[], out_dir.clone(), dir.join("sessions"))
-        .unwrap();
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap();
     let state = RunState::new(
         "prompted-1".into(),
         flow.name.clone(),
         "prompted.yml".into(),
         Some(out_dir),
         plan.levels.clone(),
-        &flow.tasks.iter().map(|t| (t.id.clone(), t.harness.clone(), t.model.clone(), t.optional, t.depends_on.clone())).collect::<Vec<_>>(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
     );
     let em = Emitter::new(state);
     tr.run_all(&em).await;
@@ -999,7 +1338,9 @@ async fn prompt_block_runs_scripted_and_feeds_dependents() {
     assert_eq!(s.nodes["worker"].status, TaskStatus::Done);
     // The worker's echo reply is its prompt: `in` + the fed section.
     assert!(
-        s.nodes["worker"].output.contains("# prompt\nShared task text"),
+        s.nodes["worker"]
+            .output
+            .contains("# prompt\nShared task text"),
         "dep edge fed the prompt text: {:?}",
         s.nodes["worker"].output
     );
@@ -1056,8 +1397,14 @@ async fn sleeper_fixture(
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
     let sessions_dir = dir.join("sessions");
-    let tr = TrackedRun::new(flow.clone(), plan.clone(), &[], out_dir.clone(), sessions_dir)
-        .unwrap();
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        sessions_dir,
+    )
+    .unwrap();
     let state = RunState::new(
         "sleepers-1".into(),
         flow.name.clone(),
@@ -1067,7 +1414,15 @@ async fn sleeper_fixture(
         &flow
             .tasks
             .iter()
-            .map(|t| (t.id.clone(), t.harness.clone(), t.model.clone(), t.optional, t.depends_on.clone()))
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
             .collect::<Vec<_>>(),
     );
     (tr, Emitter::new(state), log)
@@ -1118,8 +1473,14 @@ async fn run_all_respects_max_parallel_one() {
     let text = std::fs::read_to_string(&log).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 4, "two starts + two ends, got {lines:?}");
-    assert!(lines[0].starts_with("start-") && lines[1].starts_with("end-"), "{lines:?}");
-    assert!(lines[2].starts_with("start-") && lines[3].starts_with("end-"), "{lines:?}");
+    assert!(
+        lines[0].starts_with("start-") && lines[1].starts_with("end-"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[2].starts_with("start-") && lines[3].starts_with("end-"),
+        "{lines:?}"
+    );
     assert_eq!(
         lines[0].trim_start_matches("start-"),
         lines[1].trim_start_matches("end-"),
@@ -1139,7 +1500,9 @@ async fn steer_updates_output_and_marks_downstream_stale() {
     let (tr, em) = tracked_fixture(&dir).await;
     tr.run_all(&em).await;
 
-    tr.steer(&em, "a", "actually use the word ZEBRA", None).await.unwrap();
+    tr.steer(&em, "a", "actually use the word ZEBRA", None)
+        .await
+        .unwrap();
 
     let s = em.snapshot();
     // a gained [human, agent] turns and its output is the steer reply.
@@ -1213,7 +1576,14 @@ async fn rerun_driver_error_marks_node_failed_not_running() {
     )
     .unwrap();
     let plan = plan(&flow).unwrap();
-    let tr = TrackedRun::new(flow, plan.clone(), &[], dir.join("run"), dir.join("sessions")).unwrap();
+    let tr = TrackedRun::new(
+        flow,
+        plan.clone(),
+        &[],
+        dir.join("run"),
+        dir.join("sessions"),
+    )
+    .unwrap();
     let state = RunState::new(
         "zomb-1".into(),
         "zomb".into(),
@@ -1283,10 +1653,20 @@ async fn rerun_refuses_unfinished_deps_before_wiping_the_node() {
         b.output = "precious earlier transcript".into();
     });
     let e = tr.rerun(&em, "b").await.unwrap_err();
-    assert!(e.to_string().contains("unfinished dependencies: a"), "{e:#}");
+    assert!(
+        e.to_string().contains("unfinished dependencies: a"),
+        "{e:#}"
+    );
     let b = &em.snapshot().nodes["b"];
-    assert_eq!(b.status, TaskStatus::Skipped, "refused rerun must not touch the node");
-    assert_eq!(b.output, "precious earlier transcript", "output must survive the refusal");
+    assert_eq!(
+        b.status,
+        TaskStatus::Skipped,
+        "refused rerun must not touch the node"
+    );
+    assert_eq!(
+        b.output, "precious earlier transcript",
+        "output must survive the refusal"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1379,9 +1759,24 @@ async fn optional_failed_dep_does_not_block_join() {
     )
     .unwrap();
     let state = RunState::new(
-        "opt-1".into(), "opt".into(), "o.yml".into(), Some(dir.join("run")),
+        "opt-1".into(),
+        "opt".into(),
+        "o.yml".into(),
+        Some(dir.join("run")),
         plan.levels.clone(),
-        &flow.tasks.iter().map(|t| (t.id.clone(), t.harness.clone(), t.model.clone(), t.optional, t.depends_on.clone())).collect::<Vec<_>>(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
     );
     let em = Emitter::new(state);
     // Pretend the optional branch died before b's level.
@@ -1402,7 +1797,8 @@ async fn optional_failed_dep_does_not_block_join() {
         "the join receives an honest gap for the failed optional branch"
     );
     assert!(
-        outs.get("a").is_some_and(|t| t.contains("did not complete")),
+        outs.get("a")
+            .is_some_and(|t| t.contains("did not complete")),
         "the placeholder is explicit that the branch produced nothing"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1420,7 +1816,10 @@ async fn optional_failed_dep_does_not_block_join() {
 /// A chat-shaped single-node TrackedRun: node "chat" is resumable (Echo) and
 /// `is_chat` is on, so `proposal_gate` engages.
 async fn chat_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter, Task) {
-    let task = Task { id: "chat".into(), ..echo_task("chat", &[]) };
+    let task = Task {
+        id: "chat".into(),
+        ..echo_task("chat", &[])
+    };
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
@@ -1485,7 +1884,10 @@ async fn gate_first_proposal_base_is_the_board_shipped_with_the_turn() {
     *tr.canvas.lock().unwrap() = Some(shipped.clone());
     set_chat_reply(&em, VALID_GRAPH);
     tr.proposal_gate(&em, &task).await;
-    let p = em.snapshot().nodes["chat"].proposal.clone().expect("proposal stored");
+    let p = em.snapshot().nodes["chat"]
+        .proposal
+        .clone()
+        .expect("proposal stored");
     assert_eq!(
         p.base.as_ref(),
         Some(&shipped),
@@ -1501,7 +1903,10 @@ async fn gate_later_proposal_base_is_the_prior_accepted_graph() {
     // Turn 1: a valid proposal is accepted (its spec becomes the agent's view).
     set_chat_reply(&em, VALID_GRAPH);
     tr.proposal_gate(&em, &task).await;
-    let first = em.snapshot().nodes["chat"].proposal.clone().expect("first proposal");
+    let first = em.snapshot().nodes["chat"]
+        .proposal
+        .clone()
+        .expect("first proposal");
     assert!(first.base.is_none(), "no canvas shipped with this turn");
 
     // Turn 2 ships a NEWER board (the operator edited before sending), but
@@ -1516,7 +1921,10 @@ async fn gate_later_proposal_base_is_the_prior_accepted_graph() {
     *tr.canvas.lock().unwrap() = Some(shipped);
     set_chat_reply(&em, VALID_GRAPH_V2);
     tr.proposal_gate(&em, &task).await;
-    let second = em.snapshot().nodes["chat"].proposal.clone().expect("second proposal");
+    let second = em.snapshot().nodes["chat"]
+        .proposal
+        .clone()
+        .expect("second proposal");
     assert_eq!(
         second.base.as_ref(),
         first.spec.as_ref(),
@@ -1531,13 +1939,19 @@ async fn gate_stores_valid_proposal_and_parks_it() {
     let (tr, em, task) = chat_gate_fixture(&dir).await;
     set_chat_reply(&em, VALID_GRAPH);
     let fix = tr.proposal_gate(&em, &task).await;
-    assert!(fix.is_none(), "a valid graph parks, it earns no repair turn");
+    assert!(
+        fix.is_none(),
+        "a valid graph parks, it earns no repair turn"
+    );
     let s = em.snapshot();
     let p = s.nodes["chat"].proposal.clone().expect("proposal stored");
     assert!(p.valid);
     assert_eq!(p.status, ProposalStatus::Proposed);
     assert!(p.errors.is_empty());
-    assert!(p.levels.iter().flatten().any(|id| id == "a"), "levels sketched");
+    assert!(
+        p.levels.iter().flatten().any(|id| id == "a"),
+        "levels sketched"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1552,7 +1966,10 @@ async fn gate_asks_to_repair_an_invalid_proposal_once() {
         panic!("the repair turn must resume the same session");
     };
     assert!(matches!(sess, SessionRef::Echo), "same session continues");
-    assert!(text.contains(crate::proposal::FENCE_TAG), "repair text names the fence");
+    assert!(
+        text.contains(crate::proposal::FENCE_TAG),
+        "repair text names the fence"
+    );
     let s = em.snapshot();
     let p = s.nodes["chat"].proposal.clone().unwrap();
     assert!(!p.valid);
@@ -1607,9 +2024,15 @@ async fn gate_ignores_a_reply_without_a_block() {
     let (tr, em, task) = chat_gate_fixture(&dir).await;
     set_chat_reply(&em, "let's discuss the plan first: step 1, then step 2");
     let fix = tr.proposal_gate(&em, &task).await;
-    assert!(fix.is_none(), "a plain conversational turn is not a proposal");
+    assert!(
+        fix.is_none(),
+        "a plain conversational turn is not a proposal"
+    );
     let s = em.snapshot();
-    assert!(s.nodes["chat"].proposal.is_none(), "no block leaves no proposal");
+    assert!(
+        s.nodes["chat"].proposal.is_none(),
+        "no block leaves no proposal"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1622,7 +2045,10 @@ async fn gate_is_a_noop_for_non_chat_runs() {
     let fix = tr.proposal_gate(&em, &task).await;
     assert!(fix.is_none());
     let s = em.snapshot();
-    assert!(s.nodes["chat"].proposal.is_none(), "an ordinary flow is never gated");
+    assert!(
+        s.nodes["chat"].proposal.is_none(),
+        "an ordinary flow is never gated"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1637,7 +2063,11 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
     harnesses.insert(
         "sleeper".to_string(),
         crate::config::HarnessOverride {
-            command: Some(vec!["sh".to_string(), "-c".to_string(), "echo half; sleep 60".to_string()]),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo half; sleep 60".to_string(),
+            ]),
             ..Default::default()
         },
     );
@@ -1657,8 +2087,16 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
         default_timeout_secs: Some(60),
         max_parallel: Some(1),
         tasks: vec![
-            Task { harness: "sleeper".into(), in_field: "go".into(), ..echo_task("a", &[]) },
-            Task { harness: "sleeper".into(), in_field: "go".into(), ..echo_task("b", &["a"]) },
+            Task {
+                harness: "sleeper".into(),
+                in_field: "go".into(),
+                ..echo_task("a", &[])
+            },
+            Task {
+                harness: "sleeper".into(),
+                in_field: "go".into(),
+                ..echo_task("b", &["a"])
+            },
         ],
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
@@ -1673,7 +2111,11 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Running, "a must be in-flight before the stop");
+    assert_eq!(
+        em.snapshot().nodes["a"].status,
+        TaskStatus::Running,
+        "a must be in-flight before the stop"
+    );
     tr.stop_run();
     tokio::time::timeout(Duration::from_secs(20), drive)
         .await
@@ -1682,17 +2124,24 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
 
     let s = em.snapshot();
     assert_eq!(s.nodes["a"].status, TaskStatus::Stopped);
-    assert!(s.nodes["a"].stderr.starts_with("stopped by operator"), "{:?}", s.nodes["a"].stderr);
+    assert!(
+        s.nodes["a"].stderr.starts_with("stopped by operator"),
+        "{:?}",
+        s.nodes["a"].stderr
+    );
     assert!(s.nodes["a"].finished_at.is_some());
-    assert_eq!(s.nodes["b"].status, TaskStatus::Stopped, "a pending node settles stopped, not skipped");
+    assert_eq!(
+        s.nodes["b"].status,
+        TaskStatus::Stopped,
+        "a pending node settles stopped, not skipped"
+    );
     assert_eq!(s.status, crate::state::RunStatus::Stopped);
 
     // The killed attempt kept its artifacts; the pending node recorded why
     // it never ran.
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("run/manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
     let a = &manifest.tasks["a"].attempts["r0"];
     assert_eq!(a.status, "stopped");
     let b = &manifest.tasks["b"].attempts["stopped"];
@@ -1701,7 +2150,10 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
     // A stop belongs to the attempt it interrupted: the flag was retired on
     // the way out, so a rerun is admitted cleanly.
     let epoch = tr.epoch();
-    assert!(tr.admit("a", epoch).is_some(), "a stopped node admits a rerun");
+    assert!(
+        tr.admit("a", epoch).is_some(),
+        "a stopped node admits a rerun"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1716,7 +2168,11 @@ async fn stop_node_settles_node_and_skips_dependents() {
     harnesses.insert(
         "sleeper".to_string(),
         crate::config::HarnessOverride {
-            command: Some(vec!["sh".to_string(), "-c".to_string(), "sleep 60".to_string()]),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "sleep 60".to_string(),
+            ]),
             ..Default::default()
         },
     );
@@ -1736,7 +2192,11 @@ async fn stop_node_settles_node_and_skips_dependents() {
         default_timeout_secs: Some(60),
         max_parallel: None,
         tasks: vec![
-            Task { harness: "sleeper".into(), in_field: "go".into(), ..echo_task("a", &[]) },
+            Task {
+                harness: "sleeper".into(),
+                in_field: "go".into(),
+                ..echo_task("a", &[])
+            },
             echo_task("b", &["a"]),
             echo_task("c", &[]),
         ],
@@ -1760,7 +2220,15 @@ async fn stop_node_settles_node_and_skips_dependents() {
 
     let s = em.snapshot();
     assert_eq!(s.nodes["a"].status, TaskStatus::Stopped);
-    assert_eq!(s.nodes["b"].status, TaskStatus::Skipped, "b's required input never completed");
-    assert_eq!(s.nodes["c"].status, TaskStatus::Done, "untouched sibling runs on");
+    assert_eq!(
+        s.nodes["b"].status,
+        TaskStatus::Skipped,
+        "b's required input never completed"
+    );
+    assert_eq!(
+        s.nodes["c"].status,
+        TaskStatus::Done,
+        "untouched sibling runs on"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

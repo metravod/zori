@@ -8,7 +8,12 @@ pub(super) fn env_keys(conn: &Connector, task: &Task) -> Vec<String> {
             keys.push(k.clone());
         }
     }
-    for k in ["ZORI_RUN_DIR", "ZORI_TASK_DIR", "ZORI_TASK_WORK", "ZORI_PROJECT_DIR"] {
+    for k in [
+        "ZORI_RUN_DIR",
+        "ZORI_TASK_DIR",
+        "ZORI_TASK_WORK",
+        "ZORI_PROJECT_DIR",
+    ] {
         if !keys.iter().any(|e| e == k) {
             keys.push(k.to_string());
         }
@@ -18,8 +23,11 @@ pub(super) fn env_keys(conn: &Connector, task: &Task) -> Vec<String> {
 
 /// Merge flow inputs with CLI overrides (CLI wins).
 pub(super) fn resolved_inputs(flow: &Flow, extra: &[(String, String)]) -> HashMap<String, String> {
-    let mut inputs: HashMap<String, String> =
-        flow.inputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut inputs: HashMap<String, String> = flow
+        .inputs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     for (k, v) in extra {
         inputs.insert(k.clone(), v.clone());
     }
@@ -33,8 +41,11 @@ pub(super) fn connector_for(flow: &Flow, task: &Task) -> Result<Connector> {
 
 /// Merge connector-level and task-level env into spawn pairs (task wins).
 pub(super) fn env_pairs(conn: &Connector, task: &Task) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> =
-        conn.env.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
+    let mut v: Vec<(String, String)> = conn
+        .env
+        .iter()
+        .map(|(k, val)| (k.clone(), val.clone()))
+        .collect();
     for (k, val) in &task.env {
         v.retain(|(ek, _)| ek != k);
         v.push((k.clone(), val.clone()));

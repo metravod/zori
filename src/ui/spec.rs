@@ -55,7 +55,10 @@ pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<
             continue;
         }
         if t.in_field.trim().is_empty() && t.depends_on.is_empty() {
-            errors.push(format!("task '{}': prompt (in) is empty (and no dependencies feed it)", t.id));
+            errors.push(format!(
+                "task '{}': prompt (in) is empty (and no dependencies feed it)",
+                t.id
+            ));
         }
         match connectors::resolve(&t.harness, flow.harnesses.get(&t.harness)) {
             Ok(conn) => {
@@ -172,7 +175,10 @@ pub(super) fn missing_inputs_filtered(
 /// valid (a downward-closed subset can't introduce a missing dependency). A
 /// name matching no task is a caller error: the canvas asked to run a block
 /// that isn't in the flow.
-pub(super) fn upstream_closure(flow: &Flow, id: &str) -> Result<std::collections::HashSet<String>, String> {
+pub(super) fn upstream_closure(
+    flow: &Flow,
+    id: &str,
+) -> Result<std::collections::HashSet<String>, String> {
     if !flow.tasks.iter().any(|t| t.id == id) {
         return Err(format!("no task '{id}' to run"));
     }
@@ -195,12 +201,16 @@ pub(super) fn upstream_closure(flow: &Flow, id: &str) -> Result<std::collections
 
 /// The one wording for a refused boot, shared by `boot_flow` (all boot paths)
 /// and `boot_spec` (which refuses before even writing the YAML).
-pub(super) fn missing_inputs_error(missing: &[String]) -> String {    let list = missing
+pub(super) fn missing_inputs_error(missing: &[String]) -> String {
+    let list = missing
         .iter()
         .map(|k| format!("${{inputs.{k}}}"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{list}: no value given — fill the Inputs field, or pass --input {}=...", missing[0])
+    format!(
+        "{list}: no value given — fill the Inputs field, or pass --input {}=...",
+        missing[0]
+    )
 }
 
 /// Auto-wire the DAG: any `${steps.<id>.output}` referenced in a task's `in`
@@ -234,8 +244,12 @@ pub(super) fn merge_ref_deps(flow: &mut Flow) {
 pub(super) fn spec_to_yaml(flow: &Flow) -> Result<String, ApiError> {
     let mut normalized = flow.clone();
     merge_ref_deps(&mut normalized);
-    let mut yaml = serde_yaml::to_string(&normalized)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("serialising flow: {e}")))?;
+    let mut yaml = serde_yaml::to_string(&normalized).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialising flow: {e}"),
+        )
+    })?;
     // Small header so a saved file is recognisable when reopened later.
     yaml = format!("# zori flow — edited in zori ui (Build)\n{yaml}");
     Ok(yaml)
@@ -264,11 +278,18 @@ pub(super) async fn write_flow_file(
 
 /// The atomic core of [`write_flow_file`], split out so tests can drive it
 /// with a temp dir instead of a full [`AppState`].
-pub(super) async fn claim_flow_file(flows_root: &Path, base: &str, yaml: &str) -> Result<PathBuf, ApiError> {
+pub(super) async fn claim_flow_file(
+    flows_root: &Path,
+    base: &str,
+    yaml: &str,
+) -> Result<PathBuf, ApiError> {
     use tokio::io::AsyncWriteExt;
-    tokio::fs::create_dir_all(flows_root)
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("creating {}: {e}", flows_root.display())))?;
+    tokio::fs::create_dir_all(flows_root).await.map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("creating {}: {e}", flows_root.display()),
+        )
+    })?;
     let mut candidate = flows_root.join(format!("{base}.yml"));
     let mut attempt: u32 = 0;
     loop {
@@ -283,14 +304,18 @@ pub(super) async fn claim_flow_file(flows_root: &Path, base: &str, yaml: &str) -
                 let written = async {
                     f.write_all(yaml.as_bytes()).await?;
                     f.flush().await
-                }.await;
+                }
+                .await;
                 if let Err(e) = written {
                     let path = candidate.clone();
                     drop(f);
                     // The claimed file holds a partial write; it is unusable,
                     // and leaving it would poison the name for the retry.
                     let _ = tokio::fs::remove_file(&path).await;
-                    return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("writing {}: {e}", path.display())));
+                    return Err(ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("writing {}: {e}", path.display()),
+                    ));
                 }
                 return Ok(candidate);
             }
@@ -309,13 +334,18 @@ pub(super) async fn claim_flow_file(flows_root: &Path, base: &str, yaml: &str) -
                 }
             }
             Err(e) => {
-                return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("writing {}: {e}", candidate.display())));
+                return Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("writing {}: {e}", candidate.display()),
+                ));
             }
         }
     }
 }
 
-pub(super) async fn validate_flow(Json(req): Json<SpecReq>) -> Result<Json<serde_json::Value>, ApiError> {
+pub(super) async fn validate_flow(
+    Json(req): Json<SpecReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let flow = parse_spec(req.flow)?;
     match validate_spec(&flow) {
         Ok(plan) => {
@@ -326,7 +356,9 @@ pub(super) async fn validate_flow(Json(req): Json<SpecReq>) -> Result<Json<serde
             // is reported here — the editor shows it yellow: legitimate if the
             // operator means to pass `--input`/Inputs at run time, fatal if not.
             let warnings = missing_inputs(&flow, &[]);
-            Ok(Json(json!({ "ok": true, "levels": plan.levels, "yaml": yaml, "warnings": warnings })))
+            Ok(Json(
+                json!({ "ok": true, "levels": plan.levels, "yaml": yaml, "warnings": warnings }),
+            ))
         }
         Err(error) => Ok(Json(json!({ "ok": false, "error": error }))),
     }
@@ -362,11 +394,16 @@ pub(super) async fn boot_spec(
     let given: Vec<String> = req.inputs.keys().cloned().collect();
     let closure = match req.focus.as_deref() {
         None => None,
-        Some(id) => Some(upstream_closure(&flow, id).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?),
+        Some(id) => {
+            Some(upstream_closure(&flow, id).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?)
+        }
     };
     let missing = missing_inputs_filtered(&flow, &given, closure.as_ref());
     if !missing.is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, missing_inputs_error(&missing)));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            missing_inputs_error(&missing),
+        ));
     }
     let yaml = spec_to_yaml(&flow)?;
     // Booting always persists the spec first: runs store their flow_path and
@@ -374,10 +411,18 @@ pub(super) async fn boot_spec(
     // leave the run unreopenable after a restart.
     let path = write_flow_file(&state, &flow, req.name.as_deref(), &yaml).await?;
     let inputs = req.inputs.into_iter().collect::<Vec<_>>();
-    let run_id = boot_flow(state, &yaml, Some(path.clone()), inputs, req.focus.as_deref())
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(json!({ "run_id": run_id, "path": path.to_string_lossy() })))
+    let run_id = boot_flow(
+        state,
+        &yaml,
+        Some(path.clone()),
+        inputs,
+        req.focus.as_deref(),
+    )
+    .await
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(
+        json!({ "run_id": run_id, "path": path.to_string_lossy() }),
+    ))
 }
 
 /// Turn a browser spec into a `Flow` with our error shape, so a malformed

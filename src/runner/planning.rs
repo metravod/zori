@@ -42,7 +42,12 @@ pub fn dry_run(
     extra_inputs: &[(String, String)],
     unattended: bool,
 ) -> Result<()> {
-    println!("flow '{}' — {} task(s) in {} level(s)", flow.name, plan.step_count(), plan.levels.len());
+    println!(
+        "flow '{}' — {} task(s) in {} level(s)",
+        flow.name,
+        plan.step_count(),
+        plan.levels.len()
+    );
     for (li, level) in plan.levels.iter().enumerate() {
         println!("  level {li}: {}", level.join(", "));
     }
@@ -61,15 +66,30 @@ pub fn dry_run(
                 .then(|| crate::watchdog::preamble(&supervision_settings(flow, task, unattended)))
                 .flatten();
             let skills = skill_block(flow, task)?;
-            let prompt = render_prompt(task, &inputs, &outputs, &ctx, preamble.as_deref(), skills.as_deref())?;
+            let prompt = render_prompt(
+                task,
+                &inputs,
+                &outputs,
+                &ctx,
+                preamble.as_deref(),
+                skills.as_deref(),
+            )?;
             if matches!(conn.id.as_str(), "echo" | "prompt") {
-                println!("  [{id}] {}  (harness={}, no process)", render_argv(std::slice::from_ref(&prompt)), conn.id);
+                println!(
+                    "  [{id}] {}  (harness={}, no process)",
+                    render_argv(std::slice::from_ref(&prompt)),
+                    conn.id
+                );
                 outputs.insert(id.clone(), format!("<output of {id}>"));
                 continue;
             }
             let mut sp = connectors::plan(&conn, task, &prompt, flag_cwd.as_deref())?;
             if !conn.transcript_chat || conn.id == "coddy" {
-                let sessions = ctx.run_dir.as_ref().expect("preview run dir").join("sessions");
+                let sessions = ctx
+                    .run_dir
+                    .as_ref()
+                    .expect("preview run dir")
+                    .join("sessions");
                 let track = connectors::track_args(&conn, "<session-id>", &sessions);
                 connectors::insert_track_args(&mut sp.argv, track);
             }

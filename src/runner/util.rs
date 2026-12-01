@@ -11,7 +11,13 @@ pub(super) fn now_secs() -> u64 {
 /// Keep only id-safe characters (coddy/codex ids must be shell- and FS-safe).
 fn sanitize_id(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -19,7 +25,11 @@ fn sanitize_id(s: &str) -> String {
 /// already stored on the node; only a first-run/rerun mints a new one (new nonce
 /// → a fresh coddy session, which is what a from-scratch rerun must be).
 pub(super) fn new_coddy_session_id(run_id: &str, node: &str) -> String {
-    format!("sess_{}_{}", sanitize_id(&format!("{run_id}-{node}")), artifacts::next_millis())
+    format!(
+        "sess_{}_{}",
+        sanitize_id(&format!("{run_id}-{node}")),
+        artifacts::next_millis()
+    )
 }
 
 /// An operator stop flag (D12): cheap to clone — every clone shares the same
@@ -75,8 +85,7 @@ pub(crate) struct StopSet {
 
 impl StopSet {
     pub(crate) fn is_fired(&self) -> bool {
-        self.node.is_fired()
-            || self.stop_epoch.load(Ordering::SeqCst) != self.epoch
+        self.node.is_fired() || self.stop_epoch.load(Ordering::SeqCst) != self.epoch
     }
 
     /// `fired()` only awaits the node flag: a run-stop fires every admitted

@@ -37,7 +37,10 @@ pub struct AppState {
 
 /// Lock with explicit poison recovery: a poisoned mutex is entered anyway,
 /// loudly. Policy lives here so it is testable without the full registry.
-pub(super) fn lock_recovering<'a, T>(m: &'a Mutex<T>, what: &'a str) -> std::sync::MutexGuard<'a, T> {
+pub(super) fn lock_recovering<'a, T>(
+    m: &'a Mutex<T>,
+    what: &'a str,
+) -> std::sync::MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|poisoned| {
         eprintln!("  [warning] {what} mutex poisoned by a panicking handler — recovering");
         poisoned.into_inner()
@@ -54,16 +57,15 @@ pub(super) fn lock_recovering<'a, T>(m: &'a Mutex<T>, what: &'a str) -> std::syn
 /// The recovery is loud: the warning names what happened, so the poison is
 /// never invisible. (The other poisoning paths are removed at the source:
 /// `list_runs` no longer holds this guard while touching per-run locks.)
-pub(super) fn runs_guard(runs: &Mutex<HashMap<String, ManagedRun>>) -> std::sync::MutexGuard<'_, HashMap<String, ManagedRun>> {
+pub(super) fn runs_guard(
+    runs: &Mutex<HashMap<String, ManagedRun>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, ManagedRun>> {
     lock_recovering(runs, "run registry")
 }
 
 /// Look up a managed run. Returns a shared clone of the `TrackedRun` and the
 /// `Emitter` is fetched via the guard-free clone path (we snapshot here).
-pub(super) fn lookup(
-    state: &AppState,
-    id: &str,
-) -> Result<RunHandle, ApiError> {
+pub(super) fn lookup(state: &AppState, id: &str) -> Result<RunHandle, ApiError> {
     let runs = runs_guard(&state.runs);
     let m = runs
         .get(id)

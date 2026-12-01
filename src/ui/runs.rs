@@ -11,7 +11,9 @@ pub(super) struct RunSummary {
     nodes: usize,
 }
 
-pub(super) async fn list_runs(State(state): State<std::sync::Arc<AppState>>) -> Json<Vec<RunSummary>> {
+pub(super) async fn list_runs(
+    State(state): State<std::sync::Arc<AppState>>,
+) -> Json<Vec<RunSummary>> {
     // Review (minor): take the emitter handles out and release the registry
     // guard BEFORE touching any per-run lock. The old shape held the shared
     // `state.runs` mutex across emitter.snapshot() for every run — snapshot
@@ -29,12 +31,23 @@ pub(super) async fn list_runs(State(state): State<std::sync::Arc<AppState>>) -> 
         .map(|emitter| {
             let s = emitter.snapshot();
             RunSummary {
-                launched_run: s.nodes.get("chat").filter(|_| s.is_chat)
+                launched_run: s
+                    .nodes
+                    .get("chat")
+                    .filter(|_| s.is_chat)
                     .and_then(|n| n.proposal.as_ref()?.run_id.clone()),
                 chat_title: s.is_chat.then(|| {
-                    s.nodes.get("chat").and_then(|n| n.turns.first())
-                        .map(|t| t.text.trim().chars().take(48)
-                            .map(|c| if c.is_whitespace() { ' ' } else { c }).collect())
+                    s.nodes
+                        .get("chat")
+                        .and_then(|n| n.turns.first())
+                        .map(|t| {
+                            t.text
+                                .trim()
+                                .chars()
+                                .take(48)
+                                .map(|c| if c.is_whitespace() { ' ' } else { c })
+                                .collect()
+                        })
                         .unwrap_or_default()
                 }),
                 run_id: s.run_id,
@@ -53,8 +66,12 @@ pub(super) async fn boot(
     State(state): State<std::sync::Arc<AppState>>,
     Json(req): Json<BootReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let text = std::fs::read_to_string(&req.path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("reading {}: {e}", req.path)))?;
+    let text = std::fs::read_to_string(&req.path).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("reading {}: {e}", req.path),
+        )
+    })?;
     let inputs = req.inputs.into_iter().collect::<Vec<_>>();
     let run_id = boot_flow(state, &text, Some(req.path.into()), inputs, None)
         .await
@@ -99,7 +116,10 @@ pub(super) async fn events(
 
 fn snap_event(snap: &RunState) -> Event {
     // Whole-state snapshot per frame; the browser is a pure function of this.
-    Event::default().event("state").json_data(snap).unwrap_or_default()
+    Event::default()
+        .event("state")
+        .json_data(snap)
+        .unwrap_or_default()
 }
 
 pub(super) async fn transcript(
@@ -191,10 +211,15 @@ pub async fn load_run(
     // No scheduler survives a restart. Queued nodes also need a manual
     // retry, or they would forever block their failed ancestors from rerunning.
     for n in snap.nodes.values_mut() {
-        if matches!(n.status, TaskStatus::Pending | TaskStatus::Running | TaskStatus::Waiting) {
+        if matches!(
+            n.status,
+            TaskStatus::Pending | TaskStatus::Running | TaskStatus::Waiting
+        ) {
             n.status = TaskStatus::Stale;
             n.ask = None;
-            for q in &mut n.questions { q.closed = true; }
+            for q in &mut n.questions {
+                q.closed = true;
+            }
         }
     }
     snap.recompute_status();

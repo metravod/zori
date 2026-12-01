@@ -71,7 +71,9 @@ pub(super) fn normalize_host(value: &str) -> String {
         None => false,
     };
     let name = if strip { name } else { v };
-    name.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
+    name.trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
 }
 
 /// Review F10: outermost layer on every route. A `Host` we did not derive
@@ -109,7 +111,10 @@ pub(super) async fn boundary_guard(
 fn deny(status: StatusCode, reason: &'static str) -> axum::response::Response {
     (
         status,
-        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
         reason,
     )
         .into_response()

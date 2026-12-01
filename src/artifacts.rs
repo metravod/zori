@@ -114,7 +114,11 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         Some(home) => {
             let rest = s.trim_start_matches('~').trim_start_matches(['/', '\\']);
             let home = PathBuf::from(home);
-            if rest.is_empty() { home } else { home.join(rest) }
+            if rest.is_empty() {
+                home
+            } else {
+                home.join(rest)
+            }
         }
         None => path.to_path_buf(),
     }
@@ -125,9 +129,7 @@ pub fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     }
-    let abs = std::env::current_dir()
-        .unwrap_or_default()
-        .join(path);
+    let abs = std::env::current_dir().unwrap_or_default().join(path);
     std::fs::canonicalize(&abs).unwrap_or(abs)
 }
 
@@ -247,7 +249,11 @@ impl RunDirs {
         std::fs::create_dir_all(&task)
             .with_context(|| format!("creating task dir {}", task.display()))?;
         for i in 0u32.. {
-            let nonce = if i == 0 { base.to_string() } else { format!("{base}-{}", i + 1) };
+            let nonce = if i == 0 {
+                base.to_string()
+            } else {
+                format!("{base}-{}", i + 1)
+            };
             match std::fs::create_dir(task.join(&nonce)) {
                 Ok(()) => return Ok((task.join(&nonce), nonce)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -379,8 +385,12 @@ impl ManifestStore {
         let path = dirs.manifest_path();
         match std::fs::read_to_string(&path) {
             Ok(text) => {
-                let existing: Manifest = serde_json::from_str(&text)
-                    .map_err(|e| anyhow::anyhow!("parsing {}: {e} — refusing to overwrite the attempt history", path.display()))?;
+                let existing: Manifest = serde_json::from_str(&text).map_err(|e| {
+                    anyhow::anyhow!(
+                        "parsing {}: {e} — refusing to overwrite the attempt history",
+                        path.display()
+                    )
+                })?;
                 Ok(ManifestStore {
                     inner: Arc::new(Mutex::new(existing)),
                     path,
@@ -432,10 +442,9 @@ impl ManifestStore {
     /// Write atomically: a crash mid-write leaves the previous file intact.
     fn flush_locked(&self, manifest: &Manifest) -> Result<()> {
         let tmp = self.path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(manifest)
-            .with_context(|| "serialising manifest")?;
-        std::fs::write(&tmp, text)
-            .with_context(|| format!("writing {}", tmp.display()))?;
+        let text =
+            serde_json::to_string_pretty(manifest).with_context(|| "serialising manifest")?;
+        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("renaming into {}", self.path.display()))?;
         Ok(())
@@ -473,8 +482,7 @@ pub fn write_meta(attempt_dir: &Path, meta: &AttemptMeta) -> Result<()> {
     // file holding this attempt's argv/env/exit provenance.
     let tmp = attempt_dir.join("meta.json.tmp");
     std::fs::write(&tmp, &text).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("renaming into {}", path.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
     Ok(())
 }
 
@@ -488,12 +496,24 @@ pub fn task_env(
     project_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
     let mut v = vec![
-        ("ZORI_RUN_DIR".to_string(), absolute(run_dir).display().to_string()),
-        ("ZORI_TASK_DIR".to_string(), absolute(task_dir).display().to_string()),
-        ("ZORI_TASK_WORK".to_string(), absolute(work_dir).display().to_string()),
+        (
+            "ZORI_RUN_DIR".to_string(),
+            absolute(run_dir).display().to_string(),
+        ),
+        (
+            "ZORI_TASK_DIR".to_string(),
+            absolute(task_dir).display().to_string(),
+        ),
+        (
+            "ZORI_TASK_WORK".to_string(),
+            absolute(work_dir).display().to_string(),
+        ),
     ];
     if let Some(p) = project_dir {
-        v.push(("ZORI_PROJECT_DIR".to_string(), absolute(p).display().to_string()));
+        v.push((
+            "ZORI_PROJECT_DIR".to_string(),
+            absolute(p).display().to_string(),
+        ));
     }
     v
 }
@@ -518,7 +538,10 @@ mod tests {
         let b = new_run_id("issue planning");
         assert_ne!(a, b, "same-millis boots must not collide");
         // injective sanitize (F03): the space hex-escapes as `-20`
-        assert!(a.starts_with("issue-20planning-"), "flow name sanitized: {a}");
+        assert!(
+            a.starts_with("issue-20planning-"),
+            "flow name sanitized: {a}"
+        );
     }
 
     // Review M9: ids are only *process*-monotonic, so a second zori process
@@ -547,8 +570,14 @@ mod tests {
         let dirs = RunDirs::open(reserve_run_dir(&root, "demo-1").unwrap().0);
         // injective sanitize (F03): ' ' → `-20`, '#' → `-23`
         let task = dirs.ensure_task("review #2").unwrap();
-        assert_eq!(task, root.join("demo-1").join("tasks").join("review-20-232"));
-        assert!(dirs.work_dir("review #2").is_dir(), "work dir created with the task");
+        assert_eq!(
+            task,
+            root.join("demo-1").join("tasks").join("review-20-232")
+        );
+        assert!(
+            dirs.work_dir("review #2").is_dir(),
+            "work dir created with the task"
+        );
         let (att, _) = dirs.claim_attempt("review #2", "r0").unwrap();
         assert_eq!(att, task.join("r0"));
         assert_eq!(
@@ -606,16 +635,17 @@ mod tests {
             },
         );
 
-        let reloaded = ManifestStore::load_or_init(
-            &dirs,
-            Manifest::new("demo-2", "demo", None, &inputs, &[]),
-        )
-        .unwrap();
+        let reloaded =
+            ManifestStore::load_or_init(&dirs, Manifest::new("demo-2", "demo", None, &inputs, &[]))
+                .unwrap();
         let snap = reloaded.snapshot();
         assert_eq!(snap.tasks["a"].attempts.len(), 2);
         assert!(snap.tasks["a"].attempts.contains_key("r0"));
         assert!(snap.tasks["a"].attempts.contains_key("t42"));
-        assert_eq!(snap.tasks["a"].attempts["r0"].out.as_ref().unwrap().bytes, 5);
+        assert_eq!(
+            snap.tasks["a"].attempts["r0"].out.as_ref().unwrap().bytes,
+            5
+        );
         assert_eq!(snap.inputs["prompt"], "hi");
     }
 
@@ -646,9 +676,15 @@ mod tests {
         store.record_attempt("a", "claude", Some("opus".into()), true, "r1", rec("done"));
 
         let snap = store.snapshot();
-        assert_eq!(snap.tasks["a"].harness, "claude", "summary tracks the newest attempt");
+        assert_eq!(
+            snap.tasks["a"].harness, "claude",
+            "summary tracks the newest attempt"
+        );
         assert_eq!(snap.tasks["a"].model.as_deref(), Some("opus"));
-        assert!(snap.tasks["a"].optional, "optional follows the newest attempt");
+        assert!(
+            snap.tasks["a"].optional,
+            "optional follows the newest attempt"
+        );
         // Both attempts survive: the summary moves, the history does not.
         assert_eq!(snap.tasks["a"].attempts.len(), 2);
         std::fs::remove_dir_all(&root).ok();
@@ -704,7 +740,10 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("manifest.json"), "error names the path: {msg}");
         // The original (corrupt) file is left exactly as it was.
-        assert_eq!(std::fs::read_to_string(dirs.manifest_path()).unwrap(), "{ not json");
+        assert_eq!(
+            std::fs::read_to_string(dirs.manifest_path()).unwrap(),
+            "{ not json"
+        );
     }
 
     #[test]
@@ -723,7 +762,11 @@ mod tests {
     fn manifest_write_is_atomic_no_tmp_left_behind() {
         let root = temp_root();
         let dirs = RunDirs::open(reserve_run_dir(&root, "demo-3").unwrap().0);
-        let _store = ManifestStore::init(&dirs, Manifest::new("demo-3", "d", None, &BTreeMap::new(), &[])).unwrap();
+        let _store = ManifestStore::init(
+            &dirs,
+            Manifest::new("demo-3", "d", None, &BTreeMap::new(), &[]),
+        )
+        .unwrap();
         assert!(dirs.manifest_path().is_file());
         assert!(
             !dirs.manifest_path().with_extension("json.tmp").exists(),
@@ -752,8 +795,15 @@ mod tests {
         std::fs::create_dir_all(task.join("work")).unwrap();
         let env = task_env(&run, &task, &task.join("work"), Some(&root));
         let get = |k: &str| env.iter().find(|(ek, _)| ek == k).unwrap().1.clone();
-        assert!(get("ZORI_RUN_DIR").starts_with('/'), "absolute: {}", get("ZORI_RUN_DIR"));
+        assert!(
+            get("ZORI_RUN_DIR").starts_with('/'),
+            "absolute: {}",
+            get("ZORI_RUN_DIR")
+        );
         assert!(get("ZORI_TASK_WORK").ends_with("/work"));
-        assert_eq!(get("ZORI_PROJECT_DIR"), root.canonicalize().unwrap().display().to_string());
+        assert_eq!(
+            get("ZORI_PROJECT_DIR"),
+            root.canonicalize().unwrap().display().to_string()
+        );
     }
 }

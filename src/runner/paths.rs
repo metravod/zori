@@ -24,7 +24,11 @@ impl RunArtifacts {
         let run_id = dirs.run_id();
         let manifest = Self::init_manifest(&dirs, &run_id, flow, plan, inputs)?;
         let project_dir = project_dir_of(flow);
-        Ok(RunArtifacts { dirs, manifest, project_dir })
+        Ok(RunArtifacts {
+            dirs,
+            manifest,
+            project_dir,
+        })
     }
 
     fn init_manifest(
@@ -100,7 +104,10 @@ pub(crate) fn effective_cwd(
 pub(super) fn project_dir_of(flow: &Flow) -> Option<PathBuf> {
     match flow.cwd.as_deref() {
         Some(c) => Some(artifacts::absolute(c)),
-        None => std::env::current_dir().ok().as_deref().map(artifacts::absolute),
+        None => std::env::current_dir()
+            .ok()
+            .as_deref()
+            .map(artifacts::absolute),
     }
 }
 
@@ -115,7 +122,9 @@ pub(super) fn project_dir_of(flow: &Flow) -> Option<PathBuf> {
 /// lost its `-C`: the preview claimed a command that would never run.
 pub(super) fn dry_preview(flow: &Flow, task: &Task) -> (PromptCtx, Option<PathBuf>) {
     let run_dir = artifacts::runs_root().join("<run-id>");
-    let task_dir = run_dir.join("tasks").join(artifacts::sanitize_component(&task.id));
+    let task_dir = run_dir
+        .join("tasks")
+        .join(artifacts::sanitize_component(&task.id));
     let work_dir = task_dir.join("work");
     // The task-workspace branch (the only one that can error) gets its work
     // dir, so the Err arm is unreachable by construction.

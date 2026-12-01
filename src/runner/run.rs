@@ -81,7 +81,9 @@ impl TrackedRun {
         let default_timeout = flow_default_timeout(&flow);
         let inputs = resolved_inputs(&flow, extra_inputs);
         let art = RunArtifacts::adopt(&out_dir, &flow, &plan, &inputs)?;
-        let parallelism = flow.max_parallel.unwrap_or(flow.tasks.len())
+        let parallelism = flow
+            .max_parallel
+            .unwrap_or(flow.tasks.len())
             .clamp(1, Semaphore::MAX_PERMITS);
         Ok(TrackedRun {
             level_nodes: Default::default(),
@@ -210,7 +212,11 @@ impl TrackedRun {
             return Some(t.clone());
         }
         let topo = self.topology.read().expect("topology lock");
-        topo.added.iter().chain(self.flow.tasks.iter()).find(|t| t.id == id).cloned()
+        topo.added
+            .iter()
+            .chain(self.flow.tasks.iter())
+            .find(|t| t.id == id)
+            .cloned()
     }
 
     /// Register an operator edit for the task with this id (which must already
@@ -241,9 +247,7 @@ impl TrackedRun {
                 TaskStatus::Done => {
                     outputs.insert(id.clone(), node.output.clone());
                 }
-                TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stale
-                    if node.optional =>
-                {
+                TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stale if node.optional => {
                     outputs.insert(id.clone(), missing_output(id));
                 }
                 _ => {}
@@ -286,9 +290,13 @@ impl TrackedRun {
     /// registry lock makes admission atomic with the scheduler closing the level.
     pub(crate) fn reserve_level_retry(&self, id: &str) -> Result<Option<OwnedMutexGuard<()>>> {
         let nodes = self.level_nodes.lock().expect("level nodes lock");
-        nodes.get(id)
-            .map(|lock| lock.clone().try_lock_owned()
-                .map_err(|_| anyhow!("node '{id}' is still executing")))
+        nodes
+            .get(id)
+            .map(|lock| {
+                lock.clone()
+                    .try_lock_owned()
+                    .map_err(|_| anyhow!("node '{id}' is still executing"))
+            })
             .transpose()
     }
 
@@ -312,7 +320,11 @@ impl TrackedRun {
                 // never ran — settle it `Stopped`, not `Skipped` (a skip is
                 // dep-driven; this one is the operator's call).
                 if self.epoch() != epoch {
-                    emitter.emit(RunEvent::Finished(id, TaskStatus::Stopped, "(stopped by operator)"));
+                    emitter.emit(RunEvent::Finished(
+                        id,
+                        TaskStatus::Stopped,
+                        "(stopped by operator)",
+                    ));
                     emitter.mutate(|st| {
                         if let Some(n) = st.nodes.get_mut(id) {
                             n.status = TaskStatus::Stopped;
@@ -345,7 +357,11 @@ impl TrackedRun {
                 self.wait_deps_settled(emitter, id).await;
                 let Some(task) = self.task(id) else { continue };
                 if self.blocked(emitter, &task) {
-                    emitter.emit(RunEvent::Finished(id, TaskStatus::Skipped, "(a dependency did not complete)"));
+                    emitter.emit(RunEvent::Finished(
+                        id,
+                        TaskStatus::Skipped,
+                        "(a dependency did not complete)",
+                    ));
                     let blockers = self.blocker_names(emitter, &task);
                     emitter.mutate(|st| {
                         if let Some(n) = st.nodes.get_mut(id) {
@@ -398,7 +414,13 @@ impl TrackedRun {
     /// spawns, and shared by every sibling (see [`ExecMode::FirstRun`]).
     /// Returns only when every node of the level is terminal — the level
     /// barrier (D3).
-    pub(super) async fn run_level(&self, emitter: &Emitter, nodes: Vec<Task>, first_pass: bool, epoch: u64) {
+    pub(super) async fn run_level(
+        &self,
+        emitter: &Emitter,
+        nodes: Vec<Task>,
+        first_pass: bool,
+        epoch: u64,
+    ) {
         if nodes.is_empty() {
             return;
         }
@@ -408,7 +430,10 @@ impl TrackedRun {
             let owner = first_pass.then(|| {
                 let lock = Arc::new(AsyncMutex::new(()));
                 let guard = lock.clone().try_lock_owned().expect("new node lock");
-                self.level_nodes.lock().expect("level nodes lock").insert(task.id.clone(), lock);
+                self.level_nodes
+                    .lock()
+                    .expect("level nodes lock")
+                    .insert(task.id.clone(), lock);
                 guard
             });
             let emitter = emitter.clone();
@@ -418,28 +443,34 @@ impl TrackedRun {
             // never returns, so the JoinError branch below still knows which
             // node to settle.
             let id = task.id.clone();
-            handles.push((id, tokio::spawn(async move {
-                let _owner = owner;
-                let _permit = this.permits.acquire().await.expect("semaphore closed");
-                emitter.emit(RunEvent::Started(&task.id, &task.harness));
-                if let Err(e) = this.exec(&emitter, &task, ExecMode::FirstRun { outputs }, epoch).await {
-                    emitter.mutate(|st| {
-                        if let Some(n) = st.nodes.get_mut(&task.id) {
-                            n.status = TaskStatus::Failed;
-                            n.stderr = format!("driver error: {e:#}");
-                            n.finished_at = Some(now_secs());
-                        }
-                    });
-                }
-                if let Some(n) = emitter.snapshot().nodes.get(&task.id) {
-                    let detail = if n.status == TaskStatus::Failed {
-                        n.stderr.lines().next().unwrap_or("").to_owned()
-                    } else {
-                        first_line(&n.output)
-                    };
-                    emitter.emit(RunEvent::Finished(&n.id, n.status, &detail));
-                }
-            })));
+            handles.push((
+                id,
+                tokio::spawn(async move {
+                    let _owner = owner;
+                    let _permit = this.permits.acquire().await.expect("semaphore closed");
+                    emitter.emit(RunEvent::Started(&task.id, &task.harness));
+                    if let Err(e) = this
+                        .exec(&emitter, &task, ExecMode::FirstRun { outputs }, epoch)
+                        .await
+                    {
+                        emitter.mutate(|st| {
+                            if let Some(n) = st.nodes.get_mut(&task.id) {
+                                n.status = TaskStatus::Failed;
+                                n.stderr = format!("driver error: {e:#}");
+                                n.finished_at = Some(now_secs());
+                            }
+                        });
+                    }
+                    if let Some(n) = emitter.snapshot().nodes.get(&task.id) {
+                        let detail = if n.status == TaskStatus::Failed {
+                            n.stderr.lines().next().unwrap_or("").to_owned()
+                        } else {
+                            first_line(&n.output)
+                        };
+                        emitter.emit(RunEvent::Finished(&n.id, n.status, &detail));
+                    }
+                }),
+            ));
         }
         // Level barrier: await the whole level before returning. A panicked
         // task (JoinError) never reached a terminal write in exec, so it would
@@ -449,7 +480,11 @@ impl TrackedRun {
         // panic.
         for (id, h) in handles {
             if let Err(join_err) = h.await {
-                emitter.emit(RunEvent::Finished(&id, TaskStatus::Failed, &format!("task panicked: {join_err}")));
+                emitter.emit(RunEvent::Finished(
+                    &id,
+                    TaskStatus::Failed,
+                    &format!("task panicked: {join_err}"),
+                ));
                 let id2 = id.clone();
                 emitter.mutate(move |st| {
                     if let Some(n) = st.nodes.get_mut(&id2) {
@@ -468,18 +503,38 @@ impl TrackedRun {
     /// into transcript chat. Only reuse an unambiguous, completed attempt.
     pub(crate) fn restore_transcript_chats(&self, state: &mut crate::state::RunState) {
         let manifest = self.art.manifest.snapshot();
-        for node in state.nodes.values_mut().filter(|n| n.status == TaskStatus::Done && n.session.is_none()) {
-            let Some(task) = self.task(&node.id) else { continue };
-            if task.harness != node.harness || !connector_for(&self.flow, &task).is_ok_and(|c| c.transcript_chat) {
+        for node in state
+            .nodes
+            .values_mut()
+            .filter(|n| n.status == TaskStatus::Done && n.session.is_none())
+        {
+            let Some(task) = self.task(&node.id) else {
+                continue;
+            };
+            if task.harness != node.harness
+                || !connector_for(&self.flow, &task).is_ok_and(|c| c.transcript_chat)
+            {
                 continue;
             }
-            let Some(entry) = manifest.tasks.get(&node.id) else { continue };
+            let Some(entry) = manifest.tasks.get(&node.id) else {
+                continue;
+            };
             let digest = artifacts::sha256_hex(node.output.as_bytes());
-            let mut matches = entry.attempts.iter().filter(|(_, a)| a.status == "done"
-                && a.out.as_ref().is_some_and(|o| o.sha256 == digest));
+            let mut matches = entry.attempts.iter().filter(|(_, a)| {
+                a.status == "done" && a.out.as_ref().is_some_and(|o| o.sha256 == digest)
+            });
             if let Some((nonce, _)) = matches.next() {
-                if matches.next().is_none() && self.art.dirs.attempt_dir(&node.id, nonce).join("prompt.txt").is_file() {
-                    node.session = Some(SessionRef::Transcript { attempt: nonce.clone() });
+                if matches.next().is_none()
+                    && self
+                        .art
+                        .dirs
+                        .attempt_dir(&node.id, nonce)
+                        .join("prompt.txt")
+                        .is_file()
+                {
+                    node.session = Some(SessionRef::Transcript {
+                        attempt: nonce.clone(),
+                    });
                 }
             }
         }
@@ -505,17 +560,36 @@ impl TrackedRun {
     /// says plainly that the operator may have edited this by hand, so the
     /// agent builds on it instead of proposing the graph still in its session.
     fn graph_context(&self) -> String {
-        let value = self.canvas.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let value = self
+            .canvas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         canvas_prompt(value)
     }
 
-    pub async fn steer(&self, emitter: &Emitter, id: &str, text: &str, graph: Option<serde_json::Value>) -> Result<()> {
+    pub async fn steer(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        text: &str,
+        graph: Option<serde_json::Value>,
+    ) -> Result<()> {
         self.steer_with_context(emitter, id, text, graph, "").await
     }
 
-    pub(crate) async fn steer_with_context(&self, emitter: &Emitter, id: &str, text: &str, graph: Option<serde_json::Value>, context: &str) -> Result<()> {
+    pub(crate) async fn steer_with_context(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        text: &str,
+        graph: Option<serde_json::Value>,
+        context: &str,
+    ) -> Result<()> {
         install_death_handlers();
-        let task = self.task(id).ok_or_else(|| anyhow!("no such task '{id}'"))?;
+        let task = self
+            .task(id)
+            .ok_or_else(|| anyhow!("no such task '{id}'"))?;
 
         // Snapshot the session handle before mutating, so we can resume it.
         let session = emitter
@@ -537,7 +611,12 @@ impl TrackedRun {
         // exactly what they typed.
         let prompt = format!("{text}{}{context}", self.graph_context());
         let outcome = self
-            .exec(emitter, &task, ExecMode::Resume(session.clone(), prompt), self.epoch())
+            .exec(
+                emitter,
+                &task,
+                ExecMode::Resume(session.clone(), prompt),
+                self.epoch(),
+            )
             .await;
         match outcome {
             Ok(()) => {
@@ -594,7 +673,10 @@ impl TrackedRun {
         // Drop the old session so FirstRun mints a new one.
         self.reset_node(emitter, id);
         let outputs = self.outputs_snapshot(emitter);
-        if let Err(e) = self.exec(emitter, &task, ExecMode::FirstRun { outputs }, self.epoch()).await {
+        if let Err(e) = self
+            .exec(emitter, &task, ExecMode::FirstRun { outputs }, self.epoch())
+            .await
+        {
             // A driver-level failure must NOT leave the node zombie-Running:
             // the claim already flipped it to Running, and nothing else will
             // ever touch it again — record the failure honestly (the same
@@ -648,10 +730,7 @@ impl TrackedRun {
             if stale_ids.is_empty() {
                 continue;
             }
-            let stale: Vec<Task> = stale_ids
-                .iter()
-                .filter_map(|id| self.task(id))
-                .collect();
+            let stale: Vec<Task> = stale_ids.iter().filter_map(|id| self.task(id)).collect();
             // Review M4: a Stale node is only re-runnable when its deps are
             // Done *now* — an earlier level of this very pass may just have
             // refreshed them (topological order makes that the common case),
@@ -660,9 +739,8 @@ impl TrackedRun {
             // waiting keep `Stale` — one refresh click later they are picked
             // up — and record why, so the button silently skipping them is
             // not a mystery.
-            let (ready, waiting): (Vec<Task>, Vec<Task>) = stale
-                .into_iter()
-                .partition(|t| !self.blocked(emitter, t));
+            let (ready, waiting): (Vec<Task>, Vec<Task>) =
+                stale.into_iter().partition(|t| !self.blocked(emitter, t));
             for t in &waiting {
                 let snap = emitter.snapshot();
                 let blockers: Vec<&str> = t
@@ -676,7 +754,10 @@ impl TrackedRun {
                     })
                     .map(|s| s.as_str())
                     .collect();
-                let note = format!("rerun-stale held back: unfinished dependencies: {}", blockers.join(", "));
+                let note = format!(
+                    "rerun-stale held back: unfinished dependencies: {}",
+                    blockers.join(", ")
+                );
                 let id = t.id.clone();
                 emitter.mutate(move |st| {
                     if let Some(n) = st.nodes.get_mut(&id) {
@@ -774,7 +855,13 @@ impl TrackedRun {
     /// selects inside every child wait and answer park, a `Stopped` verdict
     /// ends the loop without retry, and a stop that lands between attempts
     /// breaks at the top rather than spawning one more.
-    async fn exec_inner(&self, emitter: &Emitter, task: &Task, mode: ExecMode, stop: &StopSet) -> Result<()> {
+    async fn exec_inner(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        mode: ExecMode,
+        stop: &StopSet,
+    ) -> Result<()> {
         let conn = connector_for(&self.flow, task)?;
         // `echo` participates as the scripted test probe (its reply is the
         // rendered prompt / resume text, so the whole supervision loop is
@@ -782,7 +869,10 @@ impl TrackedRun {
         let manual = matches!(mode, ExecMode::Resume(..));
         if !conn.is_agent && conn.id != "echo" {
             let nonce = mode_nonce(&mode, 0);
-            return self.exec_once(emitter, task, &mode, &nonce, None, false, stop).await.map(|_| ());
+            return self
+                .exec_once(emitter, task, &mode, &nonce, None, false, stop)
+                .await
+                .map(|_| ());
         }
         let settings = supervision_settings(&self.flow, task, self.unattended);
         let mut nudges_left = if manual { 0 } else { settings.nudges };
@@ -798,7 +888,9 @@ impl TrackedRun {
                 break;
             }
             let nonce = mode_nonce(&mode, attempt_no);
-            let verdict = self.exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop).await?;
+            let verdict = self
+                .exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop)
+                .await?;
             let node = emitter.snapshot().nodes.get(&task.id).cloned();
             let Some(n) = node else { break };
 
@@ -812,13 +904,24 @@ impl TrackedRun {
                 // inside `exec_once` — no retry, no nudge, no proposal gate.
                 Verdict::Stopped => break,
                 Verdict::CoddyStepLimit(steps) => {
-                    let Some(SessionRef::Coddy { sessions_dir, session_id }) = n.session else { break };
-                    if nudges_left == 0 { break; }
+                    let Some(SessionRef::Coddy {
+                        sessions_dir,
+                        session_id,
+                    }) = n.session
+                    else {
+                        break;
+                    };
+                    if nudges_left == 0 {
+                        break;
+                    }
                     nudges_left -= 1;
                     Self::watchdog_note(emitter, &task.id, format!(
                         "[watchdog] Coddy hit its limit of {steps} steps. Requesting the final report in the same session."
                     ));
-                    mode = ExecMode::CoddySummary { sessions_dir, session_id };
+                    mode = ExecMode::CoddySummary {
+                        sessions_dir,
+                        session_id,
+                    };
                     continue;
                 }
                 Verdict::Retry(reason) if retries_left > 0 => {
@@ -830,12 +933,13 @@ impl TrackedRun {
                         format!("[watchdog] attempt failed ({reason}) — restarting from scratch, {retries_left} retries left"),
                     );
                     self.reset_node(emitter, &task.id);
-                    mode = ExecMode::FirstRun { outputs: self.outputs_snapshot(emitter) };
+                    mode = ExecMode::FirstRun {
+                        outputs: self.outputs_snapshot(emitter),
+                    };
                     continue;
                 }
-                Verdict::Ask(_) if settings.unattended
-                    && auto_answers_left > 0
-                    && resumable(&n.session) =>
+                Verdict::Ask(_)
+                    if settings.unattended && auto_answers_left > 0 && resumable(&n.session) =>
                 {
                     auto_answers_left -= 1;
                     Self::watchdog_note(
@@ -851,7 +955,10 @@ impl TrackedRun {
                     continue;
                 }
                 Verdict::Ask(_) if !settings.unattended && resumable(&n.session) => {
-                    let Some(answer) = self.wait_for_answers(emitter, &task.id, settings.ask_timeout_secs, stop).await else {
+                    let Some(answer) = self
+                        .wait_for_answers(emitter, &task.id, settings.ask_timeout_secs, stop)
+                        .await
+                    else {
                         break;
                     };
                     // The answer is a fresh planner turn too, so it reasons from
@@ -895,7 +1002,11 @@ impl TrackedRun {
     fn watchdog_note(emitter: &Emitter, id: &str, text: String) {
         emitter.emit(RunEvent::Watchdog(id, &text));
         emitter.append_turn(id, Role::System, text);
-        emitter.mutate(|st| if let Some(n) = st.nodes.get_mut(id) { n.nudges.push(now_secs()) });
+        emitter.mutate(|st| {
+            if let Some(n) = st.nodes.get_mut(id) {
+                n.nudges.push(now_secs())
+            }
+        });
     }
 
     /// The propose→validate→(fix) gate, run once when a chat node's turn is
@@ -1006,8 +1117,18 @@ impl TrackedRun {
         None
     }
 
-    async fn wait_for_answers(&self, emitter: &Emitter, id: &str, timeout_secs: u64, stop: &StopSet) -> Option<String> {
-        emitter.append_turn(id, Role::System, "[watchdog] waiting for the operator's answers");
+    async fn wait_for_answers(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        timeout_secs: u64,
+        stop: &StopSet,
+    ) -> Option<String> {
+        emitter.append_turn(
+            id,
+            Role::System,
+            "[watchdog] waiting for the operator's answers",
+        );
         let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(timeout_secs));
         loop {
             // notify_waiters wakes all registered nodes. Register before checking
@@ -1023,7 +1144,8 @@ impl TrackedRun {
                 if let Some(q) = open.iter().find(|q| q.answer.is_none()) {
                     n.ask = Some(format!("ASK: {}", q.text));
                     n.status = TaskStatus::Waiting;
-                    let expired = timeout_secs > 0 && deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
+                    let expired = timeout_secs > 0
+                        && deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
                     n.stderr = if self.operator_input_closed.load(Ordering::Relaxed) {
                         "watchdog: operator input closed before an answer".into()
                     } else if expired {
@@ -1038,15 +1160,21 @@ impl TrackedRun {
                     response = Some(if open.len() == 1 && !open[0].inline {
                         open[0].answer.clone().expect("answered")
                     } else {
-                        open.iter().map(|q| format!("{} — {}", q.text, q.answer.as_deref().unwrap()))
-                            .collect::<Vec<_>>().join("\n")
+                        open.iter()
+                            .map(|q| format!("{} — {}", q.text, q.answer.as_deref().unwrap()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     });
                     n.status = TaskStatus::Running;
                 }
-                for q in &mut open { q.closed = true; }
+                for q in &mut open {
+                    q.closed = true;
+                }
                 n.ask = None;
             });
-            if failed || response.is_some() { return response; }
+            if failed || response.is_some() {
+                return response;
+            }
             // The operator's stop unparks a Waiting node too — settled
             // `Stopped`, not `Failed`, and never reaching the deadline arm.
             let parked = async move {
@@ -1071,7 +1199,14 @@ impl TrackedRun {
         self.answer_question(emitter, id, None, text, None)
     }
 
-    pub fn answer_question(&self, emitter: &Emitter, id: &str, question_id: Option<usize>, text: &str, graph: Option<serde_json::Value>) -> Result<()> {
+    pub fn answer_question(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        question_id: Option<usize>,
+        text: &str,
+        graph: Option<serde_json::Value>,
+    ) -> Result<()> {
         anyhow::ensure!(!text.trim().is_empty(), "empty answer");
         // Remember the board BEFORE waking the parked loop: its ASK-answer
         // resume reads `graph_context()` the instant `notify_waiters` lands, so
@@ -1080,17 +1215,33 @@ impl TrackedRun {
         self.set_canvas(graph);
         let mut accepted = false;
         emitter.mutate(|st| {
-            let Some(n) = st.nodes.get_mut(id) else { return };
-            if !matches!(n.status, TaskStatus::Running | TaskStatus::Waiting) { return; }
-            let mut matching = n.questions.iter_mut().filter(|q| !q.closed && q.answer.is_none()
-                && question_id.map_or(n.status == TaskStatus::Waiting, |qid| q.id == qid));
+            let Some(n) = st.nodes.get_mut(id) else {
+                return;
+            };
+            if !matches!(n.status, TaskStatus::Running | TaskStatus::Waiting) {
+                return;
+            }
+            let mut matching = n.questions.iter_mut().filter(|q| {
+                !q.closed
+                    && q.answer.is_none()
+                    && question_id.map_or(n.status == TaskStatus::Waiting, |qid| q.id == qid)
+            });
             let Some(q) = matching.next() else { return };
-            if matching.next().is_some() { return; }
+            if matching.next().is_some() {
+                return;
+            }
             q.answer = Some(text.to_owned());
-            n.turns.push(crate::state::Turn { role: Role::Human, text: text.to_owned(), ts: now_secs() });
+            n.turns.push(crate::state::Turn {
+                role: Role::Human,
+                text: text.to_owned(),
+                ts: now_secs(),
+            });
             accepted = true;
         });
-        anyhow::ensure!(accepted, "question is closed, already answered, or requires a question_id");
+        anyhow::ensure!(
+            accepted,
+            "question is closed, already answered, or requires a question_id"
+        );
         self.answers.notify_waiters();
         Ok(())
     }
@@ -1099,7 +1250,16 @@ impl TrackedRun {
     /// status/transcript/output/artifacts and returning the recorded verdict. An `Err` is a
     /// driver-level failure (bad argv, unresolvable prompt).
     #[allow(clippy::too_many_arguments)]
-    async fn exec_once(&self, emitter: &Emitter, task: &Task, mode: &ExecMode, nonce: &str, supervision: Option<&Settings>, supervise_failures: bool, stop: &StopSet) -> Result<Verdict> {
+    async fn exec_once(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        mode: &ExecMode,
+        nonce: &str,
+        supervision: Option<&Settings>,
+        supervise_failures: bool,
+        stop: &StopSet,
+    ) -> Result<Verdict> {
         let conn = connector_for(&self.flow, task)?;
         let timeout = timeout_for(task, self.default_timeout);
         let started_at = now_secs();
@@ -1111,7 +1271,7 @@ impl TrackedRun {
         let work_dir = self.art.dirs.work_dir(&task.id);
         let (attempt_dir, nonce) = self.art.dirs.claim_attempt(&task.id, nonce)?;
         let ctx = PromptCtx {
-                run_dir: Some(self.art.dirs.root().to_path_buf()),
+            run_dir: Some(self.art.dirs.root().to_path_buf()),
             task_dir: Some(task_dir.clone()),
             work_dir: Some(work_dir.clone()),
             project_dir: self.art.project_dir.clone(),
@@ -1133,21 +1293,42 @@ impl TrackedRun {
             // render None, so echo's byte-exact test outputs are unaffected.
             let skills = skill_block(&self.flow, task)?;
             let reply = match mode {
-                ExecMode::FirstRun { outputs } => render_prompt(task, &self.inputs, outputs, &ctx, None, skills.as_deref())?,
+                ExecMode::FirstRun { outputs } => {
+                    render_prompt(task, &self.inputs, outputs, &ctx, None, skills.as_deref())?
+                }
                 ExecMode::Resume(_, human) => human.clone(),
                 ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
             };
             if supervision.is_some_and(|s| s.ask && !s.unattended) {
                 publish_questions(emitter, &task.id, &reply, &mut None);
             }
-            let verdict = attempt_verdict(&Attempt { reply: &reply, success: true, timed_out: false, exit_code: Some(0) },
-                supervision.filter(|_| supervise_failures), true);
-            let verdict = question_verdict(emitter, &task.id, verdict, true, supervision.is_some_and(|s| s.unattended));
+            let verdict = attempt_verdict(
+                &Attempt {
+                    reply: &reply,
+                    success: true,
+                    timed_out: false,
+                    exit_code: Some(0),
+                },
+                supervision.filter(|_| supervise_failures),
+                true,
+            );
+            let verdict = question_verdict(
+                emitter,
+                &task.id,
+                verdict,
+                true,
+                supervision.is_some_and(|s| s.unattended),
+            );
             let error = verdict_failure(&verdict);
-            let status = if error.is_some() { TaskStatus::Failed } else { TaskStatus::Done };
+            let status = if error.is_some() {
+                TaskStatus::Failed
+            } else {
+                TaskStatus::Done
+            };
             let _ = tokio::fs::write(attempt_dir.join("prompt.txt"), &reply).await;
             let _ = tokio::fs::write(attempt_dir.join("out.txt"), &reply).await;
-            let _ = tokio::fs::write(attempt_dir.join("err.txt"), error.as_deref().unwrap_or("")).await;
+            let _ =
+                tokio::fs::write(attempt_dir.join("err.txt"), error.as_deref().unwrap_or("")).await;
             let _ = artifacts::write_meta(
                 &attempt_dir,
                 &AttemptMeta {
@@ -1189,7 +1370,11 @@ impl TrackedRun {
             emitter.mutate(|st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
                     n.session = Some(SessionRef::Echo);
-                    n.turns.push(crate::state::Turn { role: Role::Agent, text: reply.clone(), ts: now_secs() });
+                    n.turns.push(crate::state::Turn {
+                        role: Role::Agent,
+                        text: reply.clone(),
+                        ts: now_secs(),
+                    });
                     n.output = reply.clone();
                     n.status = question_status(n, status, &verdict);
                     n.stderr = error.clone().unwrap_or_default();
@@ -1211,7 +1396,14 @@ impl TrackedRun {
                     None
                 };
                 let skills = skill_block(&self.flow, task)?;
-                let prompt = render_prompt(task, &self.inputs, outputs, &ctx, preamble.as_deref(), skills.as_deref())?;
+                let prompt = render_prompt(
+                    task,
+                    &self.inputs,
+                    outputs,
+                    &ctx,
+                    preamble.as_deref(),
+                    skills.as_deref(),
+                )?;
                 let mut sp = connectors::plan(&conn, task, &prompt, flag_cwd.as_deref())?;
                 // Coddy: mint a fixed session id and isolate it so a sibling
                 // task in the same cwd can never be the "most recent".
@@ -1231,7 +1423,9 @@ impl TrackedRun {
                         session_id: sid,
                     })
                 } else if conn.transcript_chat {
-                    Some(SessionRef::Transcript { attempt: nonce.clone() })
+                    Some(SessionRef::Transcript {
+                        attempt: nonce.clone(),
+                    })
                 } else {
                     // Codex (`--json`) and OpenCode (`--format json`): stream a
                     // machine format so the reply + session key come off stdout.
@@ -1244,12 +1438,21 @@ impl TrackedRun {
                 (sp, session, prompt)
             }
             ExecMode::Resume(SessionRef::Transcript { attempt }, human) => {
-                anyhow::ensure!(conn.transcript_chat, "transcript chat disabled for {}", conn.id);
-                anyhow::ensure!(Path::new(attempt).file_name() == Some(attempt.as_ref()), "invalid attempt id");
+                anyhow::ensure!(
+                    conn.transcript_chat,
+                    "transcript chat disabled for {}",
+                    conn.id
+                );
+                anyhow::ensure!(
+                    Path::new(attempt).file_name() == Some(attempt.as_ref()),
+                    "invalid attempt id"
+                );
                 let previous = self.art.dirs.attempt_dir(&task.id, attempt);
-                let prior_prompt = tokio::fs::read_to_string(previous.join("prompt.txt")).await
+                let prior_prompt = tokio::fs::read_to_string(previous.join("prompt.txt"))
+                    .await
                     .context("reading the previous conversation prompt")?;
-                let reply = tokio::fs::read_to_string(previous.join("out.txt")).await
+                let reply = tokio::fs::read_to_string(previous.join("out.txt"))
+                    .await
                     .context("reading the previous agent reply")?;
                 let protocol = if prior_prompt.contains("# Operator communication protocol") {
                     None
@@ -1262,18 +1465,33 @@ impl TrackedRun {
                     continued.prompt_via = PromptVia::File;
                 }
                 let sp = connectors::plan(&continued, task, &prompt, flag_cwd.as_deref())?;
-                (sp, Some(SessionRef::Transcript { attempt: nonce.clone() }), prompt)
+                (
+                    sp,
+                    Some(SessionRef::Transcript {
+                        attempt: nonce.clone(),
+                    }),
+                    prompt,
+                )
             }
             ExecMode::Resume(session, human) => {
                 let sp = connectors::resume_plan(&conn, session, human, Some(&cwd), &task.args)?;
                 // Reuse the stored session handle (context must persist).
                 (sp, Some(session.clone()), human.clone())
             }
-            ExecMode::CoddySummary { sessions_dir, session_id } => {
+            ExecMode::CoddySummary {
+                sessions_dir,
+                session_id,
+            } => {
                 let prompt = crate::watchdog::CODDY_SUMMARY;
                 let mut sp = connectors::plan(&conn, task, prompt, flag_cwd.as_deref())?;
-                connectors::insert_track_args(&mut sp.argv, connectors::track_args(&conn, session_id, sessions_dir));
-                let session = SessionRef::Coddy { sessions_dir: sessions_dir.clone(), session_id: session_id.clone() };
+                connectors::insert_track_args(
+                    &mut sp.argv,
+                    connectors::track_args(&conn, session_id, sessions_dir),
+                );
+                let session = SessionRef::Coddy {
+                    sessions_dir: sessions_dir.clone(),
+                    session_id: session_id.clone(),
+                };
                 (sp, Some(session), prompt.to_owned())
             }
         };
@@ -1281,7 +1499,9 @@ impl TrackedRun {
         // The attempt's prompt: the rendered prompt on a first run, the human
         // message on a steer. Kept forever (provenance); File-mode harnesses
         // get its path substituted into argv, replacing the deleted temp file.
-        tokio::fs::write(attempt_dir.join("prompt.txt"), &prompt).await.with_context(|| "writing prompt file")?;
+        tokio::fs::write(attempt_dir.join("prompt.txt"), &prompt)
+            .await
+            .with_context(|| "writing prompt file")?;
         if sp.file_prompt.is_some() {
             // The runs root is often relative (`zori-runs`) and the child
             // resolves argv paths against ITS cwd (the task work dir), so the
@@ -1332,7 +1552,13 @@ impl TrackedRun {
             &task.id,
             emitter,
             (coddy_live || extend).then(|| Activity::new(harness_session.as_ref()).extend(extend)),
-            supervision.filter(|s| !summarizing && s.ask && !s.unattended && crate::watchdog::preamble_applies(&conn))
+            supervision
+                .filter(|s| {
+                    !summarizing
+                        && s.ask
+                        && !s.unattended
+                        && crate::watchdog::preamble_applies(&conn)
+                })
                 .map(|_| conn.id.clone()),
             stop,
         )
@@ -1350,22 +1576,49 @@ impl TrackedRun {
                     (!ev.turn_completed && !ev.agent_messages.is_empty())
                         .then(|| "Codex stream ended before turn.completed".to_owned())
                 });
-                let sess = ev.thread_id.map(|thread_id| SessionRef::Codex { thread_id });
-                (ev.agent_messages.join("\n\n"), ev.agent_messages.pop(), sess.or(harness_session), error)
+                let sess = ev
+                    .thread_id
+                    .map(|thread_id| SessionRef::Codex { thread_id });
+                (
+                    ev.agent_messages.join("\n\n"),
+                    ev.agent_messages.pop(),
+                    sess.or(harness_session),
+                    error,
+                )
             }
             "opencode" => {
                 let ev = connectors::parse_opencode_jsonl(&out.stdout);
                 let final_reply = ev.agent_texts[ev.final_step_start..].join("\n\n");
-                let facts = Attempt { reply: &final_reply, success: out.success, timed_out: out.timed_out, exit_code: out.exit_code };
+                let facts = Attempt {
+                    reply: &final_reply,
+                    success: out.success,
+                    timed_out: out.timed_out,
+                    exit_code: out.exit_code,
+                };
                 let accept = supervision.is_some_and(|s| s.ask || s.retry > 0 || s.nudges > 0)
                     && crate::watchdog::accept_opencode_report(&facts, &ev);
-                let sess = ev.session_id.map(|session_id| SessionRef::Opencode { session_id });
+                let sess = ev
+                    .session_id
+                    .map(|session_id| SessionRef::Opencode { session_id });
                 if accept {
                     accepted_warning = ev.late_input_error;
-                    (final_reply.clone(), Some(final_reply), sess.or(harness_session), None)
+                    (
+                        final_reply.clone(),
+                        Some(final_reply),
+                        sess.or(harness_session),
+                        None,
+                    )
                 } else {
-                    let error = ev.error.or(ev.late_input_error).or_else(|| ev.step_open.then(|| "OpenCode stream ended before step_finish".to_owned()));
-                    (ev.agent_texts.join("\n\n"), Some(final_reply), sess.or(harness_session), error)
+                    let error = ev.error.or(ev.late_input_error).or_else(|| {
+                        ev.step_open
+                            .then(|| "OpenCode stream ended before step_finish".to_owned())
+                    });
+                    (
+                        ev.agent_texts.join("\n\n"),
+                        Some(final_reply),
+                        sess.or(harness_session),
+                        error,
+                    )
                 }
             }
             _ => (out.stdout.clone(), None, harness_session, None),
@@ -1384,11 +1637,17 @@ impl TrackedRun {
             _ => None,
         };
         let mut verdict = harness_verdict.unwrap_or_else(|| {
-            attempt_verdict(&facts, supervision.filter(|_| supervise_failures), resumable(&resolved_session))
+            attempt_verdict(
+                &facts,
+                supervision.filter(|_| supervise_failures),
+                resumable(&resolved_session),
+            )
         });
         if conn.id == "devin" && conn.transcript_chat && facts.success && verdict == Verdict::Ok {
             if let Some(settings) = supervision.filter(|s| s.ask) {
-                if let Some(text) = crate::watchdog::devin_access_question(&agent_reply, &out.stderr) {
+                if let Some(text) =
+                    crate::watchdog::devin_access_question(&agent_reply, &out.stderr)
+                {
                     if !settings.unattended {
                         publish_questions(emitter, &task.id, &format!("ASK: {text}"), &mut None);
                     }
@@ -1396,10 +1655,20 @@ impl TrackedRun {
                 }
             }
         }
-        let verdict = question_verdict(emitter, &task.id, verdict, resumable(&resolved_session), supervision.is_some_and(|s| s.unattended));
+        let verdict = question_verdict(
+            emitter,
+            &task.id,
+            verdict,
+            resumable(&resolved_session),
+            supervision.is_some_and(|s| s.unattended),
+        );
         // The operator's stop overrides whatever the truncated stream looked
         // like — a stopped attempt is never a failure and never retried.
-        let verdict = if out.stopped { Verdict::Stopped } else { verdict };
+        let verdict = if out.stopped {
+            Verdict::Stopped
+        } else {
+            verdict
+        };
         // Review (minor): when the JSONL stream also broke at the moment the
         // timeout fired, only the timeout reached the operator — the truncated
         // stream was visible nowhere but in stdout.log. Keep the timeout as the
@@ -1408,14 +1677,20 @@ impl TrackedRun {
         let fail_reason = if out.stopped {
             Some("stopped by operator".to_string())
         } else if out.timed_out {
-            let mut reason = format!("TIMED OUT after {}s (killed with its process group)", out.timeout.as_secs());
+            let mut reason = format!(
+                "TIMED OUT after {}s (killed with its process group)",
+                out.timeout.as_secs()
+            );
             if let Some(se) = &stream_error {
                 reason.push_str(&format!("; stream also failed: {se}"));
             }
             Some(reason)
         } else if !facts.success && stream_error.is_none() {
-            Some(out.exit_code.map(|c| format!("exited with code {c}"))
-                .unwrap_or_else(|| "killed by signal (no exit code)".into()))
+            Some(
+                out.exit_code
+                    .map(|c| format!("exited with code {c}"))
+                    .unwrap_or_else(|| "killed by signal (no exit code)".into()),
+            )
         } else {
             verdict_failure(&verdict)
         };
@@ -1451,11 +1726,17 @@ impl TrackedRun {
         let ended_at = now_secs();
         let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
         let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
-        if (fail_reason.is_some() || accepted_warning.is_some()) && matches!(conn.id.as_str(), "codex" | "opencode") {
+        if (fail_reason.is_some() || accepted_warning.is_some())
+            && matches!(conn.id.as_str(), "codex" | "opencode")
+        {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }
         let session = resolved_session.clone().or_else(|| {
-            emitter.snapshot().nodes.get(&task.id).and_then(|n| n.session.clone())
+            emitter
+                .snapshot()
+                .nodes
+                .get(&task.id)
+                .and_then(|n| n.session.clone())
         });
         let _ = artifacts::write_meta(
             &attempt_dir,

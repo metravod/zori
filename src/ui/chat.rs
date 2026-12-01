@@ -51,17 +51,28 @@ CANVAS. A valid graph from a zori block lands on the canvas next to the chat by 
 /// Point the planner to the selected run even when its working directory is
 /// another project. Read fresh artifacts when answering follow-up questions.
 pub(super) fn planner_run_context(state: &AppState, id: Option<&str>) -> Result<String, ApiError> {
-    let Some(id) = id else { return Ok(String::new()); };
+    let Some(id) = id else {
+        return Ok(String::new());
+    };
     let snap = lookup(state, id)?.emitter.snapshot();
     let dir = crate::artifacts::absolute(&state.runs_root.join(id));
-    let nodes: Vec<_> = snap.nodes.values().map(|n| json!({
-        "node": n.id, "status": n.status, "exit": n.exit_code,
-        "diagnostic": n.stderr.chars().take(320).collect::<String>(),
-        "output_chars": n.output.chars().count(),
-    })).collect();
-    Ok(format!("\n\nOpen run {id}. Node states: {}. Artifact directory: {}. \
+    let nodes: Vec<_> = snap
+        .nodes
+        .values()
+        .map(|n| {
+            json!({
+                "node": n.id, "status": n.status, "exit": n.exit_code,
+                "diagnostic": n.stderr.chars().take(320).collect::<String>(),
+                "output_chars": n.output.chars().count(),
+            })
+        })
+        .collect();
+    Ok(format!(
+        "\n\nOpen run {id}. Node states: {}. Artifact directory: {}. \
         To analyze, read manifest.json and the files of the relevant attempt in this directory.",
-        json!(nodes), dir.display()))
+        json!(nodes),
+        dir.display()
+    ))
 }
 
 pub(super) async fn start_chat(
@@ -71,10 +82,16 @@ pub(super) async fn start_chat(
     let conn = crate::connectors::resolve(&req.harness, None)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     if !conn.is_agent || !conn.supports_model || !crate::connectors::steerable(&conn) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "chat needs a resumable agent with model selection".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "chat needs a resumable agent with model selection".into(),
+        ));
     }
     if req.prompt.trim().is_empty() || req.model.trim().is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "chat needs a prompt and a model".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "chat needs a prompt and a model".into(),
+        ));
     }
     // Interpolate once from an input. References typed in a chat message are literal text.
     // By default the chat node carries BOTH built-in planner skills: the
@@ -84,7 +101,10 @@ pub(super) async fn start_chat(
     // run»). An explicit `skills` list from the UI — including an empty one —
     // overrides the default set, so a plain chat without them is reachable.
     // (skills cloned, not moved: `chat_flow_yaml` below borrows the whole req)
-    let skills = req.skills.clone().unwrap_or_else(|| vec!["zori-config".to_string(), "zori-planner".to_string()]);
+    let skills = req
+        .skills
+        .clone()
+        .unwrap_or_else(|| vec!["zori-config".to_string(), "zori-planner".to_string()]);
     // The project folder resolves BEFORE anything is booted: a typo'd path
     // must come back as one clear error, not as a run whose agent quietly
     // spawns somewhere odd.
@@ -126,7 +146,8 @@ pub(super) async fn start_chat(
     let context = planner_run_context(&state, req.attached_run.as_deref())?;
     let yaml = chat_flow_yaml(&req, &skills, &out, project_dir.as_deref(), &context)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let id = boot_flow(state, &yaml, None, Vec::new(), None).await
+    let id = boot_flow(state, &yaml, None, Vec::new(), None)
+        .await
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(json!({"run_id": id})))
 }
@@ -154,9 +175,14 @@ pub(super) fn resolve_project_dir(raw: &str) -> Result<std::path::PathBuf, Strin
     }
     let expanded = crate::artifacts::expand_tilde(Path::new(raw));
     let unavailable = |path: &Path, e: std::io::Error| {
-        format!("project folder unavailable: {raw} (→ {}): {e}", path.display())
+        format!(
+            "project folder unavailable: {raw} (→ {}): {e}",
+            path.display()
+        )
     };
-    let abs = expanded.canonicalize().map_err(|e| unavailable(&expanded, e))?;
+    let abs = expanded
+        .canonicalize()
+        .map_err(|e| unavailable(&expanded, e))?;
     let metadata = abs.metadata().map_err(|e| unavailable(&abs, e))?;
     if !metadata.is_dir() {
         return Err(format!(
@@ -174,7 +200,8 @@ fn check_directory_access(dir: &Path) -> std::io::Result<()> {
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     // SAFETY: path is a live, NUL-terminated string. X_OK checks the search
     // permission needed to enter a directory, independently of list access.
-    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } != 0 {
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } != 0
+    {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -204,7 +231,10 @@ pub(super) fn chat_flow_yaml(
         "tasks": [{"id": "chat", "harness": req.harness, "model": req.model,
                    "in": "${inputs.message}", "out": out, "skills": skills}]
     });
-    let context = format!("{}{run_context}", crate::runner::canvas_prompt(req.graph.clone()));
+    let context = format!(
+        "{}{run_context}",
+        crate::runner::canvas_prompt(req.graph.clone())
+    );
     if !context.is_empty() {
         flow["inputs"]["context"] = json!(context);
         flow["tasks"][0]["in"] = json!("${inputs.message}${inputs.context}");

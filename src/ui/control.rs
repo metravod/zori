@@ -54,7 +54,11 @@ pub(super) struct RerunReq {
 pub(super) fn rerunnable(status: TaskStatus) -> bool {
     matches!(
         status,
-        TaskStatus::Done | TaskStatus::Stale | TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stopped
+        TaskStatus::Done
+            | TaskStatus::Stale
+            | TaskStatus::Failed
+            | TaskStatus::Skipped
+            | TaskStatus::Stopped
     )
 }
 
@@ -78,7 +82,9 @@ pub(super) fn validate_task_edit(
     // Empty `in` is allowed when deps feed the prompt (edge-carried data);
     // an edit must still keep the node able to produce a prompt at all.
     if incoming.in_field.trim().is_empty() && incoming.depends_on.is_empty() {
-        return Err(format!("task '{node}': prompt (in) is empty (and no dependencies feed it)"));
+        return Err(format!(
+            "task '{node}': prompt (in) is empty (and no dependencies feed it)"
+        ));
     }
     // Effective deps must not move: explicit depends_on plus the ${steps…}
     // references (the save path auto-wires the same refs into edges).
@@ -115,10 +121,18 @@ pub(super) fn validate_task_edit(
 pub(super) fn slug(name: &str) -> String {
     let mut s = String::with_capacity(name.len());
     for c in name.chars() {
-        s.push(if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' });
+        s.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '-'
+        });
     }
     let s = s.trim_matches('-').to_string();
-    if s.is_empty() { "run".to_string() } else { s }
+    if s.is_empty() {
+        "run".to_string()
+    } else {
+        s
+    }
 }
 
 pub(super) fn epoch_secs() -> u64 {
@@ -180,8 +194,13 @@ pub(super) async fn steer(
     // not lock the transcript.
     let context = planner_run_context(&state, req.attached_run.as_deref())?;
     let emitter = m.emitter.clone();
-    claim_node(&emitter, &req.node, &[TaskStatus::Done, TaskStatus::Stopped], NodeAction::Steer)
-        .map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
+    claim_node(
+        &emitter,
+        &req.node,
+        &[TaskStatus::Done, TaskStatus::Stopped],
+        NodeAction::Steer,
+    )
+    .map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
     let node = req.node.clone();
     let text = req.text.clone();
     // The live canvas the operator sent with this turn (may be absent from an
@@ -195,7 +214,10 @@ pub(super) async fn steer(
     let watch = emitter.clone();
     let handle = tokio::spawn(async move {
         let _guard = lock.lock().await;
-        if let Err(e) = tracked.steer_with_context(&emitter, &node, &text, graph, &context).await {
+        if let Err(e) = tracked
+            .steer_with_context(&emitter, &node, &text, graph, &context)
+            .await
+        {
             eprintln!("steer '{node}' failed: {e:#}");
         }
     });
@@ -252,7 +274,12 @@ pub(super) async fn rerun(
                 format!("node '{}' is {}, not re-runnable", req.node, other.label()),
             ))
         }
-        None => return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node))),
+        None => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no node '{}'", req.node),
+            ))
+        }
     }
 
     // A rerun may carry the corrected task from the canvas. Validate against
@@ -262,12 +289,13 @@ pub(super) async fn rerun(
     let incoming: Option<crate::config::Task> = match &req.task {
         None => None,
         Some(tval) => {
-            let incoming: crate::config::Task = serde_json::from_value(tval.clone())
-                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid task spec: {e}")))?;
-            let existing = m
-                .tracked
-                .task(&req.node)
-                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node)))?;
+            let incoming: crate::config::Task =
+                serde_json::from_value(tval.clone()).map_err(|e| {
+                    ApiError(StatusCode::BAD_REQUEST, format!("invalid task spec: {e}"))
+                })?;
+            let existing = m.tracked.task(&req.node).ok_or_else(|| {
+                ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node))
+            })?;
             validate_task_edit(&req.node, &existing, &incoming, &m.tracked.flow)
                 .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
             Some(incoming)
@@ -294,7 +322,8 @@ pub(super) async fn rerun(
     // does). A failed node in the active level can reserve the barrier
     // so pending consumers will see its corrected output.
     let level_retry = if prev == Some(TaskStatus::Failed) {
-        m.tracked.reserve_level_retry(&req.node)
+        m.tracked
+            .reserve_level_retry(&req.node)
             .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?
     } else {
         None
@@ -385,7 +414,12 @@ pub(super) async fn rerun(
         let _level_retry = level_retry;
         if let Err(e) = handle.await {
             eprintln!("rerun driver for '{watch_node}' died: {e:?}");
-            release_claim(&watch, &watch_node, prev, &format!("rerun driver died: {e}"));
+            release_claim(
+                &watch,
+                &watch_node,
+                prev,
+                &format!("rerun driver died: {e}"),
+            );
         }
     });
     Ok(Json(ack))
@@ -465,9 +499,7 @@ pub(super) async fn stop(
                         format!("node '{node}' is {}, nothing to stop", other.label()),
                     ))
                 }
-                None => {
-                    return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))
-                }
+                None => return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'"))),
             }
         }
     }
@@ -485,7 +517,10 @@ pub(super) async fn patch_graph(
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
     if m.emitter.snapshot().is_chat {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "a planner chat has no editable graph".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "a planner chat has no editable graph".into(),
+        ));
     }
     let added = m
         .tracked
@@ -510,11 +545,15 @@ pub(super) async fn run_flow(
 }
 
 fn persist_run_flow(m: &RunHandle) {
-    let Some(dir) = m.emitter.snapshot().out_dir else { return };
+    let Some(dir) = m.emitter.snapshot().out_dir else {
+        return;
+    };
     let path = dir.join("flow.yml");
     let written = spec_to_yaml(&m.tracked.effective_flow())
         .map_err(|e| e.1)
-        .and_then(|yaml| std::fs::write(&path, yaml).map_err(|e| format!("writing {}: {e}", path.display())));
+        .and_then(|yaml| {
+            std::fs::write(&path, yaml).map_err(|e| format!("writing {}: {e}", path.display()))
+        });
     match written {
         Ok(()) => m.emitter.mutate(|st| st.flow_path = path.clone()),
         Err(e) => eprintln!("warning: could not persist the edited graph: {e}"),
@@ -631,12 +670,7 @@ pub(super) fn claim_node(
 /// reason recorded in `stderr` rather than swallowed. Only a node still
 /// marked `Running` is rolled back: if a fresh claim has since flipped it,
 /// that driver owns the status now and this stale report must not steal it.
-fn release_claim(
-    emitter: &Emitter,
-    node: &str,
-    prev: Option<TaskStatus>,
-    reason: &str,
-) {
+fn release_claim(emitter: &Emitter, node: &str, prev: Option<TaskStatus>, reason: &str) {
     let reason = reason.to_string();
     let restore = prev.unwrap_or(TaskStatus::Failed);
     let node = node.to_string();
@@ -745,14 +779,24 @@ pub(super) async fn boot_flow(
         .tasks
         .iter()
         .filter(|t| closure.as_ref().is_none_or(|set| set.contains(&t.id)))
-        .map(|t| (t.id.clone(), t.harness.clone(), t.model.clone(), t.optional, t.depends_on.clone()))
+        .map(|t| {
+            (
+                t.id.clone(),
+                t.harness.clone(),
+                t.model.clone(),
+                t.optional,
+                t.depends_on.clone(),
+            )
+        })
         .collect();
     let is_chat = flow_path.is_none();
     let flow_path = match flow_path {
         Some(path) => path,
         None => {
             let path = run_dir.join("chat.yml");
-            tokio::fs::write(&path, flow_text).await.context("saving the chat session")?;
+            tokio::fs::write(&path, flow_text)
+                .await
+                .context("saving the chat session")?;
             path
         }
     };
@@ -767,7 +811,11 @@ pub(super) async fn boot_flow(
     run_state.is_chat = is_chat;
     let emitter = Emitter::new(run_state);
     if is_chat {
-        emitter.append_turn("chat", crate::state::Role::Human, flow.inputs["message"].clone());
+        emitter.append_turn(
+            "chat",
+            crate::state::Role::Human,
+            flow.inputs["message"].clone(),
+        );
     }
 
     // Register BEFORE spawning execution so a fast client can GET immediately.

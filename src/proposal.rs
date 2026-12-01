@@ -395,7 +395,10 @@ mod tests {
     #[test]
     fn extract_is_none_without_a_tagged_block() {
         assert!(extract("just text, no block").is_none());
-        assert!(extract("```yaml\nname: x\n```\n").is_none(), "plain yaml is not a proposal");
+        assert!(
+            extract("```yaml\nname: x\n```\n").is_none(),
+            "plain yaml is not a proposal"
+        );
     }
 
     #[test]
@@ -406,7 +409,8 @@ mod tests {
 
     #[test]
     fn extract_handles_tilde_and_uppercase_fence() {
-        let reply = "~~~ZORI-FLOW\nname: ok\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n~~~\n";
+        let reply =
+            "~~~ZORI-FLOW\nname: ok\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n~~~\n";
         assert!(extract(reply).is_some());
     }
 
@@ -429,7 +433,11 @@ mod tests {
     fn validate_rejects_unknown_harness_and_reports_it() {
         let p = validate("name: ok\ntasks:\n  - id: a\n    harness: nosuch\n    in: hi\n");
         assert!(!p.valid);
-        assert!(p.errors.iter().any(|e| e.contains("nosuch")), "{:?}", p.errors);
+        assert!(
+            p.errors.iter().any(|e| e.contains("nosuch")),
+            "{:?}",
+            p.errors
+        );
     }
 
     #[test]
@@ -444,9 +452,15 @@ mod tests {
 
     #[test]
     fn validate_warns_on_unsupplied_inputs() {
-        let p = validate("name: ok\ntasks:\n  - id: a\n    harness: echo\n    in: \"${inputs.need}\"\n");
+        let p = validate(
+            "name: ok\ntasks:\n  - id: a\n    harness: echo\n    in: \"${inputs.need}\"\n",
+        );
         assert!(p.valid, "unsupplied input is a warning, not an error");
-        assert!(p.warnings.iter().any(|w| w.contains("need")), "{:?}", p.warnings);
+        assert!(
+            p.warnings.iter().any(|w| w.contains("need")),
+            "{:?}",
+            p.warnings
+        );
     }
 
     #[test]
@@ -465,7 +479,10 @@ mod tests {
     #[test]
     fn from_reply_none_without_block_some_with_block() {
         assert!(from_reply("hello").is_none());
-        let p = from_reply("```zori-flow\nname: ok\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n```\n").unwrap();
+        let p = from_reply(
+            "```zori-flow\nname: ok\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n```\n",
+        )
+        .unwrap();
         assert!(p.valid);
     }
 
@@ -503,7 +520,8 @@ mod tests {
     // The async entrypoint the proposal gate uses: same verdict, off-worker.
     #[tokio::test]
     async fn from_reply_async_matches_the_sync_verdict() {
-        let reply = "```zori-flow\nname: ok\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n```\n";
+        let reply =
+            "```zori-flow\nname: ok\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n```\n";
         let p = from_reply_async(reply.to_string()).await.unwrap();
         assert!(p.valid);
         assert_eq!(p.hash, content_hash(&p.raw));

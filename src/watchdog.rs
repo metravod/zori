@@ -89,7 +89,8 @@ impl Settings {
             apply(w);
         }
         // Preserve the existing all-off watchdog configuration.
-        s.extend_on_progress = task.and_then(|w| w.extend_on_progress)
+        s.extend_on_progress = task
+            .and_then(|w| w.extend_on_progress)
             .or_else(|| flow.and_then(|w| w.extend_on_progress))
             .unwrap_or(s.ask || s.nudges > 0 || s.retry > 0);
         s
@@ -200,7 +201,9 @@ pub fn judge(a: &Attempt, ask_protocol: bool) -> Verdict {
         }
     }
     // The harness can append a preview-file reference after its marker.
-    if a.reply.lines().any(|line| line.trim_start().starts_with(CLIPPED_MARKER))
+    if a.reply
+        .lines()
+        .any(|line| line.trim_start().starts_with(CLIPPED_MARKER))
         || a.reply.trim_end().ends_with("<response clipped>")
     {
         return Verdict::Nudge(NudgeKind::Clipped);
@@ -211,17 +214,29 @@ pub fn judge(a: &Attempt, ask_protocol: bool) -> Verdict {
     // The word list stays multilingual on purpose: agents keep replying in
     // the operator's language, and a progress loop is a loop in any of them.
     if a.reply.lines().filter(|l| !l.trim().is_empty()).all(|l| {
-        matches!(l.trim().trim_end_matches(['.', '…']).to_lowercase().as_str(),
-                 "продолжаю" | "continuing" | "working on it")
+        matches!(
+            l.trim()
+                .trim_end_matches(['.', '…'])
+                .to_lowercase()
+                .as_str(),
+            "продолжаю" | "continuing" | "working on it"
+        )
     }) {
         return Verdict::Nudge(NudgeKind::Progress);
     }
     // Only standalone diagnostics. Reports discussing an earlier outage
     // or quoting an error alongside a deliverable must pass through.
     let diagnostic = a.reply.trim().trim_end_matches('.').to_ascii_lowercase();
-    if matches!(diagnostic.as_str(), "connection lost" | "connection reset by peer"
-        | "stream disconnected before completion" | "rate limit exceeded"
-        | "usage limit exceeded" | "insufficient_quota" | "429 too many requests") {
+    if matches!(
+        diagnostic.as_str(),
+        "connection lost"
+            | "connection reset by peer"
+            | "stream disconnected before completion"
+            | "rate limit exceeded"
+            | "usage limit exceeded"
+            | "insufficient_quota"
+            | "429 too many requests"
+    ) {
         return Verdict::Retry(a.reply.trim().to_string());
     }
     Verdict::Ok
@@ -230,15 +245,26 @@ pub fn judge(a: &Attempt, ask_protocol: bool) -> Verdict {
 /// OpenCode can finish the answer and then exit 1 on an earlier interactive tool
 /// cancellation. Only the final step's text is evidence of a usable answer.
 pub fn accept_opencode_report(facts: &Attempt, events: &crate::connectors::OpencodeEvent) -> bool {
-    events.stopped && events.error.is_none() && events.late_input_error.is_some()
-        && !facts.timed_out && matches!(facts.exit_code, Some(0 | 1))
-        && judge(&Attempt { success: true, ..*facts }, true) == Verdict::Ok
+    events.stopped
+        && events.error.is_none()
+        && events.late_input_error.is_some()
+        && !facts.timed_out
+        && matches!(facts.exit_code, Some(0 | 1))
+        && judge(
+            &Attempt {
+                success: true,
+                ..*facts
+            },
+            true,
+        ) == Verdict::Ok
 }
 
 /// A headless Devin that lost tool access can exit successfully with a plain
 /// question and optional choices. Keep fenced examples and report prose out.
 pub fn devin_access_question<'a>(reply: &'a str, stderr: &str) -> Option<&'a str> {
-    if !stderr.contains("rejected a tool call that requires confirmation") { return None; }
+    if !stderr.contains("rejected a tool call that requires confirmation") {
+        return None;
+    }
     let mut fence = None;
     let mut candidate = None;
     for line in reply.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -248,8 +274,12 @@ pub fn devin_access_question<'a>(reply: &'a str, stderr: &str) -> Option<&'a str
         } else if fence.is_none() {
             if line.ends_with('?') && !line.starts_with(['>', '#', '-', '*']) {
                 candidate = Some(line);
-            } else if !line.starts_with("- ") && !line.starts_with("* ") && !line.split_once(". ")
-                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            } else if !line.starts_with("- ")
+                && !line.starts_with("* ")
+                && !line
+                    .split_once(". ")
+                    .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
                 candidate = None;
             }
         }
@@ -260,7 +290,9 @@ pub fn devin_access_question<'a>(reply: &'a str, stderr: &str) -> Option<&'a str
 /// The first standalone blocking or inline question outside a fenced example.
 pub fn ask_of(reply: &str) -> Option<String> {
     let mut fence = None;
-    reply.lines().find_map(|line| protocol_line(line, &mut fence).map(str::to_owned))
+    reply
+        .lines()
+        .find_map(|line| protocol_line(line, &mut fence).map(str::to_owned))
 }
 
 /// A marker inside an example code block is part of the answer.
@@ -268,11 +300,19 @@ pub fn protocol_line<'a>(line: &'a str, fence: &mut Option<char>) -> Option<&'a 
     let line = line.trim();
     if line.starts_with("```") || line.starts_with("~~~") {
         let marker = line.chars().next();
-        if fence.is_none() { *fence = marker; } else if *fence == marker { *fence = None; }
+        if fence.is_none() {
+            *fence = marker;
+        } else if *fence == marker {
+            *fence = None;
+        }
         return None;
     }
-    if fence.is_some() { return None; }
-    let payload = line.strip_prefix(ASK_PREFIX).or_else(|| line.strip_prefix("ASK_INLINE:"))?;
+    if fence.is_some() {
+        return None;
+    }
+    let payload = line
+        .strip_prefix(ASK_PREFIX)
+        .or_else(|| line.strip_prefix("ASK_INLINE:"))?;
     (!payload.trim().is_empty()).then_some(line)
 }
 
@@ -294,8 +334,17 @@ pub fn question_line(line: &str) -> Option<crate::state::OperatorQuestion> {
         Ok(p) => (p.question, p.options),
         Err(_) => (payload.to_owned(), Vec::new()),
     };
-    if text.trim().is_empty() { return None; }
-    Some(crate::state::OperatorQuestion { id: 0, text, options, inline, answer: None, closed: false })
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(crate::state::OperatorQuestion {
+        id: 0,
+        text,
+        options,
+        inline,
+        answer: None,
+        closed: false,
+    })
 }
 
 /// The message a nudge continues the session with. Deliberately orders the
@@ -366,7 +415,12 @@ mod tests {
     use super::*;
 
     fn attempt(reply: &str) -> Attempt<'_> {
-        Attempt { reply, success: true, timed_out: false, exit_code: Some(0) }
+        Attempt {
+            reply,
+            success: true,
+            timed_out: false,
+            exit_code: Some(0),
+        }
     }
 
     #[test]
@@ -385,13 +439,42 @@ mod tests {
         ] {
             let ev = crate::connectors::parse_opencode_jsonl(&events.join("\n"));
             let reply = ev.agent_texts[ev.final_step_start..].join("\n");
-            let facts = Attempt { reply: &reply, success: false, timed_out: false, exit_code: Some(1) };
+            let facts = Attempt {
+                reply: &reply,
+                success: false,
+                timed_out: false,
+                exit_code: Some(1),
+            };
             assert_eq!(accept_opencode_report(&facts, &ev), usable);
-            for incomplete in ["", "Continuing…", "<response clipped>", "ASK: help", "connection lost"] {
-                assert!(!accept_opencode_report(&Attempt { reply: incomplete, ..facts }, &ev));
+            for incomplete in [
+                "",
+                "Continuing…",
+                "<response clipped>",
+                "ASK: help",
+                "connection lost",
+            ] {
+                assert!(!accept_opencode_report(
+                    &Attempt {
+                        reply: incomplete,
+                        ..facts
+                    },
+                    &ev
+                ));
             }
-            assert!(!accept_opencode_report(&Attempt { timed_out: true, ..facts }, &ev));
-            assert!(!accept_opencode_report(&Attempt { exit_code: Some(7), ..facts }, &ev));
+            assert!(!accept_opencode_report(
+                &Attempt {
+                    timed_out: true,
+                    ..facts
+                },
+                &ev
+            ));
+            assert!(!accept_opencode_report(
+                &Attempt {
+                    exit_code: Some(7),
+                    ..facts
+                },
+                &ev
+            ));
         }
     }
 
@@ -399,7 +482,17 @@ mod tests {
     fn defaults_switch_the_supervisor_on() {
         let d = Settings::defaults();
         assert_eq!(d, Settings::resolve(None, None));
-        assert_eq!(d, Settings { extend_on_progress: true, unattended: false, ask: true, nudges: 1, retry: 1, ask_timeout_secs: 0 });
+        assert_eq!(
+            d,
+            Settings {
+                extend_on_progress: true,
+                unattended: false,
+                ask: true,
+                nudges: 1,
+                retry: 1,
+                ask_timeout_secs: 0
+            }
+        );
     }
 
     #[test]
@@ -414,17 +507,25 @@ mod tests {
         };
         let s = Settings::resolve(Some(&flow), None);
         assert!(!s.extend_on_progress);
-        assert!(s.unattended && s.ask && s.nudges == 2 && s.retry == 0 && s.ask_timeout_secs == 600);
+        assert!(
+            s.unattended && s.ask && s.nudges == 2 && s.retry == 0 && s.ask_timeout_secs == 600
+        );
 
         // The task restates one knob; the rest inherit from the flow.
-        let task = Watchdog { unattended: Some(false), ..Default::default() };
+        let task = Watchdog {
+            unattended: Some(false),
+            ..Default::default()
+        };
         let s = Settings::resolve(Some(&flow), Some(&task));
         assert!(!s.unattended, "task wins over flow");
         assert_eq!(s.nudges, 2, "unset fields inherit the flow block");
         assert_eq!(s.retry, 0);
 
         // Task-only: everything else stays default.
-        let task = Watchdog { nudges: Some(3), ..Default::default() };
+        let task = Watchdog {
+            nudges: Some(3),
+            ..Default::default()
+        };
         let s = Settings::resolve(None, Some(&task));
         assert_eq!((s.nudges, s.retry, s.ask), (3, 1, true));
     }
@@ -436,10 +537,16 @@ mod tests {
         assert_eq!(v, Verdict::Nudge(NudgeKind::Clipped));
 
         // Empty reply on success.
-        assert_eq!(judge(&attempt("  \n"), true), Verdict::Nudge(NudgeKind::Empty));
+        assert_eq!(
+            judge(&attempt("  \n"), true),
+            Verdict::Nudge(NudgeKind::Empty)
+        );
 
         // A question, per the protocol.
-        let v = judge(&attempt("Ready to draft the plan.\nASK: which reply format?"), true);
+        let v = judge(
+            &attempt("Ready to draft the plan.\nASK: which reply format?"),
+            true,
+        );
         assert_eq!(v, Verdict::Ask("ASK: which reply format?".into()));
 
         // With the protocol off the same text is just… text.
@@ -447,24 +554,64 @@ mod tests {
         assert_eq!(v, Verdict::Ok);
 
         // Failures outrank questions and clips.
-        let a = Attempt { reply: "ASK: what?\n<response clipped>", success: false, timed_out: false, exit_code: Some(1) };
+        let a = Attempt {
+            reply: "ASK: what?\n<response clipped>",
+            success: false,
+            timed_out: false,
+            exit_code: Some(1),
+        };
         assert_eq!(judge(&a, true), Verdict::Retry("exit 1".into()));
-        let a = Attempt { reply: "", success: false, timed_out: true, exit_code: None };
+        let a = Attempt {
+            reply: "",
+            success: false,
+            timed_out: true,
+            exit_code: None,
+        };
         assert_eq!(judge(&a, true), Verdict::Retry("timed out".into()));
 
-        assert_eq!(judge(&attempt("Continuing…\nContinuing…"), true), Verdict::Nudge(NudgeKind::Progress));
+        assert_eq!(
+            judge(&attempt("Continuing…\nContinuing…"), true),
+            Verdict::Nudge(NudgeKind::Progress)
+        );
         // Agents keep replying in the operator's language; the Russian loop
         // word of the original incident stays detected.
-        assert_eq!(judge(&attempt("Продолжаю…\nПродолжаю…"), true), Verdict::Nudge(NudgeKind::Progress));
-        assert_eq!(judge(&attempt("connection lost"), true), Verdict::Retry("connection lost".into()));
-        assert_eq!(judge(&attempt("Investigated connection lost. Reconnect test passes."), true), Verdict::Ok);
+        assert_eq!(
+            judge(&attempt("Продолжаю…\nПродолжаю…"), true),
+            Verdict::Nudge(NudgeKind::Progress)
+        );
+        assert_eq!(
+            judge(&attempt("connection lost"), true),
+            Verdict::Retry("connection lost".into())
+        );
+        assert_eq!(
+            judge(
+                &attempt("Investigated connection lost. Reconnect test passes."),
+                true
+            ),
+            Verdict::Ok
+        );
         assert_eq!(judge(&attempt("Continuing…\nDone."), true), Verdict::Ok);
 
-        assert_eq!(judge(&attempt("Fixed handling of `<response clipped>`. Tests pass."), true), Verdict::Ok);
-        assert_eq!(judge(&attempt("Partial\n<response clipped><entry>Preview omitted"), true), Verdict::Nudge(NudgeKind::Clipped));
+        assert_eq!(
+            judge(
+                &attempt("Fixed handling of `<response clipped>`. Tests pass."),
+                true
+            ),
+            Verdict::Ok
+        );
+        assert_eq!(
+            judge(
+                &attempt("Partial\n<response clipped><entry>Preview omitted"),
+                true
+            ),
+            Verdict::Nudge(NudgeKind::Clipped)
+        );
 
         // Healthy reply.
-        assert_eq!(judge(&attempt("Done: 3 edits, tests green."), true), Verdict::Ok);
+        assert_eq!(
+            judge(&attempt("Done: 3 edits, tests green."), true),
+            Verdict::Ok
+        );
     }
 
     #[test]
@@ -477,19 +624,36 @@ mod tests {
         assert_eq!(ask_of("TASK: not a question"), None);
         assert_eq!(ask_of("```text\nASK_INLINE: example\n```"), None);
         assert_eq!(ask_of("ASK_INLINE:   "), None);
-        assert_eq!(ask_of("ASK_INLINE: which format?").as_deref(), Some("ASK_INLINE: which format?"));
+        assert_eq!(
+            ask_of("ASK_INLINE: which format?").as_deref(),
+            Some("ASK_INLINE: which format?")
+        );
     }
 
     #[test]
     fn preamble_variants() {
         let ask = preamble(&Settings::defaults()).expect("ask protocol is on by default");
-        assert!(ask.contains("ASK: "), "the convention must be taught: {ask}");
+        assert!(
+            ask.contains("ASK: "),
+            "the convention must be taught: {ask}"
+        );
 
-        let night = preamble(&Settings { unattended: true, ..Settings::defaults() }).unwrap();
+        let night = preamble(&Settings {
+            unattended: true,
+            ..Settings::defaults()
+        })
+        .unwrap();
         assert!(night.contains("unattended"), "{night}");
-        assert!(!night.contains("ASK: "), "unattended must not invite questions: {night}");
+        assert!(
+            !night.contains("ASK: "),
+            "unattended must not invite questions: {night}"
+        );
 
-        assert!(preamble(&Settings { ask: false, ..Settings::defaults() }).is_none());
+        assert!(preamble(&Settings {
+            ask: false,
+            ..Settings::defaults()
+        })
+        .is_none());
     }
 
     #[test]

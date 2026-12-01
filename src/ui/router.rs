@@ -13,7 +13,10 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("panels.js", include_str!("../../web/panels.js")),
     ("store.js", include_str!("../../web/store.js")),
     ("styles.css", include_str!("../../web/styles.css")),
-    ("vendor/preact-htm.js", include_str!("../../web/vendor/preact-htm.js")),
+    (
+        "vendor/preact-htm.js",
+        include_str!("../../web/vendor/preact-htm.js"),
+    ),
 ];
 
 /// Bind a console server and serve it. `initial_flow`, when given, is booted as
@@ -44,7 +47,9 @@ pub async fn start(
     // their transcripts and session handles come back; children that were still
     // running come back `Stale` for the human to re-run.
     match load_existing_runs(state.clone(), &runs_root).await {
-        Ok(ids) if !ids.is_empty() => println!("reloaded {} prior run(s): {}", ids.len(), ids.join(", ")),
+        Ok(ids) if !ids.is_empty() => {
+            println!("reloaded {} prior run(s): {}", ids.len(), ids.join(", "))
+        }
         Ok(_) => {}
         Err(e) => eprintln!("warning: could not scan for prior runs: {e:#}"),
     }
@@ -52,7 +57,15 @@ pub async fn start(
     if let Some(path) = &initial_flow {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading flow {}", path.display()))?;
-        match boot_flow(state.clone(), &text, Some(path.clone()), initial_inputs, None).await {
+        match boot_flow(
+            state.clone(),
+            &text,
+            Some(path.clone()),
+            initial_inputs,
+            None,
+        )
+        .await
+        {
             Ok(id) => println!("booted run '{id}' from {}", path.display()),
             Err(e) => eprintln!("warning: could not boot initial flow: {e:#}"),
         }
@@ -60,7 +73,10 @@ pub async fn start(
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    println!("zori ui on http://{bind}  (runs under {})", runs_root.display());
+    println!(
+        "zori ui on http://{bind}  (runs under {})",
+        runs_root.display()
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -110,7 +126,10 @@ fn build_router(state: std::sync::Arc<AppState>) -> Router {
 
 async fn index() -> impl IntoResponse {
     let body = dev_file("index.html").unwrap_or_else(|| INDEX_HTML.to_string());
-    ([(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], body)
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        body,
+    )
 }
 
 fn dev_file(name: &str) -> Option<String> {
@@ -123,8 +142,19 @@ async fn web_file(AxPath(file): AxPath<String>) -> axum::response::Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     let body = dev_file(&file).unwrap_or_else(|| embedded.to_string());
-    let kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" };
-    ([(axum::http::header::CONTENT_TYPE, kind), (axum::http::header::CACHE_CONTROL, "no-cache")], body).into_response()
+    let kind = if name.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else {
+        "text/javascript; charset=utf-8"
+    };
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, kind),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn shutdown_signal() {

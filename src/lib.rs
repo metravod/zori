@@ -13,8 +13,8 @@
 //! - `watchdog`: the supervisor — verdicts over finished attempts (nudge /
 //!   retry / park-a-question) and the ask-protocol preamble.
 
-pub mod catalog;
 pub mod artifacts;
+pub mod catalog;
 pub mod config;
 pub mod connectors;
 pub mod dag;

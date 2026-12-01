@@ -39,7 +39,11 @@ pub struct GraphPatch {
 
 impl GraphPatch {
     pub fn is_empty(&self) -> bool {
-        self.add.is_empty() && self.wire.is_empty() && self.unwire.is_empty() && self.remove.is_empty() && self.pos.is_empty()
+        self.add.is_empty()
+            && self.wire.is_empty()
+            && self.unwire.is_empty()
+            && self.remove.is_empty()
+            && self.pos.is_empty()
     }
 }
 
@@ -48,7 +52,10 @@ fn busy(status: TaskStatus) -> bool {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
 impl TrackedRun {
@@ -57,19 +64,35 @@ impl TrackedRun {
         let ids: Vec<String> = {
             let topo = self.topology.read().expect("topology lock");
             let mut seen = HashSet::new();
-            self.flow.tasks.iter().chain(topo.added.iter()).map(|t| t.id.clone()).filter(|id| seen.insert(id.clone())).collect()
+            self.flow
+                .tasks
+                .iter()
+                .chain(topo.added.iter())
+                .map(|t| t.id.clone())
+                .filter(|id| seen.insert(id.clone()))
+                .collect()
         };
         ids.iter().filter_map(|id| self.task(id)).collect()
     }
 
     /// Level plan of the live graph (boot plan plus edits).
     pub fn live_levels(&self) -> Vec<Vec<String>> {
-        let pairs: Vec<(String, Vec<String>)> = self.tasks().into_iter().map(|t| (t.id, t.depends_on)).collect();
-        build_plan(&pairs).map(|p| p.levels).unwrap_or_else(|_| self.plan.levels.clone())
+        let pairs: Vec<(String, Vec<String>)> = self
+            .tasks()
+            .into_iter()
+            .map(|t| (t.id, t.depends_on))
+            .collect();
+        build_plan(&pairs)
+            .map(|p| p.levels)
+            .unwrap_or_else(|_| self.plan.levels.clone())
     }
 
     pub(super) fn is_removed(&self, id: &str) -> bool {
-        self.topology.read().expect("topology lock").removed.contains(id)
+        self.topology
+            .read()
+            .expect("topology lock")
+            .removed
+            .contains(id)
     }
 
     /// Wait until every dependency of `id` has settled (is terminal or gone).
@@ -81,7 +104,11 @@ impl TrackedRun {
         loop {
             let Some(task) = self.task(id) else { return };
             let snap = emitter.snapshot();
-            if task.depends_on.iter().all(|d| snap.nodes.get(d).is_none_or(|n| n.status.is_terminal())) {
+            if task
+                .depends_on
+                .iter()
+                .all(|d| snap.nodes.get(d).is_none_or(|n| n.status.is_terminal()))
+            {
                 return;
             }
             if let Err(tokio::sync::broadcast::error::RecvError::Closed) = rx.recv().await {
@@ -92,10 +119,18 @@ impl TrackedRun {
 
     /// Validate and apply `patch` to the live graph and the snapshot. Returns
     /// the ids of the added nodes, for the caller to [`launch`](Self::launch).
-    pub fn apply_patch(&self, emitter: &Emitter, patch: &GraphPatch) -> std::result::Result<Vec<String>, String> {
+    pub fn apply_patch(
+        &self,
+        emitter: &Emitter,
+        patch: &GraphPatch,
+    ) -> std::result::Result<Vec<String>, String> {
         let snap = emitter.snapshot();
         let status = |id: &str| snap.nodes.get(id).map(|n| n.status);
-        let mut graph: BTreeMap<String, Task> = self.tasks().into_iter().map(|t| (t.id.clone(), t)).collect();
+        let mut graph: BTreeMap<String, Task> = self
+            .tasks()
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
         let before = graph.clone();
 
         for id in &patch.remove {
@@ -103,7 +138,9 @@ impl TrackedRun {
                 return Err(format!("no node '{id}'"));
             }
             if status(id).is_some_and(busy) {
-                return Err(format!("node '{id}' is working — wait for it or stop it first"));
+                return Err(format!(
+                    "node '{id}' is working — wait for it or stop it first"
+                ));
             }
             for t in graph.values_mut() {
                 t.depends_on.retain(|d| d != id);
@@ -112,14 +149,23 @@ impl TrackedRun {
         for t in &patch.add {
             let id = t.id.trim();
             if !valid_id(id) {
-                return Err(format!("node id '{}' must be letters, digits, '-', '_' or '.'", t.id));
+                return Err(format!(
+                    "node id '{}' must be letters, digits, '-', '_' or '.'",
+                    t.id
+                ));
             }
-            if graph.contains_key(id) || snap.nodes.contains_key(id) && !patch.remove.iter().any(|r| r == id) {
+            if graph.contains_key(id)
+                || snap.nodes.contains_key(id) && !patch.remove.iter().any(|r| r == id)
+            {
                 return Err(format!("a node named '{id}' already exists"));
             }
-            let conn = connectors::resolve(&t.harness, self.flow.harnesses.get(&t.harness)).map_err(|e| format!("node '{id}': {e:#}"))?;
+            let conn = connectors::resolve(&t.harness, self.flow.harnesses.get(&t.harness))
+                .map_err(|e| format!("node '{id}': {e:#}"))?;
             if t.model.is_some() && !conn.supports_model {
-                return Err(format!("node '{id}': harness '{}' cannot set a model per run", t.harness));
+                return Err(format!(
+                    "node '{id}': harness '{}' cannot set a model per run",
+                    t.harness
+                ));
             }
             let mut t = t.clone();
             t.id = id.to_string();
@@ -147,10 +193,15 @@ impl TrackedRun {
             }
             let rewired = before.get(id).is_some_and(|b| b.depends_on != t.depends_on);
             if rewired && status(id).is_some_and(busy) {
-                return Err(format!("node '{id}' is working — rewire it when it settles"));
+                return Err(format!(
+                    "node '{id}' is working — rewire it when it settles"
+                ));
             }
         }
-        let pairs: Vec<(String, Vec<String>)> = graph.values().map(|t| (t.id.clone(), t.depends_on.clone())).collect();
+        let pairs: Vec<(String, Vec<String>)> = graph
+            .values()
+            .map(|t| (t.id.clone(), t.depends_on.clone()))
+            .collect();
         let levels = build_plan(&pairs).map_err(|e| format!("{e}"))?.levels;
         for (id, p) in &patch.pos {
             if let Some(t) = graph.get_mut(id) {
@@ -185,7 +236,10 @@ impl TrackedRun {
             if before.get(id).is_some_and(|b| b.depends_on != t.depends_on) {
                 rewired.push(id.clone());
             }
-            if before.get(id).is_some_and(|b| b.depends_on != t.depends_on || b.pos != t.pos) {
+            if before
+                .get(id)
+                .is_some_and(|b| b.depends_on != t.depends_on || b.pos != t.pos)
+            {
                 self.override_task(t.clone());
             }
         }
@@ -195,7 +249,16 @@ impl TrackedRun {
             }
             for id in &added {
                 let t = &graph[id];
-                st.nodes.insert(id.clone(), TaskNode::new(id, &t.harness, t.model.clone(), t.optional, t.depends_on.clone()));
+                st.nodes.insert(
+                    id.clone(),
+                    TaskNode::new(
+                        id,
+                        &t.harness,
+                        t.model.clone(),
+                        t.optional,
+                        t.depends_on.clone(),
+                    ),
+                );
             }
             for id in &rewired {
                 if let Some(n) = st.nodes.get_mut(id) {
@@ -219,11 +282,20 @@ impl TrackedRun {
         install_death_handlers();
         self.wait_deps_settled(emitter, id).await;
         let Some(task) = self.task(id) else { return };
-        if emitter.snapshot().nodes.get(id).is_none_or(|n| n.status != TaskStatus::Pending) {
+        if emitter
+            .snapshot()
+            .nodes
+            .get(id)
+            .is_none_or(|n| n.status != TaskStatus::Pending)
+        {
             return;
         }
         if self.blocked(emitter, &task) {
-            emitter.emit(RunEvent::Finished(id, TaskStatus::Skipped, "(a dependency did not complete)"));
+            emitter.emit(RunEvent::Finished(
+                id,
+                TaskStatus::Skipped,
+                "(a dependency did not complete)",
+            ));
             emitter.mutate(|st| {
                 if let Some(n) = st.nodes.get_mut(id) {
                     n.status = TaskStatus::Skipped;
@@ -232,6 +304,7 @@ impl TrackedRun {
             });
             return;
         }
-        self.run_level(emitter, vec![task], false, self.epoch()).await;
+        self.run_level(emitter, vec![task], false, self.epoch())
+            .await;
     }
 }

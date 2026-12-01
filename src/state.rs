@@ -70,7 +70,11 @@ impl TaskStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            TaskStatus::Done | TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stale | TaskStatus::Stopped
+            TaskStatus::Done
+                | TaskStatus::Failed
+                | TaskStatus::Skipped
+                | TaskStatus::Stale
+                | TaskStatus::Stopped
         )
     }
     pub fn label(&self) -> &'static str {
@@ -280,7 +284,13 @@ pub struct TaskNode {
 
 impl TaskNode {
     /// A fresh node from a flow task's metadata, in `Pending`.
-    pub fn new(id: &str, harness: &str, model: Option<String>, optional: bool, depends_on: Vec<String>) -> Self {
+    pub fn new(
+        id: &str,
+        harness: &str,
+        model: Option<String>,
+        optional: bool,
+        depends_on: Vec<String>,
+    ) -> Self {
         TaskNode {
             id: id.to_string(),
             harness: harness.to_string(),
@@ -379,12 +389,14 @@ impl RunState {
             // loaded. Leave the status as-is.
             return;
         }
-        let hard_failed = self.nodes.values().any(|n| {
-            !n.optional && matches!(n.status, TaskStatus::Failed | TaskStatus::Skipped)
-        });
-        let hard_stopped = self.nodes.values().any(|n| {
-            !n.optional && n.status == TaskStatus::Stopped
-        });
+        let hard_failed = self
+            .nodes
+            .values()
+            .any(|n| !n.optional && matches!(n.status, TaskStatus::Failed | TaskStatus::Skipped));
+        let hard_stopped = self
+            .nodes
+            .values()
+            .any(|n| !n.optional && n.status == TaskStatus::Stopped);
         self.status = if hard_failed {
             RunStatus::Failed
         } else if hard_stopped {
@@ -418,7 +430,9 @@ impl fmt::Display for RunEvent<'_> {
             Self::Level(level, tasks) => write!(f, "── level {level}: {}", tasks.join(", ")),
             Self::Started(id, harness) => write!(f, "  [{id}] started (harness={harness})"),
             Self::Finished(id, status, detail) => write!(f, "  [{id}] {} {detail}", status.label()),
-            Self::Progress(id, secs, bytes) => write!(f, "  [{id}] … running {secs}s, {bytes} bytes out so far"),
+            Self::Progress(id, secs, bytes) => {
+                write!(f, "  [{id}] … running {secs}s, {bytes} bytes out so far")
+            }
             Self::Notice(id, text) | Self::Watchdog(id, text) => write!(f, "  [{id}] {text}"),
         }
     }
@@ -452,7 +466,10 @@ impl Emitter {
 
     /// Route execution messages to a frontend. The handler runs on the
     /// emitting task and may be called concurrently.
-    pub fn with_event_handler(mut self, handler: impl Fn(RunEvent<'_>) + Send + Sync + 'static) -> Self {
+    pub fn with_event_handler(
+        mut self,
+        handler: impl Fn(RunEvent<'_>) + Send + Sync + 'static,
+    ) -> Self {
         self.event_handler = Some(Arc::new(handler));
         self
     }
@@ -484,11 +501,17 @@ impl Emitter {
     /// lock is held, so keep it cheap.
     pub fn mutate<F: FnOnce(&mut RunState)>(&self, f: F) {
         let mut st = self.state.lock().unwrap();
-        let before: Vec<(String, TaskStatus)> = st.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();
+        let before: Vec<(String, TaskStatus)> = st
+            .nodes
+            .iter()
+            .map(|(id, n)| (id.clone(), n.status))
+            .collect();
         f(&mut st);
         let now = now_secs();
         for (id, was) in before {
-            let Some(n) = st.nodes.get_mut(&id) else { continue };
+            let Some(n) = st.nodes.get_mut(&id) else {
+                continue;
+            };
             if n.status == was {
                 continue;
             }
@@ -499,7 +522,11 @@ impl Emitter {
                 }
             }
             if n.status == TaskStatus::Running {
-                n.attempts.push(AttemptSpan { started_at: now, ended_at: None, status: None });
+                n.attempts.push(AttemptSpan {
+                    started_at: now,
+                    ended_at: None,
+                    status: None,
+                });
             }
         }
         st.recompute_status();
@@ -526,7 +553,11 @@ impl Emitter {
         let text = text.into();
         self.mutate(|st| {
             if let Some(n) = st.nodes.get_mut(id) {
-                n.turns.push(Turn { role, text, ts: now_secs() });
+                n.turns.push(Turn {
+                    role,
+                    text,
+                    ts: now_secs(),
+                });
             }
         });
     }
@@ -565,7 +596,11 @@ mod tests {
         let mut st = state();
         st.nodes.get_mut("a").unwrap().status = TaskStatus::Done;
         st.recompute_status();
-        assert_eq!(st.status, RunStatus::Created, "b still pending → not complete");
+        assert_eq!(
+            st.status,
+            RunStatus::Created,
+            "b still pending → not complete"
+        );
 
         st.nodes.get_mut("b").unwrap().status = TaskStatus::Done;
         st.recompute_status();
@@ -616,7 +651,10 @@ mod tests {
         em.set_status("a", TaskStatus::Running);
         let snap = rx.recv().await.expect("a snapshot after set_status");
         assert_eq!(snap.nodes["a"].status, TaskStatus::Running);
-        assert!(snap.nodes["a"].started_at.is_some(), "started_at stamped on Running");
+        assert!(
+            snap.nodes["a"].started_at.is_some(),
+            "started_at stamped on Running"
+        );
 
         em.append_turn("a", Role::Human, "clarify X");
         let snap = rx.recv().await.expect("a snapshot after append_turn");
@@ -640,7 +678,10 @@ mod tests {
         assert!(spans[0].ended_at.is_some());
         assert_eq!(spans[1].ended_at, None, "the live attempt stays open");
         em.set_status("a", TaskStatus::Done);
-        assert_eq!(em.snapshot().nodes["a"].attempts[1].status.as_deref(), Some("done"));
+        assert_eq!(
+            em.snapshot().nodes["a"].attempts[1].status.as_deref(),
+            Some("done")
+        );
     }
 
     #[test]

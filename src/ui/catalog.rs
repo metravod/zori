@@ -86,7 +86,9 @@ pub(super) struct FleetReq {
 /// refuse at boot (unknown harness, a non-agent, a harness without per-run
 /// models) must not get saved — so the picker's answer is either the cleaned
 /// list back or a plain error the dialog shows as-is.
-pub(super) async fn put_fleet(Json(req): Json<FleetReq>) -> Result<Json<serde_json::Value>, ApiError> {
+pub(super) async fn put_fleet(
+    Json(req): Json<FleetReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     crate::fleet::save(&req.models)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(json!({ "models": crate::fleet::load() })))
@@ -151,7 +153,11 @@ pub(super) async fn harness_models(
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     let out = serde_json::to_value(&list)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    state.models_cache.lock().unwrap().insert(cache_key, (now, list));
+    state
+        .models_cache
+        .lock()
+        .unwrap()
+        .insert(cache_key, (now, list));
     Ok(Json(out))
 }
 
@@ -196,7 +202,9 @@ pub(super) async fn list_flows(
 /// Read and parse a flow file for editing. Reading any path is the same trust
 /// level as `POST /api/runs {path}` (boot from file): the console is local and
 /// unauthenticated, so it is an operator tool, not a public service.
-pub(super) async fn open_flow(Query(q): Query<OpenReq>) -> Result<Json<serde_json::Value>, ApiError> {
+pub(super) async fn open_flow(
+    Query(q): Query<OpenReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let text = std::fs::read_to_string(&q.path)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("reading {}: {e}", q.path)))?;
     let flow: Flow = serde_yaml::from_str(&text)

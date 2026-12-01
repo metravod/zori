@@ -19,11 +19,26 @@ async fn run_fixture(flow: &Flow, root: &Path) -> crate::state::RunState {
     let plan = plan(flow).expect("plan");
     let wanted = artifacts::new_run_id(&flow.name);
     let (dir, id) = artifacts::reserve_run_dir(root, &wanted).expect("reserve run dir");
-    let tasks = flow.tasks.iter()
-        .map(|t| (t.id.clone(), t.harness.clone(), t.model.clone(), t.optional, t.depends_on.clone()))
+    let tasks = flow
+        .tasks
+        .iter()
+        .map(|t| {
+            (
+                t.id.clone(),
+                t.harness.clone(),
+                t.model.clone(),
+                t.optional,
+                t.depends_on.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     let emitter = Emitter::new(crate::state::RunState::new(
-        id, flow.name.clone(), "test.yml".into(), Some(dir.clone()), plan.levels.clone(), &tasks,
+        id,
+        flow.name.clone(),
+        "test.yml".into(),
+        Some(dir.clone()),
+        plan.levels.clone(),
+        &tasks,
     ));
     let tracked = TrackedRun::new(flow.clone(), plan, &[], dir.clone(), dir.join("sessions"))
         .expect("tracked run")
@@ -35,7 +50,7 @@ async fn run_fixture(flow: &Flow, root: &Path) -> crate::state::RunState {
 /// A minimal Task shell for unit tests; fields get filled per test.
 fn plain_task(id: &str) -> Task {
     Task {
-       skills: vec![],
+        skills: vec![],
         watchdog: None,
         id: id.to_string(),
         harness: "echo".into(),
@@ -66,8 +81,8 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
         },
     );
     Flow {
-       skills: vec![],
-       skills_dirs: vec![],
+        skills: vec![],
+        skills_dirs: vec![],
         watchdog: None,
         name: name.to_string(),
         cwd: None,
@@ -109,18 +124,27 @@ async fn artifacts_land_in_per_task_attempt_dirs() {
     let run_dir = report.out_dir.expect("run dir recorded");
     let attempt = run_dir.join("tasks").join("only").join("r0");
     for f in ["prompt.txt", "out.txt", "err.txt", "meta.json"] {
-        assert!(attempt.join(f).is_file(), "missing {}", attempt.join(f).display());
+        assert!(
+            attempt.join(f).is_file(),
+            "missing {}",
+            attempt.join(f).display()
+        );
     }
-    assert!(run_dir.join("tasks").join("only").join("work").is_dir(), "work dir created");
+    assert!(
+        run_dir.join("tasks").join("only").join("work").is_dir(),
+        "work dir created"
+    );
     let out = std::fs::read_to_string(attempt.join("out.txt")).unwrap();
     assert!(out.contains("hi"), "captured stdout persisted: {out:?}");
     let prompt = std::fs::read_to_string(attempt.join("prompt.txt")).unwrap();
-    assert!(prompt.contains("ignored-by-sh"), "rendered prompt kept: {prompt:?}");
+    assert!(
+        prompt.contains("ignored-by-sh"),
+        "rendered prompt kept: {prompt:?}"
+    );
 
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(run_dir.join("manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("manifest.json")).unwrap())
+            .unwrap();
     let task = &manifest.tasks["only"];
     assert_eq!(task.harness, "shh");
     assert_eq!(task.attempts["r0"].status, "done");
@@ -141,8 +165,16 @@ async fn isolated_workdir_is_the_child_cwd() {
     let flow = sh_flow("workdir-test", "where", "pwd");
     let report = run_fixture(&flow, &root).await;
     let out = &report.nodes["where"].output;
-    let expected = report.out_dir.unwrap().join("tasks/where/work").canonicalize().unwrap();
-    assert_eq!(std::path::Path::new(out.trim()).canonicalize().unwrap(), expected);
+    let expected = report
+        .out_dir
+        .unwrap()
+        .join("tasks/where/work")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        std::path::Path::new(out.trim()).canonicalize().unwrap(),
+        expected
+    );
 }
 
 /// The harness cwd flag must be ABSOLUTE: the child already runs inside
@@ -154,13 +186,24 @@ fn effective_cwd_is_absolute_so_the_flag_does_not_double() {
     let t = plain_task("t");
     // workspace: task (the default) via a relative work dir, as the
     // tracked driver builds it when the run root is relative.
-    let (proc_cwd, flag) = effective_cwd(&None, &t, Some(Path::new("zori-runs/r/tasks/t/work")))
-        .expect("cwd");
-    assert!(proc_cwd.is_absolute(), "process cwd must be absolute: {}", proc_cwd.display());
+    let (proc_cwd, flag) =
+        effective_cwd(&None, &t, Some(Path::new("zori-runs/r/tasks/t/work"))).expect("cwd");
+    assert!(
+        proc_cwd.is_absolute(),
+        "process cwd must be absolute: {}",
+        proc_cwd.display()
+    );
     let flag = flag.expect("workspace: task passes the cwd flag");
-    assert!(flag.is_absolute(), "flag cwd must be absolute: {}", flag.display());
+    assert!(
+        flag.is_absolute(),
+        "flag cwd must be absolute: {}",
+        flag.display()
+    );
     // An explicit relative task.cwd gets the same treatment.
-    let t2 = Task { cwd: Some("rel/dir".into()), ..t };
+    let t2 = Task {
+        cwd: Some("rel/dir".into()),
+        ..t
+    };
     let (proc_cwd, flag) = effective_cwd(&None, &t2, None).expect("cwd");
     assert!(proc_cwd.is_absolute() && flag.expect("flag").is_absolute());
 }
@@ -171,12 +214,22 @@ fn effective_cwd_is_absolute_so_the_flag_does_not_double() {
 #[test]
 fn flow_cwd_tilde_expands_on_the_workspace_flow_branch() {
     let home = std::env::var("HOME").expect("HOME in the test env");
-    let t = Task { workspace: Some(Workspace::Flow), ..plain_task("t") };
-    let (proc_cwd, _flag) =
-        effective_cwd(&Some(PathBuf::from("~/repo/x")), &t, None).expect("cwd");
+    let t = Task {
+        workspace: Some(Workspace::Flow),
+        ..plain_task("t")
+    };
+    let (proc_cwd, _flag) = effective_cwd(&Some(PathBuf::from("~/repo/x")), &t, None).expect("cwd");
     assert!(proc_cwd.is_absolute(), "absolute: {}", proc_cwd.display());
-    assert!(!proc_cwd.starts_with("~"), "no literal tilde: {}", proc_cwd.display());
-    assert!(proc_cwd.starts_with(&home), "anchored at home: {}", proc_cwd.display());
+    assert!(
+        !proc_cwd.starts_with("~"),
+        "no literal tilde: {}",
+        proc_cwd.display()
+    );
+    assert!(
+        proc_cwd.starts_with(&home),
+        "anchored at home: {}",
+        proc_cwd.display()
+    );
     // A bare `~` is the home itself, same value `absolute()` produces.
     let (bare, _) = effective_cwd(&Some(PathBuf::from("~")), &t, None).expect("cwd");
     assert_eq!(bare, artifacts::absolute(Path::new("~")));
@@ -198,12 +251,24 @@ fn tracked_sessions_dir_is_absolute_even_from_a_relative_root() {
     for _ in cwd.ancestors().skip(1) {
         rel.push("..");
     }
-    rel.extend(root.strip_prefix(std::path::Path::new("/")).unwrap().components());
-    assert!(!rel.is_absolute(), "fixture must be relative: {}", rel.display());
+    rel.extend(
+        root.strip_prefix(std::path::Path::new("/"))
+            .unwrap()
+            .components(),
+    );
+    assert!(
+        !rel.is_absolute(),
+        "fixture must be relative: {}",
+        rel.display()
+    );
     let flow = sh_flow("sessions-abs", "only", "echo hi");
     let p = plan(&flow).expect("plan");
     let tr = TrackedRun::new(flow, p, &[], root.join("run"), rel).expect("tracked run");
-    assert!(tr.sessions_dir.is_absolute(), "stored absolute: {}", tr.sessions_dir.display());
+    assert!(
+        tr.sessions_dir.is_absolute(),
+        "stored absolute: {}",
+        tr.sessions_dir.display()
+    );
     assert_eq!(tr.sessions_dir, root.canonicalize().unwrap());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -225,7 +290,10 @@ fn dep_edges_feed_outputs_into_the_prompt() {
         ..plain_task("join")
     };
     let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
-    assert!(p.contains("Do a review\n\n# a\nA-OUT\n\n# b\nB-OUT"), "sections appended in dep order: {p:?}");
+    assert!(
+        p.contains("Do a review\n\n# a\nA-OUT\n\n# b\nB-OUT"),
+        "sections appended in dep order: {p:?}"
+    );
 
     // Referenced deps keep their hand-placed position, no duplicate.
     let t = Task {
@@ -235,11 +303,21 @@ fn dep_edges_feed_outputs_into_the_prompt() {
         ..plain_task("join")
     };
     let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
-    assert_eq!(p.matches("A-OUT").count(), 1, "referenced dep not re-fed: {p:?}");
-    assert!(p.contains("# b\nB-OUT"), "unreferenced dep still fed: {p:?}");
+    assert_eq!(
+        p.matches("A-OUT").count(),
+        1,
+        "referenced dep not re-fed: {p:?}"
+    );
+    assert!(
+        p.contains("# b\nB-OUT"),
+        "unreferenced dep still fed: {p:?}"
+    );
 
     // Empty `in`: the fed section IS the prompt (the prompt-block case).
-    let t = Task { depends_on: vec!["a".into()], ..plain_task("join") };
+    let t = Task {
+        depends_on: vec!["a".into()],
+        ..plain_task("join")
+    };
     let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
     assert!(p.starts_with("# a\nA-OUT"), "no leading blanks: {p:?}");
 }
@@ -256,14 +334,33 @@ fn preamble_section_rides_after_output() {
         ..plain_task("join")
     };
     let pre = "PROTOCOL RULESET";
-    let p = render_prompt(&t, &HashMap::new(), &HashMap::new(), &PromptCtx::default(), Some(pre), None).unwrap();
+    let p = render_prompt(
+        &t,
+        &HashMap::new(),
+        &HashMap::new(),
+        &PromptCtx::default(),
+        Some(pre),
+        None,
+    )
+    .unwrap();
     let out_at = p.find("# Output").expect("output section present");
     let pre_at = p.find(pre).expect("preamble present");
     assert!(pre_at > out_at, "protocol after the output spec: {p:?}");
-    assert!(p.ends_with("PROTOCOL RULESET\n"), "trimmed and terminated: {p:?}");
+    assert!(
+        p.ends_with("PROTOCOL RULESET\n"),
+        "trimmed and terminated: {p:?}"
+    );
 
     // None → no section at all (byte-exact prompts stay byte-exact).
-    let bare = render_prompt(&t, &HashMap::new(), &HashMap::new(), &PromptCtx::default(), None, None).unwrap();
+    let bare = render_prompt(
+        &t,
+        &HashMap::new(),
+        &HashMap::new(),
+        &PromptCtx::default(),
+        None,
+        None,
+    )
+    .unwrap();
     assert!(!bare.contains("PROTOCOL RULESET"));
 }
 
@@ -284,18 +381,40 @@ fn skill_section_rides_between_deps_and_output() {
     };
     let sk = "# Skill: review\nLook at the boundaries";
     let pre = "PROTOCOL";
-    let p = render_prompt(&t, &HashMap::new(), &outputs, &PromptCtx::default(), Some(pre), Some(sk)).unwrap();
+    let p = render_prompt(
+        &t,
+        &HashMap::new(),
+        &outputs,
+        &PromptCtx::default(),
+        Some(pre),
+        Some(sk),
+    )
+    .unwrap();
     let dep_at = p.find("# a\nA-OUT").expect("dep section");
     let skill_at = p.find("# Skill: review").expect("skill section");
     let out_at = p.find("# Output").expect("output section");
     let pre_at = p.find(pre).expect("preamble");
     assert!(dep_at < skill_at, "skills after the dep results: {p:?}");
-    assert!(skill_at < out_at, "skills before the deliverable spec: {p:?}");
+    assert!(
+        skill_at < out_at,
+        "skills before the deliverable spec: {p:?}"
+    );
     assert!(out_at < pre_at, "spec before the protocol: {p:?}");
 
     // No skill → the byte-exact prompt is untouched (echo test outputs safe).
-    let bare = render_prompt(&t, &HashMap::new(), &outputs, &PromptCtx::default(), None, None).unwrap();
-    assert!(!bare.contains("# Skill"), "no block when none passed: {bare:?}");
+    let bare = render_prompt(
+        &t,
+        &HashMap::new(),
+        &outputs,
+        &PromptCtx::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        !bare.contains("# Skill"),
+        "no block when none passed: {bare:?}"
+    );
 }
 
 /// The `prompt` harness runs in-process, and the node's
@@ -324,20 +443,38 @@ async fn prompt_block_feeds_a_child_process() {
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![
-            Task { harness: "prompt".into(), in_field: "The project needs a review".into(), ..plain_task("prompt") },
-            Task { harness: "catting".into(), in_field: "You are a reviewer.".into(), depends_on: vec!["prompt".into()], ..plain_task("worker") },
+            Task {
+                harness: "prompt".into(),
+                in_field: "The project needs a review".into(),
+                ..plain_task("prompt")
+            },
+            Task {
+                harness: "catting".into(),
+                in_field: "You are a reviewer.".into(),
+                depends_on: vec!["prompt".into()],
+                ..plain_task("worker")
+            },
         ],
     };
     let report = run_fixture(&flow, &root).await;
-    assert!(report.nodes.values().all(|n| n.status == TaskStatus::Done), "both nodes done");
+    assert!(
+        report.nodes.values().all(|n| n.status == TaskStatus::Done),
+        "both nodes done"
+    );
     assert_eq!(report.nodes["prompt"].output, "The project needs a review");
     let fed = &report.nodes["worker"].output;
-    assert!(fed.contains("You are a reviewer.\n\n# prompt\nThe project needs a review"), "worker saw the fed section: {fed:?}");
+    assert!(
+        fed.contains("You are a reviewer.\n\n# prompt\nThe project needs a review"),
+        "worker saw the fed section: {fed:?}"
+    );
     // The prompt node recorded an attempt like any harness.
     let run_dir = report.out_dir.unwrap();
     let out = std::fs::read_to_string(run_dir.join("tasks/prompt/r0/out.txt")).unwrap();
     assert_eq!(out, "The project needs a review");
-    assert_eq!(std::fs::read_to_string(run_dir.join("tasks/prompt/r0/err.txt")).unwrap(), "");
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("tasks/prompt/r0/err.txt")).unwrap(),
+        ""
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -350,7 +487,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
     let mut harnesses = BTreeMap::new();
     for (id, script) in [
         ("writer", "echo secret-note > note.txt; echo wrote"),
-        ("reader", "cat \"$1\"", ),
+        ("reader", "cat \"$1\""),
     ] {
         harnesses.insert(
             id.to_string(),
@@ -373,7 +510,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
         harnesses,
         tasks: vec![
             Task {
-               skills: vec![],
+                skills: vec![],
                 watchdog: None,
                 id: "writer".to_string(),
                 harness: "writer".to_string(),
@@ -391,7 +528,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 env: BTreeMap::new(),
             },
             Task {
-               skills: vec![],
+                skills: vec![],
                 watchdog: None,
                 id: "reader".to_string(),
                 harness: "reader".to_string(),
@@ -411,7 +548,10 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
         ],
     };
     let report = run_fixture(&flow, &root).await;
-    assert!(report.nodes.values().all(|n| n.status == TaskStatus::Done), "both tasks done");
+    assert!(
+        report.nodes.values().all(|n| n.status == TaskStatus::Done),
+        "both tasks done"
+    );
     let out = &report.nodes["reader"].output;
     assert!(
         out.contains("secret-note"),
@@ -468,9 +608,12 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
         },
     );
     Flow {
-       skills: vec![],
-       skills_dirs: vec![],
-        watchdog: Some(crate::config::Watchdog { retry: Some(0), ..Default::default() }),
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(0),
+            ..Default::default()
+        }),
         name: "timeout-test".to_string(),
         cwd: None,
         default_timeout_secs: Some(timeout_secs),
@@ -488,7 +631,8 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
             out: None,
             depends_on: vec![],
             optional: false,
-            pos: None, workspace: None,
+            pos: None,
+            workspace: None,
             cwd: None,
             timeout_secs: Some(timeout_secs),
             args: vec![],
@@ -513,8 +657,7 @@ async fn timeout_kills_a_hung_task_instead_of_hanging() {
     )
     .await;
 
-    let report = run
-        .expect("run must return within its own budget");
+    let report = run.expect("run must return within its own budget");
     let r = report.nodes.get("slow").expect("slow task result present");
     assert_eq!(r.status, TaskStatus::Failed, "a timed-out task is Failed");
     assert_eq!(r.exit_code, None, "a killed task has no exit code");
@@ -664,14 +807,20 @@ async fn failed_and_timed_out_attempts_record_the_reason_in_the_manifest() {
     assert_eq!(r.status, TaskStatus::Failed);
     assert_eq!(r.exit_code, Some(3));
     let run_dir = report.out_dir.clone().expect("run has an out dir");
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(run_dir.join("manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("manifest.json")).unwrap())
+            .unwrap();
     let att = &manifest.tasks["boom"].attempts["r0"];
-    assert_eq!(att.error.as_deref(), Some("exited with code 3"), "manifest names the exit code");
+    assert_eq!(
+        att.error.as_deref(),
+        Some("exited with code 3"),
+        "manifest names the exit code"
+    );
     let err = std::fs::read_to_string(run_dir.join("tasks/boom/r0/err.txt")).unwrap();
-    assert!(err.contains("noisy"), "stderr text still lands in err.txt: {err:?}");
+    assert!(
+        err.contains("noisy"),
+        "stderr text still lands in err.txt: {err:?}"
+    );
     let _ = std::fs::remove_dir_all(&run_dir);
 
     // Timeout. A distinct process marker: the suite runs in parallel and
@@ -683,15 +832,17 @@ async fn failed_and_timed_out_attempts_record_the_reason_in_the_manifest() {
         "-c".into(),
         "exec -a zori-probe-manifest-hanger sleep 300".into(),
     ]);
-    let report = tokio::time::timeout(Duration::from_secs(20), run_fixture(&flow, &test_runs_root()))
-        .await
-        .expect("returns within budget");
+    let report = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_fixture(&flow, &test_runs_root()),
+    )
+    .await
+    .expect("returns within budget");
     assert_eq!(report.nodes["slow"].status, TaskStatus::Failed);
     let run_dir = report.out_dir.clone().expect("out dir");
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(run_dir.join("manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("manifest.json")).unwrap())
+            .unwrap();
     let att = &manifest.tasks["slow"].attempts["r0"];
     assert_eq!(
         att.error.as_deref(),
@@ -699,7 +850,10 @@ async fn failed_and_timed_out_attempts_record_the_reason_in_the_manifest() {
         "manifest names the timeout"
     );
     let err = std::fs::read_to_string(run_dir.join("tasks/slow/r0/err.txt")).unwrap();
-    assert!(err.starts_with("TIMED OUT after 2s"), "err.txt carries the timeout prefix: {err:?}");
+    assert!(
+        err.starts_with("TIMED OUT after 2s"),
+        "err.txt carries the timeout prefix: {err:?}"
+    );
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
@@ -723,15 +877,17 @@ async fn task_timeout_overrides_the_flow_default() {
         "exec -a zori-probe-precedence-hanger sleep 300".into(),
     ]);
     flow.tasks[0].timeout_secs = Some(2); // task wins: 2s, not 300s
-    let report = tokio::time::timeout(Duration::from_secs(20), run_fixture(&flow, &test_runs_root()))
-        .await
-        .expect("killed near 2s, not held to the 300s flow default");
+    let report = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_fixture(&flow, &test_runs_root()),
+    )
+    .await
+    .expect("killed near 2s, not held to the 300s flow default");
     assert_eq!(report.nodes["slow"].status, TaskStatus::Failed);
     let run_dir = report.out_dir.clone().expect("out dir");
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(run_dir.join("manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("manifest.json")).unwrap())
+            .unwrap();
     assert_eq!(
         manifest.tasks["slow"].attempts["r0"].error.as_deref(),
         Some("TIMED OUT after 2s (killed with its process group)"),
@@ -747,15 +903,22 @@ async fn completed_attempt_records_start_and_end_time() {
     let report = run_fixture(&flow, &test_runs_root()).await;
     assert_eq!(report.nodes["tick"].status, TaskStatus::Done);
     let run_dir = report.out_dir.clone().expect("run has an out dir");
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(run_dir.join("manifest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("manifest.json")).unwrap())
+            .unwrap();
     let att = &manifest.tasks["tick"].attempts["r0"];
-    let started = att.started_at.expect("a done attempt records when it started");
+    let started = att
+        .started_at
+        .expect("a done attempt records when it started");
     let ended = att.ended_at.expect("a done attempt records when it ended");
-    assert!(started > 0, "started_at is a real wall-clock second, not 0/None: {started}");
-    assert!(ended >= started, "ended_at is not before started_at: {started}..{ended}");
+    assert!(
+        started > 0,
+        "started_at is a real wall-clock second, not 0/None: {started}"
+    );
+    assert!(
+        ended >= started,
+        "ended_at is not before started_at: {started}..{ended}"
+    );
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
@@ -767,9 +930,17 @@ async fn completed_attempt_records_start_and_end_time() {
 fn timeout_resolution_precedence_and_fallbacks() {
     let mut t = plain_task("x");
     t.timeout_secs = Some(5);
-    assert_eq!(timeout_for(&t, 999).as_secs(), 5, "task value wins over flow default");
+    assert_eq!(
+        timeout_for(&t, 999).as_secs(),
+        5,
+        "task value wins over flow default"
+    );
     t.timeout_secs = None;
-    assert_eq!(timeout_for(&t, 999).as_secs(), 999, "no task value => flow default");
+    assert_eq!(
+        timeout_for(&t, 999).as_secs(),
+        999,
+        "no task value => flow default"
+    );
 
     let mut flow = sh_flow("to", "t", "echo x");
     flow.default_timeout_secs = Some(42);
@@ -807,7 +978,7 @@ async fn happy_path_captures_output_for_downstream() {
         harnesses,
         tasks: vec![
             Task {
-               skills: vec![],
+                skills: vec![],
                 watchdog: None,
                 id: "a".to_string(),
                 harness: "echoer".to_string(),
@@ -817,14 +988,15 @@ async fn happy_path_captures_output_for_downstream() {
                 out: None,
                 depends_on: vec![],
                 optional: false,
-                pos: None, workspace: None,
+                pos: None,
+                workspace: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
             Task {
-               skills: vec![],
+                skills: vec![],
                 watchdog: None,
                 id: "b".to_string(),
                 harness: "echoer".to_string(),
@@ -834,7 +1006,8 @@ async fn happy_path_captures_output_for_downstream() {
                 out: None,
                 depends_on: vec!["a".to_string()],
                 optional: false,
-                pos: None, workspace: None,
+                pos: None,
+                workspace: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -843,7 +1016,10 @@ async fn happy_path_captures_output_for_downstream() {
         ],
     };
     let report = run_fixture(&flow, &test_runs_root()).await;
-    assert!(report.nodes.values().all(|n| n.status == TaskStatus::Done), "both echo tasks succeed");
+    assert!(
+        report.nodes.values().all(|n| n.status == TaskStatus::Done),
+        "both echo tasks succeed"
+    );
     let b = report.nodes.get("b").unwrap();
     assert!(
         b.output.contains("hello-from-a"),
@@ -864,7 +1040,11 @@ async fn optional_branch_failure_does_not_skip_the_join() {
     harnesses.insert(
         "boom".to_string(),
         HarnessOverride {
-            command: Some(vec!["sh".to_string(), "-c".to_string(), "exit 3".to_string()]),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 3".to_string(),
+            ]),
             prompt_via: Some(PromptVia::Stdin),
             ..Default::default()
         },
@@ -890,7 +1070,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
         harnesses,
         tasks: vec![
             Task {
-               skills: vec![],
+                skills: vec![],
                 watchdog: None,
                 id: "a".to_string(),
                 harness: "boom".to_string(),
@@ -900,14 +1080,15 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 out: None,
                 depends_on: vec![],
                 optional: true,
-                pos: None, workspace: None,
+                pos: None,
+                workspace: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },
             Task {
-               skills: vec![],
+                skills: vec![],
                 watchdog: None,
                 id: "join".to_string(),
                 harness: "echoer".to_string(),
@@ -917,7 +1098,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 out: None,
                 depends_on: vec!["a".to_string()],
                 optional: false,
-                pos: None, workspace: None,
+                pos: None,
+                workspace: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -956,7 +1138,12 @@ fn render_argv_never_leaks_live_shell_syntax() {
     assert_eq!(render_argv(&[]), "");
     // Bare when wholly shell-safe (incl. `-` and `.`).
     assert_eq!(
-        render_argv(&["coddy".into(), "--model".into(), "gpt-4.1-mini".into(), "-C".into()]),
+        render_argv(&[
+            "coddy".into(),
+            "--model".into(),
+            "gpt-4.1-mini".into(),
+            "-C".into()
+        ]),
         "coddy --model gpt-4.1-mini -C"
     );
     // Whitespace alone still quotes.
@@ -982,7 +1169,11 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
     harnesses.insert(
         "boom".to_string(),
         HarnessOverride {
-            command: Some(vec!["sh".to_string(), "-c".to_string(), "exit 3".to_string()]),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 3".to_string(),
+            ]),
             prompt_via: Some(PromptVia::Stdin),
             ..Default::default()
         },
@@ -1017,7 +1208,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 out: None,
                 depends_on: vec![],
                 optional: false,
-                pos: None, workspace: None,
+                pos: None,
+                workspace: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1034,7 +1226,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 out: None,
                 depends_on: vec!["a".to_string()],
                 optional: false,
-                pos: None, workspace: None,
+                pos: None,
+                workspace: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1047,12 +1240,17 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
     assert_eq!(report.nodes["b"].status, TaskStatus::Skipped, "b cascades");
 
     let run_dir = report.out_dir.clone().expect("run has an out dir");
-    let manifest: artifacts::Manifest = serde_json::from_str(
-        &std::fs::read_to_string(run_dir.join("manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let b = manifest.tasks.get("b").expect("the skipped task is in the index");
-    let att = b.attempts.get("skipped").expect("a skip attempt is recorded");
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    let b = manifest
+        .tasks
+        .get("b")
+        .expect("the skipped task is in the index");
+    let att = b
+        .attempts
+        .get("skipped")
+        .expect("a skip attempt is recorded");
     assert_eq!(att.status, "skipped");
     let err = att.error.as_deref().unwrap_or_default();
     assert!(

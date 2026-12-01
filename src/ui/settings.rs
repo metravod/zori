@@ -49,16 +49,22 @@ pub(super) fn load() -> Settings {
 }
 
 fn load_from(path: &Path) -> Settings {
-    unset_with_warning(path, read(path).and_then(|file| {
-        serde_json::from_value(serde_json::Value::Object(file))
-            .with_context(|| format!("reading default_cwd in {}", path.display()))
-            .and_then(|s: Settings| {
-                if s.default_cwd.as_deref().is_some_and(|dir| !Path::new(dir).is_absolute()) {
-                    anyhow::bail!("default_cwd in {} is not an absolute path", path.display());
-                }
-                Ok(s)
-            })
-    }))
+    unset_with_warning(
+        path,
+        read(path).and_then(|file| {
+            serde_json::from_value(serde_json::Value::Object(file))
+                .with_context(|| format!("reading default_cwd in {}", path.display()))
+                .and_then(|s: Settings| {
+                    if s.default_cwd
+                        .as_deref()
+                        .is_some_and(|dir| !Path::new(dir).is_absolute())
+                    {
+                        anyhow::bail!("default_cwd in {} is not an absolute path", path.display());
+                    }
+                    Ok(s)
+                })
+        }),
+    )
 }
 
 /// Map any load failure to "unset" and say so on stderr — the warning is
@@ -205,7 +211,10 @@ mod tests {
         assert_eq!(load_from(&path).default_cwd, None);
         // Save → re-read from disk as a fresh server process would.
         patch_from(&path, root.to_str().unwrap()).unwrap();
-        assert_eq!(load_from(&path).default_cwd.as_deref(), Some(root.canonicalize().unwrap().to_str().unwrap()));
+        assert_eq!(
+            load_from(&path).default_cwd.as_deref(),
+            Some(root.canonicalize().unwrap().to_str().unwrap())
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -213,7 +222,13 @@ mod tests {
     fn corrupt_or_invalid_settings_read_as_unset_without_touching_the_file() {
         let root = root("zori-settings-corrupt");
         let path = root.join("settings.json");
-        for bad in ["{\"other\":", "[1, 2]", "\"x\"", "{\"default_cwd\": 5}", "{\"default_cwd\": \"rel/path\"}"] {
+        for bad in [
+            "{\"other\":",
+            "[1, 2]",
+            "\"x\"",
+            "{\"default_cwd\": 5}",
+            "{\"default_cwd\": \"rel/path\"}",
+        ] {
             fs::write(&path, bad).unwrap();
             assert_eq!(load_from(&path).default_cwd, None, "{bad} reads as unset");
             assert_eq!(body(&path), bad, "GET never rewrites the file: {bad}");
@@ -290,7 +305,8 @@ mod tests {
         assert_eq!(e.0, StatusCode::INTERNAL_SERVER_ERROR, "{e:?}");
         assert_eq!(body(&path), before, "a failed save preserves the setting");
         // No stray temp files were left behind either.
-        let leftovers: Vec<_> = fs::read_dir(&store).unwrap()
+        let leftovers: Vec<_> = fs::read_dir(&store)
+            .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".settings-"))
             .collect();

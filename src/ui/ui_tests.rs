@@ -33,30 +33,63 @@ fn lock_recovering_enters_a_poisoned_mutex() {
 fn allowed_hosts_accepts_the_bind_and_rejects_foreign() {
     let loopback = AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap());
     // Loopback names are always in the set, even for a LAN bind.
-    assert!(loopback.allows_host("127.0.0.1:8787"), "the bound host+port");
-    assert!(loopback.allows_host("localhost:8787"), "localhost always answers");
-    assert!(loopback.allows_host("LOCALHOST"), "host is matched case-insensitively");
-    assert!(loopback.allows_host("[::1]:9000"), "bracketed IPv6 loopback");
-    assert!(!loopback.allows_host("evil.example"), "a foreign host is rejected");
+    assert!(
+        loopback.allows_host("127.0.0.1:8787"),
+        "the bound host+port"
+    );
+    assert!(
+        loopback.allows_host("localhost:8787"),
+        "localhost always answers"
+    );
+    assert!(
+        loopback.allows_host("LOCALHOST"),
+        "host is matched case-insensitively"
+    );
+    assert!(
+        loopback.allows_host("[::1]:9000"),
+        "bracketed IPv6 loopback"
+    );
+    assert!(
+        !loopback.allows_host("evil.example"),
+        "a foreign host is rejected"
+    );
     assert!(!loopback.allows_host(""), "empty host is rejected");
 
     // A LAN bind adds exactly its own address (any port), nothing more.
     let lan = AllowedHosts::for_bind("192.168.1.5:8787".parse().unwrap());
-    assert!(lan.allows_host("192.168.1.5:1234"), "the bind answers any port");
-    assert!(lan.allows_host("localhost"), "loopback still served on the same box");
+    assert!(
+        lan.allows_host("192.168.1.5:1234"),
+        "the bind answers any port"
+    );
+    assert!(
+        lan.allows_host("localhost"),
+        "loopback still served on the same box"
+    );
     assert!(!lan.allows_host("192.168.1.6"), "a sibling host is foreign");
 }
 
 #[test]
 fn allowed_origin_accepts_matching_and_rejects_foreign_and_null() {
     let hosts = AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap());
-    assert!(hosts.allows_origin("http://127.0.0.1:8787"), "same-origin POST");
-    assert!(hosts.allows_origin("https://localhost:8787"), "https + any scheme");
-    assert!(!hosts.allows_origin("http://evil.example"), "a foreign origin is refused");
+    assert!(
+        hosts.allows_origin("http://127.0.0.1:8787"),
+        "same-origin POST"
+    );
+    assert!(
+        hosts.allows_origin("https://localhost:8787"),
+        "https + any scheme"
+    );
+    assert!(
+        !hosts.allows_origin("http://evil.example"),
+        "a foreign origin is refused"
+    );
     // Sandboxed/file contexts send the literal `null` origin: never local.
     assert!(!hosts.allows_origin("null"), "null origin is foreign");
     assert!(!hosts.allows_origin(""), "empty origin is foreign");
-    assert!(!hosts.allows_origin("127.0.0.1:8787"), "a bare host is not an origin");
+    assert!(
+        !hosts.allows_origin("127.0.0.1:8787"),
+        "a bare host is not an origin"
+    );
 }
 
 #[test]
@@ -138,7 +171,11 @@ async fn claim_flow_file_never_clobbers() {
     assert_ne!(c, a);
     assert_ne!(c, b);
     assert_eq!(std::fs::read_to_string(&c).unwrap(), "name: c\n");
-    assert!(c.file_name().unwrap().to_string_lossy().starts_with("review-"));
+    assert!(c
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("review-"));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -226,7 +263,10 @@ fn task_edit_resolves_custom_harnesses_from_the_flow() {
 
 #[test]
 fn run_status_summary_is_lowercase_debug() {
-    assert_eq!(format!("{:?}", crate::state::RunStatus::Completed).to_lowercase(), "completed");
+    assert_eq!(
+        format!("{:?}", crate::state::RunStatus::Completed).to_lowercase(),
+        "completed"
+    );
 }
 
 fn spec(yaml: &str) -> Flow {
@@ -251,7 +291,11 @@ fn validate_rejects_unknown_harness() {
 fn validate_rejects_model_on_a_harness_without_model_support() {
     // echo never sets a model per run — the builder must say so, not boot a
     // run that dies at the first task.
-    assert!(!crate::connectors::resolve("echo", None).unwrap().supports_model);
+    assert!(
+        !crate::connectors::resolve("echo", None)
+            .unwrap()
+            .supports_model
+    );
     let f = spec("name: x\ntasks:\n  - id: a\n    harness: echo\n    model: gpt-9\n    in: hi\n");
     let e = validate_spec(&f).unwrap_err();
     assert!(e.contains("model"), "{e}");
@@ -265,9 +309,15 @@ fn validate_rejects_a_cycle() {
 
 #[test]
 fn step_refs_extracts_referenced_ids() {
-    assert_eq!(step_refs("see ${steps.a.output} then ${steps.b.output}"), vec!["a", "b"]);
+    assert_eq!(
+        step_refs("see ${steps.a.output} then ${steps.b.output}"),
+        vec!["a", "b"]
+    );
     // dedup, and non-.output keys are ignored
-    assert_eq!(step_refs("${steps.a.output}${steps.a.output}${inputs.x}"), vec!["a"]);
+    assert_eq!(
+        step_refs("${steps.a.output}${steps.a.output}${inputs.x}"),
+        vec!["a"]
+    );
     assert!(step_refs("no refs here").is_empty());
 }
 
@@ -281,9 +331,15 @@ fn merge_ref_deps_folds_prompt_references_into_edges() {
 
 #[test]
 fn input_refs_extracts_keys() {
-    assert_eq!(input_refs("${inputs.a} and ${inputs.topic}"), vec!["a", "topic"]);
+    assert_eq!(
+        input_refs("${inputs.a} and ${inputs.topic}"),
+        vec!["a", "topic"]
+    );
     // dedup; ${steps.*} is not an input
-    assert_eq!(input_refs("${inputs.a}${inputs.a}${steps.b.output}"), vec!["a"]);
+    assert_eq!(
+        input_refs("${inputs.a}${inputs.a}${steps.b.output}"),
+        vec!["a"]
+    );
     assert!(input_refs("no refs").is_empty());
 }
 
@@ -299,7 +355,8 @@ fn missing_inputs_names_unsupplied_keys() {
     assert!(missing_inputs(
         &spec("name: x\ntasks:\n  - id: a\n    harness: echo\n    in: \"${inputs.prompt}\"\n"),
         &["prompt".to_string()]
-    ).is_empty());
+    )
+    .is_empty());
     // referenced in `out` too, not just `in`
     let f = spec("name: x\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n    out: \"about ${inputs.topic}\"\n");
     assert_eq!(missing_inputs(&f, &[]), vec!["topic".to_string()]);
@@ -311,7 +368,9 @@ fn upstream_closure_is_the_node_plus_all_ancestors() {
     let f = spec("name: x\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n  - id: b\n    harness: echo\n    in: hi\n    depends_on: [a]\n  - id: c\n    harness: echo\n    in: hi\n    depends_on: [b]\n  - id: d\n    harness: echo\n    in: hi\n");
     let c = upstream_closure(&f, "c").unwrap();
     let mut want = std::collections::HashSet::new();
-    for id in ["a", "b", "c"] { want.insert(id.to_string()); }
+    for id in ["a", "b", "c"] {
+        want.insert(id.to_string());
+    }
     assert_eq!(c, want);
     // a leaf with no deps closes to itself alone
     assert_eq!(upstream_closure(&f, "a").unwrap().len(), 1);
@@ -334,7 +393,10 @@ fn missing_inputs_filtered_ignores_nodes_outside_the_closure() {
     assert!(missing_inputs_filtered(&f, &[], Some(&only)).is_empty());
     // focusing b (which pulls in itself) still needs topic.
     let only_b = upstream_closure(&f, "b").unwrap();
-    assert_eq!(missing_inputs_filtered(&f, &[], Some(&only_b)), vec!["topic".to_string()]);
+    assert_eq!(
+        missing_inputs_filtered(&f, &[], Some(&only_b)),
+        vec!["topic".to_string()]
+    );
 }
 
 #[test]
@@ -344,7 +406,10 @@ fn saved_yaml_roundtrips_and_drops_empty_fields() {
     // The ref-implied edge is on disk, so the file matches the validated plan.
     assert!(yaml.contains("depends_on"), "{yaml}");
     // skip_serializing_if keeps unset optionals out of the file.
-    assert!(!yaml.contains("model:"), "unset model should not appear:\n{yaml}");
+    assert!(
+        !yaml.contains("model:"),
+        "unset model should not appear:\n{yaml}"
+    );
     // …and it parses back to the same DAG.
     let reparsed = spec(&yaml);
     assert_eq!(reparsed.tasks.len(), 2);
@@ -366,7 +431,11 @@ fn gate_emitter(statuses: [TaskStatus; 3]) -> Emitter {
         "gate".into(),
         "gate.yml".into(),
         None,
-        vec![vec!["a".to_string()], vec!["b".to_string()], vec!["c".to_string()]],
+        vec![
+            vec!["a".to_string()],
+            vec!["b".to_string()],
+            vec!["c".to_string()],
+        ],
         &tasks,
     );
     for (node, s) in st.nodes.values_mut().zip(statuses) {
@@ -387,7 +456,8 @@ async fn corrected_model_rejoins_the_active_level_before_the_join() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    let mut flow = spec(r#"
+    let mut flow = spec(
+        r#"
 name: retry
 default_timeout_secs: 8
 watchdog: {retry: 0, nudges: 0, ask: false}
@@ -400,14 +470,17 @@ tasks:
   - {id: producer, harness: probe, model: bad, in: produce, optional: true}
   - {id: sibling, harness: probe, model: other, in: wait}
   - {id: join, harness: echo, in: summarize, depends_on: [producer, sibling]}
-"#);
+"#,
+    );
     for task in &mut flow.tasks {
         task.cwd = Some(dir.clone());
     }
     let yaml = spec_to_yaml(&flow).unwrap();
     let path = flows.join("retry.yml");
     std::fs::write(&path, &yaml).unwrap();
-    let run = boot_flow(state.clone(), &yaml, Some(path.clone()), vec![], None).await.unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(path.clone()), vec![], None)
+        .await
+        .unwrap();
     let m = lookup(&state, &run).unwrap();
     let status = |id: &str| m.emitter.snapshot().nodes[id].status;
     let wait_for = |id: &'static str, wanted| async move {
@@ -415,7 +488,9 @@ tasks:
             while status(id) != wanted {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-        }).await.expect("node did not reach expected status");
+        })
+        .await
+        .expect("node did not reach expected status");
     };
     wait_for("producer", TaskStatus::Failed).await;
     wait_for("sibling", TaskStatus::Running).await;
@@ -424,14 +499,22 @@ tasks:
         while m.tracked.reserve_level_retry("producer").is_err() {
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     flow.tasks[0].model = Some("fixed".into());
-    let request = || Json(RerunReq {
-        node: "producer".into(),
-        task: Some(serde_json::to_value(&flow.tasks[0]).unwrap()),
-    });
-    let _ack = rerun(State(state.clone()), AxPath(run.clone()), request()).await.unwrap();
-    let duplicate = rerun(State(state.clone()), AxPath(run.clone()), request()).await.unwrap_err();
+    let request = || {
+        Json(RerunReq {
+            node: "producer".into(),
+            task: Some(serde_json::to_value(&flow.tasks[0]).unwrap()),
+        })
+    };
+    let _ack = rerun(State(state.clone()), AxPath(run.clone()), request())
+        .await
+        .unwrap();
+    let duplicate = rerun(State(state.clone()), AxPath(run.clone()), request())
+        .await
+        .unwrap_err();
     assert_eq!(duplicate.0, StatusCode::CONFLICT);
     std::fs::write(dir.join("other"), "").unwrap();
     wait_for("sibling", TaskStatus::Done).await;
@@ -442,7 +525,12 @@ tasks:
     assert!(snap.nodes["join"].output.contains("result-fixed"));
     assert!(snap.nodes["join"].output.contains("result-other"));
     assert_eq!(snap.nodes["producer"].model.as_deref(), Some("fixed"));
-    assert_eq!(spec(&std::fs::read_to_string(path).unwrap()).tasks[0].model.as_deref(), Some("fixed"));
+    assert_eq!(
+        spec(&std::fs::read_to_string(path).unwrap()).tasks[0]
+            .model
+            .as_deref(),
+        Some("fixed")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -452,16 +540,25 @@ async fn reloaded_pending_descendants_allow_retry_of_failed_root() {
     let run_dir = dir.join("gate-1");
     std::fs::create_dir_all(&run_dir).unwrap();
     let flow_path = dir.join("flow.yml");
-    std::fs::write(&flow_path, r#"
+    std::fs::write(
+        &flow_path,
+        r#"
 name: recovered
 tasks:
   - {id: a, harness: echo, in: root}
   - {id: b, harness: echo, in: middle, depends_on: [a]}
   - {id: c, harness: echo, in: end, depends_on: [b]}
-"#).unwrap();
-    let mut snapshot = gate_emitter([TaskStatus::Failed, TaskStatus::Pending, TaskStatus::Pending]).snapshot();
+"#,
+    )
+    .unwrap();
+    let mut snapshot =
+        gate_emitter([TaskStatus::Failed, TaskStatus::Pending, TaskStatus::Pending]).snapshot();
     snapshot.flow_path = flow_path;
-    std::fs::write(run_dir.join("state.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
         runs_root: dir.clone(),
@@ -535,7 +632,11 @@ fn claim_gate_rerun_requires_done_deps_first() {
         "gate".into(),
         "gate.yml".into(),
         None,
-        vec![vec!["a".to_string()], vec!["b".to_string()], vec!["c".to_string()]],
+        vec![
+            vec!["a".to_string()],
+            vec!["b".to_string()],
+            vec!["c".to_string()],
+        ],
         &tasks,
     );
     let em = Emitter::new(st);
@@ -543,7 +644,18 @@ fn claim_gate_rerun_requires_done_deps_first() {
         s.nodes.get_mut("a").unwrap().status = TaskStatus::Failed;
         s.nodes.get_mut("b").unwrap().status = TaskStatus::Skipped;
     });
-    let e = claim_node(&em, "b", &[TaskStatus::Done, TaskStatus::Stale, TaskStatus::Failed, TaskStatus::Skipped], NodeAction::Rerun).unwrap_err();
+    let e = claim_node(
+        &em,
+        "b",
+        &[
+            TaskStatus::Done,
+            TaskStatus::Stale,
+            TaskStatus::Failed,
+            TaskStatus::Skipped,
+        ],
+        NodeAction::Rerun,
+    )
+    .unwrap_err();
     assert!(e.contains("unfinished dependencies: a"), "{e}");
     // Refused before the flip: still Skipped, nothing claimed.
     assert_eq!(em.snapshot().nodes["b"].status, TaskStatus::Skipped);
@@ -563,7 +675,11 @@ fn claim_gate_optional_failed_dep_does_not_block_rerun() {
         "gate".into(),
         "gate.yml".into(),
         None,
-        vec![vec!["a".to_string()], vec!["b".to_string()], vec!["c".to_string()]],
+        vec![
+            vec!["a".to_string()],
+            vec!["b".to_string()],
+            vec!["c".to_string()],
+        ],
         &tasks,
     );
     let em = Emitter::new(st);
@@ -607,18 +723,34 @@ fn chat_cwd_priority_is_explicit_then_saved_default() {
         Some("/typed/now".to_string()),
         "the operator's explicit choice wins"
     );
-    assert_eq!(chat_cwd(Some("  /typed/now  "), saved.clone()), Some("/typed/now".to_string()));
-    assert_eq!(chat_cwd(None, saved.clone()), saved, "no explicit cwd → the saved default");
-    assert_eq!(chat_cwd(None, None), None, "clean config → isolated work dir");
+    assert_eq!(
+        chat_cwd(Some("  /typed/now  "), saved.clone()),
+        Some("/typed/now".to_string())
+    );
+    assert_eq!(
+        chat_cwd(None, saved.clone()),
+        saved,
+        "no explicit cwd → the saved default"
+    );
+    assert_eq!(
+        chat_cwd(None, None),
+        None,
+        "clean config → isolated work dir"
+    );
     // An explicitly empty (or whitespace-only) cwd is a deliberate request
     // for the isolated dir, not a fallthrough to the default.
-    assert_eq!(chat_cwd(Some(""), saved), None, "explicit empty → isolated, not the default");
+    assert_eq!(
+        chat_cwd(Some(""), saved),
+        None,
+        "explicit empty → isolated, not the default"
+    );
     assert_eq!(chat_cwd(Some("   "), None), None);
 }
 
 fn chat_req(cwd: Option<&str>) -> ChatRequest {
     ChatRequest {
-        graph: None, attached_run: None,
+        graph: None,
+        attached_run: None,
         harness: "coddy".into(),
         model: "m".into(),
         prompt: "hi".into(),
@@ -647,7 +779,10 @@ fn resolve_project_dir_names_the_path_on_every_failure() {
     let f = tmp.join("file.txt");
     std::fs::write(&f, b"x").unwrap();
     let e = resolve_project_dir(f.to_str().unwrap()).unwrap_err();
-    assert!(e.contains("not a directory") && e.contains("file.txt"), "{e}");
+    assert!(
+        e.contains("not a directory") && e.contains("file.txt"),
+        "{e}"
+    );
     std::fs::remove_dir_all(&tmp).ok();
 }
 
@@ -656,7 +791,10 @@ fn chat_flow_without_a_folder_keeps_the_classic_shape() {
     let y = chat_flow_yaml(&chat_req(None), &[], "OUT", None, "").unwrap();
     let f: Flow = serde_yaml::from_str(&y).unwrap();
     assert!(f.cwd.is_none(), "no cwd without a folder: {y}");
-    assert!(f.tasks[0].workspace.is_none(), "task keeps its isolated work dir: {y}");
+    assert!(
+        f.tasks[0].workspace.is_none(),
+        "task keeps its isolated work dir: {y}"
+    );
 }
 
 #[test]
@@ -667,7 +805,14 @@ fn chat_flow_with_a_folder_sets_cwd_and_workspace_flow() {
         epoch_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let y = chat_flow_yaml(&chat_req(Some(dir.to_str().unwrap())), &[], "OUT", Some(&dir), "").unwrap();
+    let y = chat_flow_yaml(
+        &chat_req(Some(dir.to_str().unwrap())),
+        &[],
+        "OUT",
+        Some(&dir),
+        "",
+    )
+    .unwrap();
     let f: Flow = serde_yaml::from_str(&y).unwrap();
     assert_eq!(f.cwd.as_deref(), Some(dir.as_path()));
     assert_eq!(f.tasks[0].workspace, Some(crate::config::Workspace::Flow));
@@ -694,7 +839,8 @@ async fn live_patch_adds_wires_and_removes_nodes() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    let mut flow = spec(r#"
+    let mut flow = spec(
+        r#"
 name: live
 default_timeout_secs: 8
 watchdog: {retry: 0, nudges: 0, ask: false}
@@ -706,14 +852,17 @@ harnesses:
 tasks:
   - {id: producer, harness: probe, model: gate, in: produce}
   - {id: join, harness: echo, in: summarize, depends_on: [producer]}
-"#);
+"#,
+    );
     for task in &mut flow.tasks {
         task.cwd = Some(dir.clone());
     }
     let yaml = spec_to_yaml(&flow).unwrap();
     let path = flows.join("live.yml");
     std::fs::write(&path, &yaml).unwrap();
-    let run = boot_flow(state.clone(), &yaml, Some(path.clone()), vec![], None).await.unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(path.clone()), vec![], None)
+        .await
+        .unwrap();
     let m = lookup(&state, &run).unwrap();
     let status = |id: &str| m.emitter.snapshot().nodes.get(id).map(|n| n.status);
     let wait_for = |id: &'static str, wanted| async move {
@@ -721,12 +870,21 @@ tasks:
             while status(id) != Some(wanted) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-        }).await.unwrap_or_else(|_| panic!("{id} did not reach {wanted:?}"));
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not reach {wanted:?}"));
     };
     let patch = |v: serde_json::Value| {
         let state = state.clone();
         let run = run.clone();
-        async move { patch_graph(State(state), AxPath(run), Json(serde_json::from_value(v).unwrap())).await }
+        async move {
+            patch_graph(
+                State(state),
+                AxPath(run),
+                Json(serde_json::from_value(v).unwrap()),
+            )
+            .await
+        }
     };
     wait_for("producer", TaskStatus::Running).await;
 
@@ -735,33 +893,76 @@ tasks:
         "wire": [["extra", "join"]],
     })).await.unwrap();
     wait_for("extra", TaskStatus::Done).await;
-    assert_eq!(status("join"), Some(TaskStatus::Pending), "join waits for its live-wired input");
-    assert!(m.emitter.snapshot().levels.concat().contains(&"extra".to_string()));
+    assert_eq!(
+        status("join"),
+        Some(TaskStatus::Pending),
+        "join waits for its live-wired input"
+    );
+    assert!(m
+        .emitter
+        .snapshot()
+        .levels
+        .concat()
+        .contains(&"extra".to_string()));
 
-    let dup = patch(json!({"add": [{"id": "extra", "harness": "echo", "in": "x"}]})).await.unwrap_err();
+    let dup = patch(json!({"add": [{"id": "extra", "harness": "echo", "in": "x"}]}))
+        .await
+        .unwrap_err();
     assert_eq!(dup.0, StatusCode::CONFLICT);
-    let bad = patch(json!({"add": [{"id": "ghost", "harness": "no-such-cli", "in": "x"}]})).await.unwrap_err();
+    let bad = patch(json!({"add": [{"id": "ghost", "harness": "no-such-cli", "in": "x"}]}))
+        .await
+        .unwrap_err();
     assert_eq!(bad.0, StatusCode::CONFLICT);
     let busy = patch(json!({"remove": ["producer"]})).await.unwrap_err();
-    assert_eq!(busy.0, StatusCode::CONFLICT, "a working node cannot be removed");
+    assert_eq!(
+        busy.0,
+        StatusCode::CONFLICT,
+        "a working node cannot be removed"
+    );
 
     std::fs::write(dir.join("gate"), "").unwrap();
     wait_for("join", TaskStatus::Done).await;
     let out = m.emitter.snapshot().nodes["join"].output.clone();
-    assert!(out.contains("result-gate") && out.contains("extra-brief"), "{out}");
+    assert!(
+        out.contains("result-gate") && out.contains("extra-brief"),
+        "{out}"
+    );
 
-    let cycle = patch(json!({"wire": [["join", "extra"]]})).await.unwrap_err();
+    let cycle = patch(json!({"wire": [["join", "extra"]]}))
+        .await
+        .unwrap_err();
     assert_eq!(cycle.0, StatusCode::CONFLICT);
     let _ack = patch(json!({"remove": ["extra"]})).await.unwrap();
     assert_eq!(status("extra"), None);
-    assert_eq!(status("join"), Some(TaskStatus::Stale), "a finished consumer of a removed input is stale");
-    assert_eq!(m.emitter.snapshot().nodes["join"].depends_on, vec!["producer".to_string()]);
+    assert_eq!(
+        status("join"),
+        Some(TaskStatus::Stale),
+        "a finished consumer of a removed input is stale"
+    );
+    assert_eq!(
+        m.emitter.snapshot().nodes["join"].depends_on,
+        vec!["producer".to_string()]
+    );
 
     let snap = m.emitter.snapshot();
-    assert!(snap.flow_path.starts_with(snap.out_dir.as_ref().unwrap()), "persisted beside the run");
+    assert!(
+        snap.flow_path.starts_with(snap.out_dir.as_ref().unwrap()),
+        "persisted beside the run"
+    );
     let saved = spec(&std::fs::read_to_string(&snap.flow_path).unwrap());
-    assert_eq!(saved.tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["producer", "join"]);
-    assert_eq!(spec(&std::fs::read_to_string(&path).unwrap()).tasks.len(), 2, "the saved pipeline is untouched");
+    assert_eq!(
+        saved
+            .tasks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["producer", "join"]
+    );
+    assert_eq!(
+        spec(&std::fs::read_to_string(&path).unwrap()).tasks.len(),
+        2,
+        "the saved pipeline is untouched"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -788,7 +989,8 @@ async fn rerun_fix_persists_to_the_run_owned_flow_file_across_a_restart() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    let mut flow = spec(&format!(r#"
+    let mut flow = spec(&format!(
+        r#"
 name: rerun-persist
 default_timeout_secs: 8
 watchdog: {{retry: 0, nudges: 0, ask: false}}
@@ -799,11 +1001,15 @@ harnesses:
     prompt_via: stdin
 tasks:
   - {{id: work, harness: probe, model: m, in: hi, cwd: {}}}
-"#, b.display()));
+"#,
+        b.display()
+    ));
     let yaml = spec_to_yaml(&flow).unwrap();
     let path = flows.join("rerun-persist.yml");
     std::fs::write(&path, &yaml).unwrap();
-    let run = boot_flow(state.clone(), &yaml, Some(path.clone()), vec![], None).await.unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(path.clone()), vec![], None)
+        .await
+        .unwrap();
     let m = lookup(&state, &run).unwrap();
     let status = || m.emitter.snapshot().nodes["work"].status;
     let wait_for = |wanted: TaskStatus| async move {
@@ -811,15 +1017,25 @@ tasks:
             while status() != wanted {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-        }).await.unwrap_or_else(|_| panic!("work did not reach {wanted:?}"));
+        })
+        .await
+        .unwrap_or_else(|_| panic!("work did not reach {wanted:?}"));
     };
     wait_for(TaskStatus::Done).await;
     // A rerun re-runs from scratch, so its nonce is r0 again and the artifact
     // layer disambiguates with a suffix (r0-2): read attempts by recency,
     // not by a guessed name.
     let newest_attempt = || {
-        let tasks = m.emitter.snapshot().out_dir.as_ref().unwrap().join("tasks").join("work");
-        std::fs::read_dir(&tasks).unwrap()
+        let tasks = m
+            .emitter
+            .snapshot()
+            .out_dir
+            .as_ref()
+            .unwrap()
+            .join("tasks")
+            .join("work");
+        std::fs::read_dir(&tasks)
+            .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| {
                 let n = e.file_name().to_string_lossy().to_string();
@@ -831,18 +1047,30 @@ tasks:
     };
     let ran_in = || {
         let att = newest_attempt();
-        std::fs::read_to_string(att.join("out.txt")).unwrap().trim().to_string()
+        std::fs::read_to_string(att.join("out.txt"))
+            .unwrap()
+            .trim()
+            .to_string()
     };
-    assert_eq!(ran_in(), b.canonicalize().unwrap().to_str().unwrap(), "first attempt runs in b");
+    assert_eq!(
+        ran_in(),
+        b.canonicalize().unwrap().to_str().unwrap(),
+        "first attempt runs in b"
+    );
 
     // A graph patch moves the run's spec to the run-owned file.
     let _ack = patch_graph(
         State(state.clone()),
         AxPath(run.clone()),
         Json(serde_json::from_value(json!({"pos": {"work": {"x": 40.0, "y": 0.0}}})).unwrap()),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let snap = m.emitter.snapshot();
-    assert!(snap.flow_path.starts_with(snap.out_dir.as_ref().unwrap()), "patch moved the spec beside the run");
+    assert!(
+        snap.flow_path.starts_with(snap.out_dir.as_ref().unwrap()),
+        "patch moved the spec beside the run"
+    );
 
     // The Brief edit: cwd b → a, carried by the rerun request.
     flow.tasks[0].cwd = Some(a.clone());
@@ -851,12 +1079,24 @@ tasks:
     let _ack = rerun(
         State(rerun_state),
         AxPath(run.clone()),
-        Json(RerunReq { node: "work".into(), task: Some(fixed) }),
-    ).await.unwrap();
+        Json(RerunReq {
+            node: "work".into(),
+            task: Some(fixed),
+        }),
+    )
+    .await
+    .unwrap();
     wait_for(TaskStatus::Done).await;
-    assert_eq!(ran_in(), a.canonicalize().unwrap().to_str().unwrap(), "the rerun really runs in a");
     assert_eq!(
-        newest_attempt().join("meta.json").to_str().and_then(|p| std::fs::read_to_string(p).ok())
+        ran_in(),
+        a.canonicalize().unwrap().to_str().unwrap(),
+        "the rerun really runs in a"
+    );
+    assert_eq!(
+        newest_attempt()
+            .join("meta.json")
+            .to_str()
+            .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|m| m["cwd"].as_str().map(str::to_string)),
         Some(a.canonicalize().unwrap().to_str().unwrap().to_string()),
@@ -864,8 +1104,18 @@ tasks:
     );
     // The correction reached the run-owned file, not only memory…
     let on_disk = spec(&std::fs::read_to_string(&snap.flow_path).unwrap());
-    assert_eq!(on_disk.tasks[0].cwd.as_deref(), Some(a.as_path()), "the run-owned flow.yml carries the fix");
-    assert_eq!(spec(&std::fs::read_to_string(&path).unwrap()).tasks[0].cwd.as_deref(), Some(b.as_path()), "the pipeline in flows/ keeps its own spec");
+    assert_eq!(
+        on_disk.tasks[0].cwd.as_deref(),
+        Some(a.as_path()),
+        "the run-owned flow.yml carries the fix"
+    );
+    assert_eq!(
+        spec(&std::fs::read_to_string(&path).unwrap()).tasks[0]
+            .cwd
+            .as_deref(),
+        Some(b.as_path()),
+        "the pipeline in flows/ keeps its own spec"
+    );
 
     // …so a restart reloads the corrected folder, not the boot-time one.
     let run_dir = m.emitter.snapshot().out_dir.as_ref().unwrap().clone();
@@ -876,7 +1126,9 @@ tasks:
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    let reloaded = load_run(fresh.clone(), &run_dir, &state.runs_root).await.unwrap();
+    let reloaded = load_run(fresh.clone(), &run_dir, &state.runs_root)
+        .await
+        .unwrap();
     let rm = lookup(&fresh, &reloaded).unwrap();
     assert_eq!(
         rm.tracked.task("work").unwrap().cwd.as_deref(),

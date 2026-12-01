@@ -45,7 +45,10 @@ pub(super) async fn run_proposal(
     // so what runs is exactly what was approved.
     let snap = emitter.snapshot();
     if !snap.is_chat {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "run has no chat proposals".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "run has no chat proposals".into(),
+        ));
     }
     let node = snap
         .nodes
@@ -62,8 +65,15 @@ pub(super) async fn run_proposal(
         ));
     }
     if !prop.valid {
-        let why = if prop.errors.is_empty() { "failed validation".to_string() } else { prop.errors.join("; ") };
-        return Err(ApiError(StatusCode::BAD_REQUEST, format!("the proposal is not runnable: {why}")));
+        let why = if prop.errors.is_empty() {
+            "failed validation".to_string()
+        } else {
+            prop.errors.join("; ")
+        };
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("the proposal is not runnable: {why}"),
+        ));
     }
     if prop.status != crate::state::ProposalStatus::Proposed {
         return Err(ApiError(
@@ -102,7 +112,10 @@ pub(super) async fn run_proposal(
             let given: Vec<String> = req.inputs.keys().cloned().collect();
             let missing = missing_inputs(&flow, &given);
             if !missing.is_empty() {
-                return Err(ApiError(StatusCode::BAD_REQUEST, missing_inputs_error(&missing)));
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    missing_inputs_error(&missing),
+                ));
             }
             let yaml = proposal_yaml(&flow)?;
             (flow, yaml)
@@ -111,12 +124,19 @@ pub(super) async fn run_proposal(
             // Boot the exact YAML the operator approved — re-parsed here. A
             // proposed graph that reads `${inputs.k}` nothing supplies would
             // die at that node, so refuse the launch and say which input.
-            let flow: Flow = serde_yaml::from_str(&prop.raw)
-                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("flow YAML failed to parse: {e}")))?;
+            let flow: Flow = serde_yaml::from_str(&prop.raw).map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("flow YAML failed to parse: {e}"),
+                )
+            })?;
             let given: Vec<String> = req.inputs.keys().cloned().collect();
             let missing = missing_inputs(&flow, &given);
             if !missing.is_empty() {
-                return Err(ApiError(StatusCode::BAD_REQUEST, missing_inputs_error(&missing)));
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    missing_inputs_error(&missing),
+                ));
             }
             let yaml = proposal_yaml(&flow)?;
             (flow, yaml)
@@ -148,11 +168,16 @@ pub(super) async fn run_proposal(
     match boot_flow(state.clone(), &yaml, Some(path.clone()), extra, None).await {
         Ok(child) => {
             record_launch(&emitter, &req.node, &child);
-            Ok(Json(json!({ "run_id": child, "path": path.to_string_lossy() })))
+            Ok(Json(
+                json!({ "run_id": child, "path": path.to_string_lossy() }),
+            ))
         }
         Err(e) => {
             revert_proposal(&emitter, &req.node, &req.hash, &format!("{e:#}"));
-            Err(ApiError(StatusCode::BAD_REQUEST, format!("launch failed: {e:#}")))
+            Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("launch failed: {e:#}"),
+            ))
         }
     }
 }
@@ -185,7 +210,10 @@ pub(super) async fn reject_proposal(
         }
     });
     if !changed.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(ApiError(StatusCode::CONFLICT, "the proposal is already closed".into()));
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "the proposal is already closed".into(),
+        ));
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -196,9 +224,15 @@ pub(super) async fn reject_proposal(
 fn proposal_yaml(flow: &Flow) -> Result<String, ApiError> {
     let mut normalized = flow.clone();
     merge_ref_deps(&mut normalized);
-    let yaml = serde_yaml::to_string(&normalized)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("serialising proposal: {e}")))?;
-    Ok(format!("# zori flow — proposed in chat, launched from the console\n{yaml}"))
+    let yaml = serde_yaml::to_string(&normalized).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialising proposal: {e}"),
+        )
+    })?;
+    Ok(format!(
+        "# zori flow — proposed in chat, launched from the console\n{yaml}"
+    ))
 }
 
 /// Human wording for a consumed proposal in a "can't launch" message.
@@ -258,7 +292,10 @@ fn revert_proposal(emitter: &Emitter, node: &str, hash: &str, _reason: &str) {
     emitter.mutate(move |st| {
         if let Some(n) = st.nodes.get_mut(&node) {
             if let Some(p) = n.proposal.as_mut() {
-                if p.status == crate::state::ProposalStatus::Launched && p.hash == hash && p.run_id.is_none() {
+                if p.status == crate::state::ProposalStatus::Launched
+                    && p.hash == hash
+                    && p.run_id.is_none()
+                {
                     p.status = crate::state::ProposalStatus::Proposed;
                     p.ts = epoch_secs();
                 }

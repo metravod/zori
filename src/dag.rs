@@ -30,7 +30,9 @@ impl ExecutionPlan {
     }
 
     pub fn level_of(&self, step_id: &str) -> Option<usize> {
-        self.levels.iter().position(|l| l.iter().any(|s| s == step_id))
+        self.levels
+            .iter()
+            .position(|l| l.iter().any(|s| s == step_id))
     }
 }
 

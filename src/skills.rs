@@ -173,14 +173,25 @@ impl Resolver {
     /// search; any other read error is returned with the path and the OS
     /// cause, the same contract as an unresolvable name in [`Self::sections`].
     pub fn resolve(&self, name: &str) -> anyhow::Result<Option<Skill>> {
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
             // A name is a file stem, never a path — refuse traversal outright.
             return Ok(None);
         }
         for dir in &self.dirs {
             let path = dir.join(format!("{name}.md"));
             match std::fs::read_to_string(&path) {
-                Ok(text) => return Ok(Some(from_markdown(name.to_string(), &text, SkillSource::File(path)))),
+                Ok(text) => {
+                    return Ok(Some(from_markdown(
+                        name.to_string(),
+                        &text,
+                        SkillSource::File(path),
+                    )))
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     return Err(anyhow::Error::new(e)
@@ -286,7 +297,12 @@ fn from_markdown(name: String, text: &str, source: SkillSource) -> Skill {
         }
         body = after;
     }
-    Skill { name, description, body: body.trim().to_string(), source }
+    Skill {
+        name,
+        description,
+        body: body.trim().to_string(),
+        source,
+    }
 }
 
 /// If `text` opens with a `---` fence, return `(frontmatter, body_after)`.
@@ -297,7 +313,10 @@ fn strip_frontmatter(text: &str) -> Option<(&str, &str)> {
     // Normalise a leading UTF-8 BOM so a saved-with-BOM file still parses.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.split_inclusive('\n');
-    let first = lines.next()?.strip_suffix('\n').unwrap_or(text.lines().next()?);
+    let first = lines
+        .next()?
+        .strip_suffix('\n')
+        .unwrap_or(text.lines().next()?);
     if first.trim_end() != "---" {
         return None;
     }
@@ -306,7 +325,10 @@ fn strip_frontmatter(text: &str) -> Option<(&str, &str)> {
         if line.strip_suffix('\n').unwrap_or(line).trim_end() == "---" {
             let fm_end = consumed;
             let body_start = consumed + line.len();
-            return Some((&text[first.len()..fm_end], &text[body_start.min(text.len())..]));
+            return Some((
+                &text[first.len()..fm_end],
+                &text[body_start.min(text.len())..],
+            ));
         }
         consumed += line.len();
     }
@@ -387,7 +409,10 @@ mod tests {
     #[test]
     fn builtin_config_resolves_with_known_content() {
         let r = Resolver::with_dirs(vec![]);
-        let s = r.resolve("zori-config").unwrap().expect("built-in resolves");
+        let s = r
+            .resolve("zori-config")
+            .unwrap()
+            .expect("built-in resolves");
         assert!(matches!(s.source, SkillSource::BuiltIn));
         // A token from the cheat-sheet, so the include_str! points at the file.
         assert!(s.body.contains("depends_on"), "built-in carries the schema");
@@ -478,7 +503,10 @@ mod tests {
         let r = Resolver::with_dirs(vec![dir]);
         let names: Vec<String> = r.list().into_iter().map(|s| s.name).collect();
         assert!(names.contains(&"custom".to_string()));
-        assert!(names.contains(&"zori-config".to_string()), "built-in listed");
+        assert!(
+            names.contains(&"zori-config".to_string()),
+            "built-in listed"
+        );
         assert!(!names.iter().any(|n| n == "notmd" || n == "hidden"));
         // Sorted by name.
         let mut sorted = names.clone();

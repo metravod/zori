@@ -72,7 +72,12 @@ pub(super) fn render_prompt(
             s.push('\n');
         }
     }
-    if let Some(out) = task.out.as_ref().map(|o| o.trim()).filter(|o| !o.is_empty()) {
+    if let Some(out) = task
+        .out
+        .as_ref()
+        .map(|o| o.trim())
+        .filter(|o| !o.is_empty())
+    {
         if !s.ends_with('\n') {
             s.push('\n');
         }
@@ -190,7 +195,9 @@ pub(super) fn missing_output(id: &str) -> String {
 }
 
 pub(crate) fn canvas_prompt(value: Option<serde_json::Value>) -> String {
-    let Some(mut v) = value else { return String::new(); };
+    let Some(mut v) = value else {
+        return String::new();
+    };
     if let Some(tasks) = v.get_mut("tasks").and_then(|t| t.as_array_mut()) {
         for t in tasks.iter_mut() {
             if let Some(obj) = t.as_object_mut() {
