@@ -1422,6 +1422,19 @@ impl TrackedRun {
                         sessions_dir: self.sessions_dir.clone(),
                         session_id: sid,
                     })
+                } else if conn.id == "pi" {
+                    // pi embeds the id in its filename alongside a timestamp.
+                    // The run already has its own directory, so a per-attempt
+                    // nonce suffices even for long flow and node names.
+                    let sid = format!("pi_{}", artifacts::next_millis());
+                    connectors::insert_track_args(
+                        &mut sp.argv,
+                        connectors::track_args(&conn, &sid, &self.sessions_dir),
+                    );
+                    Some(SessionRef::Pi {
+                        sessions_dir: self.sessions_dir.clone(),
+                        session_id: sid,
+                    })
                 } else if conn.transcript_chat {
                     Some(SessionRef::Transcript {
                         attempt: nonce.clone(),
@@ -1473,7 +1486,14 @@ impl TrackedRun {
                 )
             }
             ExecMode::Resume(session, human) => {
-                let sp = connectors::resume_plan(&conn, session, human, Some(&cwd), &task.args)?;
+                let sp = connectors::resume_plan_with_model(
+                    &conn,
+                    session,
+                    human,
+                    Some(&cwd),
+                    &task.args,
+                    task.model.as_deref(),
+                )?;
                 // Reuse the stored session handle (context must persist).
                 (sp, Some(session.clone()), human.clone())
             }
@@ -1641,6 +1661,35 @@ impl TrackedRun {
                     .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
                 (reply, None, session.or(harness_session), error)
             }
+            "pi" => {
+                let ev = connectors::parse_pi_jsonl(&out.stdout);
+                let error = ev.error.or_else(|| {
+                    if !out.success {
+                        return None; // Preserve pi startup errors and the exit status.
+                    }
+                    if !ev.completed {
+                        return Some("pi stream ended before agent_settled".to_owned());
+                    }
+                    let expected = match &harness_session {
+                        Some(SessionRef::Pi { session_id, .. }) => Some(session_id.as_str()),
+                        _ => None,
+                    };
+                    if ev.session_id.is_none() || ev.session_id.as_deref() != expected {
+                        return Some(
+                            "pi stream did not confirm the requested session id".to_owned(),
+                        );
+                    }
+                    ev.final_text
+                        .is_none()
+                        .then(|| "pi stream has no final assistant message".to_owned())
+                });
+                let reply = if error.is_some() || !out.success {
+                    ev.agent_texts.join("\n\n")
+                } else {
+                    ev.final_text.clone().unwrap_or_default()
+                };
+                (reply, ev.final_text, harness_session, error)
+            }
             _ => (out.stdout.clone(), None, harness_session, None),
         };
         let facts = Attempt {
@@ -1747,7 +1796,7 @@ impl TrackedRun {
         let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
         let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
         if (fail_reason.is_some() || accepted_warning.is_some())
-            && matches!(conn.id.as_str(), "codex" | "opencode" | "claude")
+            && matches!(conn.id.as_str(), "codex" | "opencode" | "claude" | "pi")
         {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }

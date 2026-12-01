@@ -1,13 +1,14 @@
 //! Harness connectors: how a task becomes an argv + stdin for a CLI agent.
 //!
-//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode, claude —
+//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode, claude, pi —
 //! plus an `echo` harness used by smoke tests and `zori run --dry-run` so the
 //! DAG can be exercised without spending any model tokens. Every connector is
 //! overridable from config (see `HarnessOverride`) and via env vars, because
 //! entrypoints in particular live inside .app bundles and may move.
 //!
 //! Capability note: model selection is NOT uniform. `coddy --model`,
-//! `codex exec -m` and `opencode run --model` take a per-run model; plumbing
+//! `codex exec -m`, `opencode run --model` and `pi --provider/--model` take a
+//! per-run model; plumbing
 //! harnesses do not. `supports_model` makes that explicit rather than silently
 //! dropping the user's `model:` value.
 
@@ -66,6 +67,7 @@ const ENV_BIN: &[(&str, &str)] = &[
     ("codex", "ZORI_CODEX_BIN"),
     ("opencode", "ZORI_OPENCODE_BIN"),
     ("claude", "ZORI_CLAUDE_BIN"),
+    ("pi", "ZORI_PI_BIN"),
 ];
 const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
 
@@ -74,7 +76,9 @@ const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode
 /// briefly shipped a second, already-stale copy — the opencode connector was
 /// missing from `/api/harnesses` while present everywhere else).
 pub fn builtin_ids() -> &'static [&'static str] {
-    &["prompt", "coddy", "codex", "opencode", "claude", "echo"]
+    &[
+        "prompt", "coddy", "codex", "opencode", "claude", "pi", "echo",
+    ]
 }
 
 /// The operator's personal harness store: `~/.zori/harnesses.yml`, a map of
@@ -263,6 +267,32 @@ fn builtin(id: &str) -> Option<Connector> {
                 "bypassPermissions".into(),
             ],
             replaceable_flags: vec!["--permission-mode".into()],
+            env: BTreeMap::new(),
+            is_agent: true,
+        },
+        // pi (earendil-works/pi, `@earendil-works/pi-coding-agent`): `-p`
+        // runs the prompt once and exits. The prompt goes on stdin, which pi
+        // turns into the first message: a positional prompt would hit pi's
+        // `@path` file-argument parsing (even after `--`) and the per-arg
+        // argv limit. `model: provider/model` becomes `--provider <p>
+        // --model <m>` (see `pi_model_args`); a bare id goes to `--model`
+        // alone and pi resolves it. pi has no tool-permission prompts, so
+        // there is no bypass flag to set (D15); project-local resources stay
+        // untrusted in print/JSON mode unless a task passes `-a`. No cwd
+        // flag — the child's working directory is the project.
+        "pi" => Connector {
+            transcript_chat: false,
+            id: id.into(),
+            command: vec!["pi".into(), "-p".into()],
+            model_flag: Some("--model".into()),
+            cwd_flag: None,
+            prompt_via: PromptVia::Stdin,
+            prompt_arg: None,
+            prompt_file_flag: None,
+            prompt_file_args: vec![],
+            supports_model: true,
+            extra_args: vec![],
+            replaceable_flags: vec![],
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -515,18 +545,7 @@ pub fn plan(
     prompt: &str,
     cwd_flag: Option<&Path>,
 ) -> Result<SpawnPlan> {
-    if task.model.is_some() && !conn.supports_model {
-        bail!(
-            "task '{}': harness '{}' does not support per-run model selection \
-             (got model: {:?}). Set the model out-of-band, add a model_flag \
-             via a harness override, or drop `model:`.",
-            task.id,
-            conn.id,
-            task.model.as_deref().unwrap_or("")
-        );
-    }
-
-    plan_prompt(
+    plan_with_model(
         conn,
         &task.id,
         task.model.as_deref(),
@@ -536,7 +555,7 @@ pub fn plan(
     )
 }
 
-fn plan_prompt(
+fn plan_with_model(
     conn: &Connector,
     task_id: &str,
     model: Option<&str>,
@@ -544,11 +563,24 @@ fn plan_prompt(
     prompt: &str,
     cwd_flag: Option<&Path>,
 ) -> Result<SpawnPlan> {
-    let mut argv: Vec<String> = Vec::new();
+    if model.is_some() && !conn.supports_model {
+        bail!(
+            "task '{task_id}': harness '{}' does not support per-run model selection \
+             (got model: {:?}). Set the model out-of-band, add a model_flag \
+             via a harness override, or drop `model:`.",
+            conn.id,
+            model.unwrap_or("")
+        );
+    }
 
+    let mut argv = Vec::new();
     if let (Some(flag), Some(model)) = (&conn.model_flag, model) {
-        argv.push(flag.clone());
-        argv.push(model.to_owned());
+        if conn.id == "pi" && flag == "--model" {
+            argv.extend(pi_model_args(task_id, model)?);
+        } else {
+            argv.push(flag.clone());
+            argv.push(model.to_owned());
+        }
     }
     if let (Some(flag), Some(cwd)) = (&conn.cwd_flag, cwd_flag) {
         argv.push(flag.clone());
@@ -635,6 +667,32 @@ fn plan_prompt(
     })
 }
 
+/// pi's model selection for `model: <value>`. `provider/model` splits at the
+/// first `/` into `--provider <provider> --model <model>`, so the pair zori
+/// lists (`pi --list-models` rows) is selected exactly: a bare `--model
+/// provider/model` is only a hint to pi, which may resolve the whole text as
+/// a model id on another provider. The model half keeps any further `/`
+/// (`openrouter/anthropic/x` → provider `openrouter`, model `anthropic/x`)
+/// and pi's `:<thinking>` suffix. A value without `/` goes to `--model`
+/// alone and pi resolves it (exact or fuzzy, provider by credentials).
+fn pi_model_args(task_id: &str, model: &str) -> Result<Vec<String>> {
+    if model.trim().is_empty() {
+        bail!("task '{task_id}': pi model must be a provider/model pair or a bare model id");
+    }
+    let Some((provider, id)) = model.split_once('/') else {
+        return Ok(vec!["--model".into(), model.into()]);
+    };
+    if provider.trim().is_empty() || id.trim().is_empty() {
+        bail!("task '{task_id}': pi model '{model}' must be `provider/model` or a bare model id");
+    }
+    Ok(vec![
+        "--provider".into(),
+        provider.into(),
+        "--model".into(),
+        id.into(),
+    ])
+}
+
 /// True when `tok` is a group flag: it equals a member (e.g. `-s`) or is its
 /// `=`-form (e.g. `--sandbox=read-only`). Members are aliases of one
 /// single-value flag, so matching any one treats it as that flag.
@@ -718,10 +776,23 @@ pub fn track_args(
             "stream-json".into(),
             "--verbose".into(),
         ],
+        // Create a session with a known id so even an interrupted run can be steered.
+        "pi" => pi_session_args("--session-id", session_id, sessions_dir),
         // Echo needs nothing (the exec layer scripts it); other harnesses are
         // tracked opaquely and not steerable.
         _ => vec![],
     }
+}
+
+fn pi_session_args(flag: &str, session_id: &str, sessions_dir: &Path) -> Vec<String> {
+    vec![
+        "--mode".into(),
+        "json".into(),
+        "--session-dir".into(),
+        sessions_dir.display().to_string(),
+        flag.into(),
+        session_id.to_string(),
+    ]
 }
 
 /// Merge [`track_args`] into a planned argv *on the flags side* of the `--`
@@ -752,6 +823,17 @@ pub fn resume_plan(
     prompt: &str,
     cwd: Option<&std::path::Path>,
     task_args: &[String],
+) -> Result<SpawnPlan> {
+    resume_plan_with_model(conn, session, prompt, cwd, task_args, None)
+}
+
+pub(crate) fn resume_plan_with_model(
+    conn: &Connector,
+    session: &crate::state::SessionRef,
+    prompt: &str,
+    cwd: Option<&Path>,
+    task_args: &[String],
+    task_model: Option<&str>,
 ) -> Result<SpawnPlan> {
     match session {
         crate::state::SessionRef::Coddy {
@@ -881,11 +963,37 @@ pub fn resume_plan(
             }
             // Keep per-invocation settings such as permissions and tool lists.
             // Claude Code restores the saved model when no override is supplied.
-            let mut sp = plan_prompt(conn, &conn.id, None, task_args, prompt, cwd)?;
+            let mut sp = plan_with_model(conn, &conn.id, None, task_args, prompt, cwd)?;
             let mut track = track_args(conn, session_id, Path::new(""));
             track.extend(["--resume".into(), session_id.clone()]);
             insert_track_args(&mut sp.argv, track);
             Ok(sp)
+        }
+        crate::state::SessionRef::Pi {
+            sessions_dir,
+            session_id,
+        } => {
+            if session_id.trim().is_empty() {
+                bail!("pi session id is blank; this session cannot be resumed");
+            }
+            // --session opens existing history and exits before running the prompt
+            // if the id is missing. --session-id would create a new conversation.
+            // Usually pi restores the model from the session. Both options below
+            // require a model on the command line even when reopening a session.
+            let needs_model = conn
+                .command
+                .iter()
+                .chain(&conn.extra_args)
+                .chain(task_args)
+                .take_while(|arg| arg.as_str() != "--")
+                .any(|arg| matches!(arg.as_str(), "--api-key" | "--provider"));
+            let model = task_model.filter(|_| needs_model);
+            let mut plan = plan_with_model(conn, "pi resume", model, task_args, prompt, cwd)?;
+            insert_track_args(
+                &mut plan.argv,
+                pi_session_args("--session", session_id, sessions_dir),
+            );
+            Ok(plan)
         }
         crate::state::SessionRef::Echo => {
             // Handled by the exec layer (a canned reply, no process). Reaching
@@ -978,7 +1086,7 @@ pub fn steerable(conn: &Connector) -> bool {
     conn.transcript_chat
         || matches!(
             conn.id.as_str(),
-            "coddy" | "codex" | "opencode" | "claude" | "echo"
+            "coddy" | "codex" | "opencode" | "claude" | "pi" | "echo"
         )
 }
 
@@ -1133,6 +1241,120 @@ pub fn parse_claude_jsonl(stdout: &str) -> ClaudeEvent {
                 .map(str::to_owned);
         }
     }
+    ev
+}
+
+/// A parsed view of `pi --mode json` output (docs/json.md): the session id
+/// from the header plus the text of every assistant `message_end`, in order.
+/// Unknown records are ignored (forward-compat).
+#[derive(Debug, Default, Clone)]
+pub struct PiEvent {
+    /// `id` of the leading `{"type":"session"}` header.
+    pub session_id: Option<String>,
+    /// Text blocks of each completed assistant message (empty ones skipped).
+    pub agent_texts: Vec<String>,
+    /// Text of the last completed assistant message — what `pi -p` prints.
+    pub final_text: Option<String>,
+    /// `agent_settled` closed the session-level run, including automatic work.
+    pub completed: bool,
+    /// Why the run failed. JSON mode exits 0 even when the final assistant
+    /// message is an error, so the stream is the only place this shows up.
+    pub error: Option<String>,
+}
+
+/// Parse the JSONL that `pi --mode json` prints on stdout. `message_end`
+/// carries the authoritative message, so deltas are not reassembled. The
+/// final verdict mirrors `pi -p`: the last assistant message's text is the
+/// answer; its `stopReason` `error`/`aborted` (with `errorMessage`) or
+/// `length` fails the run. A later successful assistant message (after an
+/// automatic retry) clears an earlier error.
+pub fn parse_pi_jsonl(stdout: &str) -> PiEvent {
+    let mut ev = PiEvent::default();
+    let mut last_error = None;
+    let mut retry_error = None;
+    let mut aborted = false;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match val.get("type").and_then(|t| t.as_str()) {
+            Some("session") => {
+                if let Some(id) = val
+                    .get("id")
+                    .and_then(|t| t.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    ev.session_id.get_or_insert_with(|| id.to_string());
+                }
+            }
+            Some("agent_start" | "turn_start") => {
+                ev.completed = false;
+                ev.final_text = None;
+            }
+            Some("agent_settled") => {
+                let settled = val.get("aborted").and_then(|v| v.as_bool());
+                ev.completed = settled.is_some();
+                aborted = settled == Some(true);
+            }
+            Some("auto_retry_start") => retry_error = None,
+            Some("auto_retry_end") => {
+                retry_error =
+                    (val.get("success").and_then(|v| v.as_bool()) == Some(false)).then(|| {
+                        val.get("finalError")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pi automatic retry failed")
+                            .to_owned()
+                    });
+            }
+            Some("message_end") => {
+                let Some(msg) = val.get("message") else {
+                    continue;
+                };
+                if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+                    continue;
+                }
+                let text = msg
+                    .get("content")
+                    .and_then(|c| c.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let reason = msg.get("stopReason").and_then(|r| r.as_str());
+                last_error = match reason {
+                    Some(r @ ("error" | "aborted")) => Some(
+                        msg.get("errorMessage")
+                            .and_then(|m| m.as_str())
+                            .filter(|m| !m.trim().is_empty())
+                            .map_or_else(|| format!("pi request {r}"), str::to_owned),
+                    ),
+                    Some("length") => Some(
+                        "Response was truncated: the model reached its output token limit."
+                            .to_owned(),
+                    ),
+                    Some("stop") if msg["content"].is_array() => None,
+                    _ => Some(format!(
+                        "pi assistant message has no final answer (stopReason: {})",
+                        reason.unwrap_or("missing")
+                    )),
+                };
+                if !text.trim().is_empty() {
+                    ev.agent_texts.push(text.clone());
+                }
+                ev.final_text = Some(text);
+            }
+            _ => {}
+        }
+    }
+    ev.error = retry_error
+        .or(last_error)
+        .or_else(|| aborted.then(|| "pi run aborted".to_owned()));
     ev
 }
 
@@ -1564,6 +1786,280 @@ not json at all
         let blank_then_real =
             parse_opencode_jsonl("{\"sessionID\":\"\"}\n{\"sessionID\":\"ses_real\"}\n");
         assert_eq!(blank_then_real.session_id.as_deref(), Some("ses_real"));
+    }
+
+    fn pi_task(model: Option<&str>, args: &[&str]) -> crate::config::Task {
+        let mut t = plain_task("p", "pi");
+        t.model = model.map(str::to_owned);
+        t.args = args.iter().map(|a| a.to_string()).collect();
+        t
+    }
+
+    #[test]
+    fn pi_plan_splits_provider_model_and_keeps_the_prompt_on_stdin() {
+        let c = builtin("pi").unwrap();
+        // Dash- and @-first prompts would be a flag / a file argument in argv.
+        for prompt in ["hello", "-v", "@notes.md please"] {
+            let p = plan(
+                &c,
+                &pi_task(Some("anthropic/claude-sonnet-4-5"), &[]),
+                prompt,
+                None,
+            )
+            .unwrap();
+            assert_eq!(p.program, "pi");
+            assert_eq!(
+                p.argv,
+                [
+                    "pi",
+                    "-p",
+                    "--provider",
+                    "anthropic",
+                    "--model",
+                    "claude-sonnet-4-5"
+                ]
+            );
+            assert_eq!(p.stdin_prompt.as_deref(), Some(prompt));
+        }
+    }
+
+    #[test]
+    fn pi_model_keeps_nested_ids_and_thinking_and_passes_bare_ids() {
+        let c = builtin("pi").unwrap();
+        let argv = |m: &str| plan(&c, &pi_task(Some(m), &[]), "x", None).map(|p| p.argv);
+        assert_eq!(
+            argv("openrouter/anthropic/claude-haiku-4.5:high").unwrap()[2..],
+            [
+                "--provider",
+                "openrouter",
+                "--model",
+                "anthropic/claude-haiku-4.5:high"
+            ]
+        );
+        assert_eq!(
+            argv("sonnet:high").unwrap(),
+            ["pi", "-p", "--model", "sonnet:high"]
+        );
+        for bad in ["", "   ", "/claude", "anthropic/", " / "] {
+            let e = argv(bad).unwrap_err().to_string();
+            assert!(e.contains("provider/model"), "{bad}: {e}");
+        }
+        assert_eq!(
+            plan(&c, &pi_task(None, &[]), "x", None).unwrap().argv,
+            ["pi", "-p"]
+        );
+    }
+
+    #[test]
+    fn pi_first_run_streams_json_under_a_fixed_session() {
+        let c = builtin("pi").unwrap();
+        let dir = std::path::Path::new("/runs/r1/sessions");
+        let mut p = plan(&c, &pi_task(None, &["--thinking", "high"]), "x", None).unwrap();
+        insert_track_args(&mut p.argv, track_args(&c, "sess_r1_a_1", dir));
+        assert_eq!(
+            p.argv,
+            [
+                "pi",
+                "-p",
+                "--thinking",
+                "high",
+                "--mode",
+                "json",
+                "--session-dir",
+                "/runs/r1/sessions",
+                "--session-id",
+                "sess_r1_a_1"
+            ]
+        );
+        assert!(steerable(&c));
+    }
+
+    #[test]
+    fn pi_resume_reopens_the_session_and_replays_process_flags() {
+        let mut c = builtin("pi").unwrap();
+        apply_env_bin(&mut c, "/opt/pi/bin/pi".into());
+        let sess = SessionRef::Pi {
+            sessions_dir: "/runs/r1/sessions".into(),
+            session_id: "sess_r1_a_1".into(),
+        };
+        let args = ["--tools".to_string(), "read,grep".to_string()];
+        let p = resume_plan(&c, &sess, "-now shorter", None, &args).unwrap();
+        assert_eq!(p.program, "/opt/pi/bin/pi");
+        assert_eq!(
+            p.argv,
+            [
+                "/opt/pi/bin/pi",
+                "-p",
+                "--tools",
+                "read,grep",
+                "--mode",
+                "json",
+                "--session-dir",
+                "/runs/r1/sessions",
+                "--session",
+                "sess_r1_a_1"
+            ]
+        );
+        // No --model/--provider: pi restores the session's model.
+        assert_eq!(p.stdin_prompt.as_deref(), Some("-now shorter"));
+        let blank = SessionRef::Pi {
+            sessions_dir: "/d".into(),
+            session_id: " ".into(),
+        };
+        let e = resume_plan(&c, &blank, "hi", None, &[]).unwrap_err();
+        assert!(e.to_string().contains("blank"), "{e}");
+    }
+
+    #[test]
+    fn pi_resume_replays_the_model_for_flags_that_require_one() {
+        let c = builtin("pi").unwrap();
+        let sess = SessionRef::Pi {
+            sessions_dir: "/runs/sessions".into(),
+            session_id: "saved".into(),
+        };
+        for flag in ["--api-key", "--provider"] {
+            let args = vec![flag.into(), "fixture".into()];
+            let p =
+                resume_plan_with_model(&c, &sess, "reply", None, &args, Some("fixture/lab/nested"))
+                    .unwrap();
+            assert!(p
+                .argv
+                .windows(4)
+                .any(|w| w == ["--provider", "fixture", "--model", "lab/nested"]));
+        }
+    }
+
+    #[test]
+    fn pi_resume_preserves_file_prompt_overrides() {
+        let mut c = builtin("pi").unwrap();
+        c.prompt_via = PromptVia::File;
+        c.prompt_file_flag = Some("--prompt-file".into());
+        let sess = SessionRef::Pi {
+            sessions_dir: "/runs/sessions".into(),
+            session_id: "saved".into(),
+        };
+        let p = resume_plan(&c, &sess, "@follow-up", None, &[]).unwrap();
+        assert_eq!(p.file_prompt.as_deref(), Some("@follow-up"));
+        assert!(p
+            .argv
+            .windows(2)
+            .any(|w| w == ["--prompt-file", "__ZORI_PROMPT_FILE__"]));
+    }
+
+    // basic.jsonl is stdout captured from the official pi 1.7.0 binary with a
+    // local OpenAI-compatible fixture provider. The retry fixture is synthetic.
+    const PI_BASIC: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pi/basic.jsonl"
+    ));
+    const PI_TOOL_RETRY: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pi/tool-turn-retry.jsonl"
+    ));
+
+    #[test]
+    fn pi_jsonl_basic_run_yields_session_and_final_text() {
+        let ev = parse_pi_jsonl(PI_BASIC);
+        assert_eq!(ev.session_id.as_deref(), Some("sess_fixture"));
+        assert_eq!(ev.agent_texts, ["Hello world"]);
+        assert_eq!(ev.final_text.as_deref(), Some("Hello world"));
+        assert!(ev.completed);
+        assert_eq!(ev.error, None);
+    }
+
+    #[test]
+    fn pi_jsonl_requires_a_settled_run_and_a_final_message_from_the_current_turn() {
+        let (cut, _) = PI_BASIC.rsplit_once(r#"{"type":"agent_settled""#).unwrap();
+        assert!(!parse_pi_jsonl(cut).completed);
+        let later = format!(
+            "{PI_BASIC}{}\n{}",
+            r#"{"type":"agent_start"}"#, r#"{"type":"agent_settled","aborted":false}"#
+        );
+        let ev = parse_pi_jsonl(&later);
+        assert!(ev.completed);
+        assert!(ev.final_text.is_none());
+
+        for reason in ["toolUse", "deferred", "pending", "unknown"] {
+            let altered = PI_BASIC.replace(
+                r#""stopReason":"stop""#,
+                &format!(r#""stopReason":"{reason}""#),
+            );
+            assert!(parse_pi_jsonl(&altered).error.unwrap().contains(reason));
+        }
+    }
+
+    #[test]
+    fn pi_jsonl_tool_turn_and_successful_retry() {
+        let ev = parse_pi_jsonl(PI_TOOL_RETRY);
+        assert_eq!(ev.session_id.as_deref(), Some("sess_run_b_1733234500000"));
+        // Thinking, tool calls and tool results never reach the reply; the
+        // text blocks of one message join like `pi -p` prints them.
+        assert_eq!(
+            ev.agent_texts,
+            ["Let me look.", "Two files:\nREADME.md and src/"]
+        );
+        assert_eq!(
+            ev.final_text.as_deref(),
+            Some("Two files:\nREADME.md and src/")
+        );
+        assert!(ev.completed);
+        assert_eq!(ev.error, None, "the retry cleared the 529");
+
+        // Cut before the retry: the error is the verdict and pi is not done.
+        let cut: String = PI_TOOL_RETRY
+            .lines()
+            .take_while(|l| !l.contains("auto_retry_start"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let ev = parse_pi_jsonl(&cut);
+        assert_eq!(ev.error.as_deref(), Some("529 overloaded"));
+        assert!(!ev.completed, "willRetry: true is not the end");
+        assert_eq!(ev.final_text.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn pi_jsonl_failure_shapes_and_noise() {
+        let end = |reason: &str, extra: &str| {
+            format!(
+                "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"part\"}}],\"stopReason\":\"{reason}\"{extra}}}}}\n{{\"type\":\"agent_end\",\"willRetry\":false}}\n"
+            )
+        };
+        assert_eq!(
+            parse_pi_jsonl(&end("aborted", "")).error.as_deref(),
+            Some("pi request aborted")
+        );
+        assert!(parse_pi_jsonl(&end("length", ""))
+            .error
+            .unwrap()
+            .contains("output token limit"));
+        assert_eq!(
+            parse_pi_jsonl(&end("error", ",\"errorMessage\":\"bad key\""))
+                .error
+                .as_deref(),
+            Some("bad key")
+        );
+        let failed_retry = format!(
+            "{}{{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":3,\"finalError\":\"529 overloaded\"}}\n",
+            end("error", "")
+        );
+        assert_eq!(
+            parse_pi_jsonl(&failed_retry).error.as_deref(),
+            Some("529 overloaded")
+        );
+        assert_eq!(
+            parse_pi_jsonl("{\"type\":\"agent_settled\",\"aborted\":true}")
+                .error
+                .as_deref(),
+            Some("pi run aborted")
+        );
+
+        // Noise, a blank header id and user messages are all ignored.
+        let ev = parse_pi_jsonl(
+            "warning: noise\n{broken\n42\n{\"type\":\"session\",\"id\":\"\"}\n{\"type\":\"session\",\"id\":\"real\"}\n{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"prompt\"}]}}\n",
+        );
+        assert_eq!(ev.session_id.as_deref(), Some("real"));
+        assert!(ev.agent_texts.is_empty() && ev.final_text.is_none());
+        assert!(!ev.completed && ev.error.is_none());
     }
 }
 

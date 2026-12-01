@@ -68,6 +68,7 @@ pub(super) fn resumable(session: &Option<SessionRef>) -> bool {
                 | SessionRef::Codex { .. }
                 | SessionRef::Opencode { .. }
                 | SessionRef::Claude { .. }
+                | SessionRef::Pi { .. }
                 | SessionRef::Echo
                 | SessionRef::Transcript { .. }
         )

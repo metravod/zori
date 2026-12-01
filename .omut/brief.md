@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
+Branch `harness/pi` passed review with pi 1.7.0 and a local model endpoint. The console reopened a saved conversation with its original history. The runner verifies the session ID, waits for `agent_settled`, and passes the final assistant reply downstream. [pi review](threads/pi-harness.md)
+
 The Claude Code harness supports streamed replies, live model discovery and native session resume. Verified with Haiku in a terminal flow and through console steering on the harness branch. [Claude Code harness](threads/claude-harness.md)
 
 CI gates every push to main and every PR: `cargo fmt --check`, clippy `-D warnings`, `cargo test` and the web unit suites — a regression surfaces before a release tag, not at it. [CI workflow](../.github/workflows/ci.yml)

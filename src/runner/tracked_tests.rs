@@ -283,6 +283,30 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             "model unavailable",
             false,
         ),
+        ("pi", "garbage", "before agent_settled", false),
+        (
+            "pi",
+            r#"{"type":"session","id":"wrong"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Wrong conversation"}],"stopReason":"stop"}}
+{"type":"agent_settled","aborted":false}"#,
+            "did not confirm the requested session",
+            false,
+        ),
+        (
+            "pi",
+            r#"{"type":"session","version":3,"id":"sid"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Partial result"}],"stopReason":"stop"}}
+{"type":"agent_end","willRetry":false}"#,
+            "before agent_settled",
+            false,
+        ),
+        (
+            "pi",
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"No API key for provider"}}
+{"type":"agent_end","willRetry":false}"#,
+            "No API key for provider",
+            false,
+        ),
     ];
     for (harness, stream, reason, resume) in cases {
         let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-watchdog-stream"));
@@ -333,6 +357,125 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             assert_eq!(attempt.status, "failed");
             assert!(attempt.error.as_deref().unwrap().contains(reason));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A fake `pi`: records argv and the stdin prompt per call, answers the first
+/// run with a clipped reply (so the watchdog nudges) and the resume with a
+/// clean one. With LOSE=1, opening the saved id fails as in pi --session.
+const FAKE_PI: &str = r#"
+argv="$*"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --session-dir) dir=$2; shift ;;
+        --session|--session-id) sid=$2; shift ;;
+    esac
+    shift
+done
+prompt=$(cat)
+if [ -f "$dir/$sid.argv1" ]; then
+    printf '%s' "$argv" > "$dir/$sid.argv2"
+    printf '%s' "$prompt" > "$dir/$sid.prompt2"
+    if [ "$LOSE" = 1 ]; then
+        echo "No session found matching '$sid'" >&2
+        exit 1
+    fi
+    reply='resumed and finished'
+else
+    printf '%s' "$argv" > "$dir/$sid.argv1"
+    printf '%s' "$prompt" > "$dir/$sid.prompt1"
+    reply='working\n<response clipped>'
+fi
+printf '{"type":"session","version":3,"id":"%s","cwd":"%s"}\n' "$sid" "$PWD"
+echo '{"type":"agent_start"}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Intermediate work"}],"stopReason":"toolUse"}}'
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$reply"
+echo '{"type":"agent_end","willRetry":false}'
+echo '{"type":"agent_settled","aborted":false}'
+"#;
+
+#[tokio::test]
+async fn pi_nudge_resumes_the_same_session_with_the_prompt_on_stdin() {
+    for lose in [false, true] {
+        let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-pi-resume"));
+        let mut flow: Flow = serde_yaml::from_str(
+            r#"
+name: pi
+tasks:
+  - {id: a, harness: pi, model: anthropic/claude-sonnet-4-5, in: "@notes.md review", args: ["--thinking", "high"]}
+  - {id: b, harness: echo, in: report, depends_on: [a]}
+"#,
+        )
+        .unwrap();
+        if lose {
+            flow.tasks[0].env.insert("LOSE".into(), "1".into());
+        }
+        flow.harnesses.insert(
+            "pi".into(),
+            crate::config::HarnessOverride {
+                command: Some(vec!["sh".into(), "-c".into(), FAKE_PI.into(), "pi".into()]),
+                ..Default::default()
+            },
+        );
+        let (tr, em) = supervised_fixture(&dir, flow).await;
+        tr.run_all(&em).await;
+        let state = em.snapshot();
+        let a = &state.nodes["a"];
+        let manifest: artifacts::Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
+        let attempts = &manifest.tasks["a"].attempts;
+        assert!(attempts.keys().any(|k| k.starts_with('t')), "{attempts:?}");
+        if lose {
+            assert!(
+                attempts.values().any(|at| at.exit_code == Some(1)
+                    && at
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("exited with code 1"))),
+                "{attempts:?}"
+            );
+            assert!(attempts.contains_key("r1"), "{attempts:?}");
+            assert_eq!(a.status, TaskStatus::Failed);
+            assert_eq!(state.nodes["b"].status, TaskStatus::Skipped);
+            std::fs::remove_dir_all(dir).unwrap();
+            continue;
+        }
+        let Some(SessionRef::Pi {
+            sessions_dir,
+            session_id,
+        }) = &a.session
+        else {
+            panic!("pi session recorded: {:?}", a.session);
+        };
+        let read = |suffix: &str| {
+            std::fs::read_to_string(sessions_dir.join(format!("{session_id}.{suffix}"))).unwrap()
+        };
+        let first = read("argv1");
+        assert!(
+            first.contains("--provider anthropic --model claude-sonnet-4-5"),
+            "{first}"
+        );
+        assert!(
+            first.contains("--thinking high --mode json --session-dir"),
+            "{first}"
+        );
+        assert!(read("prompt1").starts_with("@notes.md review"));
+        let second = read("argv2");
+        assert!(
+            second.contains(&format!("--session {session_id}")),
+            "{second}"
+        );
+        assert!(second.contains("--thinking high"), "{second}");
+        assert!(!second.contains("--model"), "{second}");
+        assert!(
+            read("prompt2").contains("was cut off"),
+            "nudge rides on stdin"
+        );
+        assert_eq!(attempts.len(), 2, "{attempts:?}");
+        assert_eq!(a.status, TaskStatus::Done, "{}", a.stderr);
+        assert_eq!(a.output, "resumed and finished");
+        assert!(state.nodes["b"].output.contains("resumed and finished"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

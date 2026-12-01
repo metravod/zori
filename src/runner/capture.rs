@@ -144,6 +144,11 @@ pub(super) async fn spawn_captured(
                     publish_questions(emitter, &question_node, &text, &mut plain_text_fence);
                 }
             }
+            "pi" => {
+                for text in connectors::parse_pi_jsonl(line).agent_texts {
+                    publish_questions(emitter, &question_node, &text, &mut None);
+                }
+            }
             _ => publish_questions(emitter, &question_node, line, &mut plain_text_fence),
         }
     }));

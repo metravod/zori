@@ -115,6 +115,7 @@ select.inp { padding: 0 4px; }
 .hz { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--bg-3); color: var(--dim); }
 .hz-coddy { color: #7ee2a8; } .hz-codex { color: #9cc6ff; } .hz-opencode { color: #f0b860; } .hz-devin { color: #c9a8ff; }
 .hz-claude { color: #f0a38b; }
+.hz-pi { color: #8fd8d2; }
 .foot-hint { padding: 8px 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; }
 .empty { padding: 18px; color: var(--dim); text-align: center; }
 .empty.big { padding: 60px 20px; line-height: 1.8; }

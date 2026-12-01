@@ -92,7 +92,8 @@ saved as `<run dir>/flow.yml`, so a restart reloads it, and saved pipelines
 are never rewritten.
 
 After a turn finishes, send a follow-up in the Node panel to resume the same
-Coddy, Codex, OpenCode or Claude Code session. A changed output marks downstream tasks
+Coddy, Codex, OpenCode, Claude Code or pi session. A changed output marks
+downstream tasks
 stale; **Rerun stale** refreshes them. A failed node offers **Rerun** on the
 same or another fleet model, and the **Brief** tab reruns it with an edited
 prompt or model. **Compare** puts sibling agents side by side — time, turns,
@@ -135,13 +136,13 @@ run continues unattended and auto-answers.
   cancelled input request, the watchdog checks the final step's text. A usable
   reply goes downstream immediately. The attempt retains the original exit
   code, diagnostic and raw stream, and the node chat records the decision.
-- **A failed attempt** (timeout, non-zero exit, a Codex, OpenCode or Claude Code stream error,
+- **A failed attempt** (timeout, non-zero exit, a Codex, OpenCode, Claude Code or pi stream error,
   an interrupted model turn, or a standalone diagnostic such as `connection lost` or
   `usage limit exceeded`) is **retried from
   scratch** — a fresh session, a fresh attempt dir (`r1`, `r2`, …).
   Deterministic driver errors (a broken prompt, a missing binary) are not
   retried. The manifest records the reason alongside the actual exit code.
-  Failed Codex, OpenCode and Claude Code attempts also retain the captured event stream in `stdout.log`.
+  Failed Codex, OpenCode, Claude Code and pi attempts also retain the captured event stream in `stdout.log`.
 - **Blocking questions** use a standalone `ASK: Which branch?` line. The agent
   ends its turn and the node waits for the operator: in the console through
   the node chat or the run's **Questions** menu, in `zori run` through a
@@ -184,7 +185,7 @@ tasks:
 ```
 
 Absent block = the defaults shown (the supervisor is on; `ask: false` +
-`nudges: 0` + `retry: 0` switches it off). Coddy, Codex, OpenCode and Claude Code receive the question protocol by default.
+`nudges: 0` + `retry: 0` switches it off). Coddy, Codex, OpenCode, Claude Code and pi receive the question protocol by default.
 Text CLIs can opt in with `transcript_chat: true` in their harness definition.
 The console posts `{node, question_id, text}` to
 `/api/runs/:id/answer`. Older clients can omit the ID for a single
@@ -219,6 +220,7 @@ pos: {id: {x, y}}}` and applies it atomically.
 | codex | ✅ | `codex exec -m <id> -C <dir>` (default in `~/.codex/config.toml`) |
 | opencode | ✅ | `opencode run --model <id> "<prompt>"` — ids are `provider/model[#variant]` (`opencode models` lists yours); unknown ids fail loudly |
 | claude | ✅ | `claude -p --model <alias-or-id>` reads the prompt from stdin. `zori models claude` lists models reported by Claude Code. |
+| pi | ✅ | `pi -p --provider <p> --model <m>`, prompt on stdin — `model: <p>/<m>` splits at the first `/` (`pi --list-models` lists yours); a bare id or `id:<thinking>` goes to `--model` alone |
 
 Coddy runs with `--permission-mode bypass` on first runs and follow-up turns. A task can choose a narrower mode for both, for example `args: ["--permission-mode", "accept_edits"]`.
 
@@ -231,13 +233,14 @@ follow-ups. Choose a different mode with task `args`, for example
 `["--permission-mode", "acceptEdits"]`. Steering uses `--resume <session_id>`
 and requires Claude Code's saved conversation.
 
-Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN`, `ZORI_OPENCODE_BIN` or `ZORI_CLAUDE_BIN`
-to select another executable.
+pi has no tool-permission prompts, so zori sets no bypass flag. In print and JSON mode pi skips untrusted project-local resources (`.pi/` extensions, settings); a task that needs them passes `args: ["-a"]`. Tracked runs create a session with `--mode json --session-dir <run>/sessions --session-id <id>`. Follow-ups open it with `--session <id>` and replay the task's process flags. A missing session fails before the follow-up reaches the model. pi normally restores the saved model. If the task supplies `--api-key` or `--provider`, zori repeats its configured model because pi requires it on the command line. zori checks the session ID, the final assistant message and the `agent_settled` event before passing the answer downstream. pi can exit 0 on a model error in JSON mode. See the [pi 1.7.0 CLI reference](https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/docs/cli.md) and [JSON event reference](https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/docs/json.md).
 
-For the harnesses that do honour `model:`, zori can show you the *real* list
-instead of a hand-kept table: `zori models` (also available in the console's Fleet panel) pulls each catalog live — from coddy's
-`config.yaml`, from `codex debug models`, from `opencode models` and from the
-Claude Code SDK initialization response. A custom
+Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN`, `ZORI_OPENCODE_BIN`, `ZORI_CLAUDE_BIN`
+or `ZORI_PI_BIN` to select another executable.
+
+`zori models` and the console's Fleet panel discover models from the Coddy
+configuration, `codex debug models`, `opencode models`, the Claude Code SDK
+initialization response, and `pi --list-models` (as `provider/model`). A custom
 harness becomes listable by giving its override a `models_cmd`: an argv whose
 stdout is one model id per line.
 
@@ -306,7 +309,10 @@ executable presence, discovery status and the default model when known.
 descriptions, context windows, input modalities and reasoning levels. Coddy
 reads limits from its configured model entries. OpenCode uses its CLI for IDs
 and enriches exact matches from its local registry cache, including context
-and output limits, tool calling and modalities. A model listing alone does
+and output limits, tool calling and modalities. pi reports the models it has
+credentials for with reasoning and image support; its default is
+`defaultProvider`/`defaultModel` from `~/.pi/agent/settings.json` (or
+`$PI_CODING_AGENT_DIR`). A model listing alone does
 not verify that the account can execute an individual model.
 
 Codex account quota comes from `account/rateLimits/read` in the installed

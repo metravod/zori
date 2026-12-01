@@ -11,6 +11,11 @@
 //!   the default is the top-level `model = "…"` of `~/.codex/config.toml`.
 //! - **opencode** — `opencode models` prints one `provider/model` id per line.
 //! - **claude** — the Claude Code SDK initialization response lists models.
+//! - **pi** — `pi --list-models` prints a table of the models it has
+//!   credentials for (`provider  model  context  max-out  thinking  images`);
+//!   each row becomes `provider/model`, the `model:` form zori splits into
+//!   `--provider`/`--model`. The default is `defaultProvider`/`defaultModel`
+//!   from pi's `settings.json`.
 //! - **custom harnesses** — a `models_cmd` override (any argv whose stdout is
 //!   one model id per line) makes them listable too.
 //! - **echo / prompt** — no per-run model (`supports_model: false`), so there
@@ -93,6 +98,7 @@ pub async fn list_models(conn: &Connector, ov: Option<&HarnessOverride>) -> Resu
         "codex" => codex_models(conn).await,
         "opencode" => opencode_models(conn).await,
         "claude" => claude_models(conn).await,
+        "pi" => pi_models(conn).await,
         _ if !conn.supports_model => bail!(
             "harness '{}' has no per-run model selection, so there is nothing to list",
             conn.id
@@ -267,6 +273,107 @@ fn claude_model_list(out: &str) -> Result<ModelList> {
         default: None,
         source: "Claude Code SDK initialize".into(),
     })
+}
+
+async fn pi_models(conn: &Connector) -> Result<ModelList> {
+    let Some(bin) = conn.command.first() else {
+        bail!("pi connector has an empty command");
+    };
+    let argv = vec![bin.clone(), "--list-models".into()];
+    let out = run_capture(&argv, &conn.env, None).await?;
+    let (models, metadata) = parse_pi_models(&out);
+    // `--agent-dir` is not passed here, so pi reads PI_CODING_AGENT_DIR or ~/.pi/agent.
+    let dir = env_path(conn, "PI_CODING_AGENT_DIR")
+        .or_else(|| env_path(conn, "HOME").map(|h| h.join(".pi/agent")));
+    let default = match dir {
+        Some(dir) => tokio::fs::read(dir.join("settings.json"))
+            .await
+            .ok()
+            .and_then(|bytes| parse_pi_default(&bytes)),
+        None => None,
+    };
+    Ok(ModelList {
+        harness: "pi".into(),
+        models,
+        metadata,
+        default,
+        source: format!("`{bin} --list-models`"),
+    })
+}
+
+/// `pi --list-models` table → `provider/model` ids. Rows count only after
+/// the `provider  model …` header line, so pi's "no models available" hint
+/// (printed to stdout when nothing is authenticated) yields an empty list.
+/// The `thinking`/`images` columns fill `reasoning`/`input_modalities`;
+/// the context columns are rounded (`200K`, `1.5M`) and are not reported.
+pub fn parse_pi_models(out: &str) -> (Vec<String>, BTreeMap<String, ModelInfo>) {
+    let mut ids = Vec::new();
+    let mut metadata = BTreeMap::new();
+    let mut lines = out.lines();
+    let Some(header) = lines.find(|line| {
+        line.split_whitespace().eq([
+            "provider", "model", "context", "max-out", "thinking", "images",
+        ])
+    }) else {
+        return (ids, metadata);
+    };
+    // pi pads cells with JS String.padEnd (UTF-16 code units). The ASCII
+    // header gives the column starts even when an ID contains spaces.
+    let model_start = header.find("model").unwrap();
+    let model_width = header.find("context").unwrap() - model_start;
+    for line in lines {
+        let Some((provider, rest)) = split_pi_column(line, model_start) else {
+            continue;
+        };
+        let Some((model, rest)) = split_pi_column(rest, model_width) else {
+            continue;
+        };
+        let mut cols = rest.split_whitespace();
+        let (Some(thinking @ ("yes" | "no")), Some(images @ ("yes" | "no"))) =
+            (cols.nth(2), cols.next())
+        else {
+            continue;
+        };
+        let id = format!("{provider}/{model}");
+        let info = ModelInfo {
+            reasoning: Some(thinking == "yes"),
+            input_modalities: if images == "yes" {
+                vec!["text".into(), "image".into()]
+            } else {
+                vec!["text".into()]
+            },
+            ..Default::default()
+        };
+        metadata.entry(id.clone()).or_insert(info);
+        ids.push(id);
+    }
+    (dedup(ids), metadata)
+}
+
+fn split_pi_column(row: &str, width: usize) -> Option<(&str, &str)> {
+    let mut units = 0;
+    for (offset, c) in row.char_indices() {
+        if units == width {
+            let (cell, rest) = row.split_at(offset);
+            let value = cell.strip_suffix("  ")?.trim_end();
+            return (!value.is_empty()).then_some((value, rest));
+        }
+        units += c.len_utf16();
+    }
+    None
+}
+
+/// `defaultProvider` + `defaultModel` from pi's settings.json, as the same
+/// `provider/model` id the listing produces.
+fn parse_pi_default(bytes: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let model = v["defaultModel"].as_str().filter(|s| !s.is_empty())?;
+    Some(
+        match v["defaultProvider"].as_str().filter(|s| !s.is_empty()) {
+            Some(provider) => format!("{provider}/{model}"),
+            None => model.to_owned(),
+        },
+    )
 }
 
 fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -696,6 +803,64 @@ model = \"wrong\"
             parse_codex_default("model_reasoning_effort = \"high\"\n"),
             None
         );
+    }
+
+    // Layout of pi's `listModels` (src/cli/list-models.ts, v1.7.0): padded
+    // columns joined by two spaces, sorted by provider then id.
+    #[test]
+    fn pi_table_yields_provider_model_ids_and_capabilities() {
+        let out = "\
+provider    model                       context  max-out  thinking  images
+anthropic   claude-sonnet-4-5           200K     64K      yes       yes
+openrouter  anthropic/claude-haiku-4.5  200K     64K      no        no
+anthropic   claude-sonnet-4-5           200K     64K      yes       yes
+";
+        let (ids, info) = parse_pi_models(out);
+        assert_eq!(
+            ids,
+            vec![
+                "anthropic/claude-sonnet-4-5",
+                "openrouter/anthropic/claude-haiku-4.5"
+            ]
+        );
+        assert_eq!(info["anthropic/claude-sonnet-4-5"].reasoning, Some(true));
+        assert_eq!(
+            info["anthropic/claude-sonnet-4-5"].input_modalities,
+            ["text", "image"]
+        );
+        assert_eq!(
+            info["openrouter/anthropic/claude-haiku-4.5"].reasoning,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn pi_table_preserves_spaces_and_unicode_in_custom_ids() {
+        let out = "provider       model     context  max-out  thinking  images\nfixture group  lab/a  b  128K     16.4K    yes       no\n🚀 lab         文/β       32K      4K       no        yes\n";
+        let (ids, info) = parse_pi_models(out);
+        assert_eq!(ids, ["fixture group/lab/a  b", "🚀 lab/文/β"]);
+        assert_eq!(info["🚀 lab/文/β"].input_modalities, ["text", "image"]);
+    }
+
+    #[test]
+    fn pi_listing_without_a_table_is_empty() {
+        let (ids, info) = parse_pi_models("No models available. Run pi and use /login.\n");
+        assert!(ids.is_empty() && info.is_empty());
+    }
+
+    #[test]
+    fn pi_default_joins_provider_and_model() {
+        let both = br#"{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5"}"#;
+        assert_eq!(
+            parse_pi_default(both).as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert_eq!(
+            parse_pi_default(br#"{"defaultModel":"gpt-5"}"#).as_deref(),
+            Some("gpt-5")
+        );
+        assert_eq!(parse_pi_default(br#"{"theme":"dark"}"#), None);
+        assert_eq!(parse_pi_default(b"not json"), None);
     }
 
     #[test]
