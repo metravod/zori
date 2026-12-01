@@ -10,7 +10,7 @@ const blankFlow = () => ({ name: 'new-flow', tasks: [] });
 export let S = {
   runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
   drafts: {}, pos: {}, spark: {}, logs: [],
-  harnesses: [], models: {}, fleet: [], pipelines: [],
+  harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
   settings: null, settingsLoading: false, settingsError: null,
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
@@ -128,6 +128,33 @@ export async function loadModels(harness, force) {
   } catch (e) {
     set({ models: { ...S.models, [harness]: { error: e.message, models: [] } } });
   }
+}
+
+export async function editFleet() {
+  set({ left: 'fleet' });
+  if (S.fleetDraft || S.fleetBusy || !S.harnesses.length) return;
+  set({ fleetBusy: true });
+  try {
+    const { models } = await api('/api/fleet');
+    set({ fleet: models, fleetDraft: models });
+  } catch (e) { fail(e); }
+  finally { set({ fleetBusy: false }); }
+}
+export function toggleFleetModel(harness, model) {
+  if (!S.fleetDraft || S.fleetBusy) return;
+  const matches = (pick) => pick.harness === harness && pick.model === model;
+  set({ fleetDraft: S.fleetDraft.some(matches)
+    ? S.fleetDraft.filter((pick) => !matches(pick))
+    : [...S.fleetDraft, { harness, model }] });
+}
+export async function saveFleet() {
+  if (!S.fleetDraft || S.fleetBusy) return;
+  set({ fleetBusy: true });
+  try {
+    const { models } = await api('/api/fleet', { models: S.fleetDraft }, 'PUT');
+    set({ fleet: models, fleetDraft: null });
+  } catch (e) { fail(e); }
+  finally { set({ fleetBusy: false }); }
 }
 
 // ── opening runs and flows ─────────────────────────────────────────────────

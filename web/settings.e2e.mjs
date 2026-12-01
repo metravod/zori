@@ -16,7 +16,6 @@ await Promise.all([A, B, join(home, '.zori')].map(p => mkdir(p, { recursive: tru
 const proposalText = ['plan', '```zori-flow', 'name: proposal', 'tasks:', '  - id: own', '    harness: probe', `    cwd: ${A}`, '    in: own', '  - id: fallback', '    harness: probe', '    in: fallback', '```'].join('\n');
 await writeFile(join(root, 'probe.py'), `import os,sys\nprint('CWD='+os.getcwd(), flush=True)\nif 'PROPOSE_CWD' in ' '.join(sys.argv):\n print(${JSON.stringify(proposalText)})\n`);
 await writeFile(join(home, '.zori/harnesses.yml'), `probe:\n  command: [/usr/bin/python3, ${join(root, 'probe.py')}]\n  transcript_chat: true\n  model_flag: --model\n  models_cmd: [/bin/echo, test]\n`);
-await writeFile(join(home, '.zori/fleet.json'), JSON.stringify({ models: [{ harness: 'probe', model: 'test' }] }));
 const sock = net.createServer(); sock.listen(0, '127.0.0.1'); await once(sock, 'listening');
 const port = sock.address().port; await new Promise(r => sock.close(r));
 const url = `http://127.0.0.1:${port}`;
@@ -82,7 +81,22 @@ try {
   await page.locator('.scrim').click({ position: { x: 5, y: 5 } }); assert.equal(await picker.count(), 1);
   release(); await picker.waitFor({ state: 'detached' }); await page.unroute('**/api/settings');
   // All graph UI actions below use the production components, store and HTTP.
-  await page.getByTitle('Fleet · harness × model').click();
+  const planner = page.getByTitle('Planner (supermodel)');
+  await planner.click();
+  const plannerModel = page.getByLabel('Planner model');
+  assert.equal(await plannerModel.isDisabled(), true);
+  await page.getByRole('button', { name: 'Configure fleet' }).click();
+  await page.getByRole('button', { name: 'probe', exact: true }).click();
+  await page.getByRole('button', { name: 'probe · test' }).click();
+  await page.getByRole('button', { name: 'Save fleet' }).click();
+  await page.getByRole('button', { name: 'Edit fleet' }).waitFor();
+  assert.deepEqual(JSON.parse(await readFile(join(home, '.zori/fleet.json'))), { models: [{ harness: 'probe', model: 'test' }] });
+  assert.equal(await plannerModel.locator('option:checked').innerText(), 'probe · test');
+  await page.getByRole('button', { name: 'Edit fleet' }).click();
+  await page.getByRole('button', { name: 'probe · test' }).first().click();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await plannerModel.locator('option:checked').innerText(), 'probe · test');
+  await planner.click();
   await page.locator('.fl').filter({ hasText: 'probe' }).first().click();
   await page.getByPlaceholder('What should this agent do?').fill('first');
   const cwdInput = () => page.getByPlaceholder('workspace rule (task directory or flow)');

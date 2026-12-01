@@ -324,7 +324,11 @@ list or quota source leaves the other harness entries usable.
 ### The model fleet
 
 The console's **Fleet** panel lists your roster first ("Your fleet"), then
-every installed harness as a group whose models come from the live catalog.
+groups models by harness using the live catalogs. Choose **Edit fleet**,
+expand a harness, select the models to include, and click **Save fleet**.
+**Configure fleet** in the Planner opens the same editor. To start a new
+planner chat in the console, save at least one model from an agent that
+supports continuing a session.
 The roster lives in `~/.zori/fleet.json` (`GET/PUT /api/fleet`) —
 machine-personal state next to the global skills store (D11), never in a
 project checkout.

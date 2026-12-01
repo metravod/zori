@@ -103,6 +103,12 @@ select.inp { padding: 0 4px; }
 .fl:active { transform: scale(.98); }
 .fl .grip { color: var(--faint); } .fl .star { color: var(--amber); margin-left: auto; }
 .fl-m { color: var(--text); }
+.fleet-choice { width: 100%; text-align: left; cursor: pointer; }
+.fleet-choice .fl-m { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fleet-choice[aria-pressed="true"] > .ic:first-child { color: var(--green); }
+.fleet-choice:disabled { opacity: .45; cursor: default; }
+.fleet-group { display: flex; align-items: center; gap: 5px; }
+.planner-model-head { justify-content: space-between; }
 .hz { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--bg-3); color: var(--dim); }
 .hz-coddy { color: #7ee2a8; } .hz-codex { color: #9cc6ff; } .hz-opencode { color: #f0b860; } .hz-devin { color: #c9a8ff; } .hz-zcode { color: #6fd6de; }
 .foot-hint { padding: 8px 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; }

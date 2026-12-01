@@ -1,7 +1,7 @@
 import { html, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal,
-  openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, runDrafts, retryOn, nodes, openChat } from './store.js';
+  openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, runDrafts, retryOn, nodes, openChat } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, siblings, activityOf, H, W } from './canvas.js';
 import { nearestOut } from './graph.js';
 import { Icon, STATUS, dur, clock, size, runSecs, nowSecs, firstLine } from './icons.js';
@@ -69,9 +69,15 @@ export function addCentered(harness, model) {
   const c = toWorld(r.left + r.width / 2, r.top + r.height / 2);
   addNode(from ? { harness, model, x: from.x + 300, y: from.y, from: from.id } : { harness, model, x: Math.round(c.x - W / 2), y: Math.round(c.y - H / 2) });
 }
-function FleetItem({ h, m, star }) {
+function FleetItem({ h, m, star, editing, busy, unavailable }) {
+  const pair = html`<span class=${'hz hz-' + h}>${h}</span><span class="fl-m">${m || 'default model'}</span>`;
+  const label = `${h} · ${m}${unavailable ? ' (harness unavailable)' : ''}`;
+  if (editing) return html`<button class="fl fleet-choice" title=${label} aria-label=${label} aria-pressed=${!!star}
+      disabled=${busy} onClick=${() => toggleFleetModel(h, m)}>
+    <${Icon} n=${star ? 'check' : 'plus'} s=${13} />${pair}
+    ${unavailable && html`<${Icon} n="warn" s=${13} />`}</button>`;
   return html`<div class="fl" onPointerDown=${(e) => fleetDrag(e, h, m)} title="Drag onto the canvas · click to add after the selection">
-    <${Icon} n="grip" s=${12} w=${3} cls="grip" /><span class=${'hz hz-' + h}>${h}</span><span class="fl-m">${m || 'default model'}</span>
+    <${Icon} n="grip" s=${12} w=${3} cls="grip" />${pair}
     ${star && html`<${Icon} n="star" s=${11} cls="star" />`}</div>`;
 }
 function FleetGroup({ h, s, q }) {
@@ -79,30 +85,43 @@ function FleetGroup({ h, s, q }) {
   const list = s.models[h.id];
   useEffect(() => { if ((open || q) && h.supports_model) loadModels(h.id); }, [open, !!q]);
   const models = (list?.models || []).filter((m) => `${h.id} ${m}`.includes(q));
-  const matches = !q || h.id.includes(q) || models.length;
-  if (!matches) return null;
-  return html`<div class="grp g-click" onClick=${() => setOpen(!open)}><${Icon} n=${open || q ? 'chevD' : 'chevR'} s=${11} /> ${h.id}
+  if (q && !h.id.includes(q) && !models.length) return null;
+  const editing = s.fleetDraft !== null;
+  const expanded = open || !!q;
+  const modelRow = (m) => html`<${FleetItem} key=${m} h=${h.id} m=${m} editing=${editing} busy=${s.fleetBusy}
+    star=${s.fleetDraft?.some((f) => f.harness === h.id && f.model === m)} />`;
+  const otherModels = models.filter((m) => m !== list?.default || q);
+  return html`<div class="grp fleet-group">
+      <button class="g-click" aria-expanded=${expanded} onClick=${() => setOpen(!open)}>
+        <${Icon} n=${expanded ? 'chevD' : 'chevR'} s=${11} /> ${h.id}</button>
       ${list?.models && html`<span class="dim">${list.models.length}</span>`}
-      ${open && h.supports_model && html`<button class="ib sm" title="Refresh the model list" onClick=${(e) => { e.stopPropagation(); loadModels(h.id, true); }}><${Icon} n="refresh" s=${11} /></button>`}</div>
-    ${(open || q) && (!h.supports_model
+      ${expanded && h.supports_model && html`<button class="ib sm" title="Refresh the model list" onClick=${() => loadModels(h.id, true)}><${Icon} n="refresh" s=${11} /></button>`}</div>
+    ${expanded && (!h.supports_model
       ? html`<${FleetItem} h=${h.id} m=${null} />`
       : list?.loading ? html`<div class="empty sm">listing models…</div>`
       : list?.error ? html`<div class="empty sm err">${list.error}</div>`
-      : html`${list?.default && !q && html`<${FleetItem} h=${h.id} m=${list.default} />`}
-          ${models.filter((m) => m !== list?.default || q).slice(0, q ? 40 : 25).map((m) => html`<${FleetItem} h=${h.id} m=${m} />`)}`)}`;
+      : html`${list?.default && !q && modelRow(list.default)}
+          ${(editing ? otherModels : otherModels.slice(0, q ? 40 : 25)).map(modelRow)}`)}`;
 }
 export function Fleet({ s }) {
   const [q, setQ] = useState('');
-  const agents = s.harnesses.filter((h) => h.is_agent), utils = s.harnesses.filter((h) => !h.is_agent);
-  const starred = s.fleet.filter((f) => `${f.harness} ${f.model}`.includes(q));
-  return html`<${Head} title="Fleet" />
+  const editing = s.fleetDraft !== null;
+  const agents = s.harnesses.filter((h) => h.is_agent && (!editing || h.supports_model));
+  const utils = s.harnesses.filter((h) => !h.is_agent && h.id.includes(q));
+  const starred = (s.fleetDraft ?? s.fleet).filter((f) => `${f.harness} ${f.model}`.includes(q));
+  return html`<${Head} title="Fleet">
+    ${editing ? html`<button class="btn" disabled=${s.fleetBusy} onClick=${() => set({ fleetDraft: null })}>Cancel</button>
+      <button class="btn pri" disabled=${s.fleetBusy} onClick=${saveFleet}>${s.fleetBusy ? 'Saving…' : 'Save fleet'}</button>`
+      : html`<button class="btn" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${editFleet}>${s.fleetBusy ? 'Loading…' : 'Edit fleet'}</button>`}<//>
     <div class="pad"><input class="inp" placeholder="harness or model…" value=${q} onInput=${(e) => setQ(e.target.value)} /></div>
     <div class="list">
-      ${starred.length > 0 && html`<div class="grp">Your fleet</div>${starred.map((f) => html`<${FleetItem} h=${f.harness} m=${f.model} star />`)}`}
-      ${agents.map((h) => html`<${FleetGroup} h=${h} s=${s} q=${q} />`)}
-      ${utils.some((h) => h.id.includes(q)) && html`<div class="grp">Utility</div>${utils.filter((h) => h.id.includes(q)).map((h) => html`<${FleetItem} h=${h.id} m=${null} />`)}`}
+      ${starred.length > 0 && html`<div class="grp">Your fleet</div>${starred.map((f) => html`<${FleetItem}
+        key=${JSON.stringify([f.harness, f.model])} h=${f.harness} m=${f.model} star editing=${editing} busy=${s.fleetBusy}
+        unavailable=${!agents.some((h) => h.id === f.harness)} />`)}`}
+      ${agents.map((h) => html`<${FleetGroup} key=${h.id} h=${h} s=${s} q=${q} />`)}
+      ${!editing && utils.length > 0 && html`<div class="grp">Utility</div>${utils.map((h) => html`<${FleetItem} h=${h.id} m=${null} />`)}`}
     </div>
-    <div class="foot-hint">drag onto the canvas → node · fleet lives in ~/.zori/fleet.json</div>`;
+    <div class="foot-hint">${editing ? 'Select the models to include, then save.' : 'Drag a model onto the canvas to add a node.'}</div>`;
 }
 
 // ── left: Artifacts ────────────────────────────────────────────────────────
@@ -275,7 +294,8 @@ export function Planner({ s }) {
   const [v, setV] = useState('');
   const chats = s.runs.filter((r) => r.chat_title);
   const agents = s.harnesses.filter((h) => h.is_agent && h.supports_model && h.supports_resume);
-  const pick = s.plannerPick || s.fleet.find((f) => agents.some((a) => a.id === f.harness)) || (agents[0] && { harness: agents[0].id, model: '' });
+  const picks = s.fleet.filter((f) => agents.some((a) => a.id === f.harness));
+  const pick = picks.find((f) => f.harness === s.plannerPick?.harness && f.model === s.plannerPick?.model) || picks[0];
   const ref = useRef();
   const node = s.chatSnap?.nodes?.chat;
   useEffect(() => { ref.current && (ref.current.scrollTop = ref.current.scrollHeight); }, [node?.turns?.length, node?.status]);
@@ -289,10 +309,11 @@ export function Planner({ s }) {
       <select class="inp sm" onChange=${(e) => openChat(e.target.value || null)}><option value="">${s.chat ? '+ new chat' : 'new chat'}</option>${chats.map((c) => html`<option value=${c.run_id} selected=${c.run_id === s.chat}>${c.chat_title || c.run_id}</option>`)}</select>
       <button class="ib" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
     ${!s.chat && html`<div class="pad col">
-      <label class="lbl">Planner model</label>
-      <select class="inp" onChange=${(e) => { const [harness, model] = e.target.value.split('\u0001'); set({ plannerPick: { harness, model } }); }}>
-        ${s.fleet.filter((f) => agents.some((a) => a.id === f.harness)).map((f) => html`<option value=${f.harness + '\u0001' + f.model} selected=${pick?.harness === f.harness && pick?.model === f.model}>${f.harness} · ${f.model}</option>`)}
-        ${!s.fleet.length && html`<option>add models to your fleet first</option>`}
+      <div class="row-in planner-model-head"><label class="lbl" for="planner-model">Planner model</label>
+        <button class="btn" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${editFleet}>Configure fleet</button></div>
+      <select id="planner-model" class="inp" disabled=${!picks.length} onChange=${(e) => { set({ plannerPick: picks[Number(e.target.value)] }); }}>
+        ${picks.map((f, i) => html`<option value=${i} selected=${pick === f}>${f.harness} · ${f.model}</option>`)}
+        ${!picks.length && html`<option>Add a model from a resumable agent</option>`}
       </select></div>`}
     <div class="np-body chat" ref=${ref}>
       ${!s.chat && html`<div class="empty">Describe the job. The planner proposes a graph; you place it on the canvas, edit it, run it.</div>`}
@@ -305,7 +326,7 @@ export function Planner({ s }) {
         ${p.run_id && html`<button class="btn" onClick=${() => openRun(p.run_id)}>Open ${p.run_id}</button>`}</div>`}
     </div>
     <div class="steer"><textarea class="inp ta" rows="3" placeholder=${s.chat ? '› reply to the planner…' : 'what to do, in which folder…'} value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
-      <div class="row-in"><button class="btn pri" onClick=${send}>Send <kbd>⌘↵</kbd></button><span class="dim">${s.chat ? (node?.status || '') : pick ? `${pick.harness} · ${pick.model}` : ''}</span></div></div></div>`;
+      <div class="row-in"><button class="btn pri" disabled=${!s.chat && !pick} onClick=${send}>Send <kbd>⌘↵</kbd></button><span class="dim">${s.chat ? (node?.status || '') : pick ? `${pick.harness} · ${pick.model}` : ''}</span></div></div></div>`;
 }
 
 // ── right / dropdown: Attention inbox ──────────────────────────────────────
