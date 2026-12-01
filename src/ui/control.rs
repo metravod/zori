@@ -47,12 +47,14 @@ pub(super) struct RerunReq {
 /// re-runnable; a `Failed` node is the *main* reason to rerun (fix the
 /// config, try again), and a `Skipped` node (whose producer died) becomes
 /// reachable once its deps are done — rerunning it is the operator's call,
-/// not the server's. `Pending`/`Running` are not (the run's own driver owns
-/// them), so the UI cannot double-drive a node mid-flight.
+/// not the server's. `Stopped` too: a stop belongs to the attempt it
+/// interrupted, so the node itself may always be run again. `Pending`/
+/// `Running` are not (the run's own driver owns them), so the UI cannot
+/// double-drive a node mid-flight.
 pub(super) fn rerunnable(status: TaskStatus) -> bool {
     matches!(
         status,
-        TaskStatus::Done | TaskStatus::Stale | TaskStatus::Failed | TaskStatus::Skipped
+        TaskStatus::Done | TaskStatus::Stale | TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stopped
     )
 }
 
@@ -139,6 +141,12 @@ pub(super) async fn steer(
     let status = m.emitter.snapshot().nodes.get(&req.node).map(|n| n.status);
     match status {
         Some(TaskStatus::Done) => {}
+        // A stopped node keeps its session handle (D12): steering it resumes
+        // that session. One stopped before it ever ran has no session — the
+        // steer would die inside the worker AFTER the claim flipped the node
+        // to Running, so refuse here instead.
+        Some(TaskStatus::Stopped)
+            if m.emitter.snapshot().nodes.get(&req.node).is_some_and(|n| n.session.is_some()) => {}
         Some(TaskStatus::Waiting) => {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -172,7 +180,7 @@ pub(super) async fn steer(
     // not lock the transcript.
     let context = planner_run_context(&state, req.attached_run.as_deref())?;
     let emitter = m.emitter.clone();
-    claim_node(&emitter, &req.node, &[TaskStatus::Done], NodeAction::Steer)
+    claim_node(&emitter, &req.node, &[TaskStatus::Done, TaskStatus::Stopped], NodeAction::Steer)
         .map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
     let node = req.node.clone();
     let text = req.text.clone();
@@ -193,8 +201,8 @@ pub(super) async fn steer(
     });
     // Review F09: never drop the JoinHandle. `TrackedRun::steer` reports its
     // own errors, but a panic inside this task would leave the node `Running`
-    // with nothing left to move it. On a JoinError, restore it to `Done` —
-    // the only status the gate above admits, so the honest pre-steer value —
+    // with nothing left to move it. On a JoinError, restore the pre-steer
+    // status — the only statuses the gate above admits, so the honest value —
     // with the failure recorded, so the console shows why.
     let watch_node = req.node.clone();
     tokio::spawn(async move {
@@ -203,7 +211,7 @@ pub(super) async fn steer(
             release_claim(
                 &watch,
                 &watch_node,
-                Some(TaskStatus::Done),
+                status,
                 &format!("steer driver died: {e}"),
             );
         }
@@ -267,13 +275,14 @@ pub(super) async fn rerun(
     };
 
     let emitter = m.emitter.clone();
-    // Done/Stale/Failed/Skipped → Running, atomically (same double-click guard
-    // as steer).
+    // Done/Stale/Failed/Skipped/Stopped → Running, atomically (same
+    // double-click guard as steer).
     let from = &[
         TaskStatus::Done,
         TaskStatus::Stale,
         TaskStatus::Failed,
         TaskStatus::Skipped,
+        TaskStatus::Stopped,
     ];
     // Review F09: claim FIRST, then mutate. The old order applied the
     // corrected spec (and possibly rewrote the flow YAML on disk) before
@@ -422,6 +431,47 @@ pub(super) async fn rerun_stale(
         }
     });
     Ok(Json(ack))
+}
+
+/// A stop request: `{ "node": "x" }` stops just that node; `{}` stops the
+/// whole run (D12).
+#[derive(Deserialize)]
+pub(super) struct StopReq {
+    #[serde(default)]
+    node: Option<String>,
+}
+
+/// Stop a run or one of its nodes. No `op_lock`: the handler only fires the
+/// run's stop flags — the workers themselves kill their child groups and
+/// settle `Stopped` (an in-flight attempt keeps its session handle, so a
+/// steer can resume it). A `Pending` node's stop is planted and honoured at
+/// admission. Stopping an already-terminal node is a no-op the caller should
+/// not have asked for — refuse it.
+pub(super) async fn stop(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<StopReq>,
+) -> Result<Json<RunState>, ApiError> {
+    let m = lookup(&state, &id)?;
+    match req.node {
+        None => m.tracked.stop_run(),
+        Some(node) => {
+            let status = m.emitter.snapshot().nodes.get(&node).map(|n| n.status);
+            match status {
+                Some(s) if !s.is_terminal() => m.tracked.stop_node(&node),
+                Some(other) => {
+                    return Err(ApiError(
+                        StatusCode::CONFLICT,
+                        format!("node '{node}' is {}, nothing to stop", other.label()),
+                    ))
+                }
+                None => {
+                    return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))
+                }
+            }
+        }
+    }
+    Ok(Json(m.emitter.snapshot()))
 }
 
 /// Edit a live run's graph (D12 as amended): add nodes, wire/unwire, remove,

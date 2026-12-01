@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.0 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-29
 
 ## Now
+The console can stop a run or a single node: `POST /api/runs/:id/stop` bumps a stop-epoch and fires per-node flags; in-flight attempts kill their process group and settle `Stopped` keeping the session handle (steer resumes it), pending nodes settle `Stopped` without spawning. Verified: clippy clean, all tests green, live e2e through `zori ui`. [Stop thread](threads/stop-run-button.md)
+
 Coddy print-mode tasks now show live activity on their cards: the runner polls coddy's session store for the newest tool call and growing transcript size while stdout is quiet. Stage 2 (streaming turns into the chat) is planned. [Live activity thread](threads/coddy-live-activity.md)
 
 The console now persists the personal project folder across restarts and uses it for new nodes and planner chats. First-boot asks for a folder; the top bar shows it and opens a picker on click. Each node's **Brief** tab exposes its working directory; existing nodes keep theirs when the default changes. Independent Chrome/server/harness review verified A/B process paths and legacy workspace rules; client defects were fixed. An independent server review then fixed the corrupt-settings brick (GET degrades, PATCH rebuilds) and the rerun persistence defect for run-owned graphs; both have Rust regressions. [Project folder verification](threads/console-default-cwd.md)

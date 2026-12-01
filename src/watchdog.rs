@@ -132,6 +132,9 @@ pub enum Verdict {
     /// (timeout, non-zero exit). Deterministic driver errors never reach
     /// `judge` — they error out before an attempt exists.
     Retry(String),
+    /// The operator stopped the node (or the whole run): the attempt is
+    /// settled `Stopped` — never a failure, never retried, never gated.
+    Stopped,
 }
 
 /// The print CLI writes its own stop notice to stderr. The number is configurable.

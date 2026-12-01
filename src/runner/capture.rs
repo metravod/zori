@@ -71,7 +71,8 @@ pub(super) fn first_line(s: &str) -> String {
 
 /// Start reading output before feeding stdin. On timeout, kill the process
 /// group before draining with a bounded grace period so partial output is
-/// available even after a kill.
+/// available even after a kill. The `stop` flag does the same on the
+/// operator's click, flagged in the outcome so the attempt settles `Stopped`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn spawn_captured(
     program: &str,
@@ -85,6 +86,7 @@ pub(super) async fn spawn_captured(
     emitter: &Emitter,
     mut activity: Option<Activity>,
     question_harness: Option<String>,
+    stop: &StopSet,
 ) -> Result<TrackedOutcome> {
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..]); // argv[0] is the program
@@ -137,6 +139,7 @@ pub(super) async fn spawn_captured(
     let timer_start = tokio::time::Instant::now();
     let mut deadline = timer_start + timeout;
     let mut timed_out = false;
+    let mut stopped = false;
 
     {
         let mut si = child.stdin.take().ok_or_else(|| anyhow!("no stdin handle"))?;
@@ -151,6 +154,7 @@ pub(super) async fn spawn_captured(
                         }
                     }
                 }
+                _ = stop.fired() => { stopped = true; }
                 _ = tokio::time::sleep_until(deadline) => {
                     emitter.emit(RunEvent::Notice(node_id, &format!("TIMED OUT feeding stdin ({}s)", timeout.as_secs())));
                     timed_out = true;
@@ -198,10 +202,14 @@ pub(super) async fn spawn_captured(
     live.tick().await;
 
     let mut exit_res: Option<std::io::Result<std::process::ExitStatus>> = None;
-    while !timed_out {
+    while !timed_out && !stopped {
         tokio::select! {
             biased;
             r = &mut wait => { exit_res = Some(r); break; }
+            _ = stop.fired() => {
+                emitter.emit(RunEvent::Notice(node_id, "stopped by operator — killing group"));
+                stopped = true;
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 let evidence = activity.as_mut().and_then(|a| a.take_recent(Instant::now(), std::time::SystemTime::now()));
                 if let Some(reason) = evidence {
@@ -234,6 +242,8 @@ pub(super) async fn spawn_captured(
     let timeout = deadline.duration_since(timer_start);
     if timed_out {
         emitter.emit(RunEvent::Notice(node_id, &format!("TIMED OUT after {}s — killing group", timeout.as_secs())));
+    }
+    if timed_out || stopped {
         group.kill_group().await;
         let _ = tokio::time::timeout(Duration::from_secs(10), &mut wait).await;
     }
@@ -251,7 +261,7 @@ pub(super) async fn spawn_captured(
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();
 
-    let (success, exit_code) = if timed_out {
+    let (success, exit_code) = if timed_out || stopped {
         (false, None)
     } else {
         let st = exit_res.unwrap().with_context(|| format!("waiting on '{node_id}'"))?;
@@ -265,5 +275,6 @@ pub(super) async fn spawn_captured(
         timed_out,
         timeout,
         success,
+        stopped,
     })
 }

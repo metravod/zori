@@ -1,7 +1,7 @@
 import { html, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal,
-  openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, runDrafts, retryOn, nodes, openChat } from './store.js';
+  openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, siblings, activityOf, H, W } from './canvas.js';
 import { nearestOut } from './graph.js';
 import { Icon, STATUS, dur, clock, size, runSecs, nowSecs, firstLine } from './icons.js';
@@ -263,7 +263,8 @@ export function NodePanel({ s }) {
   const st = STATUS[n.status] || STATUS.pending;
   const q = (n.questions || []).find((x) => !x.closed && x.answer == null);
   const send = () => { if (msg.trim()) { steer(id, msg.trim()); setMsg(''); } };
-  const canSteer = !!q || (['done', 'failed', 'stale'].includes(n.status) && n.session);
+  const live = ['pending', 'running', 'waiting'].includes(n.status);
+  const canSteer = !!q || (['done', 'failed', 'stale', 'stopped'].includes(n.status) && n.session);
   return html`<div class="np">
     <div class="np-h"><b>${n.id}</b><span class="ph-a">
       <button class="ib" onClick=${() => select(ids[(i - 1 + ids.length) % ids.length])}><${Icon} n="chevL" /></button>
@@ -284,6 +285,7 @@ export function NodePanel({ s }) {
       <textarea class="inp ta" rows="2" disabled=${!canSteer} placeholder=${q ? `› answer ${n.id}…` : canSteer ? '› steer the agent (continues its session)…' : n.status === 'running' ? 'working — steer once it settles' : 'nothing to steer yet'}
         value=${msg} onInput=${(e) => setMsg(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
       <div class="row-in"><button class="btn pri" disabled=${!canSteer} onClick=${send}>${q ? 'Answer' : 'Send & steer'} <kbd>⌘↵</kbd></button>
+        ${live && html`<button class="btn stop" title="Stop this node — kills its agent, keeps the session" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop</button>`}
         <${RerunMenu} n=${n} />
         <button class="btn" title="Compare with siblings" onClick=${() => set({ compare: siblings(id) })}><${Icon} n="compare" s=${12} /></button></div>
     </div>`}</div>`;

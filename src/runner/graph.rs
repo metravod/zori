@@ -232,6 +232,6 @@ impl TrackedRun {
             });
             return;
         }
-        self.run_level(emitter, vec![task], false).await;
+        self.run_level(emitter, vec![task], false, self.epoch()).await;
     }
 }

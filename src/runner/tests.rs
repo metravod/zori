@@ -597,6 +597,11 @@ sleep 5
         session_id: "sess_live".into(),
     };
     let argv = vec!["bash".to_string(), "-c".to_string(), script];
+    let stop = StopSet {
+        node: StopFlag::default(),
+        epoch: 0,
+        stop_epoch: Arc::new(AtomicU64::new(0)),
+    };
     let out = tokio::time::timeout(
         Duration::from_secs(30),
         spawn_captured(
@@ -611,6 +616,7 @@ sleep 5
             &emitter,
             Some(Activity::new(Some(&session))),
             None,
+            &stop,
         ),
     )
     .await

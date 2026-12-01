@@ -37,6 +37,7 @@ export const STATUS = {
   done: { label: 'done', icon: 'check' }, running: { label: 'running', icon: 'ring' }, failed: { label: 'failed', icon: 'x' },
   stale: { label: 'stale', icon: 'clock' }, waiting: { label: 'waiting', icon: 'pause' }, pending: { label: 'pending', icon: 'clock' },
   draft: { label: 'draft', icon: 'plus' }, skipped: { label: 'skipped', icon: 'minus' },
+  stopped: { label: 'stopped', icon: 'stop' },
 };
 export const nowSecs = () => Math.floor(Date.now() / 1000);
 // Seconds a node has spent running, across all its attempts.

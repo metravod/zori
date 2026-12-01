@@ -1,5 +1,9 @@
 # Log
 
+- 2026-12-01 · devin/swe-2-high · implemented the operator stop for runs and nodes (D12 stop half): `Stopped` statuses, stop-epoch + per-node flags in `TrackedRun`, `select!` arm killing the child group in `spawn_captured`, `POST /api/runs/:id/stop` (run or `{node}`), Stop buttons in cv-head/card-tools/NodePanel, stopped nodes are rerunnable and steerable-with-session. Verified: `cargo check`/`clippy -D warnings` clean, 229+3 tests green incl. two new stop tests, live e2e through `zori ui` (run-stop → both nodes `stopped`; node-stop → node `stopped`, dependent `skipped`) → [stop thread](threads/stop-run-button.md)
+
+- 2026-12-01 · devin/swe-2-high · diagnosed the dead `harnesses-claude-pi-qwen` run: `~/.zori/harnesses.yml` had been rewritten without devin's `extra_args`/`replaceable_flags`, so headless devin ran without `--permission-mode dangerous --respect-workspace-trust false` and print mode rejected every confirmation-gated tool call (read/grep still worked); the zori process then died ~4 min in, orphaning the run (third stale-status occurrence). Restored the two fields in the personal store; `/srv/dev/zori` tree is clean, safe to rerun → [stale-status thread](threads/stale-status-after-dead-attempt.md)
+
 - 2026-12-01 · codex/GPT-6 · Prepared v0.4.1 with Fleet editing restored and linked from Planner. Verified the web bundle, web cases and Fleet store and component checks. → [verification](threads/fleet-editor.md)
 
 - 2026-11-29 · coddy/gpt-oss-120b · published v0.4.0 for four targets: release run green on all four after the Linux mtime-tie fix, all four archives matched SHA256SUMS, the macOS arm64 archive reports `zori 0.4.0` and runs the echo smoke flow; the tap's Update Zori run refreshed the formula and `brew upgrade` installed 0.4.0 → [release](https://github.com/metravod/zori/releases/tag/v0.4.0)

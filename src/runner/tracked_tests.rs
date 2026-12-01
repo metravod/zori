@@ -1625,3 +1625,142 @@ async fn gate_is_a_noop_for_non_chat_runs() {
     assert!(s.nodes["chat"].proposal.is_none(), "an ordinary flow is never gated");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The operator's run-stop (D12): an in-flight child group is killed and its
+/// node settles `Stopped`; nodes the scheduler had not reached settle
+/// `Stopped` too — not `Skipped` (a skip is dep-driven; this is the
+/// operator's call). The run itself reports `Stopped`, not `Failed`.
+#[tokio::test]
+async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
+    let dir = std::env::temp_dir().join(format!("zori-stop-run-{}", now_secs()));
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "sleeper".to_string(),
+        crate::config::HarnessOverride {
+            command: Some(vec!["sh".to_string(), "-c".to_string(), "echo half; sleep 60".to_string()]),
+            ..Default::default()
+        },
+    );
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(0),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "stop-run".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(60),
+        max_parallel: Some(1),
+        tasks: vec![
+            Task { harness: "sleeper".into(), in_field: "go".into(), ..echo_task("a", &[]) },
+            Task { harness: "sleeper".into(), in_field: "go".into(), ..echo_task("b", &["a"]) },
+        ],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let drive = {
+        let (tr, em) = (tr.clone(), em.clone());
+        tokio::spawn(async move { tr.run_all(&em).await })
+    };
+    // Wait for node a to actually be in-flight, then stop the run.
+    for _ in 0..100 {
+        if em.snapshot().nodes["a"].status == TaskStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Running, "a must be in-flight before the stop");
+    tr.stop_run();
+    tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .expect("run_all returns promptly after the kill")
+        .expect("run_all joins");
+
+    let s = em.snapshot();
+    assert_eq!(s.nodes["a"].status, TaskStatus::Stopped);
+    assert!(s.nodes["a"].stderr.starts_with("stopped by operator"), "{:?}", s.nodes["a"].stderr);
+    assert!(s.nodes["a"].finished_at.is_some());
+    assert_eq!(s.nodes["b"].status, TaskStatus::Stopped, "a pending node settles stopped, not skipped");
+    assert_eq!(s.status, crate::state::RunStatus::Stopped);
+
+    // The killed attempt kept its artifacts; the pending node recorded why
+    // it never ran.
+    let manifest: artifacts::Manifest = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("run/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let a = &manifest.tasks["a"].attempts["r0"];
+    assert_eq!(a.status, "stopped");
+    let b = &manifest.tasks["b"].attempts["stopped"];
+    assert_eq!(b.status, "stopped");
+
+    // A stop belongs to the attempt it interrupted: the flag was retired on
+    // the way out, so a rerun is admitted cleanly.
+    let epoch = tr.epoch();
+    assert!(tr.admit("a", epoch).is_some(), "a stopped node admits a rerun");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A single-node stop kills just that attempt: its dependents settle
+/// `Skipped` (their input never completed — the dep rule, not the stop),
+/// while untouched nodes run on.
+#[tokio::test]
+async fn stop_node_settles_node_and_skips_dependents() {
+    let dir = std::env::temp_dir().join(format!("zori-stop-node-{}", now_secs()));
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "sleeper".to_string(),
+        crate::config::HarnessOverride {
+            command: Some(vec!["sh".to_string(), "-c".to_string(), "sleep 60".to_string()]),
+            ..Default::default()
+        },
+    );
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(0),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "stop-node".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(60),
+        max_parallel: None,
+        tasks: vec![
+            Task { harness: "sleeper".into(), in_field: "go".into(), ..echo_task("a", &[]) },
+            echo_task("b", &["a"]),
+            echo_task("c", &[]),
+        ],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let drive = {
+        let (tr, em) = (tr.clone(), em.clone());
+        tokio::spawn(async move { tr.run_all(&em).await })
+    };
+    for _ in 0..100 {
+        if em.snapshot().nodes["a"].status == TaskStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tr.stop_node("a");
+    tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .expect("run_all returns promptly after the kill")
+        .expect("run_all joins");
+
+    let s = em.snapshot();
+    assert_eq!(s.nodes["a"].status, TaskStatus::Stopped);
+    assert_eq!(s.nodes["b"].status, TaskStatus::Skipped, "b's required input never completed");
+    assert_eq!(s.nodes["c"].status, TaskStatus::Done, "untouched sibling runs on");
+    let _ = std::fs::remove_dir_all(&dir);
+}

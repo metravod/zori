@@ -32,3 +32,11 @@ written, the new child briefly orphaned to PID 1) before the server exits.
 answer to the open question is yes, and there is a second defect: a shutdown
 must not count as an attempt failure and must not trigger a retry.
 
+Third occurrence 2026-12-01 (`harnesses-2dclaude-2dpi-2dqwen-1796106974095`):
+the zori process exited ~4 min into the `drop-zcode` devin attempt; the ACP
+child logged "Canceling stop token" + `session/prompt` Internal error at
+shutdown, and `state.json` is stuck `running` with zero terminal nodes. No
+retry was even attempted this time (single `r0/` dir, no `out.txt`/`err.txt`
+ever written) — the shutdown path never got to the watchdog's failure
+accounting.
+

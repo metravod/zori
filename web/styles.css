@@ -18,6 +18,7 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 4p
 .ic { flex: none; vertical-align: -2px; }
 .st-done { --c: var(--green); } .st-running { --c: var(--amber); } .st-failed { --c: var(--red); } .st-stale { --c: var(--purple); }
 .st-waiting { --c: var(--gray); } .st-pending { --c: var(--dim); } .st-draft { --c: var(--cyan); } .st-skipped { --c: var(--faint); }
+.st-stopped { --c: var(--gray); }
 .st-retry { --c: var(--red); } .st-queued { --c: var(--dim); }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--c); flex: none; }
 .dot.st-running { box-shadow: 0 0 0 0 var(--amber); animation: pulse 1.6s infinite; }
@@ -44,6 +45,8 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 4p
 .btn.go { border-color: var(--cyan); color: var(--cyan); background: rgba(57,197,207,.08); animation: glow 2s infinite; }
 @keyframes glow { 50% { box-shadow: 0 0 0 3px rgba(57,197,207,.15); } }
 .btn.need { border-color: var(--blue-d); color: #9cc6ff; }
+.btn.stop { color: var(--red); }
+.btn.stop:hover { border-color: var(--red); }
 .btn.need.hot { background: rgba(31,111,235,.14); }
 .kbd-btn { color: var(--dim); }
 .ib { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--dim); }
@@ -208,6 +211,7 @@ select.inp { padding: 0 4px; }
 .card-tools { position: absolute; top: -38px; right: 0; display: flex; gap: 2px; padding: 3px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg-2); box-shadow: 0 8px 20px rgba(0,0,0,.4); animation: pop .12s var(--ease); cursor: default; }
 .card-tools button { width: 26px; height: 24px; display: grid; place-items: center; border-radius: 5px; color: var(--dim); }
 .card-tools button:hover { background: var(--bg-3); color: var(--text); }
+.card-tools button.stop { color: var(--red); }
 .port { position: absolute; top: 50%; width: 12px; height: 12px; margin-top: -6px; border-radius: 50%; border: 2px solid var(--c); background: var(--bg); transition: transform .12s, background .12s; }
 .port.in { left: -7px; opacity: .7; }
 .port.out { right: -7px; cursor: crosshair; }
@@ -224,6 +228,7 @@ select.inp { padding: 0 4px; }
 @keyframes scan { 0% { top: 0; opacity: 1; } 100% { top: 70%; opacity: 0; } }
 
 .cv-head { position: absolute; top: 10px; left: 12px; white-space: nowrap; display: flex; gap: 7px; align-items: center; padding: 4px 10px; border: 1px solid var(--line); border-radius: 7px; background: rgba(15,20,26,.85); color: var(--dim); backdrop-filter: blur(6px); }
+.cv-stop { height: 20px; padding: 0 8px; font-size: 11px; }
 .cnt { display: inline-flex; align-items: center; gap: 4px; } .cnt i { width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
 .cv-zoom { position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 8px; background: rgba(15,20,26,.9); color: var(--dim); }
 .cv-zoom button { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 5px; } .cv-zoom button:hover { background: var(--bg-3); color: var(--text); }

@@ -376,6 +376,14 @@ export async function rerun(id, task) {
 export async function rerunStale() {
   try { set({ snap: await api(`/api/runs/${enc(S.runId)}/rerun-stale`, {}) }); toast('Rerunning stale nodes'); } catch (e) { fail(e); }
 }
+// Stop the whole run (no arg) or one node. The server kills the child
+// process group; the node settles `stopped` and keeps its session.
+export async function stopRun(node) {
+  try {
+    set({ snap: await api(`/api/runs/${enc(S.runId)}/stop`, node ? { node } : {}) });
+    toast(node ? `Stopping ${node}` : 'Stopping the run');
+  } catch (e) { fail(e); }
+}
 export async function answer(id, text, qid) {
   try { await api(`/api/runs/${enc(S.runId)}/answer`, { node: id, text, question_id: qid }); toast(`Answer sent to ${id}`); } catch (e) { fail(e); }
 }

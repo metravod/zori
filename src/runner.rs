@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -62,7 +62,7 @@ use prompt::{PromptCtx, missing_output, render_prompt, skill_block};
 #[cfg(test)]
 use prompt::interpolate;
 use questions::{publish_questions, question_status, question_verdict};
-use util::{new_coddy_session_id, now_secs};
+use util::{StopFlag, StopSet, new_coddy_session_id, now_secs};
 pub use run::TrackedRun;
 pub use graph::GraphPatch;
 pub(crate) use paths::effective_cwd;

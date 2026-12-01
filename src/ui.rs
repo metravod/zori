@@ -74,7 +74,7 @@ mod state;
 
 use catalog::{get_fleet, harness_models, harnesses, list_flows, list_skills, open_flow, planner_catalog, put_fleet};
 use chat::{planner_run_context, start_chat};
-use control::{BootReq, answer, boot_flow, epoch_secs, patch_graph, rerun, rerun_stale, run_flow, slug, steer};
+use control::{BootReq, answer, boot_flow, epoch_secs, patch_graph, rerun, rerun_stale, run_flow, slug, steer, stop};
 use guard::{AllowedHosts, boundary_guard};
 use proposal::{reject_proposal, run_proposal};
 use runs::{boot, events, get_run, list_runs, load_existing_runs, spawn_persister, transcript};

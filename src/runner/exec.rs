@@ -72,4 +72,7 @@ pub(crate) struct TrackedOutcome {
     pub timed_out: bool,
     pub timeout: Duration,
     pub success: bool,
+    /// The operator's stop flag killed the child (distinguished from a
+    /// timeout kill so the attempt settles `Stopped`, never `Failed`).
+    pub stopped: bool,
 }

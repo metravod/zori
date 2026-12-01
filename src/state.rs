@@ -30,6 +30,9 @@ pub enum RunStatus {
     Completed,
     /// Execution finished with at least one hard failure.
     Failed,
+    /// The operator stopped the run: a required node never finished, but
+    /// nothing failed — a stop is a deliberate end, not an error.
+    Stopped,
 }
 
 /// Lifecycle of one DAG node.
@@ -56,13 +59,18 @@ pub enum TaskStatus {
     /// barrier holds the rest of the flow meanwhile (D3), so a parked
     /// question pauses exactly its own downstream, nothing else.
     Waiting,
+    /// Stopped by the operator (a run- or node-level stop): the child was
+    /// killed with its process group and the attempt settled deliberately —
+    /// not a failure, so it never counts toward a retry. The recorded
+    /// session handle survives, so a steer can resume the same session (D12).
+    Stopped,
 }
 
 impl TaskStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            TaskStatus::Done | TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stale
+            TaskStatus::Done | TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stale | TaskStatus::Stopped
         )
     }
     pub fn label(&self) -> &'static str {
@@ -74,6 +82,7 @@ impl TaskStatus {
             TaskStatus::Skipped => "skipped",
             TaskStatus::Stale => "stale",
             TaskStatus::Waiting => "waiting",
+            TaskStatus::Stopped => "stopped",
         }
     }
 }
@@ -373,8 +382,13 @@ impl RunState {
         let hard_failed = self.nodes.values().any(|n| {
             !n.optional && matches!(n.status, TaskStatus::Failed | TaskStatus::Skipped)
         });
+        let hard_stopped = self.nodes.values().any(|n| {
+            !n.optional && n.status == TaskStatus::Stopped
+        });
         self.status = if hard_failed {
             RunStatus::Failed
+        } else if hard_stopped {
+            RunStatus::Stopped
         } else {
             RunStatus::Completed
         };
