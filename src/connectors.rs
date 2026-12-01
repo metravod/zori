@@ -66,6 +66,7 @@ const ENV_BIN: &[(&str, &str)] = &[
     ("codex", "ZORI_CODEX_BIN"),
     ("opencode", "ZORI_OPENCODE_BIN"),
 ];
+const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
 
 /// Built-in connector ids in stable display order. `zori harnesses` and the
 /// console's `/api/harnesses` iterate this instead of re-listing ids (the UI
@@ -170,10 +171,16 @@ fn builtin(id: &str) -> Option<Connector> {
             prompt_file_flag: Some("-prompt-file".into()),
             prompt_file_args: vec![],
             supports_model: true,
-            // coddy one-shot reads stdin unless told not to; we pass the prompt
-            // by flag, so never attach stray stdin.
-            extra_args: vec!["-no-stdin".into()],
-            replaceable_flags: vec![],
+            // Zori supplies the prompt and runs without an operator to approve tools.
+            extra_args: vec![
+                "-no-stdin".into(),
+                "--permission-mode".into(),
+                "bypass".into(),
+            ],
+            replaceable_flags: CODDY_PERMISSION_FLAGS
+                .iter()
+                .map(|flag| (*flag).into())
+                .collect(),
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -591,10 +598,9 @@ pub fn plan(
 /// True when `tok` is a group flag: it equals a member (e.g. `-s`) or is its
 /// `=`-form (e.g. `--sandbox=read-only`). Members are aliases of one
 /// single-value flag, so matching any one treats it as that flag.
-fn flag_in_group(tok: &str, group: &[String]) -> bool {
-    group
-        .iter()
-        .any(|f| tok == f || tok.starts_with(&format!("{f}=")))
+fn flag_in_group(tok: &str, group: &[impl AsRef<str>]) -> bool {
+    let flag = tok.split_once('=').map_or(tok, |(flag, _)| flag);
+    group.iter().any(|member| member.as_ref() == flag)
 }
 
 /// Drop every occurrence of a single-value flag group from `base`, along with
@@ -614,6 +620,14 @@ fn strip_flag_group(base: &[String], group: &[String]) -> Vec<String> {
         out.push(tok.clone());
     }
     out
+}
+
+/// Return the last occurrence of a single-value flag, including its value.
+fn last_value_flag<'a>(args: &'a [String], group: &[&str]) -> Option<&'a [String]> {
+    let args = args.split(|arg| arg == "--").next()?;
+    let index = args.iter().rposition(|arg| flag_in_group(arg, group))?;
+    let len = if args[index].contains('=') { 1 } else { 2 };
+    Some(&args[index..(index + len).min(args.len())])
 }
 
 // ---------------------------------------------------------------------------
@@ -719,6 +733,13 @@ pub fn resume_plan(
             full.push("-sessions-dir".into());
             full.push(sessions_dir.display().to_string());
             full.push("-no-stdin".into());
+            // Set the mode for this invocation even if the stored session
+            // predates the default. The task can narrow the mode on both paths.
+            if let Some(permission_args) = last_value_flag(task_args, CODDY_PERMISSION_FLAGS)
+                .or_else(|| last_value_flag(&conn.extra_args, CODDY_PERMISSION_FLAGS))
+            {
+                full.extend_from_slice(permission_args);
+            }
             Ok(SpawnPlan {
                 program: conn
                     .command
@@ -1346,6 +1367,49 @@ mod tests {
     fn count_flag(argv: &[String], group: &[&str]) -> usize {
         let grp = g(group);
         argv.iter().filter(|t| flag_in_group(t, &grp)).count()
+    }
+
+    #[test]
+    fn coddy_permission_mode_matches_on_first_run_and_resume() {
+        let session = crate::state::SessionRef::Coddy {
+            sessions_dir: "/tmp/r".into(),
+            session_id: "s".into(),
+        };
+
+        for (harness_args, task_args, expected) in [
+            (&[][..], &[][..], &["--permission-mode", "bypass"][..]),
+            (
+                &[][..],
+                &["-permission-mode", "ask"][..],
+                &["-permission-mode", "ask"][..],
+            ),
+            (
+                &[][..],
+                &["--permission-mode=accept_edits"][..],
+                &["--permission-mode=accept_edits"][..],
+            ),
+            (
+                &["--permission-mode", "ask"][..],
+                &[][..],
+                &["--permission-mode", "ask"][..],
+            ),
+        ] {
+            let mut conn = builtin("coddy").unwrap();
+            conn.extra_args.extend(g(harness_args));
+            let t = task("t", "coddy", task_args);
+            let first = plan(&conn, &t, "hi", None).unwrap();
+            let resumed = resume_plan(&conn, &session, "more", None, &t.args).unwrap();
+            for spawn in [first, resumed] {
+                assert_eq!(
+                    last_value_flag(&spawn.argv, CODDY_PERMISSION_FLAGS).unwrap(),
+                    expected
+                );
+                assert!(spawn.argv.contains(&"-no-stdin".into()));
+                if harness_args.is_empty() || !task_args.is_empty() {
+                    assert_eq!(count_flag(&spawn.argv, CODDY_PERMISSION_FLAGS), 1);
+                }
+            }
+        }
     }
 
     // The bug the new read-only reviewer step exposed: `codex exec ...
