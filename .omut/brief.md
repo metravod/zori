@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-01
-verified: 2026-11-29
+verified: 2026-12-01
 dreamed: 2026-11-25
 by: opencode/glm-5.3
 ---
