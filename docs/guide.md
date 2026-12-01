@@ -92,7 +92,7 @@ saved as `<run dir>/flow.yml`, so a restart reloads it, and saved pipelines
 are never rewritten.
 
 After a turn finishes, send a follow-up in the Node panel to resume the same
-Coddy, Codex or OpenCode session. A changed output marks downstream tasks
+Coddy, Codex, OpenCode or Claude Code session. A changed output marks downstream tasks
 stale; **Rerun stale** refreshes them. A failed node offers **Rerun** on the
 same or another fleet model, and the **Brief** tab reruns it with an edited
 prompt or model. **Compare** puts sibling agents side by side — time, turns,
@@ -135,13 +135,13 @@ run continues unattended and auto-answers.
   cancelled input request, the watchdog checks the final step's text. A usable
   reply goes downstream immediately. The attempt retains the original exit
   code, diagnostic and raw stream, and the node chat records the decision.
-- **A failed attempt** (timeout, non-zero exit, a Codex/OpenCode stream error,
+- **A failed attempt** (timeout, non-zero exit, a Codex, OpenCode or Claude Code stream error,
   an interrupted model turn, or a standalone diagnostic such as `connection lost` or
   `usage limit exceeded`) is **retried from
   scratch** — a fresh session, a fresh attempt dir (`r1`, `r2`, …).
   Deterministic driver errors (a broken prompt, a missing binary) are not
   retried. The manifest records the reason alongside the actual exit code.
-  Failed Codex/OpenCode attempts also retain the captured event stream in `stdout.log`.
+  Failed Codex, OpenCode and Claude Code attempts also retain the captured event stream in `stdout.log`.
 - **Blocking questions** use a standalone `ASK: Which branch?` line. The agent
   ends its turn and the node waits for the operator: in the console through
   the node chat or the run's **Questions** menu, in `zori run` through a
@@ -184,7 +184,7 @@ tasks:
 ```
 
 Absent block = the defaults shown (the supervisor is on; `ask: false` +
-`nudges: 0` + `retry: 0` switches it off). Coddy, Codex and OpenCode receive the question protocol by default.
+`nudges: 0` + `retry: 0` switches it off). Coddy, Codex, OpenCode and Claude Code receive the question protocol by default.
 Text CLIs can opt in with `transcript_chat: true` in their harness definition.
 The console posts `{node, question_id, text}` to
 `/api/runs/:id/answer`. Older clients can omit the ID for a single
@@ -218,6 +218,7 @@ pos: {id: {x, y}}}` and applies it atomically.
 | coddy | ✅ | `coddy -p <prompt> --model <id> --cwd <dir>` (models in `~/.coddy/config.yaml`) |
 | codex | ✅ | `codex exec -m <id> -C <dir>` (default in `~/.codex/config.toml`) |
 | opencode | ✅ | `opencode run --model <id> "<prompt>"` — ids are `provider/model[#variant]` (`opencode models` lists yours); unknown ids fail loudly |
+| claude | ✅ | `claude -p --model <alias-or-id>` reads the prompt from stdin. `zori models claude` lists models reported by Claude Code. |
 
 Coddy runs with `--permission-mode bypass` on first runs and follow-up turns. A task can choose a narrower mode for both, for example `args: ["--permission-mode", "accept_edits"]`.
 
@@ -225,11 +226,18 @@ Codex runs with `-s danger-full-access`. Its `workspace-write` sandbox keeps `.g
 
 OpenCode runs with `--auto`: a non-interactive run rejects every permission your `opencode.json` sets to `ask`, since it cannot prompt. A task turns it off with `args: ["--auto=false"]`.
 
-Version 0.1 supports Coddy, Codex and OpenCode for headless model runs. Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN` or `ZORI_OPENCODE_BIN` to select another executable.
+Claude Code runs with `--permission-mode bypassPermissions` on first runs and
+follow-ups. Choose a different mode with task `args`, for example
+`["--permission-mode", "acceptEdits"]`. Steering uses `--resume <session_id>`
+and requires Claude Code's saved conversation.
+
+Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN`, `ZORI_OPENCODE_BIN` or `ZORI_CLAUDE_BIN`
+to select another executable.
 
 For the harnesses that do honour `model:`, zori can show you the *real* list
 instead of a hand-kept table: `zori models` (also available in the console's Fleet panel) pulls each catalog live — from coddy's
-`config.yaml`, from `codex debug models`, from `opencode models`. A custom
+`config.yaml`, from `codex debug models`, from `opencode models` and from the
+Claude Code SDK initialization response. A custom
 harness becomes listable by giving its override a `models_cmd`: an argv whose
 stdout is one model id per line.
 

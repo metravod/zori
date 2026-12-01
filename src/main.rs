@@ -3,7 +3,7 @@
 //!   zori run <flow.yml> [--input k=v]... [--dry-run]
 //!
 //! The flow file is YAML describing tasks wired into a DAG. Each task runs one
-//! prompt through one CLI harness (coddy/codex/opencode/echo) with a
+//! prompt through one CLI harness (coddy/codex/opencode/claude/echo) with a
 //! chosen model. Run artifacts land under `zori-runs/` (override:
 //! `ZORI_RUNS_ROOT`).
 
@@ -58,9 +58,8 @@ enum Command {
         #[arg(long)]
         flow: Option<PathBuf>,
     },
-    /// List the models a harness actually accepts on this machine, pulled
-    /// live from its CLI (coddy config, `codex debug models`, `opencode
-    /// models`). With no harness, lists every model-capable built-in.
+    /// List the models a harness reports on this machine. With no harness,
+    /// lists every model-capable built-in.
     Models {
         /// Harness id (coddy, codex, opencode, …). Omit for all.
         harness: Option<String>,

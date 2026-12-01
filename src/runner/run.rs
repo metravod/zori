@@ -1410,7 +1410,7 @@ impl TrackedRun {
                 // Review M5: merged at the `--` terminator, not appended —
                 // a dash-first prompt makes `plan()` close options early, and
                 // a blind extend would bury these very flags among positional
-                // text (codex/opencode would then never emit their session
+                // text (JSON-streaming harnesses would never emit their session
                 // key, silently killing tracked capture).
                 let session = if conn.id == "coddy" {
                     let sid = new_coddy_session_id(&emitter.snapshot().run_id, &task.id);
@@ -1427,8 +1427,7 @@ impl TrackedRun {
                         attempt: nonce.clone(),
                     })
                 } else {
-                    // Codex (`--json`) and OpenCode (`--format json`): stream a
-                    // machine format so the reply + session key come off stdout.
+                    // Request the stream format for the reply and session key.
                     connectors::insert_track_args(
                         &mut sp.argv,
                         connectors::track_args(&conn, "", &self.sessions_dir),
@@ -1627,6 +1626,21 @@ impl TrackedRun {
                     )
                 }
             }
+            "claude" => {
+                let ev = connectors::parse_claude_jsonl(&out.stdout);
+                let error = ev.error.or_else(|| {
+                    ((out.success || !ev.agent_texts.is_empty()) && ev.result.is_none())
+                        .then(|| "Claude Code stream ended before result".to_owned())
+                });
+                let session = ev
+                    .session_id
+                    .map(|session_id| SessionRef::Claude { session_id });
+                let reply = ev
+                    .result
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
+                (reply, None, session.or(harness_session), error)
+            }
             _ => (out.stdout.clone(), None, harness_session, None),
         };
         let facts = Attempt {
@@ -1733,7 +1747,7 @@ impl TrackedRun {
         let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
         let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
         if (fail_reason.is_some() || accepted_warning.is_some())
-            && matches!(conn.id.as_str(), "codex" | "opencode")
+            && matches!(conn.id.as_str(), "codex" | "opencode" | "claude")
         {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }

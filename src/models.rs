@@ -10,6 +10,7 @@
 //!   entries with `visibility: "hide"` are internal and not offered;
 //!   the default is the top-level `model = "…"` of `~/.codex/config.toml`.
 //! - **opencode** — `opencode models` prints one `provider/model` id per line.
+//! - **claude** — the Claude Code SDK initialization response lists models.
 //! - **custom harnesses** — a `models_cmd` override (any argv whose stdout is
 //!   one model id per line) makes them listable too.
 //! - **echo / prompt** — no per-run model (`supports_model: false`), so there
@@ -23,6 +24,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
@@ -76,7 +78,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 pub async fn list_models(conn: &Connector, ov: Option<&HarnessOverride>) -> Result<ModelList> {
     // A user-declared listing command beats every built-in source.
     if let Some(cmd) = ov.map(|o| &o.models_cmd).filter(|v| !v.is_empty()) {
-        let out = run_capture(cmd, &conn.env).await?;
+        let out = run_capture(cmd, &conn.env, None).await?;
         return Ok(ModelList {
             harness: conn.id.clone(),
             models: parse_line_list(&out),
@@ -90,6 +92,7 @@ pub async fn list_models(conn: &Connector, ov: Option<&HarnessOverride>) -> Resu
         "coddy" => coddy_models(conn).await,
         "codex" => codex_models(conn).await,
         "opencode" => opencode_models(conn).await,
+        "claude" => claude_models(conn).await,
         _ if !conn.supports_model => bail!(
             "harness '{}' has no per-run model selection, so there is nothing to list",
             conn.id
@@ -146,7 +149,7 @@ async fn codex_models(conn: &Connector) -> Result<ModelList> {
         bail!("codex connector has an empty command");
     };
     let argv = vec![bin.clone(), "debug".into(), "models".into()];
-    let out = run_capture(&argv, &conn.env).await?;
+    let out = run_capture(&argv, &conn.env, None).await?;
     let (models, metadata) = codex_entries(&out).context("parsing `codex debug models` output")?;
     // Best-effort default: CODEX_HOME (or ~/.codex) config.toml, top-level key.
     // Async read (review, minor): same blocking-worker concern as coddy_models.
@@ -178,7 +181,7 @@ async fn opencode_models(conn: &Connector) -> Result<ModelList> {
         bail!("opencode connector has an empty command");
     };
     let argv = vec![bin.clone(), "models".into()];
-    let out = run_capture(&argv, &conn.env).await?;
+    let out = run_capture(&argv, &conn.env, None).await?;
     let models = parse_line_list(&out);
     let cache = env_path(conn, "XDG_CACHE_HOME")
         .or_else(|| env_path(conn, "HOME").map(|h| h.join(".cache")));
@@ -196,6 +199,73 @@ async fn opencode_models(conn: &Connector) -> Result<ModelList> {
         metadata,
         default: None,
         source: format!("`{} models`", bin),
+    })
+}
+
+async fn claude_models(conn: &Connector) -> Result<ModelList> {
+    let Some(bin) = conn.command.first() else {
+        bail!("claude connector has an empty command");
+    };
+    let argv = [
+        bin.as_str(),
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+    ]
+    .map(str::to_owned);
+    // The SDK uses initialize to discover supported models. No user message is sent.
+    let request = concat!(
+        r#"{"type":"control_request","request_id":"zori-models","request":{"subtype":"initialize"}}"#,
+        "\n"
+    );
+    let out = run_capture(&argv, &conn.env, Some(request)).await?;
+    claude_model_list(&out)
+}
+
+fn claude_model_list(out: &str) -> Result<ModelList> {
+    let response = out
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| {
+            event["type"].as_str() == Some("control_response")
+                && event
+                    .pointer("/response/request_id")
+                    .and_then(|v| v.as_str())
+                    == Some("zori-models")
+        })
+        .context("missing Claude Code initialize response")?;
+    if response["response"]["subtype"].as_str() != Some("success") {
+        bail!("Claude Code initialize failed");
+    }
+    let entries = response
+        .pointer("/response/response/models")
+        .and_then(|v| v.as_array())
+        .context("missing models array in Claude Code initialize response")?;
+    let mut models = Vec::new();
+    let mut metadata = BTreeMap::new();
+    for model in entries {
+        let Some(id) = model["value"].as_str().filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        models.push(id.to_owned());
+        metadata.entry(id.to_owned()).or_insert_with(|| ModelInfo {
+            display_name: model["displayName"].as_str().map(str::to_owned),
+            description: model["description"].as_str().map(str::to_owned),
+            reasoning_levels: strings(&model["supportedEffortLevels"]),
+            ..ModelInfo::default()
+        });
+    }
+    Ok(ModelList {
+        harness: "claude".into(),
+        models: dedup(models),
+        metadata,
+        default: None,
+        source: "Claude Code SDK initialize".into(),
     })
 }
 
@@ -274,14 +344,22 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> Result<(Ve
 /// reported. Successful stdout is model ids bound for `-m`, so it is checked
 /// for UTF-8 *strictly* — the old lossy decode let a replacement char into a
 /// real model id.
-async fn run_capture(argv: &[String], env: &BTreeMap<String, String>) -> Result<String> {
+async fn run_capture(
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    input: Option<&str>,
+) -> Result<String> {
     let Some((prog, args)) = argv.split_first() else {
         bail!("empty model listing command");
     };
     let mut cmd = Command::new(prog);
     cmd.args(args).envs(env);
     cmd.kill_on_drop(true);
-    cmd.stdin(Stdio::null());
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // `spawn` is synchronous in tokio (it only forks the child); the volume and
@@ -294,14 +372,24 @@ async fn run_capture(argv: &[String], env: &BTreeMap<String, String>) -> Result<
     // Doing it in one pass (stdout then stderr) could dead-lock: the child
     // blocks writing the pipe we are not draining while we wait on the other.
     let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
+    let stdin_pipe = child.stdin.take();
+    let send_input = async {
+        if let (Some(mut pipe), Some(input)) = (stdin_pipe, input) {
+            pipe.write_all(input.as_bytes())
+                .await
+                .context("writing model listing input")?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
     let read_both = async {
-        let (so, se) = tokio::join!(
+        let (so, se, sent) = tokio::join!(
             read_capped(stdout_pipe.expect("stdout piped")),
             read_capped(stderr_pipe.expect("stderr piped")),
+            send_input,
         );
-        Ok::<_, anyhow::Error>((so?, se?))
+        Ok::<_, anyhow::Error>((so?, se?, sent))
     };
-    let ((out_bytes, out_over), (err_bytes, err_over)) =
+    let ((out_bytes, out_over), (err_bytes, err_over), input_result) =
         timeout(FETCH_TIMEOUT, read_both).await.map_err(|_| {
             anyhow::anyhow!(
                 "`{}` timed out after {}s",
@@ -335,6 +423,7 @@ async fn run_capture(argv: &[String], env: &BTreeMap<String, String>) -> Result<
         let first = err.trim().lines().next().unwrap_or("no stderr").trim();
         bail!("`{}` failed: {}", argv.join(" "), first);
     }
+    input_result?;
     // Strict UTF-8: a corrupt byte is a broken model id, not a warning. Refuse
     // the whole listing rather than hand the dropdown a name with U+FFFD in it.
     String::from_utf8(out_bytes).with_context(|| {
@@ -480,6 +569,24 @@ pub fn parse_line_list(out: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_models_use_cli_ids_and_metadata() {
+        let out = r#"ignored banner
+{"type":"control_response","response":{"subtype":"success","request_id":"other","response":{"models":[{"value":"wrong"}]}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"zori-models","response":{"models":[{"value":"haiku","displayName":"Haiku","description":"Fast","supportedEffortLevels":["low","high"]},{"value":" "},{"value":"haiku"},{"value":"claude-sonnet-example"}]}}}"#;
+        let list = claude_model_list(out).unwrap();
+        assert_eq!(list.harness, "claude");
+        assert_eq!(list.models, ["haiku", "claude-sonnet-example"]);
+        let haiku = &list.metadata["haiku"];
+        assert_eq!(haiku.display_name.as_deref(), Some("Haiku"));
+        assert_eq!(haiku.description.as_deref(), Some("Fast"));
+        assert_eq!(haiku.reasoning_levels, ["low", "high"]);
+        assert!(claude_model_list("").is_err());
+        assert!(claude_model_list(
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"zori-models"}}"#
+        ).is_err());
+    }
 
     #[test]
     fn coddy_config_yields_models_and_default() {

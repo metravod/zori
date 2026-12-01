@@ -1,6 +1,6 @@
 //! Harness connectors: how a task becomes an argv + stdin for a CLI agent.
 //!
-//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode —
+//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode, claude —
 //! plus an `echo` harness used by smoke tests and `zori run --dry-run` so the
 //! DAG can be exercised without spending any model tokens. Every connector is
 //! overridable from config (see `HarnessOverride`) and via env vars, because
@@ -65,6 +65,7 @@ const ENV_BIN: &[(&str, &str)] = &[
     ("coddy", "ZORI_CODDY_BIN"),
     ("codex", "ZORI_CODEX_BIN"),
     ("opencode", "ZORI_OPENCODE_BIN"),
+    ("claude", "ZORI_CLAUDE_BIN"),
 ];
 const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
 
@@ -73,7 +74,7 @@ const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode
 /// briefly shipped a second, already-stale copy — the opencode connector was
 /// missing from `/api/harnesses` while present everywhere else).
 pub fn builtin_ids() -> &'static [&'static str] {
-    &["prompt", "coddy", "codex", "opencode", "echo"]
+    &["prompt", "coddy", "codex", "opencode", "claude", "echo"]
 }
 
 /// The operator's personal harness store: `~/.zori/harnesses.yml`, a map of
@@ -240,6 +241,28 @@ fn builtin(id: &str) -> Option<Connector> {
             // token after it.
             extra_args: vec!["--auto".into()],
             replaceable_flags: vec!["--auto".into()],
+            env: BTreeMap::new(),
+            is_agent: true,
+        },
+        "claude" => Connector {
+            transcript_chat: false,
+            id: id.into(),
+            command: vec!["claude".into()],
+            model_flag: Some("--model".into()),
+            cwd_flag: None,
+            // Print mode also reads the prompt from stdin. This keeps prompts
+            // out of argv and avoids conflicts with variadic tool flags.
+            prompt_via: PromptVia::Stdin,
+            prompt_arg: None,
+            prompt_file_flag: None,
+            prompt_file_args: vec![],
+            supports_model: true,
+            extra_args: vec![
+                "-p".into(),
+                "--permission-mode".into(),
+                "bypassPermissions".into(),
+            ],
+            replaceable_flags: vec!["--permission-mode".into()],
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -503,11 +526,29 @@ pub fn plan(
         );
     }
 
+    plan_prompt(
+        conn,
+        &task.id,
+        task.model.as_deref(),
+        &task.args,
+        prompt,
+        cwd_flag,
+    )
+}
+
+fn plan_prompt(
+    conn: &Connector,
+    task_id: &str,
+    model: Option<&str>,
+    task_args: &[String],
+    prompt: &str,
+    cwd_flag: Option<&Path>,
+) -> Result<SpawnPlan> {
     let mut argv: Vec<String> = Vec::new();
 
-    if let (Some(flag), Some(model)) = (&conn.model_flag, &task.model) {
+    if let (Some(flag), Some(model)) = (&conn.model_flag, model) {
         argv.push(flag.clone());
-        argv.push(model.clone());
+        argv.push(model.to_owned());
     }
     if let (Some(flag), Some(cwd)) = (&conn.cwd_flag, cwd_flag) {
         argv.push(flag.clone());
@@ -542,7 +583,7 @@ pub fn plan(
                     "task '{}': harness '{}' declares prompt_via: file but has no \
                      prompt_file_flag — the prompt could never reach the CLI. Set \
                      prompt_file_flag in the harness override, or use prompt_via: arg/stdin.",
-                    task.id,
+                    task_id,
                     conn.id
                 );
             };
@@ -559,8 +600,7 @@ pub fn plan(
     // not two. Without this, a read-only reviewer got both `-s danger-full-access`
     // and `-s read-only`, working only by clap last-wins luck.
     let extra: Vec<String> = if !conn.replaceable_flags.is_empty()
-        && task
-            .args
+        && task_args
             .iter()
             .any(|a| flag_in_group(a, &conn.replaceable_flags))
     {
@@ -569,7 +609,7 @@ pub fn plan(
         conn.extra_args.clone()
     };
     argv.extend(extra);
-    argv.extend(task.args.iter().cloned());
+    argv.extend(task_args.iter().cloned());
 
     // A prompt that starts with '-' went out of the normal position above;
     // send it last after `--` so no CLI parses it as a flag. Task args are
@@ -673,6 +713,11 @@ pub fn track_args(
         // the reply. The default human format would put the session id nowhere
         // and decorate stdout with spinner lines.
         "opencode" => vec!["--format".into(), "json".into()],
+        "claude" => vec![
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+        ],
         // Echo needs nothing (the exec layer scripts it); other harnesses are
         // tracked opaquely and not steerable.
         _ => vec![],
@@ -700,9 +745,7 @@ pub fn insert_track_args(argv: &mut Vec<String>, track: Vec<String>) {
 }
 
 /// Build the argv that resumes a node's agent session with a new human prompt.
-/// Supports the two steerable families; anything else is an honest error so the
-/// UI disables the input box rather than spawning a command that silently
-/// starts a *fresh* session (which would look like steering but forget).
+/// An unsupported session is an error so a follow-up cannot silently start fresh.
 pub fn resume_plan(
     conn: &Connector,
     session: &crate::state::SessionRef,
@@ -832,6 +875,18 @@ pub fn resume_plan(
                 file_prompt: None,
             })
         }
+        crate::state::SessionRef::Claude { session_id } => {
+            if session_id.trim().is_empty() {
+                bail!("claude session id is blank; this session cannot be resumed");
+            }
+            // Keep per-invocation settings such as permissions and tool lists.
+            // Claude Code restores the saved model when no override is supplied.
+            let mut sp = plan_prompt(conn, &conn.id, None, task_args, prompt, cwd)?;
+            let mut track = track_args(conn, session_id, Path::new(""));
+            track.extend(["--resume".into(), session_id.clone()]);
+            insert_track_args(&mut sp.argv, track);
+            Ok(sp)
+        }
         crate::state::SessionRef::Echo => {
             // Handled by the exec layer (a canned reply, no process). Reaching
             // here means a caller forgot to special-case echo.
@@ -920,7 +975,11 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexEvent {
 /// True when a harness family can be steered through the console. Drives the
 /// UI (input box enabled) and gates `resume_plan`.
 pub fn steerable(conn: &Connector) -> bool {
-    conn.transcript_chat || matches!(conn.id.as_str(), "coddy" | "codex" | "opencode" | "echo")
+    conn.transcript_chat
+        || matches!(
+            conn.id.as_str(),
+            "coddy" | "codex" | "opencode" | "claude" | "echo"
+        )
 }
 
 /// A parsed view of `opencode run --format json` output: the resume key plus
@@ -1008,6 +1067,70 @@ pub fn parse_opencode_jsonl(stdout: &str) -> OpencodeEvent {
                     ev.agent_texts.push(text.to_string());
                 }
             }
+        }
+    }
+    ev
+}
+
+/// Main-conversation text and the terminal result of Claude Code's JSONL stream.
+#[derive(Debug, Default)]
+pub struct ClaudeEvent {
+    pub session_id: Option<String>,
+    pub agent_texts: Vec<String>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Claude Code emits one JSON object per line. The terminal result repeats the
+/// final answer, while assistant blocks also carry text sent before tool calls.
+pub fn parse_claude_jsonl(stdout: &str) -> ClaudeEvent {
+    let mut ev = ClaudeEvent::default();
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match val["type"].as_str() {
+            Some("system") if val["subtype"].as_str() == Some("init") => {}
+            Some("assistant") if val["parent_tool_use_id"].is_null() => {
+                if let Some(content) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                    ev.agent_texts.extend(
+                        content
+                            .iter()
+                            .filter(|block| block["type"].as_str() == Some("text"))
+                            .filter_map(|block| block["text"].as_str().map(str::to_owned)),
+                    );
+                }
+            }
+            Some("result") => {
+                let subtype = val["subtype"].as_str().unwrap_or("unknown result");
+                let result = val["result"].as_str();
+                if subtype != "success" || val["is_error"].as_bool() == Some(true) {
+                    let errors = val["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|error| error.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let detail = if errors.trim().is_empty() {
+                        result
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or(subtype)
+                    } else {
+                        &errors
+                    };
+                    ev.error = Some(format!("Claude Code stream error: {detail}"));
+                } else {
+                    ev.result = Some(result.unwrap_or_default().to_owned());
+                }
+            }
+            _ => continue,
+        }
+        if ev.session_id.is_none() {
+            ev.session_id = val["session_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned);
         }
     }
     ev
@@ -1209,6 +1332,117 @@ mod resume_tests {
             ]
         );
         assert!(p.stdin_prompt.is_none() && p.file_prompt.is_none());
+    }
+
+    #[test]
+    fn claude_plan_and_resume_keep_print_mode_and_task_settings() {
+        let mut conn = builtin("claude").unwrap();
+        apply_env_bin(&mut conn, "/opt/claude".into());
+        assert!(steerable(&conn));
+        let mut task = plain_task("c", "claude");
+        task.model = Some("haiku".into());
+        let sd = Path::new("/tmp/run/sessions");
+        let mut first = plan(&conn, &task, "-first prompt", None).unwrap();
+        insert_track_args(&mut first.argv, track_args(&conn, "unused", sd));
+        assert_eq!(first.program, "/opt/claude");
+        assert_eq!(first.stdin_prompt.as_deref(), Some("-first prompt"));
+        assert_eq!(
+            first.argv,
+            [
+                "/opt/claude",
+                "--model",
+                "haiku",
+                "-p",
+                "--permission-mode",
+                "bypassPermissions",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+        );
+
+        let session = SessionRef::Claude {
+            session_id: "claude-id".into(),
+        };
+        task.args = vec![
+            "--permission-mode=acceptEdits".into(),
+            "--tools".into(),
+            "".into(),
+        ];
+        let first = plan(&conn, &task, "first prompt", None).unwrap();
+        assert!(!first.argv.iter().any(|arg| arg == "bypassPermissions"));
+
+        let follow_up = resume_plan(&conn, &session, "-follow-up", None, &task.args).unwrap();
+        assert_eq!(follow_up.program, "/opt/claude");
+        assert_eq!(follow_up.stdin_prompt.as_deref(), Some("-follow-up"));
+        assert_eq!(
+            follow_up.argv,
+            [
+                "/opt/claude",
+                "-p",
+                "--permission-mode=acceptEdits",
+                "--tools",
+                "",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--resume",
+                "claude-id",
+            ],
+        );
+    }
+
+    #[test]
+    fn claude_resume_refuses_blank_session_id() {
+        let conn = builtin("claude").unwrap();
+        let session = SessionRef::Claude {
+            session_id: "  ".into(),
+        };
+        let err = resume_plan(&conn, &session, "hi", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("session id is blank"));
+    }
+
+    #[test]
+    fn claude_jsonl_reads_recorded_print_stream() {
+        // Claude Code 2.1.333, haiku, captured with --output-format stream-json
+        // --verbose. Fields unrelated to reply and session handling are omitted.
+        let sample = r#"{"type":"system","subtype":"init","session_id":"3444cc2e-452e-4e9f-9708-ee28bd981631","model":"claude-haiku-5-5"}
+{"type":"assistant","session_id":"3444cc2e-452e-4e9f-9708-ee28bd981631","parent_tool_use_id":null,"message":{"role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"CLAUDE_READY"}]}}
+{"type":"rate_limit_event","session_id":"3444cc2e-452e-4e9f-9708-ee28bd981631"}
+{"type":"result","subtype":"success","session_id":"3444cc2e-452e-4e9f-9708-ee28bd981631","is_error":false,"result":"CLAUDE_READY"}"#;
+        let ev = parse_claude_jsonl(sample);
+        assert_eq!(
+            ev.session_id.as_deref(),
+            Some("3444cc2e-452e-4e9f-9708-ee28bd981631")
+        );
+        assert_eq!(ev.agent_texts, ["CLAUDE_READY"]);
+        assert_eq!(ev.result.as_deref(), Some("CLAUDE_READY"));
+        assert!(ev.error.is_none());
+    }
+
+    #[test]
+    fn claude_jsonl_filters_tool_and_subagent_text_and_reports_errors() {
+        let sample = r#"noise
+{"type":"system","subtype":"init","session_id":" "}
+{"type":"assistant","session_id":"subagent-id","parent_tool_use_id":"agent_tool","message":{"content":[{"type":"text","text":"ASK: subagent output"}]}}
+{"type":"assistant","session_id":"main-id","parent_tool_use_id":null,"message":{"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"First block"},{"type":"tool_use","name":"Read"},{"type":"text","text":"Second block"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"ASK: tool output"}]}}
+{"type":"result","subtype":"error_during_execution","session_id":"main-id","is_error":true,"errors":["explanation",42,"details"]}"#;
+        let ev = parse_claude_jsonl(sample);
+        assert_eq!(ev.session_id.as_deref(), Some("main-id"));
+        assert_eq!(ev.agent_texts, ["First block", "Second block"]);
+        assert!(ev.result.is_none());
+        assert_eq!(
+            ev.error.as_deref(),
+            Some("Claude Code stream error: explanation\ndetails")
+        );
+        let ev = parse_claude_jsonl(
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"Model unavailable"}"#,
+        );
+        assert_eq!(
+            ev.error.as_deref(),
+            Some("Claude Code stream error: Model unavailable")
+        );
     }
 
     #[test]
