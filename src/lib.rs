@@ -25,6 +25,7 @@ pub mod runner;
 pub mod skills;
 pub mod state;
 pub mod ui;
+pub mod update;
 pub mod watchdog;
 
 pub use config::{Flow, Task};

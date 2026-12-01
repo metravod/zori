@@ -61,6 +61,16 @@ enum Command {
         /// Harness id (coddy, codex, opencode, …). Omit for all.
         harness: Option<String>,
     },
+    /// Update this binary to the latest GitHub release. Homebrew installs
+    /// are told to `brew upgrade` instead.
+    Update {
+        /// Only report the latest release; download and install nothing.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even when the running version already matches.
+        #[arg(long)]
+        force: bool,
+    },
     /// Serve the interactive console: run a flow (or none) and steer its
     /// agents live from a browser at the printed URL.
     Ui {
@@ -235,6 +245,7 @@ async fn real() -> Result<()> {
 
             run_in_terminal(flow, plan, path, &inputs, interactive).await
         }
+        Command::Update { check, force } => zori::update::run(check, force),
         Command::Ui { flow, inputs, bind, runs_root, flows_root } => {
             let addr: SocketAddr = bind
                 .parse()

@@ -11,6 +11,8 @@ zori --version
 
 Prebuilt binaries for macOS and Linux on arm64 and x86_64 are available on [GitHub Releases](https://github.com/metravod/zori/releases). To install manually, download the archive for your machine and `SHA256SUMS` from the same release. Check the archive with `shasum -a 256`, compare its digest with the matching entry, then extract `zori` into a directory on your PATH. To build from a checkout, run `cargo install --locked --path .`.
 
+A manual install upgrades itself: `zori update` downloads the latest release, verifies it against `SHA256SUMS` and swaps the binary in place (`zori update --check` only reports). Homebrew installs keep using `brew upgrade`.
+
 ## Try a flow
 
 Save this as `hello.yml`. Both steps run locally without a model or an account.

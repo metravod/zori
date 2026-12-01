@@ -18,6 +18,9 @@ axum = { version = "0.7", features = ["tokio", "json", "query"] }
 tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
 futures-util = "0.3"
 async-stream = "0.3"
+ureq = "3.5.2"
+flate2 = "1.1.11"
+tar = "0.4.46"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
