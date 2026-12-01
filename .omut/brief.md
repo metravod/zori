@@ -13,8 +13,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-11-26
-- [Release v0.4.4](https://github.com/metravod/zori/releases/tag/v0.4.4), four native archives and SHA256SUMS · how: gh release view v0.4.4 --repo metravod/zori · seen 2026-12-01
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.4 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
+- [Release v0.4.5](https://github.com/metravod/zori/releases/tag/v0.4.5), four native archives and SHA256SUMS · how: gh release view v0.4.5 --repo metravod/zori · seen 2026-12-01
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
 The experimental zcode harness is out of the tree: built-ins, provider-config discovery, catalog/fleet/docs/styles and zcode-only tests removed; the pre-existing rustfmt drift was normalised in a separate commit first. Verified by fmt/clippy and 228+3 tests; no live probe — the experiment is closed.
@@ -37,7 +37,7 @@ The canvas no longer shows output-size labels on selected dependencies. [Operato
 
 [v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1) shipped the themed timeline filters and Brief `optional` switch. All four archives matched SHA256SUMS, and Homebrew installed 0.3.1. [Browser and release verification](threads/checkbox-theme-restyle.md)
 Release history and the checks behind each feature are in the [log](log.md).
-**2026-12-01:** Coddy runs with `--permission-mode bypass` on first runs and follow-ups under D15. Tasks can set `ask` or `accept_edits`. Codex uses `-s danger-full-access` and resumes with the stored policy. OpenCode carries `--auto` across turns, and Devin gets `--permission-mode dangerous --respect-workspace-trust false` from the personal store. [Harness permissions](../docs/guide.md#model-selection-differs-per-cli--read-this)
+**2026-12-01:** v0.4.5 sets Coddy's `--permission-mode bypass` on first runs and follow-ups under D15. Tasks can set `ask` or `accept_edits`. Codex uses `-s danger-full-access` and resumes with the stored policy. OpenCode carries `--auto` across turns, and Devin gets `--permission-mode dangerous --respect-workspace-trust false` from the personal store. [Harness permissions](../docs/guide.md#model-selection-differs-per-cli--read-this)
 **Verified 2026-11-26:** F1 (D13) is merged into main: the CLI and console drive `TrackedRun` and share its watchdog, questions and process spawn path; `zori run` retries, nudges and answers `ASK:` on a TTY, unattended with redirected stdin. Live coddy+opencode fan-out/join gave the same result under `zori run` and the console. [F1 verification](threads/f1-one-engine.md)
 **2026-11-26:** F2 is merged too: `src/runner/` (10 modules) and `src/ui/` (9 modules) split off their former 4931/3034-line files as a verified pure move. [review](threads/code-review-2026-11-24.md)
 **2026-11-26:** The embedded console now uses the live run API for its canvas, comparison, inbox and timeline. [Guide](../docs/guide.md)
