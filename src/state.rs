@@ -130,7 +130,7 @@ pub enum SessionRef {
     /// `sessionID`; `opencode run -s <id>` continues it with full context.
     Opencode { session_id: String },
     /// pi: a session created under an isolated `--session-dir` with a fixed
-    /// `--session-id`; the same pair reopens it with full context.
+    /// `--session-id`; `--session <id>` reopens it with full context.
     Pi {
         /// The `--session-dir` root that isolates this run.
         sessions_dir: PathBuf,

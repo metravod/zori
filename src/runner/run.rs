@@ -1423,9 +1423,10 @@ impl TrackedRun {
                         session_id: sid,
                     })
                 } else if conn.id == "pi" {
-                    // pi: same fixed-id + isolated-dir scheme as coddy; the
-                    // JSON header confirms the id after the run.
-                    let sid = new_coddy_session_id(&emitter.snapshot().run_id, &task.id);
+                    // pi embeds the id in its filename alongside a timestamp.
+                    // The run already has its own directory, so a per-attempt
+                    // nonce suffices even for long flow and node names.
+                    let sid = format!("pi_{}", artifacts::next_millis());
                     connectors::insert_track_args(
                         &mut sp.argv,
                         connectors::track_args(&conn, &sid, &self.sessions_dir),
@@ -1486,7 +1487,14 @@ impl TrackedRun {
                 )
             }
             ExecMode::Resume(session, human) => {
-                let sp = connectors::resume_plan(&conn, session, human, Some(&cwd), &task.args)?;
+                let sp = connectors::resume_plan_with_model(
+                    &conn,
+                    session,
+                    human,
+                    Some(&cwd),
+                    &task.args,
+                    task.model.as_deref(),
+                )?;
                 // Reuse the stored session handle (context must persist).
                 (sp, Some(session.clone()), human.clone())
             }
@@ -1641,29 +1649,32 @@ impl TrackedRun {
             }
             "pi" => {
                 let ev = connectors::parse_pi_jsonl(&out.stdout);
-                // pi creates a fresh session (with only a stderr warning) when
-                // `--session-id` matches nothing in this cwd: a resume that
-                // silently forgot the conversation must not pass as a steer.
-                let lost = matches!(mode, ExecMode::Resume(..))
-                    && out.stderr.contains("No project session found with id");
-                let error = if lost {
-                    Some("pi did not find the session to resume and started a new one".to_owned())
-                } else {
-                    ev.error.or_else(|| {
-                        (!ev.completed && (ev.session_id.is_some() || ev.final_text.is_some()))
-                            .then(|| "pi stream ended before agent_end".to_owned())
-                    })
-                };
-                let sess = match (harness_session, ev.session_id) {
-                    (Some(SessionRef::Pi { sessions_dir, .. }), Some(session_id)) => {
-                        Some(SessionRef::Pi {
-                            sessions_dir,
-                            session_id,
-                        })
+                let error = ev.error.or_else(|| {
+                    if !out.success {
+                        return None; // Preserve pi startup errors and the exit status.
                     }
-                    (sess, _) => sess,
+                    if !ev.completed {
+                        return Some("pi stream ended before agent_settled".to_owned());
+                    }
+                    let expected = match &harness_session {
+                        Some(SessionRef::Pi { session_id, .. }) => Some(session_id.as_str()),
+                        _ => None,
+                    };
+                    if ev.session_id.is_none() || ev.session_id.as_deref() != expected {
+                        return Some(
+                            "pi stream did not confirm the requested session id".to_owned(),
+                        );
+                    }
+                    ev.final_text
+                        .is_none()
+                        .then(|| "pi stream has no final assistant message".to_owned())
+                });
+                let reply = if error.is_some() || !out.success {
+                    ev.agent_texts.join("\n\n")
+                } else {
+                    ev.final_text.clone().unwrap_or_default()
                 };
-                (ev.agent_texts.join("\n\n"), ev.final_text, sess, error)
+                (reply, ev.final_text, harness_session, error)
             }
             _ => (out.stdout.clone(), None, harness_session, None),
         };

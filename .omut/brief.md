@@ -17,7 +17,7 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
-The pi harness is on branch `harness/pi`, not merged yet. It covers per-run `provider/model`, a tracked session with resume, the JSON stream parser, model listing and docs. Tests pass, but pi is not installed here, so there has been no live run. [pi thread](threads/pi-harness.md)
+Branch `harness/pi` passed review with pi 1.7.0 and a local model endpoint. The console reopened a saved conversation with its original history. The runner verifies the session ID, waits for `agent_settled`, and passes the final assistant reply downstream. [pi review](threads/pi-harness.md)
 
 The experimental zcode harness is out of the tree: built-ins, provider-config discovery, catalog/fleet/docs/styles and zcode-only tests removed; the pre-existing rustfmt drift was normalised in a separate commit first. Verified by fmt/clippy and 228+3 tests; no live probe — the experiment is closed.
 

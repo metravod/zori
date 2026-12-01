@@ -270,11 +270,21 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             "connection lost",
             false,
         ),
+        ("pi", "garbage", "before agent_settled", false),
+        (
+            "pi",
+            r#"{"type":"session","id":"wrong"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Wrong conversation"}],"stopReason":"stop"}}
+{"type":"agent_settled","aborted":false}"#,
+            "did not confirm the requested session",
+            false,
+        ),
         (
             "pi",
             r#"{"type":"session","version":3,"id":"sid"}
-{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Partial result"}],"stopReason":"toolUse"}}"#,
-            "before agent_end",
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Partial result"}],"stopReason":"stop"}}
+{"type":"agent_end","willRetry":false}"#,
+            "before agent_settled",
             false,
         ),
         (
@@ -340,14 +350,13 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
 
 /// A fake `pi`: records argv and the stdin prompt per call, answers the first
 /// run with a clipped reply (so the watchdog nudges) and the resume with a
-/// clean one. `LOSE=1` makes the resume print pi's "no project session"
-/// warning, as pi does when `--session-id` matches nothing in this cwd.
+/// clean one. With LOSE=1, opening the saved id fails as in pi --session.
 const FAKE_PI: &str = r#"
 argv="$*"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --session-dir) dir=$2; shift ;;
-        --session-id) sid=$2; shift ;;
+        --session|--session-id) sid=$2; shift ;;
     esac
     shift
 done
@@ -355,7 +364,10 @@ prompt=$(cat)
 if [ -f "$dir/$sid.argv1" ]; then
     printf '%s' "$argv" > "$dir/$sid.argv2"
     printf '%s' "$prompt" > "$dir/$sid.prompt2"
-    [ "$LOSE" = 1 ] && echo "Warning: No project session found with id '$sid'; creating a new session with that id." >&2
+    if [ "$LOSE" = 1 ]; then
+        echo "No session found matching '$sid'" >&2
+        exit 1
+    fi
     reply='resumed and finished'
 else
     printf '%s' "$argv" > "$dir/$sid.argv1"
@@ -364,6 +376,7 @@ else
 fi
 printf '{"type":"session","version":3,"id":"%s","cwd":"%s"}\n' "$sid" "$PWD"
 echo '{"type":"agent_start"}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Intermediate work"}],"stopReason":"toolUse"}}'
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$reply"
 echo '{"type":"agent_end","willRetry":false}'
 echo '{"type":"agent_settled","aborted":false}'
@@ -401,13 +414,12 @@ tasks:
         let attempts = &manifest.tasks["a"].attempts;
         assert!(attempts.keys().any(|k| k.starts_with('t')), "{attempts:?}");
         if lose {
-            // A resume that landed in a fresh session is a failed attempt;
-            // the watchdog then starts over rather than trusting it.
             assert!(
-                attempts.values().any(|at| at
-                    .error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("did not find the session"))),
+                attempts.values().any(|at| at.exit_code == Some(1)
+                    && at
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("exited with code 1"))),
                 "{attempts:?}"
             );
             assert!(attempts.contains_key("r1"), "{attempts:?}");
@@ -438,7 +450,7 @@ tasks:
         assert!(read("prompt1").starts_with("@notes.md review"));
         let second = read("argv2");
         assert!(
-            second.contains(&format!("--session-id {session_id}")),
+            second.contains(&format!("--session {session_id}")),
             "{second}"
         );
         assert!(second.contains("--thinking high"), "{second}");

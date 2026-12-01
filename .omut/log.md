@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-01 · codex/GPT-6 · Reviewed the pi harness against pi 1.7.0. Fixed lost-session steering, model-dependent resume flags, long session filenames and premature JSON stream acceptance. Recorded real CLI output and verified two-turn history through the console API with a local provider. → [pi review](threads/pi-harness.md)
+
 - 2026-12-01 · devin/claude · Added the pi harness on branch `harness/pi`. It runs `pi -p` with the prompt on stdin and splits `provider/model` into `--provider`/`--model`. Sessions use a fixed `--session-id` under the run's `--session-dir` and are resumed through the same pair. The commit adds a `--mode json` parser, a `--list-models` listing, catalog, docs and styles. Verified with fmt, clippy and 241+3 tests, which include doc-built stream fixtures and a fake-pi resume. pi is not installed, so there was no live run. → [pi thread](threads/pi-harness.md)
 
 - 2026-12-01 · codex/GPT-6 · Released v0.4.5 from PR #1. All four native builds passed and the archives matched SHA256SUMS. Verified the staged Linux self-update from v0.4.4, the echo smoke flow, and Coddy's bypass and ask modes on the first turn and follow-up with an installed Coddy and a local model stub. Regenerated the Homebrew formula and checked its URLs and hashes against the release. → [Release](https://github.com/metravod/zori/releases/tag/v0.4.5), [builds](https://github.com/metravod/zori/actions/runs/46669457969), [formula](https://github.com/metravod/homebrew-tap/commit/5c49ac8ad0491429ef1805622c9d6f204866497a)

@@ -1,14 +1,14 @@
 ---
-status: open
+status: done
 updated: 2026-12-01
-by: devin/claude
+by: codex/GPT-6
 ---
 # pi harness
 
 **Goal:** Run the pi coding agent (`@earendil-works/pi-coding-agent`) as a built-in harness at OpenCode's level: per-run model, tracked session with steering and resume, JSONL reply parsing, model listing, catalog, docs.
 
-**Where we got:** Branch `harness/pi`. The connector runs `pi -p` with the prompt on stdin, because in argv pi parses a leading `@` as a file argument even after `--`. `model: provider/model` splits at the first `/` into `--provider`/`--model`; a bare id goes to `--model` alone. Tracked runs add `--mode json --session-dir <run>/sessions --session-id <zori id>`. A resume reopens the same id in the same cwd, leaves out `--model` and replays the task args. The parser reads the session header id and the assistant `message_end` events. The verdict comes from the last assistant `stopReason`, because JSON mode exits 0 on model errors. It also flags a stream that ends before `agent_end`. A resume where pi warns "No project session found" fails instead of passing off a fresh session as a steer. `pi --list-models` table rows become `provider/model`.
+**Where we got:** Branch `harness/pi` adds the built-in connector, tracked execution, model discovery and catalog entry. A first run uses `pi -p --mode json --session-dir <dir> --session-id <id>`. A steer opens the saved id with `--session`. Both receive the prompt on stdin. The runner verifies the stream header, final assistant message and session-level completion. Intermediate tool commentary stays out of the result passed to dependent nodes.
 
-**Verified:** Only unit and tracked tests against fake `pi` scripts and fixtures built from pi's `docs/json.md` and `docs/message-types.md`. Flags were checked against `docs/cli.md`, `docs/sessions.md` and the v1.7.0 source (`cli/args.ts`, `main.ts`, `modes/print-mode.ts`, `cli/list-models.ts`). Live checks: `zori harnesses` shows pi as `found=no`, the planner brief says NOT installed, and `zori catalog` gives `executable_found: false`. The `--dry-run` argv looks right.
+**Verified live:** Official Linux x64 pi 1.7.0, checked against its release SHA256SUMS and `--help`, with an isolated home and a loopback OpenAI-compatible endpoint. `zori models pi` listed `fixture/lab/nested`. The initial prompt began with `@`, and the selected model used the `:high` thinking suffix. On a console API steer the provider received the first user message, the assistant reply and the follow-up. This also worked with an explicit `--api-key`. With the session file removed the steer failed before contacting the provider. Long flow and node names completed successfully. A custom provider and nested model ID containing spaces round-tripped from the model list through a real request. A local HTTP 400 produced exit 0 from pi in JSON mode and a failed zori task with the provider diagnostic. With pi off PATH, discovery reported `found=no`, the catalog reported `executable_found: false`, and the planner inventory showed `NOT installed`.
 
-**Next:** When pi is installed, run a live round-trip: a first run with `model: <provider>/<model>`, then a console follow-up that must recall turn 1. Record a real `--mode json` stream as a fixture next to the doc-built ones. Check the exact wording of the `--session-id` miss warning and the `--list-models` layout on that version.
+**Automated coverage:** [basic.jsonl](../../tests/fixtures/pi/basic.jsonl) is stdout from the release CLI and local endpoint. The tool/retry fixture is based on the protocol documentation. Tests exercise malformed streams, aborts, retries, model selection, prompt delivery and watchdog steering. External provider authentication, model quality and other pi versions are outside the live checks.

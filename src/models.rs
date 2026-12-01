@@ -239,33 +239,58 @@ async fn pi_models(conn: &Connector) -> Result<ModelList> {
 pub fn parse_pi_models(out: &str) -> (Vec<String>, BTreeMap<String, ModelInfo>) {
     let mut ids = Vec::new();
     let mut metadata = BTreeMap::new();
-    let mut rows = false;
-    for line in out.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if !rows {
-            rows = cols.starts_with(&["provider", "model"]);
+    let mut lines = out.lines();
+    let Some(header) = lines.find(|line| {
+        line.split_whitespace().eq([
+            "provider", "model", "context", "max-out", "thinking", "images",
+        ])
+    }) else {
+        return (ids, metadata);
+    };
+    // pi pads cells with JS String.padEnd (UTF-16 code units). The ASCII
+    // header gives the column starts even when an ID contains spaces.
+    let model_start = header.find("model").unwrap();
+    let model_width = header.find("context").unwrap() - model_start;
+    for line in lines {
+        let Some((provider, rest)) = split_pi_column(line, model_start) else {
             continue;
-        }
-        let [provider, model, rest @ ..] = cols.as_slice() else {
+        };
+        let Some((model, rest)) = split_pi_column(rest, model_width) else {
+            continue;
+        };
+        let mut cols = rest.split_whitespace();
+        let (Some(thinking @ ("yes" | "no")), Some(images @ ("yes" | "no"))) =
+            (cols.nth(2), cols.next())
+        else {
             continue;
         };
         let id = format!("{provider}/{model}");
-        let yes = |i: usize| rest.get(i).map(|v| *v == "yes");
-        let mut info = ModelInfo {
-            reasoning: yes(2),
-            ..Default::default()
-        };
-        if let Some(images) = yes(3) {
-            info.input_modalities = if images {
+        let info = ModelInfo {
+            reasoning: Some(thinking == "yes"),
+            input_modalities: if images == "yes" {
                 vec!["text".into(), "image".into()]
             } else {
                 vec!["text".into()]
-            };
-        }
+            },
+            ..Default::default()
+        };
         metadata.entry(id.clone()).or_insert(info);
         ids.push(id);
     }
     (dedup(ids), metadata)
+}
+
+fn split_pi_column(row: &str, width: usize) -> Option<(&str, &str)> {
+    let mut units = 0;
+    for (offset, c) in row.char_indices() {
+        if units == width {
+            let (cell, rest) = row.split_at(offset);
+            let value = cell.strip_suffix("  ")?.trim_end();
+            return (!value.is_empty()).then_some((value, rest));
+        }
+        units += c.len_utf16();
+    }
+    None
 }
 
 /// `defaultProvider` + `defaultModel` from pi's settings.json, as the same
@@ -700,6 +725,14 @@ anthropic   claude-sonnet-4-5           200K     64K      yes       yes
             info["openrouter/anthropic/claude-haiku-4.5"].reasoning,
             Some(false)
         );
+    }
+
+    #[test]
+    fn pi_table_preserves_spaces_and_unicode_in_custom_ids() {
+        let out = "provider       model     context  max-out  thinking  images\nfixture group  lab/a  b  128K     16.4K    yes       no\n🚀 lab         文/β       32K      4K       no        yes\n";
+        let (ids, info) = parse_pi_models(out);
+        assert_eq!(ids, ["fixture group/lab/a  b", "🚀 lab/文/β"]);
+        assert_eq!(info["🚀 lab/文/β"].input_modalities, ["text", "image"]);
     }
 
     #[test]
