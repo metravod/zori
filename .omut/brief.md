@@ -3,7 +3,7 @@ status: active
 updated: 2026-12-01
 verified: 2026-11-29
 dreamed: 2026-11-25
-by: coddy/GPT-5.3
+by: codex/GPT-6
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -13,8 +13,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-11-26
-- [Release v0.4.0](https://github.com/metravod/zori/releases/tag/v0.4.0), four native archives and SHA256SUMS · how: gh release view v0.4.0 --repo metravod/zori · seen 2026-11-29
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.0 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-11-29
+- [Release v0.4.4](https://github.com/metravod/zori/releases/tag/v0.4.4), four native archives and SHA256SUMS · how: gh release view v0.4.4 --repo metravod/zori · seen 2026-12-01
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.4 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
 The experimental zcode harness is out of the tree: built-ins, provider-config discovery, catalog/fleet/docs/styles and zcode-only tests removed; the pre-existing rustfmt drift was normalised in a separate commit first. Verified by fmt/clippy and 228+3 tests; no live probe — the experiment is closed.
@@ -23,7 +23,7 @@ The experimental zcode harness is out of the tree: built-ins, provider-config di
 
 The console can stop a run or a single node: `POST /api/runs/:id/stop` bumps a stop-epoch and fires per-node flags; in-flight attempts kill their process group and settle `Stopped` keeping the session handle (steer resumes it), pending nodes settle `Stopped` without spawning. Verified: clippy clean, all tests green, live e2e through `zori ui`. [Stop thread](threads/stop-run-button.md)
 
-Print-mode cards show live activity while stdout is quiet. The runner polls Coddy's session store for transcript growth and reads Devin's local ACP events for the event count and last tool. Streaming Coddy turns into chat is planned. [Live activity thread](threads/coddy-live-activity.md)
+Print-mode cards show live activity while stdout is quiet. The runner polls Coddy's session store for transcript growth. [v0.4.4](https://github.com/metravod/zori/releases/tag/v0.4.4) adds the live event count and last tool for Devin. Streaming Coddy turns into chat is planned. [Coddy live activity thread](threads/coddy-live-activity.md)
 
 The console now persists the personal project folder across restarts and uses it for new nodes and planner chats. First-boot asks for a folder; the top bar shows it and opens a picker on click. Each node's **Brief** tab exposes its working directory; existing nodes keep theirs when the default changes. Independent Chrome/server/harness review verified A/B process paths and legacy workspace rules; client defects were fixed. An independent server review then fixed the corrupt-settings brick (GET degrades, PATCH rebuilds) and the rerun persistence defect for run-owned graphs; both have Rust regressions. [Project folder verification](threads/console-default-cwd.md)
 

@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-01 · codex/GPT-6 · Released v0.4.4 with live Devin activity and the removal of zcode. All four builds passed and every archive matched SHA256SUMS. Verified Devin activity on an initial turn and follow-up using the Linux release binary. Regenerated the Homebrew formula with the tap's updater and verified its published archive URLs and hashes. → [release](https://github.com/metravod/zori/releases/tag/v0.4.4), [run](https://github.com/metravod/zori/actions/runs/46650360543), [formula](https://github.com/metravod/homebrew-tap/commit/72d4661e73ee188e603140eb2f983d44eec2bb1b)
+
 - 2026-12-01 · codex/GPT-6 · Added live Devin session activity to the console card. The card counts tool and transcript events during the attempt and shows the final answer size at completion. Verified through the console API with local Devin 3000.15.14 on an initial turn and a follow-up, plus 232 Rust and 93 web checks. → [Devin activity capture](../src/watchdog/activity/devin.rs)
 
 - 2026-12-01 · devin/swe-2.1-high · removed the experimental zcode harness: built-in connector, provider-config discovery, env-override special case, catalog/fleet/model/docs/style references and zcode-only tests deleted; the pre-existing rustfmt drift was committed separately first. Verified: fmt/clippy clean, 228+3 tests green; no live zcode probe — the experiment is closed → [connectors](../src/connectors.rs), [guide](../docs/guide.md)
