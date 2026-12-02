@@ -37,6 +37,7 @@ pub async fn start(
 
     let state = std::sync::Arc::new(AppState {
         runs: Mutex::new(HashMap::new()),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: runs_root.clone(),
         flows_root: flows_root.clone(),
         models_cache: Mutex::new(HashMap::new()),
@@ -71,15 +72,27 @@ pub async fn start(
         }
     }
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!(
         "zori ui on http://{bind}  (runs under {})",
         runs_root.display()
     );
+    let shutdown_code = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let signal_state = state.clone();
+    let signal_code = shutdown_code.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal(signal_state, signal_code).await;
+        })
         .await?;
+    settle_shutdown(&state).await;
+    // Preserve the conventional shell exit statuses (130/129/143), but only
+    // after children are killed, retries are blocked, and state is flushed.
+    let code = shutdown_code.load(std::sync::atomic::Ordering::SeqCst);
+    if code != 0 {
+        std::process::exit(code as i32);
+    }
     Ok(())
 }
 
@@ -157,7 +170,104 @@ async fn web_file(AxPath(file): AxPath<String>) -> axum::response::Response {
         .into_response()
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(
+    state: std::sync::Arc<AppState>,
+    code: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    let (sig, exit_code) = wait_for_shutdown().await;
+    println!("\nshutting down ({sig})");
+    code.store(exit_code, std::sync::atomic::Ordering::SeqCst);
+    // Close SSE clients first, then interrupt every managed run through its
+    // own stop machinery. No child group is killed directly here: the attempt
+    // that owns the group kills it and records the interrupted verdict.
+    state.shutdown.fire();
+    let tracked: Vec<TrackedRun> = runs_guard(&state.runs)
+        .values()
+        .map(|m| m.tracked.clone())
+        .collect();
+    for run in tracked {
+        run.shutdown();
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown() -> (&'static str, u64) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).ok();
+    let mut hup = signal(SignalKind::hangup()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => ("SIGINT", 130),
+        _ = async { if let Some(s) = &mut term { s.recv().await; } else { std::future::pending().await } } => ("SIGTERM", 143),
+        _ = async { if let Some(s) = &mut hup { s.recv().await; } else { std::future::pending().await } } => ("SIGHUP", 129),
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown() -> (&'static str, u64) {
     let _ = tokio::signal::ctrl_c().await;
-    println!("\nshutting down");
+    ("SIGINT", 130)
+}
+
+/// Give the interrupted workers a bounded window to kill their child groups
+/// and settle, then persist the newest snapshot of every run. A pathological
+/// worker cannot keep the server alive forever: after the deadline every
+/// still-nonterminal node is settled as interrupted so the reload path never
+/// sees a zombie `Running`/`Waiting`/`Pending` status from a graceful stop.
+async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
+    let runs: Vec<(Emitter, PersisterHandle)> = runs_guard(&state.runs)
+        .values()
+        .map(|m| (m.emitter.clone(), m.persister.clone()))
+        .collect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut forced = false;
+    loop {
+        let settled = runs.iter().all(|(emitter, _)| {
+            emitter
+                .snapshot()
+                .nodes
+                .values()
+                .all(|n| n.status.is_terminal())
+        });
+        if settled {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            forced = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    if forced {
+        eprintln!("warning: shutdown settle timed out; marking interrupted nodes stopped");
+        let now = epoch_secs();
+        for (emitter, _) in &runs {
+            emitter.mutate(|st| {
+                for n in st.nodes.values_mut() {
+                    if n.status.is_terminal() {
+                        continue;
+                    }
+                    n.status = TaskStatus::Stopped;
+                    n.ask = None;
+                    for q in &mut n.questions {
+                        q.closed = true;
+                    }
+                    if n.stderr.trim().is_empty() {
+                        n.stderr = "interrupted by zori shutdown".into();
+                    }
+                    n.finished_at = Some(now);
+                }
+            });
+        }
+    }
+    for (emitter, persister) in runs {
+        // The terminal mutation is already in the persister's broadcast queue.
+        // Flush synchronously (bounded) so process exit cannot race state.json.
+        let _ = emitter;
+        if !tokio::time::timeout(std::time::Duration::from_secs(3), persister.flush())
+            .await
+            .unwrap_or(false)
+        {
+            eprintln!("warning: shutdown persistence flush timed out");
+        }
+    }
 }

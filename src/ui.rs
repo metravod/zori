@@ -107,7 +107,7 @@ use spec::{claim_flow_file, input_refs};
 pub use spec::{missing_input_warnings, validate_flow_spec};
 #[cfg(test)]
 use state::lock_recovering;
-use state::{lookup, runs_guard, ApiError, AppState, ManagedRun, RunHandle};
+use state::{lookup, runs_guard, ApiError, AppState, ManagedRun, PersisterHandle, RunHandle};
 
 #[cfg(test)]
 mod ui_tests;

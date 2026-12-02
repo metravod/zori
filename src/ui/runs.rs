@@ -100,14 +100,18 @@ pub(super) async fn events(
     // channel carries whole snapshots, so each frame is self-contained: the
     // browser re-renders from the latest it holds. A lagged receiver refetches
     // via GET and simply misses a frame; Closed ends the stream.
+    let shutdown = state.shutdown.clone();
     let stream = async_stream::stream! {
         yield Ok(snap_event(&current));
         let mut rx = rx;
         loop {
-            match rx.recv().await {
-                Ok(snap) => yield Ok(snap_event(&snap)),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            tokio::select! {
+                _ = shutdown.fired() => break,
+                msg = rx.recv() => match msg {
+                    Ok(snap) => yield Ok(snap_event(&snap)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     };
@@ -141,27 +145,57 @@ pub(super) async fn transcript(
     })))
 }
 
+async fn write_state_snapshot(path: &Path, snap: &RunState) {
+    let json = serde_json::to_vec_pretty(snap).unwrap_or_default();
+    // write-then-rename so a crash mid-write never truncates a
+    // previously-good state.json.
+    let tmp = path.with_extension("json.tmp");
+    if tokio::fs::write(&tmp, &json).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp, &path).await;
+    }
+}
+
 /// Spawn a task that writes each snapshot to `<dir>/state.json` until the
-/// channel closes (the run's emitter is dropped).
-pub(super) fn spawn_persister(mut rx: broadcast::Receiver<RunState>, dir: PathBuf) {
+/// channel closes (the run's emitter is dropped). The returned handle can ask
+/// the writer to drain every already-queued snapshot and acknowledge — the
+/// shutdown path relies on that instead of racing an asynchronous write.
+pub(super) fn spawn_persister(
+    mut rx: broadcast::Receiver<RunState>,
+    dir: PathBuf,
+) -> PersisterHandle {
+    let (flush_tx, mut flush_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
     tokio::spawn(async move {
         let path = dir.join("state.json");
         loop {
-            match rx.recv().await {
-                Ok(snap) => {
-                    let json = serde_json::to_vec_pretty(&snap).unwrap_or_default();
-                    // write-then-rename so a crash mid-write never truncates a
-                    // previously-good state.json.
-                    let tmp = path.with_extension("json.tmp");
-                    if tokio::fs::write(&tmp, &json).await.is_ok() {
-                        let _ = tokio::fs::rename(&tmp, &path).await;
+            tokio::select! {
+                flush = flush_rx.recv() => {
+                    let Some(ack) = flush else { continue };
+                    let mut latest = None;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(snap) => latest = Some(snap),
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::TryRecvError::Closed) => break,
+                        }
+                    }
+                    if let Some(snap) = latest {
+                        write_state_snapshot(&path, &snap).await;
+                    }
+                    let _ = ack.send(());
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(snap) => write_state_snapshot(&path, &snap).await,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
+    PersisterHandle { flush_tx }
 }
 
 /// The run's *effective* inputs as recorded in `manifest.json` (flow defaults
@@ -210,19 +244,46 @@ pub async fn load_run(
 
     // No scheduler survives a restart. Queued nodes also need a manual
     // retry, or they would forever block their failed ancestors from rerunning.
+    // Directly editing the loaded snapshot bypasses the Emitter's transition
+    // hooks, so close their open attempt spans and finish timestamps here —
+    // otherwise a crashed server reloads into a terminal-looking node whose
+    // timeline still contains a zombie open attempt.
+    let mut interrupted = false;
+    let recovered_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     for n in snap.nodes.values_mut() {
         if matches!(
             n.status,
             TaskStatus::Pending | TaskStatus::Running | TaskStatus::Waiting
         ) {
+            interrupted = true;
             n.status = TaskStatus::Stale;
             n.ask = None;
+            if n.stderr.trim().is_empty() {
+                n.stderr = "interrupted by zori shutdown or restart; marked stale on reload".into();
+            }
+            if n.finished_at.is_none() {
+                n.finished_at = Some(recovered_at);
+            }
+            if let Some(a) = n.attempts.last_mut().filter(|a| a.ended_at.is_none()) {
+                a.ended_at = Some(recovered_at);
+                a.status = Some(TaskStatus::Stale.label().to_string());
+            }
             for q in &mut n.questions {
                 q.closed = true;
             }
         }
     }
     snap.recompute_status();
+    if interrupted && snap.status == crate::state::RunStatus::Completed {
+        // A crash/restart is not a successful completion of the original DAG.
+        // `Stopped` is the existing terminal run state that honestly says the
+        // orchestrator ended before every node finished; individual nodes are
+        // Stale and rerunnable.
+        snap.status = crate::state::RunStatus::Stopped;
+    }
 
     let run_dir = runs_root.join(&snap.run_id);
     let sessions_dir = dir.join("sessions");
@@ -234,20 +295,22 @@ pub async fn load_run(
         run_dir.clone(),
         sessions_dir,
     )
-    .with_context(|| format!("reinitialising run '{}'", snap.run_id))?;
+    .with_context(|| format!("reinitialising run '{}'", snap.run_id))?
+    .with_death_handlers(false);
 
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);
     let id = emitter.snapshot().run_id.clone();
+    let persister = spawn_persister(emitter.subscribe(), run_dir.clone());
     runs_guard(&state.runs).insert(
         id.clone(),
         ManagedRun {
             emitter: emitter.clone(),
             tracked,
             op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            persister,
         },
     );
-    spawn_persister(emitter.subscribe(), run_dir.clone());
 
     // Reloaded runs never auto-execute: the human steers or clicks rerun. But a
     // reloaded run can be advanced by retrying interrupted nodes on demand.

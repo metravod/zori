@@ -704,6 +704,10 @@ pub(super) async fn boot_flow(
     focus: Option<&str>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
+    anyhow::ensure!(
+        !state.shutdown.is_fired(),
+        "console is shutting down; not booting a new run"
+    );
     let flow: Flow = serde_yaml::from_str(flow_text).context("parsing flow YAML")?;
     let full_plan = plan(&flow)?;
 
@@ -773,7 +777,8 @@ pub(super) async fn boot_flow(
         run_dir.clone(),
         sessions_dir,
     )
-    .with_context(|| format!("initialising run '{run_id}'"))?;
+    .with_context(|| format!("initialising run '{run_id}'"))?
+    .with_death_handlers(false);
 
     let tasks_meta: Vec<crate::state::TaskMeta> = flow
         .tasks
@@ -818,6 +823,10 @@ pub(super) async fn boot_flow(
         );
     }
 
+    // Persistence: every broadcast snapshot → state.json. Subscribe before
+    // registration/execution so the writer cannot miss the first transition.
+    let persister = spawn_persister(emitter.subscribe(), run_dir);
+
     // Register BEFORE spawning execution so a fast client can GET immediately.
     runs_guard(&state.runs).insert(
         run_id.clone(),
@@ -825,12 +834,15 @@ pub(super) async fn boot_flow(
             emitter: emitter.clone(),
             tracked: tracked.clone(),
             op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            persister,
         },
     );
-
-    // Persistence: every broadcast snapshot → state.json. A lagged writer just
-    // skips a frame and writes the next; the last write is authoritative.
-    spawn_persister(emitter.subscribe(), run_dir);
+    // Close the boot/shutdown race: a boot already in flight when the signal
+    // arrived may have missed the signal handler's registry snapshot. Such a
+    // run is interrupted immediately; no late child may outlive the console.
+    if state.shutdown.is_fired() {
+        tracked.shutdown();
+    }
     // Execution: run every node, level by level (siblings within a level run
     // concurrently, capped by the flow's max_parallel). The op_lock is NOT
     // held here — steering a *done* node must be possible while later levels

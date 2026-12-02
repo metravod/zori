@@ -7,6 +7,26 @@ pub(super) struct ManagedRun {
     pub(super) emitter: Emitter,
     pub(super) tracked: TrackedRun,
     pub(super) op_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) persister: PersisterHandle,
+}
+
+/// A flush request to a run's persistence writer. The writer drains every
+/// snapshot already queued in its broadcast receiver before acknowledging, so
+/// shutdown can persist the final interrupted state deterministically instead
+/// of racing the asynchronous writer.
+#[derive(Clone)]
+pub(super) struct PersisterHandle {
+    pub(super) flush_tx: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl PersisterHandle {
+    pub(super) async fn flush(&self) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.flush_tx.send(tx).is_err() {
+            return false;
+        }
+        rx.await.is_ok()
+    }
 }
 
 /// Model-catalog cache key: the harness's resolved identity (review F11) —
@@ -16,6 +36,9 @@ type ModelsCacheKey = (String, Vec<String>, Vec<String>);
 /// Shared server state, cheaply cloned into every handler.
 pub struct AppState {
     pub(super) runs: Mutex<HashMap<String, ManagedRun>>,
+    /// Fired once when the console itself is shutting down. SSE streams close
+    /// on it so axum's graceful shutdown cannot wait forever on live clients.
+    pub(super) shutdown: crate::runner::StopFlag,
     /// Root directory under which each run gets `<run-id>/{state.json,sessions}`.
     pub(super) runs_root: PathBuf,
     /// Directory the flow builder saves to (`zori ui --flows-dir`). Saved and
