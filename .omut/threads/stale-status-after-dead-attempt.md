@@ -1,42 +1,70 @@
 ---
-status: active
-updated: 2026-11-25
-by: devin/opus-5.5
+status: done
+updated: 2026-12-02
+by: devin/SWE-2.1
 ---
 # Stale node status after a dead attempt
 
-**Next step:** on shutdown, stop the watchdog from counting the killed child as a failed attempt, block retries, and persist a terminal status before exit; regression test: kill `zori ui` mid-attempt.
+**Where we got:** implemented on local branch `fix/orchestrator-recovery`.
+`zori ui` now owns SIGINT/SIGTERM/SIGHUP shutdown instead of the runner's
+legacy process-exiting death handler. Shutdown closes SSE streams, interrupts
+every managed `TrackedRun` through the existing stop/process-group path, blocks
+new admissions, waits bounded time for workers to settle, and flushes the final
+snapshot to `state.json` before exiting with the conventional signal status
+(130/143/129).
+
+**Semantics:** a shutdown-killed child settles `Stopped` with the cause
+`interrupted by zori shutdown`; it is not a failed attempt and does not consume
+watchdog retry budget or spawn `r1`. Pending nodes denied admission for the same
+reason settle `Stopped` rather than `Skipped`. Operator stops still say
+`stopped by operator`. Reload converts persisted non-terminal
+`Running`/`Waiting`/`Pending` nodes to rerunnable `Stale`, closes open attempt
+spans/questions, records the recovery cause, and prevents the run from looking
+successfully `Completed` merely because every zombie was converted to a terminal
+state.
+
+**Regression coverage:** `tests/cli.rs::ui_sigterm_mid_attempt_settles_then_reloads`
+boots a real console and sleeper child, sends SIGTERM mid-attempt, checks exit
+143, the killed process group, one stopped manifest attempt with no retry, the
+persisted terminal state, and the same honest state after a restart/reload.
+Runner and reload unit regressions cover shutdown-vs-operator accounting and
+zombie `Running`/`Waiting`/`Pending` recovery.
+
+**Verification note:** the Rust suite has one unrelated pre-existing failure on
+the base commit (`devin_activity_reaches_running_node_without_polluting_its_reply`
+times out); all other Rust and CLI tests pass. Web tests could not run because
+`node` is unavailable in this environment.
+
+**Remaining risk:** SIGKILL cannot run user-space shutdown or kill the child
+group; reload recovery is the mitigation. A pathological worker that does not
+settle within the bounded 25-second shutdown window is forced to `Stopped`, but
+its process-group cleanup is still best-effort within the existing capture
+architecture.
+
+## Incident history
 
 Seen 2026-11-23 on a `swe-review` console run (devin harness): the node's
 restart attempt died in ~2s (fixed separately — relative `--prompt-file`
 path), retries were exhausted, yet `state.json` still showed the node
 non-terminal.
 
-What the code says: every attempt end writes a terminal status and the
-persister broadcasts each snapshot to `state.json`, and both `run_level`
-and the steer/rerun paths settle driver errors as `Failed`. So an in-process
-finish cannot leave a zombie `Running`.
-
-Open question: was the `zori ui` server itself restarted while the attempt
-was in flight? `spawn_persister` is in-memory — if the server dies, the last
-broadcast (e.g. `running`/`waiting`) is what stays on disk, and reload
-recovery only re-runs *pending* nodes. Reproduce: kill `zori ui` mid-attempt,
-restart, inspect the reloaded node's status and whether it resumes or stays
-stale.
+What the code said before the fix: every attempt end wrote a terminal status
+and the persister broadcast each snapshot to `state.json`, and both `run_level`
+and the steer/rerun paths settled driver errors as `Failed`. So an in-process
+finish could not leave a zombie `Running`; the missing case was the supervisor
+itself disappearing.
 
 Reproduced 2026-11-25, twice (`chat-1795606541013`, `chat-1795607693383`):
-Ctrl+C on `zori ui` mid-attempt kills the Devin child, the watchdog reads it
-as "no exit status", records the failure and starts a restart (`r1/prompt.txt`
-written, the new child briefly orphaned to PID 1) before the server exits.
-`state.json` stays `running` with the restart turn as the last entry. So the
-answer to the open question is yes, and there is a second defect: a shutdown
-must not count as an attempt failure and must not trigger a retry.
+Ctrl+C on `zori ui` mid-attempt killed the Devin child, the watchdog read it
+as "no exit status", recorded the failure and started a restart
+(`r1/prompt.txt` written, the new child briefly orphaned to PID 1) before the
+server exited. `state.json` stayed `running` with the restart turn as the last
+entry.
 
 Third occurrence 2026-12-01 (`harnesses-2dclaude-2dpi-2dqwen-1796106974095`):
 the zori process exited ~4 min into the `drop-zcode` devin attempt; the ACP
 child logged "Canceling stop token" + `session/prompt` Internal error at
-shutdown, and `state.json` is stuck `running` with zero terminal nodes. No
-retry was even attempted this time (single `r0/` dir, no `out.txt`/`err.txt`
-ever written) — the shutdown path never got to the watchdog's failure
+shutdown, and `state.json` was stuck `running` with zero terminal nodes. No
+retry was even attempted that time (single `r0/` dir, no `out.txt`/`err.txt`
+ever written) — the shutdown path never reached the watchdog's failure
 accounting.
-
