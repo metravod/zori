@@ -145,6 +145,23 @@ pub(super) async fn transcript(
     })))
 }
 
+/// Only the console that owns this run may recover or persist its snapshots.
+/// The kernel releases the lock even if that console is killed mid-attempt.
+pub(super) fn lock_run_directory(dir: &Path) -> anyhow::Result<std::fs::File> {
+    #[cfg(unix)]
+    let lock = std::fs::File::open(dir)?;
+    #[cfg(not(unix))]
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".console.lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("cannot take ownership of {}", dir.display()))?;
+    Ok(lock)
+}
+
 async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(snap)?;
     // write-then-rename so a crash mid-write never truncates a
@@ -161,10 +178,12 @@ async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::io::Result<(
 pub(super) fn spawn_persister(
     mut rx: broadcast::Receiver<RunState>,
     dir: PathBuf,
+    ownership: std::fs::File,
 ) -> PersisterHandle {
     let (flush_tx, mut flush_rx) =
         tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::io::Result<()>>>();
     tokio::spawn(async move {
+        let _ownership = ownership;
         let path = dir.join("state.json");
         let mut dirty = None;
         loop {
@@ -237,6 +256,7 @@ pub async fn load_run(
     runs_root: &Path,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
+    let ownership = lock_run_directory(dir)?;
     let text = std::fs::read_to_string(dir.join("state.json"))
         .with_context(|| format!("reading {}/state.json", dir.display()))?;
     let mut snap: RunState = serde_json::from_str(&text).context("parsing state.json")?;
@@ -300,7 +320,7 @@ pub async fn load_run(
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);
     let id = emitter.snapshot().run_id.clone();
-    let persister = spawn_persister(emitter.subscribe(), run_dir.clone());
+    let persister = spawn_persister(emitter.subscribe(), run_dir.clone(), ownership);
     runs_guard(&state.runs).insert(
         id.clone(),
         ManagedRun {

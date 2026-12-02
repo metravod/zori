@@ -1232,9 +1232,16 @@ tasks:
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    let reloaded = load_run(fresh.clone(), &run_dir, &state.runs_root)
-        .await
-        .unwrap();
+    // A second console pointed at this root cannot recover a live owner's run.
+    let root = state.runs_root.clone();
+    assert!(load_run(fresh.clone(), &run_dir, &root).await.is_err());
+    state.drivers.closed().await;
+    let writer = runs_guard(&state.runs)[&run].persister.clone();
+    assert!(writer.flush().await);
+    drop(m);
+    drop(state);
+    writer.flush_tx.closed().await;
+    let reloaded = load_run(fresh.clone(), &run_dir, &root).await.unwrap();
     let rm = lookup(&fresh, &reloaded).unwrap();
     assert_eq!(
         rm.tracked.task("work").unwrap().cwd.as_deref(),

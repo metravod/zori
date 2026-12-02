@@ -768,6 +768,7 @@ pub(super) async fn boot_flow(
     let wanted = crate::artifacts::new_run_id(&flow.name);
     let (run_dir, run_id) = crate::artifacts::reserve_run_dir(&state.runs_root, &wanted)
         .with_context(|| format!("reserving run dir for '{wanted}'"))?;
+    let ownership = super::runs::lock_run_directory(&run_dir)?;
     let sessions_dir = run_dir.join("sessions");
 
     let tracked = TrackedRun::new(
@@ -825,7 +826,7 @@ pub(super) async fn boot_flow(
 
     // Persistence: every broadcast snapshot → state.json. Subscribe before
     // registration/execution so the writer cannot miss the first transition.
-    let persister = spawn_persister(emitter.subscribe(), run_dir);
+    let persister = spawn_persister(emitter.subscribe(), run_dir, ownership);
 
     // Register BEFORE spawning execution so a fast client can GET immediately.
     runs_guard(&state.runs).insert(
