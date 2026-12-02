@@ -53,6 +53,7 @@ use capture::{first_line, spawn_captured};
 use env::{connector_for, env_keys, env_pairs, resolved_inputs};
 use exec::{attempt_verdict, mode_nonce, resumable, verdict_failure, ExecMode, TrackedOutcome};
 pub use graph::GraphPatch;
+pub use groups::shutdown_signal;
 use groups::{install_death_handlers, GroupRegistration};
 pub(crate) use paths::effective_cwd;
 #[cfg(test)]

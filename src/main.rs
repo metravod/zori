@@ -320,23 +320,34 @@ async fn run_in_terminal(
         out_dir.join("sessions"),
     )
     .with_context(|| format!("initialising run '{run_id}'"))?
-    .with_unattended(!interactive);
+    .with_unattended(!interactive)
+    .with_external_shutdown();
 
-    if interactive {
+    let signal = runner::shutdown_signal()?;
+    let run = async {
         let drive = tracked.run_all(&emitter);
         tokio::pin!(drive);
-        tokio::select! {
-            () = &mut drive => {}
-            result = answer_questions(&tracked, &emitter) => {
-                if let Err(e) = result {
-                    eprintln!("operator input: {e:#}");
+        if interactive {
+            tokio::select! {
+                () = &mut drive => return,
+                result = answer_questions(&tracked, &emitter) => {
+                    if let Err(e) = result {
+                        eprintln!("operator input: {e:#}");
+                    }
+                    tracked.close_operator_input();
                 }
-                tracked.close_operator_input();
-                drive.await;
             }
         }
-    } else {
-        tracked.run_all(&emitter).await;
+        drive.await;
+    };
+    tokio::pin!(run);
+    tokio::select! {
+        () = &mut run => {}
+        code = signal => {
+            tracked.shutdown();
+            run.await;
+            std::process::exit(code);
+        }
     }
 
     let state = emitter.snapshot();

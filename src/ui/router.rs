@@ -48,7 +48,7 @@ pub async fn start(
     // Bind and subscribe before any child can start. In particular, a port
     // conflict must never leave an initial flow running without its console.
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    let signal = shutdown_signal()?;
+    let signal = crate::runner::shutdown_signal()?;
 
     // Reload any runs left on disk by a previous server (reopen-across-restart):
     // their transcripts and session handles come back; children that were still
@@ -192,30 +192,6 @@ fn interrupt_runs(state: &AppState) {
     for run in tracked {
         run.shutdown();
     }
-}
-
-#[cfg(unix)]
-fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = i32>> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    Ok(async move {
-        tokio::select! {
-            _ = int.recv() => 130,
-            _ = term.recv() => 143,
-            _ = hup.recv() => 129,
-        }
-    })
-}
-
-#[cfg(windows)]
-fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = i32>> {
-    let mut int = tokio::signal::windows::ctrl_c()?;
-    Ok(async move {
-        int.recv().await;
-        130
-    })
 }
 
 /// Give the interrupted workers a bounded window to kill their child groups

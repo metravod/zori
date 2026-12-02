@@ -97,6 +97,32 @@ impl Drop for GroupRegistration {
     }
 }
 
+/// Subscribe before spawning work. The result is the conventional process
+/// exit code to return once interrupted workers and their artifacts settle.
+#[cfg(unix)]
+pub fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = i32>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = int.recv() => 130,
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+        }
+    })
+}
+
+#[cfg(windows)]
+pub fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = i32>> {
+    let mut int = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        int.recv().await;
+        130
+    })
+}
+
 /// Install Ctrl-C / SIGTERM handling. Without this, tearing down the tokio
 /// runtime does not run `Drop` on the in-flight `Command`s, so `kill_on_drop`
 /// never fires and every agent CLI becomes an orphan. On a signal we kill all

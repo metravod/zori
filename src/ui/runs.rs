@@ -295,7 +295,7 @@ pub async fn load_run(
         sessions_dir,
     )
     .with_context(|| format!("reinitialising run '{}'", snap.run_id))?
-    .with_death_handlers(false);
+    .with_external_shutdown();
 
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);

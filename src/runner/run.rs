@@ -53,9 +53,8 @@ pub struct TrackedRun {
     /// reported as "stopped by operator". Once set, no admission may spawn a
     /// fresh child even if its captured epoch happens to match.
     shutdown: Arc<AtomicBool>,
-    /// Terminal `zori run` keeps the legacy signal handler that kills child
-    /// groups before exiting. The UI owns shutdown itself, so its runs disable
-    /// that process-exiting handler and settle attempts through `shutdown()`.
+    /// Keep the legacy process-exiting handler for embedded callers that
+    /// have not opted into owning shutdown. Both frontends manage it explicitly.
     pub(super) death_handlers: bool,
     /// Per-node stop flags, created on demand by `stop_node` so a click on a
     /// `Pending` node is honoured when the scheduler reaches it. Each fresh
@@ -117,11 +116,9 @@ impl TrackedRun {
         })
     }
 
-    /// Enable or disable the legacy process-exiting signal handlers. Terminal
-    /// runs keep them enabled; the console disables them because it must first
-    /// settle and persist every managed run.
-    pub(crate) fn with_death_handlers(mut self, enabled: bool) -> Self {
-        self.death_handlers = enabled;
+    /// Let the caller handle signals and call `shutdown` before exiting.
+    pub fn with_external_shutdown(mut self) -> Self {
+        self.death_handlers = false;
         self
     }
 
@@ -148,7 +145,7 @@ impl TrackedRun {
     /// killed and the watchdog never retries), while keeping a distinct cause
     /// for artifacts and transcripts. Unlike an operator stop it is terminal
     /// for this in-memory driver: no later admission may spawn work.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_run();
     }

@@ -281,6 +281,67 @@ tasks:
 }
 
 #[tokio::test]
+async fn terminal_hangup_settles_attempt_before_exit() {
+    let fixture = RunFixture::new();
+    std::fs::write(
+        fixture.root.join("flow.yml"),
+        r#"
+name: cli-interruption
+watchdog: {retry: 2}
+harnesses:
+  sleeper:
+    command: [sh, -c, 'echo $$ > "$ZORI_RUN_DIR/pid"; exec sleep 20']
+tasks:
+  - {id: work, harness: sleeper, in: go}
+"#,
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+        .current_dir(&fixture.root)
+        .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
+        .args(["run", "flow.yml"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (run, pid) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(entries) = std::fs::read_dir(fixture.root.join("runs")) {
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+                        if let Ok(pid) = pid.trim().parse::<u32>() {
+                            return (dir, pid);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    signal(child.id().unwrap(), "-HUP");
+    let status = tokio::time::timeout(Duration::from_secs(8), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(129));
+    assert!(!pid_exists(pid));
+    let manifest: Manifest =
+        serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    let attempts = &manifest.tasks["work"].attempts;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts["r0"].status, "stopped");
+    assert_eq!(
+        attempts["r0"].error.as_deref(),
+        Some("interrupted by zori shutdown")
+    );
+}
+
+#[tokio::test]
 async fn run_retries_a_required_failure_and_exits_one() {
     let fixture = RunFixture::new();
     let output = fixture
