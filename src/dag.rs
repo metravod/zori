@@ -4,15 +4,14 @@
 //! Kahn's-algorithm BFS over `PipelineConfig`, but its *executor* is welded to
 //! zymi's `Runtime` (mandatory event store, ESAA orchestrator) and a closed
 //! `#[non_exhaustive] EventKind` enum, and zymi is in quiet maintenance
-//! (D55) so a new step kind cannot be upstreamed. The scheduler semantics —
-//! group independent steps into levels, run a level's steps concurrently,
-//! await the whole level before the next, fail loudly on cycles — are exactly
-//! what we want and are cheap to own. See .omut/decisions.md D1.
+//! (D55), so a new step kind cannot be upstreamed. This plan groups
+//! independent steps into levels and rejects cycles. The runner admits
+//! execution using each node's live dependencies.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// A level-based execution plan. Steps within a level are mutually
-/// independent; levels run in order.
+/// A topologically ordered graph plan. Steps within a level are mutually
+/// independent.
 #[derive(Debug, Clone)]
 pub struct ExecutionPlan {
     /// Each inner `Vec` is one execution level, sorted lexicographically so

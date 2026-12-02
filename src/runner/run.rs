@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 
 /// A live run the console can inspect, steer and re-execute. Owns everything
 /// static about a run (flow, plan, resolved inputs, directories); the mutable
@@ -15,16 +16,14 @@ pub struct TrackedRun {
     pub out_dir: PathBuf,
     /// The run's artifact tree + manifest (attempts under `tasks/<id>/`).
     pub art: RunArtifacts,
-    // First-pass nodes currently inside the level barrier. A worker owns its
-    // node through all watchdog turns. A manual retry can take ownership
-    // after failure and hold the barrier until its corrected output is ready.
-    level_nodes: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    /// Serializes the short graph/admission transaction, never a worker.
+    pub(super) admission: Arc<StdMutex<()>>,
+    stops_changed: Arc<tokio::sync::Notify>,
     permits: Arc<Semaphore>,
     /// Operator edits applied to individual tasks after boot (the console's
     /// rerun-with-fix): topology stays frozen — an edit may correct leaf
     /// fields (model, prompt, out, cwd, timeout, args, env, optional) but not
-    /// ids or edges. Behind an `Arc` so every clone of the driver (each level
-    /// runner holds one) sees the same corrections.
+    /// ids or edges. Every driver sees the same corrections.
     pub(super) overrides: Arc<std::sync::RwLock<HashMap<String, Task>>>,
     /// Wakes waiters after an addressed answer is committed to the snapshot.
     answers: Arc<tokio::sync::Notify>,
@@ -50,10 +49,157 @@ pub struct TrackedRun {
     stop_epoch: Arc<AtomicU64>,
     /// Per-node stop flags, created on demand by `stop_node` so a click on a
     /// `Pending` node is honoured when the scheduler reaches it. Each fresh
-    /// admission atomically checks-and-replaces its flag (see [`Self::admit`]),
-    /// so a stop belongs to the attempt it interrupted and never leaks into
-    /// the node's next run.
+    /// admission checks its flag (see [`Self::admit`]). The driver clears the
+    /// flag before it releases ownership.
     stop_nodes: Arc<StdMutex<HashMap<String, StopFlag>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeAction {
+    Steer,
+    Rerun,
+}
+
+pub(crate) struct NodeClaim {
+    id: String,
+    epoch: u64,
+}
+
+pub(crate) fn rerunnable(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Done
+            | TaskStatus::Stale
+            | TaskStatus::Failed
+            | TaskStatus::Skipped
+            | TaskStatus::Stopped
+    )
+}
+
+fn blocker_names<'a>(state: &crate::state::RunState, deps: &'a [String]) -> Vec<&'a str> {
+    deps.iter()
+        .filter(|id| {
+            !state.nodes.get(*id).is_some_and(|p| {
+                p.status == TaskStatus::Done || (p.optional && p.status.is_terminal())
+            })
+        })
+        .map(String::as_str)
+        .collect()
+}
+
+fn upstream_ids<'a>(
+    state: &'a crate::state::RunState,
+    id: &str,
+) -> std::collections::HashSet<&'a str> {
+    let mut frontier = vec![id];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(cur) = frontier.pop() {
+        if let Some(node) = state.nodes.get(cur) {
+            for dep in &node.depends_on {
+                if seen.insert(dep.as_str()) {
+                    frontier.push(dep);
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn downstream_ids(state: &crate::state::RunState, id: &str) -> Vec<String> {
+    let mut frontier = vec![id];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(cur) = frontier.pop() {
+        for (child, node) in &state.nodes {
+            if node.depends_on.iter().any(|dep| dep == cur) && seen.insert(child.clone()) {
+                frontier.push(child);
+            }
+        }
+    }
+    let mut ids: Vec<_> = seen.into_iter().collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn outputs_for<'a>(
+    state: &crate::state::RunState,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    ids.into_iter()
+        .filter_map(|id| {
+            let n = state.nodes.get(id)?;
+            let output = if n.status == TaskStatus::Done {
+                n.output.clone()
+            } else if n.optional && n.status.is_terminal() {
+                missing_output(id)
+            } else {
+                return None;
+            };
+            Some((id.to_owned(), output))
+        })
+        .collect()
+}
+
+fn stale_descendants(state: &mut crate::state::RunState, id: &str) {
+    for child in downstream_ids(state, id) {
+        let n = state.nodes.get_mut(&child).expect("descendant");
+        if n.status == TaskStatus::Done {
+            n.status = TaskStatus::Stale;
+        }
+    }
+}
+
+pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Result<(), String> {
+    emitter.mutate(|st| {
+        let n = st.nodes.get(id).ok_or_else(|| format!("no node '{id}'"))?;
+        let eligible = match action {
+            NodeAction::Steer => matches!(n.status, TaskStatus::Done | TaskStatus::Stopped),
+            NodeAction::Rerun => rerunnable(n.status),
+        };
+        if !eligible {
+            return Err(format!(
+                "node '{id}' is busy (now {}), try again",
+                n.status.label()
+            ));
+        }
+        if action == NodeAction::Steer && !resumable(&n.session) {
+            return Err(format!("task '{id}' has no resumable session to steer"));
+        }
+        if action == NodeAction::Rerun {
+            let blockers = blocker_names(st, &n.depends_on);
+            if !blockers.is_empty() {
+                return Err(format!(
+                    "node '{id}' waits on unfinished dependencies: {}",
+                    blockers.join(", ")
+                ));
+            }
+        }
+        if let Some(parent) = upstream_ids(st, id)
+            .into_iter()
+            .find(|dep| st.nodes.get(*dep).is_some_and(|p| p.status.is_active()))
+        {
+            return Err(format!(
+                "node '{id}' waits on unfinished dependencies: {parent}"
+            ));
+        }
+        // A failed producer may be repaired while consumers are still pending.
+        // The consumer's readiness check and this claim share the admission lock.
+        let retry = action == NodeAction::Rerun && n.status == TaskStatus::Failed;
+        let busy: Vec<_> = downstream_ids(st, id)
+            .into_iter()
+            .filter(|child| {
+                let status = st.nodes[child].status;
+                status.is_active() || (status == TaskStatus::Pending && !retry)
+            })
+            .collect();
+        if !busy.is_empty() {
+            return Err(format!(
+                "the run is still working downstream of '{id}': {} — wait for the flow to settle",
+                busy.join(", ")
+            ));
+        }
+        st.nodes.get_mut(id).expect("claimed node").status = TaskStatus::Queued;
+        Ok(())
+    })
 }
 
 impl TrackedRun {
@@ -83,10 +229,11 @@ impl TrackedRun {
         let art = RunArtifacts::adopt(&out_dir, &flow, &plan, &inputs)?;
         let parallelism = flow
             .max_parallel
-            .unwrap_or(flow.tasks.len())
+            .unwrap_or(Semaphore::MAX_PERMITS)
             .clamp(1, Semaphore::MAX_PERMITS);
         Ok(TrackedRun {
-            level_nodes: Default::default(),
+            admission: Default::default(),
+            stops_changed: Default::default(),
             permits: Arc::new(Semaphore::new(parallelism)),
             flow,
             plan,
@@ -120,7 +267,7 @@ impl TrackedRun {
 
     /// The current stop epoch: a drive captures this at entry and every
     /// admission it takes is checked against it.
-    pub(super) fn epoch(&self) -> u64 {
+    pub(crate) fn epoch(&self) -> u64 {
         self.stop_epoch.load(Ordering::SeqCst)
     }
 
@@ -129,10 +276,12 @@ impl TrackedRun {
     /// child groups. One-shot per drive — a rerun or steer captures the new
     /// epoch and runs cleanly.
     pub fn stop_run(&self) {
+        let flags = self.stop_nodes.lock().expect("stop flags");
         self.stop_epoch.fetch_add(1, Ordering::SeqCst);
-        for flag in self.stop_nodes.lock().expect("stop flags").values() {
+        for flag in flags.values() {
             flag.fire();
         }
+        self.stops_changed.notify_waiters();
     }
 
     /// Stop one node. Fires the flag the node's current attempt selects on;
@@ -147,6 +296,24 @@ impl TrackedRun {
             .entry(id.to_string())
             .or_default()
             .fire();
+        self.stops_changed.notify_waiters();
+    }
+
+    /// Check and deliver an operator stop in the same transaction as claims.
+    pub(crate) fn request_node_stop(&self, emitter: &Emitter, id: &str) -> Result<()> {
+        let _admission = self.admission.lock().expect("admission lock");
+        let state = emitter.snapshot();
+        let node = state
+            .nodes
+            .get(id)
+            .ok_or_else(|| anyhow!("no node '{id}'"))?;
+        anyhow::ensure!(
+            !node.status.is_terminal(),
+            "node '{id}' is {}, nothing to stop",
+            node.status.label()
+        );
+        self.stop_node(id);
+        Ok(())
     }
 
     /// Gate one execution attempt on the operator's stop flags. Returns the
@@ -168,36 +335,10 @@ impl TrackedRun {
         })
     }
 
-    /// Retire the flag an attempt was admitted with. Called when `exec`
-    /// returns so the map only ever holds live-attempt flags and planted
-    /// pending-stops — a flag fired mid-attempt can never poison the node's
-    /// next rerun.
+    /// Retire the stop flag before publishing the node's terminal state, so
+    /// a subsequent claim always starts with a clean flag.
     fn disarm(&self, id: &str) {
         self.stop_nodes.lock().expect("stop flags").remove(id);
-    }
-
-    /// Settle a node `Stopped` without an attempt: close any open questions,
-    /// clear the ask banner, stamp the finish. Used when admission was denied
-    /// or a stop landed between attempts. A terminal node is left alone — a
-    /// stop that arrives after the last verdict must not rewrite a real
-    /// `Failed`/`Done`.
-    fn settle_stopped(&self, emitter: &Emitter, id: &str) {
-        emitter.mutate(|st| {
-            if let Some(n) = st.nodes.get_mut(id) {
-                if n.status.is_terminal() {
-                    return;
-                }
-                for q in n.questions.iter_mut().filter(|q| !q.closed) {
-                    q.closed = true;
-                }
-                n.ask = None;
-                n.status = TaskStatus::Stopped;
-                if n.stderr.is_empty() {
-                    n.stderr = "stopped by operator".into();
-                }
-                n.finished_at = Some(now_secs());
-            }
-        });
     }
 
     /// The task as it should run *now*: the operator's edit if one was
@@ -239,262 +380,108 @@ impl TrackedRun {
     /// The outputs map used to render a node's `in`/`out`: completed nodes give
     /// their stdout; a missing best-effort output resolves to a placeholder.
     /// Other unmet references are render errors.
+    #[cfg(test)]
     pub(super) fn outputs_snapshot(&self, emitter: &Emitter) -> HashMap<String, String> {
         let snap = emitter.snapshot();
-        let mut outputs = HashMap::new();
-        for (id, node) in &snap.nodes {
-            match node.status {
-                TaskStatus::Done => {
-                    outputs.insert(id.clone(), node.output.clone());
-                }
-                TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Stale if node.optional => {
-                    outputs.insert(id.clone(), missing_output(id));
-                }
-                _ => {}
-            }
-        }
-        outputs
+        outputs_for(&snap, snap.nodes.keys().map(String::as_str))
     }
 
-    /// True if `task`'s deps are all satisfied (Done) or are optional branches
-    /// that fell over. A missing dep counts as blocking (never happens after
-    /// `build_plan`).
+    fn dependency_outputs(&self, emitter: &Emitter, id: &str) -> HashMap<String, String> {
+        let snap = emitter.snapshot();
+        outputs_for(&snap, upstream_ids(&snap, id))
+    }
+
+    #[cfg(test)]
     pub(super) fn blocked(&self, emitter: &Emitter, task: &Task) -> bool {
-        let snap = emitter.snapshot();
-        task.depends_on.iter().any(|d| {
-            !snap
-                .nodes
-                .get(d)
-                .is_some_and(|n| n.status == TaskStatus::Done || n.optional)
-        })
+        !blocker_names(&emitter.snapshot(), &task.depends_on).is_empty()
     }
 
-    /// The deps of `task` that are neither Done nor a fallen optional branch
-    /// — the same predicate `blocked` tests, kept as a list so diagnostics
-    /// and the manifest can name what actually blocked the task.
-    fn blocker_names(&self, emitter: &Emitter, task: &Task) -> Vec<String> {
-        let snap = emitter.snapshot();
-        task.depends_on
-            .iter()
-            .filter(|d| {
-                !snap
-                    .nodes
-                    .get(d.as_str())
-                    .is_some_and(|n| n.status == TaskStatus::Done || n.optional)
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Reserve a failed node in the active level. Taking the guard under the
-    /// registry lock makes admission atomic with the scheduler closing the level.
-    pub(crate) fn reserve_level_retry(&self, id: &str) -> Result<Option<OwnedMutexGuard<()>>> {
-        let nodes = self.level_nodes.lock().expect("level nodes lock");
-        nodes
-            .get(id)
-            .map(|lock| {
-                lock.clone()
-                    .try_lock_owned()
-                    .map_err(|_| anyhow!("node '{id}' is still executing"))
-            })
-            .transpose()
-    }
-
-    /// Run every node, level by level, updating `emitter` as it goes. The
-    /// nodes of one level run **concurrently**, capped by
-    /// `flow.max_parallel` (unset → the whole level at once). Each level
-    /// reaches a terminal state before the next spawns. A required node
-    /// failure cascades `Skipped` to dependents (D3).
+    /// Use the plan's ordering for the initial scan and event output. Readiness
+    /// is evaluated against the live graph, so independent branches can advance
+    /// while a different branch waits on an operator or a live-wired input.
     pub async fn run_all(&self, emitter: &Emitter) {
-        install_death_handlers();
-        let epoch = self.epoch();
+        self.run_all_at_epoch(emitter, self.epoch()).await;
+    }
+
+    pub(crate) async fn run_all_at_epoch(&self, emitter: &Emitter, epoch: u64) {
+        let mut workers = tokio::task::JoinSet::new();
         for (li, level) in self.plan.levels.iter().enumerate() {
             emitter.emit(RunEvent::Level(li, level));
-            // Determine skips before spawning any siblings.
-            let mut runnable: Vec<Task> = Vec::new();
             for id in level {
-                if self.is_removed(id) {
-                    continue;
-                }
-                // The run was stopped since this drive started: the node
-                // never ran — settle it `Stopped`, not `Skipped` (a skip is
-                // dep-driven; this one is the operator's call).
-                if self.epoch() != epoch {
-                    emitter.emit(RunEvent::Finished(
-                        id,
-                        TaskStatus::Stopped,
-                        "(stopped by operator)",
-                    ));
-                    emitter.mutate(|st| {
-                        if let Some(n) = st.nodes.get_mut(id) {
-                            n.status = TaskStatus::Stopped;
-                            n.stderr = "stopped by operator".into();
-                            n.finished_at = Some(now_secs());
-                        }
-                    });
-                    if let Some(task) = self.task(id) {
-                        self.art.manifest.record_attempt(
-                            &task.id,
-                            &task.harness,
-                            task.model.clone(),
-                            task.optional,
-                            "stopped",
-                            AttemptRecord {
-                                status: TaskStatus::Stopped.label().to_string(),
-                                error: Some("stopped: run stopped by operator".into()),
-                                exit_code: None,
-                                started_at: None,
-                                ended_at: Some(now_secs()),
-                                cwd: None,
-                                session: None,
-                                out: None,
-                            },
-                        );
-                    }
-                    continue;
-                }
-                // A dependency wired in live may still be working.
-                self.wait_deps_settled(emitter, id).await;
-                let Some(task) = self.task(id) else { continue };
-                if self.blocked(emitter, &task) {
-                    emitter.emit(RunEvent::Finished(
-                        id,
-                        TaskStatus::Skipped,
-                        "(a dependency did not complete)",
-                    ));
-                    let blockers = self.blocker_names(emitter, &task);
-                    emitter.mutate(|st| {
-                        if let Some(n) = st.nodes.get_mut(id) {
-                            n.status = TaskStatus::Skipped;
-                            n.finished_at = Some(now_secs());
-                        }
-                    });
-                    // Review (minor): `AttemptRecord.error` promises "which
-                    // dependency blocked a skip", but skips were never
-                    // recorded — a cascaded task looked like it never
-                    // existed in the run index. Record the skip naming its
-                    // blockers under a nonce no real attempt can produce.
-                    self.art.manifest.record_attempt(
-                        &task.id,
-                        &task.harness,
-                        task.model.clone(),
-                        task.optional,
-                        "skipped",
-                        AttemptRecord {
-                            status: TaskStatus::Skipped.label().to_string(),
-                            error: Some(format!(
-                                "skipped: unfinished dependencies: {}",
-                                blockers.join(", ")
-                            )),
-                            exit_code: None,
-                            started_at: None,
-                            ended_at: Some(now_secs()),
-                            cwd: None,
-                            session: None,
-                            out: None,
-                        },
-                    );
-                    continue;
-                }
-                runnable.push(task.clone());
+                let (tracked, emitter, id) = (self.clone(), emitter.clone(), id.clone());
+                workers.spawn(async move { tracked.launch_at_epoch(&emitter, &id, epoch).await });
             }
-            self.run_level(emitter, runnable, true, epoch).await;
-            // Close admission first, then join any retry accepted before the
-            // boundary. Only then can the next level evaluate dependencies.
-            let nodes = std::mem::take(&mut *self.level_nodes.lock().expect("level nodes lock"));
-            for lock in nodes.into_values() {
-                drop(lock.lock().await);
+        }
+        while let Some(result) = workers.join_next().await {
+            if let Err(e) = result {
+                eprintln!("scheduler worker died: {e}");
             }
         }
     }
 
-    /// Run one level's nodes concurrently: one tokio task per node behind a
-    /// semaphore sized by `max_parallel` (unset → the whole level). The
-    /// upstream outputs map is frozen once, before any node of the level
-    /// spawns, and shared by every sibling (see [`ExecMode::FirstRun`]).
-    /// Returns only when every node of the level is terminal — the level
-    /// barrier (D3).
-    pub(super) async fn run_level(
-        &self,
-        emitter: &Emitter,
-        nodes: Vec<Task>,
-        first_pass: bool,
-        epoch: u64,
-    ) {
-        if nodes.is_empty() {
-            return;
-        }
-        let outputs = self.outputs_snapshot(emitter);
-        let mut handles = Vec::new();
-        for task in nodes {
-            let owner = first_pass.then(|| {
-                let lock = Arc::new(AsyncMutex::new(()));
-                let guard = lock.clone().try_lock_owned().expect("new node lock");
-                self.level_nodes
-                    .lock()
-                    .expect("level nodes lock")
-                    .insert(task.id.clone(), lock);
-                guard
-            });
-            let emitter = emitter.clone();
-            let outputs = outputs.clone();
-            let this = self.clone();
-            // Review (minor): keep the id beside the handle — a panicked task
-            // never returns, so the JoinError branch below still knows which
-            // node to settle.
-            let id = task.id.clone();
-            handles.push((
-                id,
-                tokio::spawn(async move {
-                    let _owner = owner;
-                    let _permit = this.permits.acquire().await.expect("semaphore closed");
-                    emitter.emit(RunEvent::Started(&task.id, &task.harness));
-                    if let Err(e) = this
-                        .exec(&emitter, &task, ExecMode::FirstRun { outputs }, epoch)
-                        .await
-                    {
-                        emitter.mutate(|st| {
-                            if let Some(n) = st.nodes.get_mut(&task.id) {
-                                n.status = TaskStatus::Failed;
-                                n.stderr = format!("driver error: {e:#}");
-                                n.finished_at = Some(now_secs());
-                            }
-                        });
-                    }
-                    if let Some(n) = emitter.snapshot().nodes.get(&task.id) {
-                        let detail = if n.status == TaskStatus::Failed {
-                            n.stderr.lines().next().unwrap_or("").to_owned()
-                        } else {
-                            first_line(&n.output)
-                        };
-                        emitter.emit(RunEvent::Finished(&n.id, n.status, &detail));
-                    }
-                }),
-            ));
-        }
-        // Level barrier: await the whole level before returning. A panicked
-        // task (JoinError) never reached a terminal write in exec, so it would
-        // sit in Running forever and slip past the external watchdog (which
-        // only reads terminal nodes). Settle any node the panic left non-terminal
-        // as Failed, and still wait for every sibling — never bail on the first
-        // panic.
-        for (id, h) in handles {
-            if let Err(join_err) = h.await {
-                emitter.emit(RunEvent::Finished(
-                    &id,
-                    TaskStatus::Failed,
-                    &format!("task panicked: {join_err}"),
-                ));
-                let id2 = id.clone();
-                emitter.mutate(move |st| {
-                    if let Some(n) = st.nodes.get_mut(&id2) {
-                        if !n.status.is_terminal() {
-                            n.status = TaskStatus::Failed;
-                            n.stderr = format!("task panicked: {join_err}");
-                            n.finished_at = Some(now_secs());
-                        }
-                    }
-                });
+    /// Boot and live-added nodes use the same readiness check. Subscribe
+    /// before checking so edits and completions cannot leave a waiter asleep.
+    pub async fn launch(&self, emitter: &Emitter, id: &str) {
+        self.launch_at_epoch(emitter, id, self.epoch()).await;
+    }
+
+    pub(crate) async fn launch_at_epoch(&self, emitter: &Emitter, id: &str, epoch: u64) {
+        let mut rx = emitter.subscribe();
+        loop {
+            let stop = self.stops_changed.notified();
+            tokio::pin!(stop);
+            stop.as_mut().enable();
+            let ready = {
+                let _admission = self.admission.lock().expect("admission lock");
+                let snap = emitter.snapshot();
+                let Some(n) = snap.nodes.get(id) else { return };
+                if n.status != TaskStatus::Pending {
+                    return;
+                }
+                let stopped = self.epoch() != epoch
+                    || self
+                        .stop_nodes
+                        .lock()
+                        .expect("stop flags")
+                        .get(id)
+                        .is_some_and(StopFlag::is_fired);
+                if stopped
+                    || n.depends_on.iter().all(|dep| {
+                        snap.nodes
+                            .get(dep)
+                            .is_none_or(|parent| parent.status.is_terminal())
+                    })
+                {
+                    let Some(task) = self.task(id) else { return };
+                    let blockers = blocker_names(&snap, &n.depends_on).join(", ");
+                    emitter.set_status(id, TaskStatus::Queued);
+                    Some((task, blockers, stopped))
+                } else {
+                    None
+                }
+            };
+            if let Some((task, blockers, stopped)) = ready {
+                let claim = NodeClaim {
+                    id: id.to_owned(),
+                    epoch,
+                };
+                if !stopped && !blockers.is_empty() {
+                    self.record_no_execution(
+                        emitter,
+                        &task,
+                        TaskStatus::Skipped,
+                        &format!("skipped: unfinished dependencies: {blockers}"),
+                    );
+                    self.finish_node(emitter, &claim, TaskStatus::Skipped, None, false);
+                } else {
+                    let mode = self.first_run(emitter, id);
+                    let _ = self.drive(emitter, claim, task, mode, false).await;
+                }
+                return;
+            }
+            tokio::select! {
+                _ = &mut stop => {}
+                _ = rx.recv() => {}
             }
         }
     }
@@ -540,10 +527,6 @@ impl TrackedRun {
         }
     }
 
-    /// Steer a finished node: append the human turn, resume the node's session
-    /// with it, record the agent's reply, and mark downstream nodes `Stale` so
-    /// the human re-runs them (their input just changed). The steering turn is
-    /// recorded even if the resume fails, so the transcript tells the truth.
     /// Remember the operator's live canvas, sent with a chat turn. Only an
     /// actual graph overwrites it — a turn that omits the field (an older
     /// client, or a steer of a non-chat node) must not wipe a board we already
@@ -568,6 +551,27 @@ impl TrackedRun {
         canvas_prompt(value)
     }
 
+    /// Reserve ownership before the UI acknowledges the operation or edits
+    /// its task spec. All other entries use the same state-based claim.
+    pub(crate) fn claim_manual(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        action: NodeAction,
+    ) -> Result<NodeClaim> {
+        let _admission = self.admission.lock().expect("admission lock");
+        let epoch = self.epoch();
+        claim_node(emitter, id, action).map_err(anyhow::Error::msg)?;
+        Ok(NodeClaim {
+            id: id.to_owned(),
+            epoch,
+        })
+    }
+
+    /// Steer a finished node: append the human turn, resume the node's session
+    /// with it, record the agent's reply, and mark downstream nodes `Stale` so
+    /// the human re-runs them (their input just changed). The steering turn is
+    /// recorded even if the resume fails, so the transcript tells the truth.
     pub async fn steer(
         &self,
         emitter: &Emitter,
@@ -575,235 +579,250 @@ impl TrackedRun {
         text: &str,
         graph: Option<serde_json::Value>,
     ) -> Result<()> {
-        self.steer_with_context(emitter, id, text, graph, "").await
+        anyhow::ensure!(!text.trim().is_empty(), "empty message");
+        let claim = self.claim_manual(emitter, id, NodeAction::Steer)?;
+        self.steer_claimed(emitter, claim, text, graph, "").await
     }
 
-    pub(crate) async fn steer_with_context(
+    pub(crate) async fn steer_claimed(
         &self,
         emitter: &Emitter,
-        id: &str,
+        claim: NodeClaim,
         text: &str,
         graph: Option<serde_json::Value>,
         context: &str,
     ) -> Result<()> {
-        install_death_handlers();
-        let task = self
-            .task(id)
-            .ok_or_else(|| anyhow!("no such task '{id}'"))?;
-
-        // Snapshot the session handle before mutating, so we can resume it.
-        let session = emitter
-            .snapshot()
-            .nodes
-            .get(id)
-            .and_then(|n| n.session.clone())
-            .ok_or_else(|| anyhow!("task '{id}' has no resumable session to steer"))?;
-
-        // The operator may have moved a node, switched a model or wired a
-        // dependency since the last turn; remember the board so the prompt we
-        // send is built on it, not on the graph still stuck in the session.
+        let task = self.task(&claim.id).expect("claimed task");
+        let session = emitter.snapshot().nodes[&claim.id]
+            .session
+            .clone()
+            .expect("steer admitted with a session");
         self.set_canvas(graph);
-        emitter.append_turn(id, Role::Human, text);
-        emitter.set_status(id, TaskStatus::Running);
-
-        // The transcript keeps the operator's words verbatim; only the model's
-        // prompt gains the canvas block, so what the operator reads back stays
-        // exactly what they typed.
+        emitter.append_turn(&claim.id, Role::Human, text);
         let prompt = format!("{text}{}{context}", self.graph_context());
-        let outcome = self
-            .exec(
-                emitter,
-                &task,
-                ExecMode::Resume(session.clone(), prompt),
-                self.epoch(),
-            )
-            .await;
-        match outcome {
-            Ok(()) => {
-                self.mark_downstream_stale(emitter, id);
-                Ok(())
-            }
-            Err(e) => {
-                emitter.mutate(|st| {
-                    if let Some(n) = st.nodes.get_mut(id) {
-                        n.status = TaskStatus::Failed;
-                        n.stderr = format!("steer error: {e:#}");
-                        n.finished_at = Some(now_secs());
-                    }
-                });
-                Err(e)
-            }
-        }
+        self.drive(
+            emitter,
+            claim,
+            task,
+            ExecMode::Resume(session, prompt),
+            true,
+        )
+        .await
     }
 
-    /// Re-run a node from scratch (fresh session → fresh context), then mark its
-    /// dependents `Stale`. Used by the console's "rerun" button — through
-    /// [`TrackedRun::task`], so it picks up any operator fix registered since
-    /// the last attempt.
     pub async fn rerun(&self, emitter: &Emitter, id: &str) -> Result<()> {
-        let task = self
-            .task(id)
-            .ok_or_else(|| anyhow!("no such task '{id}'"))?;
-        // Review M4: readiness of the dependencies is checked BEFORE any
-        // destructive step. The console's claim gate is not the only entrance
-        // to this method (rerun_stale and direct calls reach it too), and the
-        // old order wiped the node's session and captured output first — so a
-        // rerun accepted on a `Skipped` node under a failed parent destroyed
-        // the previous transcript and then died on `unknown reference` (or,
-        // with plain depends_on, ran happily on an incomplete prompt).
-        if self.blocked(emitter, &task) {
-            let snap = emitter.snapshot();
-            let blockers: Vec<String> = task
-                .depends_on
-                .iter()
-                .filter(|d| {
-                    !snap
-                        .nodes
-                        .get(*d)
-                        .is_some_and(|n| n.status == TaskStatus::Done || n.optional)
-                })
-                .cloned()
-                .collect();
-            return Err(anyhow!(
-                "node '{id}' waits on unfinished dependencies: {}",
-                blockers.join(", ")
-            ));
-        }
-        let _permit = self.permits.acquire().await.expect("semaphore closed");
-        // Drop the old session so FirstRun mints a new one.
-        self.reset_node(emitter, id);
-        let outputs = self.outputs_snapshot(emitter);
-        if let Err(e) = self
-            .exec(emitter, &task, ExecMode::FirstRun { outputs }, self.epoch())
-            .await
-        {
-            // A driver-level failure must NOT leave the node zombie-Running:
-            // the claim already flipped it to Running, and nothing else will
-            // ever touch it again — record the failure honestly (the same
-            // shape `run_level` uses for a first-run driver error).
-            emitter.mutate(|st| {
-                if let Some(n) = st.nodes.get_mut(id) {
-                    n.status = TaskStatus::Failed;
-                    n.stderr = format!("driver error: {e:#}");
-                    n.finished_at = Some(now_secs());
-                }
-            });
-            return Err(e);
-        }
-        self.mark_downstream_stale(emitter, id);
-        Ok(())
+        let claim = self.claim_manual(emitter, id, NodeAction::Rerun)?;
+        self.rerun_claimed(emitter, claim).await
     }
 
-    /// Drop a node's previous attempt (session handle, captured output,
-    /// progress) so a FirstRun mints a fresh session and nothing stale leaks
-    /// into the transcript or artifacts.
+    pub(crate) async fn rerun_claimed(&self, emitter: &Emitter, claim: NodeClaim) -> Result<()> {
+        let task = self.task(&claim.id).expect("claimed task");
+        let mode = self.first_run(emitter, &claim.id);
+        self.drive(emitter, claim, task, mode, true).await
+    }
+
+    fn first_run(&self, emitter: &Emitter, id: &str) -> ExecMode {
+        ExecMode::FirstRun {
+            outputs: self.dependency_outputs(emitter, id),
+        }
+    }
+
+    /// Drop the previous session and results for a from-scratch attempt.
     fn reset_node(&self, emitter: &Emitter, id: &str) {
         emitter.mutate(|st| {
-            if let Some(n) = st.nodes.get_mut(id) {
-                n.session = None;
-                n.output.clear();
-                n.stderr.clear();
-                n.exit_code = None;
-                n.progress = Default::default();
-            }
+            let n = st.nodes.get_mut(id).expect("claimed node");
+            n.session = None;
+            n.output.clear();
+            n.stderr.clear();
+            n.exit_code = None;
+            n.progress = Default::default();
         });
     }
 
-    /// Re-run every `Stale` node in level order (a "refresh downstream"
-    /// action). Stale nodes of one level are independent by construction, so
-    /// they run concurrently under the same `max_parallel` cap as a first
-    /// run; the level barrier keeps the refresh order honest.
+    /// Refresh stale nodes whose inputs are ready. A stale dependency selected
+    /// by this sweep can finish first while unrelated branches keep running.
     pub async fn rerun_stale(&self, emitter: &Emitter) {
-        let epoch = self.epoch();
-        for level in &self.live_levels() {
-            let stale_ids: Vec<String> = level
-                .iter()
-                .filter(|id| {
-                    emitter
-                        .snapshot()
+        self.rerun_stale_at_epoch(emitter, self.epoch()).await;
+    }
+
+    pub(crate) async fn rerun_stale_at_epoch(&self, emitter: &Emitter, epoch: u64) {
+        let initial = emitter.snapshot();
+        let mut pending = std::collections::BTreeSet::new();
+        for (id, n) in &initial.nodes {
+            if n.status == TaskStatus::Stale {
+                pending.insert(id.clone());
+                // Refreshing this node can invalidate descendants that
+                // still have completed output when the sweep begins.
+                pending.extend(downstream_ids(&initial, id));
+            }
+        }
+        let mut dispatched = std::collections::HashSet::new();
+        let mut workers = tokio::task::JoinSet::new();
+        loop {
+            let mut progressed = false;
+            for id in pending.clone() {
+                let claim = {
+                    let _admission = self.admission.lock().expect("admission lock");
+                    if self.epoch() != epoch {
+                        pending.clear();
+                        break;
+                    }
+                    let snap = emitter.snapshot();
+                    if snap.nodes.get(&id).is_some_and(|n| {
+                        n.depends_on.iter().any(|dep| {
+                            pending.contains(dep)
+                                || (dispatched.contains(dep)
+                                    && snap.nodes.get(dep).is_some_and(|p| p.status.is_active()))
+                        })
+                    }) {
+                        continue;
+                    }
+                    pending.remove(&id);
+                    progressed = true;
+                    if snap
                         .nodes
-                        .get(*id)
-                        .is_some_and(|n| n.status == TaskStatus::Stale)
-                })
-                .cloned()
-                .collect();
-            if stale_ids.is_empty() {
+                        .get(&id)
+                        .is_none_or(|n| n.status != TaskStatus::Stale)
+                    {
+                        continue;
+                    }
+                    if let Err(e) = claim_node(emitter, &id, NodeAction::Rerun) {
+                        emitter.mutate(|st| {
+                            st.nodes.get_mut(&id).expect("stale node").stderr =
+                                format!("rerun-stale held back: {e}");
+                        });
+                        continue;
+                    }
+                    dispatched.insert(id.clone());
+                    NodeClaim { id, epoch }
+                };
+                let (tracked, emitter) = (self.clone(), emitter.clone());
+                workers.spawn(async move { tracked.rerun_claimed(&emitter, claim).await });
+            }
+            if progressed {
                 continue;
             }
-            let stale: Vec<Task> = stale_ids.iter().filter_map(|id| self.task(id)).collect();
-            // Review M4: a Stale node is only re-runnable when its deps are
-            // Done *now* — an earlier level of this very pass may just have
-            // refreshed them (topological order makes that the common case),
-            // or a refreshed parent may have failed again (then this node must
-            // wait, like a first-run node does in `run_level`). Nodes still
-            // waiting keep `Stale` — one refresh click later they are picked
-            // up — and record why, so the button silently skipping them is
-            // not a mystery.
-            let (ready, waiting): (Vec<Task>, Vec<Task>) =
-                stale.into_iter().partition(|t| !self.blocked(emitter, t));
-            for t in &waiting {
-                let snap = emitter.snapshot();
-                let blockers: Vec<&str> = t
-                    .depends_on
-                    .iter()
-                    .filter(|d| {
-                        !snap
-                            .nodes
-                            .get(*d)
-                            .is_some_and(|n| n.status == TaskStatus::Done || n.optional)
-                    })
-                    .map(|s| s.as_str())
-                    .collect();
-                let note = format!(
-                    "rerun-stale held back: unfinished dependencies: {}",
-                    blockers.join(", ")
-                );
-                let id = t.id.clone();
-                emitter.mutate(move |st| {
-                    if let Some(n) = st.nodes.get_mut(&id) {
-                        n.stderr = note.clone();
-                    }
-                });
-            }
-            for t in &ready {
-                self.reset_node(emitter, &t.id);
-            }
-            self.run_level(emitter, ready.clone(), false, epoch).await;
-            // Cascade Stale onto each refreshed node's dependents AFTER the
-            // level is terminal (a dependent never shares a level with its
-            // producer, so this is the same set the per-node `rerun` marks —
-            // and dependents still ahead in this pass get picked up when
-            // their level comes around).
-            for t in &ready {
-                self.mark_downstream_stale(emitter, &t.id);
+            match workers.join_next().await {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(e))) => eprintln!("stale rerun failed: {e:#}"),
+                Some(Err(e)) => eprintln!("stale rerun driver died: {e}"),
+                None => break,
             }
         }
     }
 
-    /// Mark transitive dependents of `id` `Stale` if they were `Done`. Running or
-    /// already-terminal-but-not-Done nodes are left alone.
     pub(super) fn mark_downstream_stale(&self, emitter: &Emitter, id: &str) {
-        let mut frontier = vec![id.to_string()];
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let tasks = self.tasks();
-        while let Some(cur) = frontier.pop() {
-            for t in &tasks {
-                if !t.depends_on.iter().any(|d| d == &cur) {
-                    continue;
+        emitter.mutate(|st| stale_descendants(st, id));
+    }
+
+    /// Own the claim through error recovery and publish the terminal state
+    /// once. The inner worker may yield for capacity, supervision or answers.
+    async fn drive(
+        &self,
+        emitter: &Emitter,
+        claim: NodeClaim,
+        task: Task,
+        mode: ExecMode,
+        refresh: bool,
+    ) -> Result<()> {
+        install_death_handlers();
+        let (tracked, emitter) = (self.clone(), emitter.clone());
+        // The worker owns finalization even if the caller stops awaiting
+        // this drive. A panic in execution still releases the claim.
+        tokio::spawn(async move {
+            let result =
+                std::panic::AssertUnwindSafe(tracked.exec(&emitter, &task, mode, claim.epoch))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("task worker panicked")));
+            match result {
+                Ok(status) => {
+                    tracked.finish_node(&emitter, &claim, status, None, refresh);
+                    Ok(())
                 }
-                if !seen.insert(t.id.clone()) {
-                    continue;
+                Err(e) => {
+                    tracked.finish_node(
+                        &emitter,
+                        &claim,
+                        TaskStatus::Failed,
+                        Some(format!("driver error: {e:#}")),
+                        false,
+                    );
+                    Err(e)
                 }
-                emitter.mutate(|st| {
-                    if let Some(n) = st.nodes.get_mut(&t.id) {
-                        if n.status == TaskStatus::Done {
-                            n.status = TaskStatus::Stale;
-                        }
-                    }
-                });
-                frontier.push(t.id.clone());
             }
-        }
+        })
+        .await
+        .context("task driver died")?
+    }
+
+    fn finish_node(
+        &self,
+        emitter: &Emitter,
+        claim: &NodeClaim,
+        status: TaskStatus,
+        error: Option<String>,
+        refresh: bool,
+    ) {
+        let detail = {
+            let _admission = self.admission.lock().expect("admission lock");
+            self.disarm(&claim.id);
+            emitter.mutate(|st| {
+                let n = st.nodes.get_mut(&claim.id).expect("claimed node");
+                n.status = status;
+                n.ask = None;
+                for q in &mut n.questions {
+                    q.closed = true;
+                }
+                if let Some(error) = error {
+                    n.stderr = error;
+                } else if status == TaskStatus::Stopped
+                    && !n.stderr.starts_with("stopped by operator")
+                {
+                    n.stderr = "stopped by operator".into();
+                }
+                let detail = match status {
+                    TaskStatus::Skipped => "(a dependency did not complete)".into(),
+                    TaskStatus::Failed | TaskStatus::Stopped => first_line(&n.stderr),
+                    _ => first_line(&n.output),
+                };
+                if refresh {
+                    stale_descendants(st, &claim.id);
+                }
+                detail
+            })
+        };
+        emitter.emit(RunEvent::Finished(&claim.id, status, &detail));
+    }
+
+    fn record_no_execution(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        status: TaskStatus,
+        reason: &str,
+    ) {
+        self.art.manifest.record_attempt(
+            &task.id,
+            &task.harness,
+            task.model.clone(),
+            task.optional,
+            status.label(),
+            AttemptRecord {
+                status: status.label().to_string(),
+                error: Some(reason.into()),
+                exit_code: None,
+                started_at: None,
+                ended_at: Some(now_secs()),
+                cwd: None,
+                session: None,
+                out: None,
+                details: artifacts::AttemptDetails {
+                    queued_at: emitter.snapshot().nodes[&task.id].queued_at,
+                    ..Default::default()
+                },
+            },
+        );
     }
 
     /// Execute one node, supervised: after every attempt the watchdog
@@ -824,31 +843,23 @@ impl TrackedRun {
     /// node-stop planted while `Pending` does the same — the node settles
     /// `Stopped` without ever spawning. The admitted flag is retired on the
     /// way out so a later rerun starts clean.
-    async fn exec(&self, emitter: &Emitter, task: &Task, mode: ExecMode, epoch: u64) -> Result<()> {
+    async fn exec(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        mode: ExecMode,
+        epoch: u64,
+    ) -> Result<TaskStatus> {
         let Some(stop) = self.admit(&task.id, epoch) else {
-            self.settle_stopped(emitter, &task.id);
-            self.art.manifest.record_attempt(
-                &task.id,
-                &task.harness,
-                task.model.clone(),
-                task.optional,
-                "stopped",
-                AttemptRecord {
-                    status: TaskStatus::Stopped.label().to_string(),
-                    error: Some("stopped: stopped by operator before the attempt started".into()),
-                    exit_code: None,
-                    started_at: None,
-                    ended_at: Some(now_secs()),
-                    cwd: None,
-                    session: None,
-                    out: None,
-                },
+            self.record_no_execution(
+                emitter,
+                task,
+                TaskStatus::Stopped,
+                "stopped by operator before execution",
             );
-            return Ok(());
+            return Ok(TaskStatus::Stopped);
         };
-        let r = self.exec_inner(emitter, task, mode, &stop).await;
-        self.disarm(&task.id);
-        r
+        self.exec_inner(emitter, task, mode, &stop).await
     }
 
     /// The supervised attempt loop once admitted: the operator's stop flag
@@ -861,7 +872,7 @@ impl TrackedRun {
         task: &Task,
         mode: ExecMode,
         stop: &StopSet,
-    ) -> Result<()> {
+    ) -> Result<TaskStatus> {
         let conn = connector_for(&self.flow, task)?;
         // `echo` participates as the scripted test probe (its reply is the
         // rendered prompt / resume text, so the whole supervision loop is
@@ -872,7 +883,7 @@ impl TrackedRun {
             return self
                 .exec_once(emitter, task, &mode, &nonce, None, false, stop)
                 .await
-                .map(|_| ());
+                .map(|(_, status)| status);
         }
         let settings = supervision_settings(&self.flow, task, self.unattended);
         let mut nudges_left = if manual { 0 } else { settings.nudges };
@@ -882,37 +893,31 @@ impl TrackedRun {
         let mut mode = mode;
 
         loop {
-            // A stop that landed in the gap between attempts spawns no more.
-            if stop.is_fired() {
-                self.settle_stopped(emitter, &task.id);
-                break;
-            }
+            emitter.set_status(&task.id, TaskStatus::Queued);
             let nonce = mode_nonce(&mode, attempt_no);
-            let verdict = self
+            let (verdict, status) = self
                 .exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop)
                 .await?;
-            let node = emitter.snapshot().nodes.get(&task.id).cloned();
-            let Some(n) = node else { break };
+            let n = &emitter.snapshot().nodes[&task.id];
 
             // A failed summary must never replay the original task. The last
             // attempt and its partial output are already in the manifest.
             if matches!(mode, ExecMode::CoddySummary { .. }) && verdict != Verdict::Ok {
-                break;
+                return Ok(status);
             }
             match verdict {
-                // The operator's stop: the attempt already settled `Stopped`
-                // inside `exec_once` — no retry, no nudge, no proposal gate.
-                Verdict::Stopped => break,
+                // The process stop verdict ends the drive without another turn.
+                Verdict::Stopped => return Ok(TaskStatus::Stopped),
                 Verdict::CoddyStepLimit(steps) => {
                     let Some(SessionRef::Coddy {
                         sessions_dir,
                         session_id,
-                    }) = n.session
+                    }) = n.session.clone()
                     else {
-                        break;
+                        return Ok(status);
                     };
                     if nudges_left == 0 {
-                        break;
+                        return Ok(status);
                     }
                     nudges_left -= 1;
                     Self::watchdog_note(emitter, &task.id, format!(
@@ -932,10 +937,7 @@ impl TrackedRun {
                         &task.id,
                         format!("[watchdog] attempt failed ({reason}) — restarting from scratch, {retries_left} retries left"),
                     );
-                    self.reset_node(emitter, &task.id);
-                    mode = ExecMode::FirstRun {
-                        outputs: self.outputs_snapshot(emitter),
-                    };
+                    mode = self.first_run(emitter, &task.id);
                     continue;
                 }
                 Verdict::Ask(_)
@@ -954,19 +956,23 @@ impl TrackedRun {
                     mode = ExecMode::Resume(sess, crate::watchdog::AUTO_ANSWER.to_string());
                     continue;
                 }
-                Verdict::Ask(_) if !settings.unattended && resumable(&n.session) => {
+                Verdict::Ask(_) if status == TaskStatus::Waiting => {
                     let Some(answer) = self
                         .wait_for_answers(emitter, &task.id, settings.ask_timeout_secs, stop)
                         .await
                     else {
-                        break;
+                        return Ok(if stop.is_fired() {
+                            TaskStatus::Stopped
+                        } else {
+                            TaskStatus::Failed
+                        });
                     };
                     // The answer is a fresh planner turn too, so it reasons from
                     // the board the operator holds now (`answer_question` stored
                     // it before we wake here). Empty for a plain node that never
                     // sent a canvas, so this is a no-op off the chat path.
                     let prompt = format!("{answer}{}", self.graph_context());
-                    mode = ExecMode::Resume(n.session.expect("resumable checked"), prompt);
+                    mode = ExecMode::Resume(n.session.clone().expect("resumable checked"), prompt);
                     continue;
                 }
                 Verdict::Nudge(kind) if nudges_left > 0 && resumable(&n.session) => {
@@ -992,11 +998,10 @@ impl TrackedRun {
                         mode = fix;
                         continue;
                     }
-                    None => break,
+                    None => return Ok(status),
                 },
             }
         }
-        Ok(())
     }
 
     fn watchdog_note(emitter: &Emitter, id: &str, text: String) {
@@ -1143,7 +1148,6 @@ impl TrackedRun {
                 let mut open: Vec<_> = n.questions.iter_mut().filter(|q| !q.closed).collect();
                 if let Some(q) = open.iter().find(|q| q.answer.is_none()) {
                     n.ask = Some(format!("ASK: {}", q.text));
-                    n.status = TaskStatus::Waiting;
                     let expired = timeout_secs > 0
                         && deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
                     n.stderr = if self.operator_input_closed.load(Ordering::Relaxed) {
@@ -1154,8 +1158,6 @@ impl TrackedRun {
                         return;
                     };
                     failed = true;
-                    n.status = TaskStatus::Failed;
-                    n.finished_at = Some(now_secs());
                 } else {
                     response = Some(if open.len() == 1 && !open[0].inline {
                         open[0].answer.clone().expect("answered")
@@ -1165,7 +1167,7 @@ impl TrackedRun {
                             .collect::<Vec<_>>()
                             .join("\n")
                     });
-                    n.status = TaskStatus::Running;
+                    n.status = TaskStatus::Queued;
                 }
                 for q in &mut open {
                     q.closed = true;
@@ -1186,7 +1188,6 @@ impl TrackedRun {
             };
             tokio::select! {
                 _ = stop.fired() => {
-                    self.settle_stopped(emitter, id);
                     return None;
                 }
                 _ = parked => {}
@@ -1218,7 +1219,7 @@ impl TrackedRun {
             let Some(n) = st.nodes.get_mut(id) else {
                 return;
             };
-            if !matches!(n.status, TaskStatus::Running | TaskStatus::Waiting) {
+            if !n.status.accepts_answers() {
                 return;
             }
             let mut matching = n.questions.iter_mut().filter(|q| {
@@ -1259,10 +1260,24 @@ impl TrackedRun {
         supervision: Option<&Settings>,
         supervise_failures: bool,
         stop: &StopSet,
-    ) -> Result<Verdict> {
+    ) -> Result<(Verdict, TaskStatus)> {
+        let permit = tokio::select! {
+            biased;
+            _ = stop.fired() => None,
+            permit = self.permits.acquire() => Some(permit.expect("semaphore closed")),
+        };
+        let Some(permit) = permit.filter(|_| !stop.is_fired()) else {
+            self.record_no_execution(
+                emitter,
+                task,
+                TaskStatus::Stopped,
+                "stopped by operator before execution",
+            );
+            return Ok((Verdict::Stopped, TaskStatus::Stopped));
+        };
         let conn = connector_for(&self.flow, task)?;
         let timeout = timeout_for(task, self.default_timeout);
-        let started_at = now_secs();
+        let queued_at = emitter.snapshot().nodes[&task.id].queued_at;
 
         // The task's subtree + isolated work dir + attempt dir (r0/r1/… for
         // fresh attempts, t<secs> per steer/watchdog resume — the old flat
@@ -1286,7 +1301,11 @@ impl TrackedRun {
         // ask-protocol preamble: echo's reply is the prompt verbatim (and
         // tests assert byte-exact outputs), the prompt block is data.
         if conn.id == "echo" || conn.id == "prompt" {
-            emitter.set_status(task.id.as_str(), TaskStatus::Running);
+            let started_at = now_secs();
+            if matches!(mode, ExecMode::FirstRun { .. }) {
+                self.reset_node(emitter, &task.id);
+            }
+            emitter.start_execution(&task.id, started_at);
             // Skills DO ride the echo/prompt path (unlike the preamble): a
             // `prompt` node is the rendered prompt as data, so an attached
             // skill is exactly what should materialise there. No-skill tasks
@@ -1299,6 +1318,8 @@ impl TrackedRun {
                 ExecMode::Resume(_, human) => human.clone(),
                 ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
             };
+            emitter.end_execution(&task.id, now_secs());
+            drop(permit);
             if supervision.is_some_and(|s| s.ask && !s.unattended) {
                 publish_questions(emitter, &task.id, &reply, &mut None);
             }
@@ -1320,69 +1341,53 @@ impl TrackedRun {
                 supervision.is_some_and(|s| s.unattended),
             );
             let error = verdict_failure(&verdict);
-            let status = if error.is_some() {
-                TaskStatus::Failed
-            } else {
-                TaskStatus::Done
-            };
+            let status = attempt_status(&verdict, error.is_some(), supervision);
             let _ = tokio::fs::write(attempt_dir.join("prompt.txt"), &reply).await;
             let _ = tokio::fs::write(attempt_dir.join("out.txt"), &reply).await;
             let _ =
                 tokio::fs::write(attempt_dir.join("err.txt"), error.as_deref().unwrap_or("")).await;
-            let _ = artifacts::write_meta(
+            let ended_at = now_secs();
+            let session = Some(SessionRef::Echo);
+            self.persist_attempt(
+                task,
+                &nonce,
                 &attempt_dir,
-                &AttemptMeta {
+                AttemptMeta {
                     harness: conn.id.clone(),
                     model: task.model.clone(),
                     argv: vec![],
                     env_keys: env_keys(&conn, task),
                     status: status.label().to_string(),
-                    exit_code: Some(0),
+                    exit_code: None,
                     started_at: Some(started_at),
-                    ended_at: Some(now_secs()),
+                    ended_at: Some(ended_at),
                     cwd: Some(cwd.clone()),
                     prompt_sha256: artifacts::sha256_hex(reply.as_bytes()),
+                    details: artifacts::AttemptDetails {
+                        queued_at,
+                        verdict: Some(verdict_label(&verdict).into()),
+                        process: None,
+                    },
+                    runtime: Some(artifacts::AttemptRuntime::current()),
                 },
+                error.clone(),
+                Some(&reply),
+                session.clone(),
             );
-            self.art.manifest.record_attempt(
-                &task.id,
-                &conn.id,
-                task.model.clone(),
-                task.optional,
-                &nonce,
-                AttemptRecord {
-                    status: status.label().to_string(),
-                    error: error.clone(),
-                    exit_code: Some(0),
-                    started_at: Some(started_at),
-                    ended_at: Some(now_secs()),
-                    cwd: Some(cwd.clone()),
-                    session: Some(SessionRef::Echo),
-                    out: Some(OutFile {
-                        path: self.art.dirs.relative(&attempt_dir.join("out.txt")),
-                        sha256: artifacts::sha256_hex(reply.as_bytes()),
-                        bytes: reply.len(),
-                    }),
-                },
-            );
-            // Terminal status flips only after the attempt dir is complete —
-            // same artifact-before-status ordering as the process path below.
             emitter.mutate(|st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
-                    n.session = Some(SessionRef::Echo);
+                    n.session = session;
                     n.turns.push(crate::state::Turn {
                         role: Role::Agent,
                         text: reply.clone(),
                         ts: now_secs(),
                     });
                     n.output = reply.clone();
-                    n.status = question_status(n, status, &verdict);
-                    n.stderr = error.clone().unwrap_or_default();
-                    n.exit_code = Some(0);
-                    n.finished_at = Some(now_secs());
+                    n.stderr = error.unwrap_or_default();
+                    commit_attempt(n, status, &verdict, ended_at);
                 }
             });
-            return Ok(verdict);
+            return Ok((verdict, status));
         }
 
         // Build the argv: first-run via plan()+track_args, resume via resume_plan.
@@ -1534,6 +1539,41 @@ impl TrackedRun {
             }
         }
 
+        if stop.is_fired() {
+            let reason = "stopped by operator before execution";
+            let _ = tokio::fs::write(attempt_dir.join("err.txt"), reason).await;
+            self.persist_attempt(
+                task,
+                &nonce,
+                &attempt_dir,
+                AttemptMeta {
+                    harness: conn.id.clone(),
+                    model: task.model.clone(),
+                    argv: sp.argv,
+                    env_keys: env_keys(&conn, task),
+                    status: "stopped".into(),
+                    exit_code: None,
+                    started_at: None,
+                    ended_at: Some(now_secs()),
+                    cwd: Some(cwd),
+                    prompt_sha256: artifacts::sha256_hex(prompt.as_bytes()),
+                    details: artifacts::AttemptDetails {
+                        queued_at,
+                        verdict: Some("stopped".into()),
+                        process: None,
+                    },
+                    runtime: Some(artifacts::AttemptRuntime::current()),
+                },
+                Some(reason.into()),
+                None,
+                None,
+            );
+            return Ok((Verdict::Stopped, TaskStatus::Stopped));
+        }
+        if matches!(mode, ExecMode::FirstRun { .. }) {
+            self.reset_node(emitter, &task.id);
+        }
+
         // Record the session handle before spawning, so even a crash keeps the
         // id (the transcript still shows captured stdout; the id survives).
         let is_devin = conn.id == "devin";
@@ -1549,7 +1589,6 @@ impl TrackedRun {
                 }
             });
         }
-        emitter.set_status(task.id.as_str(), TaskStatus::Running);
 
         // ZORI_* context first, connector/task env can override.
         let mut env = artifacts::task_env(
@@ -1589,7 +1628,46 @@ impl TrackedRun {
         )
         .await;
 
-        let out = out?;
+        drop(permit);
+
+        let mut env_keys = env_keys(&conn, task);
+        if devin_live {
+            env_keys.push(DEVIN_LOG_ENV.to_owned());
+        }
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                let reason = format!("{e:#}");
+                let _ = tokio::fs::write(attempt_dir.join("err.txt"), &reason).await;
+                self.persist_attempt(
+                    task,
+                    &nonce,
+                    &attempt_dir,
+                    AttemptMeta {
+                        harness: conn.id.clone(),
+                        model: task.model.clone(),
+                        argv: sp.argv,
+                        env_keys,
+                        status: "failed".into(),
+                        exit_code: None,
+                        started_at: emitter.snapshot().nodes[&task.id].started_at,
+                        ended_at: Some(now_secs()),
+                        cwd: Some(cwd),
+                        prompt_sha256: artifacts::sha256_hex(prompt.as_bytes()),
+                        details: artifacts::AttemptDetails {
+                            queued_at,
+                            verdict: Some("driver-error".into()),
+                            process: None,
+                        },
+                        runtime: Some(artifacts::AttemptRuntime::current()),
+                    },
+                    Some(reason),
+                    None,
+                    None,
+                );
+                return Err(e);
+            }
+        };
 
         // Turn the raw capture into (a) what flows downstream and (b) the
         // transcript line. Only assistant text from JSONL goes downstream.
@@ -1783,13 +1861,7 @@ impl TrackedRun {
         } else {
             verdict_failure(&verdict)
         };
-        let status = if out.stopped {
-            TaskStatus::Stopped
-        } else if fail_reason.is_some() {
-            TaskStatus::Failed
-        } else {
-            TaskStatus::Done
-        };
+        let status = attempt_status(&verdict, fail_reason.is_some(), supervision);
         let stderr_final = if out.timed_out {
             let mut head = format!("TIMED OUT after {}s", out.timeout.as_secs());
             if let Some(se) = &stream_error {
@@ -1812,7 +1884,6 @@ impl TrackedRun {
         // wakes on the status read a half-written attempt dir (caught as a
         // rare flake on the macos-15-intel release runner, where the rerun
         // test's meta read raced the atomic rename).
-        let ended_at = now_secs();
         let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
         let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
         if (fail_reason.is_some() || accepted_warning.is_some())
@@ -1830,45 +1901,32 @@ impl TrackedRun {
                 .get(&task.id)
                 .and_then(|n| n.session.clone())
         });
-        let mut env_keys = env_keys(&conn, task);
-        if devin_live {
-            env_keys.push(DEVIN_LOG_ENV.to_owned());
-        }
-        let _ = artifacts::write_meta(
+        let ended_at = now_secs();
+        self.persist_attempt(
+            task,
+            &nonce,
             &attempt_dir,
-            &AttemptMeta {
+            AttemptMeta {
                 harness: conn.id.clone(),
                 model: task.model.clone(),
-                argv: sp.argv.clone(),
+                argv: sp.argv,
                 env_keys,
                 status: status.label().to_string(),
                 exit_code: out.exit_code,
-                started_at: Some(started_at),
+                started_at: Some(out.started_at),
                 ended_at: Some(ended_at),
-                cwd: Some(cwd.clone()),
+                cwd: Some(cwd),
                 prompt_sha256: artifacts::sha256_hex(prompt.as_bytes()),
+                details: artifacts::AttemptDetails {
+                    queued_at,
+                    verdict: Some(verdict_label(&verdict).into()),
+                    process: out.process,
+                },
+                runtime: Some(artifacts::AttemptRuntime::current()),
             },
-        );
-        self.art.manifest.record_attempt(
-            &task.id,
-            &conn.id,
-            task.model.clone(),
-            task.optional,
-            &nonce,
-            AttemptRecord {
-                status: status.label().to_string(),
-                error: fail_reason,
-                exit_code: out.exit_code,
-                started_at: Some(started_at),
-                ended_at: Some(ended_at),
-                cwd: Some(cwd.clone()),
-                session,
-                out: Some(OutFile {
-                    path: self.art.dirs.relative(&attempt_dir.join("out.txt")),
-                    sha256: artifacts::sha256_hex(agent_reply.as_bytes()),
-                    bytes: agent_reply.len(),
-                }),
-            },
+            fail_reason,
+            Some(&agent_reply),
+            session,
         );
         emitter.mutate(|st| {
             if let Some(n) = st.nodes.get_mut(&task.id) {
@@ -1884,12 +1942,90 @@ impl TrackedRun {
                 n.output = agent_reply.clone();
                 n.stderr = stderr_final.clone();
                 n.exit_code = out.exit_code;
-                n.status = question_status(n, status, &verdict);
-                n.finished_at = Some(now_secs());
+                commit_attempt(n, status, &verdict, ended_at);
                 n.progress.bytes = out.stdout.len();
                 n.progress.activity_events = None;
             }
         });
-        Ok(verdict)
+        Ok((verdict, status))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_attempt(
+        &self,
+        task: &Task,
+        nonce: &str,
+        attempt_dir: &Path,
+        meta: AttemptMeta,
+        error: Option<String>,
+        reply: Option<&str>,
+        session: Option<SessionRef>,
+    ) {
+        if let Err(e) = artifacts::write_meta(attempt_dir, &meta) {
+            eprintln!(
+                "warning: writing attempt metadata at {}: {e:#}",
+                attempt_dir.display()
+            );
+        }
+        self.art.manifest.record_attempt(
+            &task.id,
+            &meta.harness,
+            task.model.clone(),
+            task.optional,
+            nonce,
+            AttemptRecord {
+                status: meta.status,
+                error,
+                exit_code: meta.exit_code,
+                started_at: meta.started_at,
+                ended_at: meta.ended_at,
+                cwd: meta.cwd,
+                session,
+                out: reply.map(|text| OutFile {
+                    path: self.art.dirs.relative(&attempt_dir.join("out.txt")),
+                    sha256: artifacts::sha256_hex(text.as_bytes()),
+                    bytes: text.len(),
+                }),
+                details: meta.details,
+            },
+        );
+    }
+}
+
+fn attempt_status(verdict: &Verdict, failed: bool, settings: Option<&Settings>) -> TaskStatus {
+    match verdict {
+        Verdict::Stopped => TaskStatus::Stopped,
+        Verdict::Ask(_) if settings.is_some_and(|s| !s.unattended) => TaskStatus::Waiting,
+        _ if failed => TaskStatus::Failed,
+        _ => TaskStatus::Done,
+    }
+}
+
+fn commit_attempt(
+    node: &mut crate::state::TaskNode,
+    status: TaskStatus,
+    verdict: &Verdict,
+    ended_at: u64,
+) {
+    let attempt = node.attempts.last_mut().expect("started attempt");
+    attempt.ended_at = Some(ended_at);
+    attempt.status = Some(status.label().to_string());
+    attempt.verdict = Some(verdict_label(verdict).into());
+    if status == TaskStatus::Waiting {
+        node.ask = node
+            .questions
+            .iter()
+            .find(|q| !q.closed && q.answer.is_none())
+            .map(|q| format!("ASK: {}", q.text));
+        if node.ask.is_some() {
+            node.status = TaskStatus::Waiting;
+        } else {
+            attempt.waiting_ended_at = Some(ended_at);
+        }
+    } else {
+        node.ask = None;
+        for q in &mut node.questions {
+            q.closed = true;
+        }
     }
 }

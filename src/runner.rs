@@ -1,18 +1,7 @@
-//! The driver: run a [`Flow`]'s DAG by executing each task as a child process
-//! of its harness, level by level, and feeding each task's stdout to whoever
-//! depends on it.
-//!
-//! This is the "own driver" half of D1: zymi's executor is not reusable, so we
-//! write the ~300 lines that shell out to a CLI, capture its output, and wire
-//! outputs into downstream prompts. Semantics we deliberately *fix* relative to
-//! zymi (where docs and code disagreed — see the explorer report):
-//!   * A failed task cascades: tasks that (transitively) depend on it are
-//!     skipped. Independent branches still run. zymi only cascaded on
-//!     `when:false`, not on failure; for a review fan-out the intuitive
-//!     behaviour is to not run a joiner whose input died.
-//!   * We keep zymi's level barrier (a level's slowest task gates the level)
-//!     because it is simple and deterministic; parallelism inside a level is
-//!     capped by `max_parallel`.
+//! The shared CLI and console driver. It executes each task once its DAG
+//! dependencies settle and supplies their output to the task's prompt.
+//! Required failures skip dependent branches. All execution turns share
+//! the run's parallelism limit.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::artifacts::{self, AttemptMeta, AttemptRecord, ManifestStore, OutFile, RunDirs};
 use crate::config::{Flow, PromptVia, Task, Workspace};
@@ -51,7 +40,10 @@ mod util;
 
 use capture::{first_line, spawn_captured};
 use env::{connector_for, env_keys, env_pairs, resolved_inputs};
-use exec::{attempt_verdict, mode_nonce, resumable, verdict_failure, ExecMode, TrackedOutcome};
+use exec::{
+    attempt_verdict, mode_nonce, resumable, verdict_failure, verdict_label, ExecMode,
+    TrackedOutcome,
+};
 pub use graph::GraphPatch;
 use groups::{install_death_handlers, GroupRegistration};
 pub(crate) use paths::effective_cwd;
@@ -68,8 +60,11 @@ pub(crate) use prompt::canvas_prompt;
 #[cfg(test)]
 use prompt::interpolate;
 use prompt::{missing_output, render_prompt, skill_block, PromptCtx};
-use questions::{publish_questions, question_status, question_verdict};
+use questions::{publish_questions, question_verdict};
+#[cfg(test)]
+pub(crate) use run::claim_node;
 pub use run::TrackedRun;
+pub(crate) use run::{rerunnable, NodeAction};
 use util::{new_coddy_session_id, now_secs, StopFlag, StopSet};
 
 #[cfg(all(test, unix))]

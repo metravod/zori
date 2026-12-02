@@ -47,10 +47,6 @@ impl GraphPatch {
     }
 }
 
-fn busy(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::Running | TaskStatus::Waiting)
-}
-
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -95,28 +91,6 @@ impl TrackedRun {
             .contains(id)
     }
 
-    /// Wait until every dependency of `id` has settled (is terminal or gone).
-    /// Boot-time deps already are when a level starts; a dependency added
-    /// live may still be working, and the node must wait for it instead of
-    /// being skipped.
-    pub(super) async fn wait_deps_settled(&self, emitter: &Emitter, id: &str) {
-        let mut rx = emitter.subscribe();
-        loop {
-            let Some(task) = self.task(id) else { return };
-            let snap = emitter.snapshot();
-            if task
-                .depends_on
-                .iter()
-                .all(|d| snap.nodes.get(d).is_none_or(|n| n.status.is_terminal()))
-            {
-                return;
-            }
-            if let Err(tokio::sync::broadcast::error::RecvError::Closed) = rx.recv().await {
-                return;
-            }
-        }
-    }
-
     /// Validate and apply `patch` to the live graph and the snapshot. Returns
     /// the ids of the added nodes, for the caller to [`launch`](Self::launch).
     pub fn apply_patch(
@@ -124,6 +98,7 @@ impl TrackedRun {
         emitter: &Emitter,
         patch: &GraphPatch,
     ) -> std::result::Result<Vec<String>, String> {
+        let _admission = self.admission.lock().expect("admission lock");
         let snap = emitter.snapshot();
         let status = |id: &str| snap.nodes.get(id).map(|n| n.status);
         let mut graph: BTreeMap<String, Task> = self
@@ -137,7 +112,7 @@ impl TrackedRun {
             if graph.remove(id).is_none() {
                 return Err(format!("no node '{id}'"));
             }
-            if status(id).is_some_and(busy) {
+            if status(id).is_some_and(|status| status.is_active()) {
                 return Err(format!(
                     "node '{id}' is working — wait for it or stop it first"
                 ));
@@ -192,7 +167,7 @@ impl TrackedRun {
                 return Err(format!("node '{id}' depends on a node that does not exist"));
             }
             let rewired = before.get(id).is_some_and(|b| b.depends_on != t.depends_on);
-            if rewired && status(id).is_some_and(busy) {
+            if rewired && status(id).is_some_and(|status| status.is_active()) {
                 return Err(format!(
                     "node '{id}' is working — rewire it when it settles"
                 ));
@@ -274,37 +249,5 @@ impl TrackedRun {
             self.mark_downstream_stale(emitter, id);
         }
         Ok(added)
-    }
-
-    /// Run an added node once its inputs settle: skipped when a required
-    /// input did not complete, otherwise a supervised first run.
-    pub async fn launch(&self, emitter: &Emitter, id: &str) {
-        install_death_handlers();
-        self.wait_deps_settled(emitter, id).await;
-        let Some(task) = self.task(id) else { return };
-        if emitter
-            .snapshot()
-            .nodes
-            .get(id)
-            .is_none_or(|n| n.status != TaskStatus::Pending)
-        {
-            return;
-        }
-        if self.blocked(emitter, &task) {
-            emitter.emit(RunEvent::Finished(
-                id,
-                TaskStatus::Skipped,
-                "(a dependency did not complete)",
-            ));
-            emitter.mutate(|st| {
-                if let Some(n) = st.nodes.get_mut(id) {
-                    n.status = TaskStatus::Skipped;
-                    n.finished_at = Some(now_secs());
-                }
-            });
-            return;
-        }
-        self.run_level(emitter, vec![task], false, self.epoch())
-            .await;
     }
 }

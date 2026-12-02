@@ -28,7 +28,7 @@ one clarifying question before generating. One simple task may stay one node.
 name: short-name              # required
 cwd: /absolute/path           # default working directory for tasks
 default_timeout_secs: 1800    # per-task timeout
-max_parallel: 3               # how many tasks of one level run at once
+max_parallel: 3               # how many task executions can run at once
 inputs:                       # values for ${inputs.<name>}
   brief: "what we're doing"
 harnesses:                    # overrides/custom harnesses (usually empty)

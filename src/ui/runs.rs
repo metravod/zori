@@ -211,10 +211,7 @@ pub async fn load_run(
     // No scheduler survives a restart. Queued nodes also need a manual
     // retry, or they would forever block their failed ancestors from rerunning.
     for n in snap.nodes.values_mut() {
-        if matches!(
-            n.status,
-            TaskStatus::Pending | TaskStatus::Running | TaskStatus::Waiting
-        ) {
+        if !n.status.is_terminal() {
             n.status = TaskStatus::Stale;
             n.ask = None;
             for q in &mut n.questions {
@@ -244,7 +241,6 @@ pub async fn load_run(
         ManagedRun {
             emitter: emitter.clone(),
             tracked,
-            op_lock: Arc::new(tokio::sync::Mutex::new(())),
         },
     );
     spawn_persister(emitter.subscribe(), run_dir.clone());

@@ -4,7 +4,7 @@ import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStal
   openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, siblings, activityOf, H, W } from './canvas.js';
 import { nearestOut } from './graph.js';
-import { Icon, STATUS, dur, clock, size, runSecs, nowSecs, firstLine } from './icons.js';
+import { Icon, STATUS, liveNode, dur, clock, size, runSecs, nowSecs, firstLine } from './icons.js';
 
 const Head = ({ title, children }) => html`<div class="ph"><span class="ph-t">${title}</span><span class="ph-a">${children}</span></div>`;
 const Dot = ({ st }) => html`<i class=${'dot st-' + st} />`;
@@ -138,9 +138,9 @@ export function Artifacts({ s }) {
 // ── bottom: Timeline ───────────────────────────────────────────────────────
 export function Timeline({ s }) {
   const t = s.timeline, ns = nodes(s).filter((n) => !n.draft).sort((a, b) => a.x - b.x || a.y - b.y);
-  const starts = ns.flatMap((n) => (n.attempts || []).map((a) => a.started_at));
+  const starts = ns.flatMap((n) => [n.queued_at, ...(n.attempts || []).map((a) => a.queued_at ?? a.started_at)]).filter((x) => x != null);
   const t0 = starts.length ? Math.min(...starts) : (s.snap?.created_at || nowSecs());
-  const tnow = s.snap?.status === 'running' ? nowSecs() : Math.max(t0 + 10, ...ns.flatMap((n) => (n.attempts || []).map((a) => a.ended_at || a.started_at)));
+  const tnow = s.snap?.status === 'running' ? nowSecs() : Math.max(t0 + 10, s.snap?.updated_at || t0);
   const win = Math.max(60, tnow - t0) * 1.04, pct = (sec) => `${(sec / win) * 100}%`;
   const step = [10, 30, 60, 120, 300, 600, 1800, 3600].find((x) => win / x <= 10 * t.zoom) || 3600;
   const opt = (k, label) => html`<label class="ck"><input type="checkbox" checked=${t[k]} onChange=${() => set({ timeline: { ...t, [k]: !t[k] } })} />${label}</label>`;
@@ -154,11 +154,19 @@ export function Timeline({ s }) {
         <div class="tl-hd tl-ticks">${Array.from({ length: Math.floor(win / step) + 1 }, (_, i) => html`<span style=${{ left: pct(i * step) }}>${clock(i * step)}</span>`)}</div>
         ${Array.from({ length: Math.floor(win / step) + 1 }, (_, i) => html`<i class="tl-grid" style=${{ left: pct(i * step) }} />`)}
         ${ns.map((n) => html`<div class=${'tl-lane' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => select(n.id)}>
-          ${t.attempts && (n.attempts || []).map((a, i) => {
-            const end = a.ended_at ?? tnow, kind = a.ended_at ? (a.status || 'done') : 'running';
-            return html`<div class=${'bar st-' + kind} title=${`#${i + 1} ${kind} · ${dur(end - a.started_at)}`} style=${{ left: pct(a.started_at - t0), width: pct(Math.max(2, end - a.started_at)) }}>
-              <span>#${i + 1} ${dur(end - a.started_at)}${kind !== 'done' && kind !== 'running' ? ` (${kind})` : ''}</span></div>`;
+          ${t.attempts && (n.attempts || []).map((a, i, attempts) => {
+            const end = a.ended_at ?? tnow, executionEnd = a.execution_ended_at ?? end;
+            const outcome = a.status || 'running', verdict = a.verdict || outcome;
+            const waitingEnd = a.waiting_ended_at ?? attempts[i + 1]?.queued_at ?? attempts[i + 1]?.started_at ?? n.finished_at ?? tnow;
+            const phase = (kind, from, to) => to > from && html`<div class=${'bar st-' + kind} title=${`#${i + 1} ${kind} · ${dur(to - from)}`} style=${{ left: pct(from - t0), width: pct(to - from) }} />`;
+            return html`
+              ${a.queued_at != null && phase('queued', a.queued_at, a.started_at)}
+              <div class=${'bar st-' + outcome} title=${`#${i + 1} execution · ${dur(executionEnd - a.started_at)} · ${verdict}`} style=${{ left: pct(a.started_at - t0), width: pct(Math.max(1, executionEnd - a.started_at)) }}>
+                <span>#${i + 1} ${dur(executionEnd - a.started_at)}</span></div>
+              ${phase('supervising', executionEnd, end)}
+              ${outcome === 'waiting' && phase('waiting', end, waitingEnd)}`;
           })}
+          ${t.attempts && n.status === 'queued' && n.queued_at != null && html`<div class="bar st-queued" title="Queued" style=${{ left: pct(n.queued_at - t0), width: pct(Math.max(1, tnow - n.queued_at)) }} />`}
           ${t.nudges && (n.nudges || []).map((x) => html`<i class="nudge" style=${{ left: pct(x - t0) }} title="watchdog intervention" />`)}
         </div>`)}
         ${s.snap?.status === 'running' && html`<i class="tl-now" style=${{ left: pct(tnow - t0) }}><b>${clock(tnow - t0)}</b></i>`}
@@ -263,7 +271,7 @@ export function NodePanel({ s }) {
   const st = STATUS[n.status] || STATUS.pending;
   const q = (n.questions || []).find((x) => !x.closed && x.answer == null);
   const send = () => { if (msg.trim()) { steer(id, msg.trim()); setMsg(''); } };
-  const live = ['pending', 'running', 'waiting'].includes(n.status);
+  const live = liveNode(n.status);
   const canSteer = !!q || (['done', 'failed', 'stale', 'stopped'].includes(n.status) && n.session);
   return html`<div class="np">
     <div class="np-h"><b>${n.id}</b><span class="ph-a">
@@ -320,7 +328,7 @@ export function Planner({ s }) {
     <div class="np-body chat" ref=${ref}>
       ${!s.chat && html`<div class="empty">Describe the job. The planner proposes a graph; you place it on the canvas, edit it, run it.</div>`}
       ${(node?.turns || []).map((t) => t.role === 'system' ? null : html`<div class=${'bub ' + (t.role === 'human' ? 'me' : 'ai md')} dangerouslySetInnerHTML=${t.role === 'human' ? undefined : mdHtml(t.text.replace(/```zori-flow[\s\S]*?```/g, '_(graph proposal below)_'))}>${t.role === 'human' ? t.text : null}</div>`)}
-      ${node?.status === 'running' && html`<div class="bub ai typing"><i /><i /><i /></div>`}
+      ${['queued', 'running', 'supervising'].includes(node?.status) && html`<div class="bub ai typing"><i /><i /><i /></div>`}
       ${p && html`<div class="prop"><div class="prop-h"><${Icon} n="planner" s=${13} /> proposal · ${p.spec?.tasks?.length || 0} nodes · ${p.status}</div>
         ${!p.valid && html`<div class="err">${(p.errors || []).join('; ')}</div>`}
         ${p.valid && p.spec?.tasks?.map((t) => html`<div class="prop-n"><b>${t.id}</b><span class="dim">${t.harness}${t.model ? ' · ' + t.model : ''}</span>${(t.depends_on || []).length ? html`<span class="dim">← ${t.depends_on.join(', ')}</span>` : ''}</div>`)}

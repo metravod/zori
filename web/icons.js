@@ -36,13 +36,15 @@ export const Icon = ({ n, s = 14, w = 1.8, cls = '' }) => html`<svg class=${'ic 
 export const STATUS = {
   done: { label: 'done', icon: 'check' }, running: { label: 'running', icon: 'ring' }, failed: { label: 'failed', icon: 'x' },
   stale: { label: 'stale', icon: 'clock' }, waiting: { label: 'waiting', icon: 'pause' }, pending: { label: 'pending', icon: 'clock' },
+  queued: { label: 'queued', icon: 'clock' }, supervising: { label: 'supervising', icon: 'clock' },
   draft: { label: 'draft', icon: 'plus' }, skipped: { label: 'skipped', icon: 'minus' },
   stopped: { label: 'stopped', icon: 'stop' },
 };
+export const liveNode = (status) => ['pending', 'queued', 'running', 'supervising', 'waiting'].includes(status);
 export const nowSecs = () => Math.floor(Date.now() / 1000);
 // Seconds a node has spent running, across all its attempts.
 export function runSecs(n) {
-  if (n.attempts?.length) return n.attempts.reduce((a, s) => a + ((s.ended_at ?? nowSecs()) - s.started_at), 0);
+  if (n.attempts?.length) return n.attempts.reduce((a, s) => a + ((s.execution_ended_at ?? s.ended_at ?? nowSecs()) - s.started_at), 0);
   if (!n.started_at) return 0;
   return (n.finished_at && n.finished_at >= n.started_at ? n.finished_at : nowSecs()) - n.started_at;
 }

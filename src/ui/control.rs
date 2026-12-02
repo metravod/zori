@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::{rerunnable, NodeAction};
 
 /// A boot request: a flow file path plus optional `--input` overrides.
 #[derive(Deserialize)]
@@ -41,25 +42,6 @@ pub(super) struct RerunReq {
     /// the correction. Validated by [`validate_task_edit`] before applying.
     #[serde(default)]
     pub(super) task: Option<serde_json::Value>,
-}
-
-/// A node that may be re-run from scratch. `Done` and `Stale` were always
-/// re-runnable; a `Failed` node is the *main* reason to rerun (fix the
-/// config, try again), and a `Skipped` node (whose producer died) becomes
-/// reachable once its deps are done — rerunning it is the operator's call,
-/// not the server's. `Stopped` too: a stop belongs to the attempt it
-/// interrupted, so the node itself may always be run again. `Pending`/
-/// `Running` are not (the run's own driver owns them), so the UI cannot
-/// double-drive a node mid-flight.
-pub(super) fn rerunnable(status: TaskStatus) -> bool {
-    matches!(
-        status,
-        TaskStatus::Done
-            | TaskStatus::Stale
-            | TaskStatus::Failed
-            | TaskStatus::Skipped
-            | TaskStatus::Stopped
-    )
 }
 
 /// Validate an operator task edit arriving with a rerun: id and topology must
@@ -158,7 +140,7 @@ pub(super) async fn steer(
         // A stopped node keeps its session handle (D12): steering it resumes
         // that session. One stopped before it ever ran has no session — the
         // steer would die inside the worker AFTER the claim flipped the node
-        // to Running, so refuse here instead.
+        // to Queued, so refuse here instead.
         Some(TaskStatus::Stopped)
             if m.emitter.snapshot().nodes.get(&req.node).is_some_and(|n| n.session.is_some()) => {}
         Some(TaskStatus::Waiting) => {
@@ -182,60 +164,20 @@ pub(super) async fn steer(
         return Err(ApiError(StatusCode::BAD_REQUEST, "empty message".into()));
     }
 
-    // Atomically claim the node (Done → Running) so a second click cannot
-    // double-steer: whoever flips it first wins, the loser sees Running and is
-    // rejected. `steer` re-sets Running internally (idempotent) and the worker
-    // holds `op_lock`, serialising this against other ops on the same run.
-    // Review M3: the gate also refuses while the first DAG pass still owes
-    // work to any descendant of this node — steering an ancestor mid-pass
-    // races that work. Deps are NOT checked here (require_deps=false): a
-    // steer resumes the existing session and re-renders nothing from
-    // upstream, so an ancestor that went Stale after this node finished must
-    // not lock the transcript.
     let context = planner_run_context(&state, req.attached_run.as_deref())?;
     let emitter = m.emitter.clone();
-    claim_node(
-        &emitter,
-        &req.node,
-        &[TaskStatus::Done, TaskStatus::Stopped],
-        NodeAction::Steer,
-    )
-    .map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
-    let node = req.node.clone();
-    let text = req.text.clone();
-    // The live canvas the operator sent with this turn (may be absent from an
-    // older client). The planner's next prompt is built on it — see
-    // `TrackedRun::steer`.
-    let graph = req.graph.clone();
-    let lock = m.op_lock.clone();
-    let tracked = m.tracked.clone();
+    let claim = m
+        .tracked
+        .claim_manual(&emitter, &req.node, NodeAction::Steer)
+        .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
     let ack = emitter.snapshot();
-    // (cloned before the move into the worker below — the F09 watcher needs it)
-    let watch = emitter.clone();
-    let handle = tokio::spawn(async move {
-        let _guard = lock.lock().await;
-        if let Err(e) = tracked
-            .steer_with_context(&emitter, &node, &text, graph, &context)
+    tokio::spawn(async move {
+        if let Err(e) = m
+            .tracked
+            .steer_claimed(&emitter, claim, &req.text, req.graph, &context)
             .await
         {
-            eprintln!("steer '{node}' failed: {e:#}");
-        }
-    });
-    // Review F09: never drop the JoinHandle. `TrackedRun::steer` reports its
-    // own errors, but a panic inside this task would leave the node `Running`
-    // with nothing left to move it. On a JoinError, restore the pre-steer
-    // status — the only statuses the gate above admits, so the honest value —
-    // with the failure recorded, so the console shows why.
-    let watch_node = req.node.clone();
-    tokio::spawn(async move {
-        if let Err(e) = handle.await {
-            eprintln!("steer driver for '{watch_node}' died: {e:?}");
-            release_claim(
-                &watch,
-                &watch_node,
-                status,
-                &format!("steer driver died: {e}"),
-            );
+            eprintln!("steer '{}' failed: {e:#}", req.node);
         }
     });
     Ok(Json(ack))
@@ -303,38 +245,10 @@ pub(super) async fn rerun(
     };
 
     let emitter = m.emitter.clone();
-    // Done/Stale/Failed/Skipped/Stopped → Running, atomically (same
-    // double-click guard as steer).
-    let from = &[
-        TaskStatus::Done,
-        TaskStatus::Stale,
-        TaskStatus::Failed,
-        TaskStatus::Skipped,
-        TaskStatus::Stopped,
-    ];
-    // Review F09: claim FIRST, then mutate. The old order applied the
-    // corrected spec (and possibly rewrote the flow YAML on disk) before
-    // attempting the claim, so a request that lost the race returned 409
-    // *after* having changed the run's spec. Now the loser touches nothing.
-    // Review M3+M4: the gate is one atomic mutation that also refuses while a
-    // strict dependency is not `Done` (require_deps=true — a rerun re-renders
-    // its prompt from upstream, so it must wait for them like a first run
-    // does). A failed node in the active level can reserve the barrier
-    // so pending consumers will see its corrected output.
-    let level_retry = if prev == Some(TaskStatus::Failed) {
-        m.tracked
-            .reserve_level_retry(&req.node)
-            .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?
-    } else {
-        None
-    };
-    let (from, action): (&[_], _) = if level_retry.is_some() {
-        (&[TaskStatus::Failed], NodeAction::RetryInLevel)
-    } else {
-        (from, NodeAction::Rerun)
-    };
-    claim_node(&emitter, &req.node, from, action)
-        .map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
+    let claim = m
+        .tracked
+        .claim_manual(&emitter, &req.node, NodeAction::Rerun)
+        .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
 
     // Claim won: only now apply the spec mutation. The in-memory parts are
     // infallible here (the edit was validated above); persistence is
@@ -380,46 +294,10 @@ pub(super) async fn rerun(
         }
     }
 
-    let node = req.node.clone();
-    let lock = m.op_lock.clone();
-    let tracked = m.tracked.clone();
     let ack = emitter.snapshot();
-    // (cloned before the move into the worker below — the F09 watcher needs it)
-    let watch = emitter.clone();
-    let handle = tokio::spawn(async move {
-        let _guard = lock.lock().await;
-        if let Err(e) = tracked.rerun(&emitter, &node).await {
-            eprintln!("rerun '{node}' failed: {e:#}");
-            // Review M4: `TrackedRun::rerun` refuses a node whose strict
-            // deps are not Done *now* — a TOCTOU backstop behind the claim
-            // gate (an op that grabbed the lock first can have reset a
-            // dependency in between). That error arrives before any exec,
-            // with the node still `Running` from the claim: release it back
-            // to its pre-rerun status with the reason, or the node becomes a
-            // zombie. Driver-level failures already recorded `Failed` inside
-            // `rerun`, and `release_claim` only touches a still-`Running`
-            // node, so this is a no-op for them.
-            release_claim(&emitter, &node, prev, &format!("rerun refused: {e}"));
-        }
-    });
-    // Review F09: never drop the JoinHandle. `TrackedRun::rerun` records a
-    // driver error itself, but a *panic* inside the task would leave the node
-    // `Running` forever — nothing else ever touches it again. Watch the
-    // handle: on a JoinError, restore the node to its pre-rerun status with
-    // the failure recorded (keeping the previous status rather than Failed
-    // when we had one is honest: this rerun never really started).
-    let watch_node = req.node.clone();
     tokio::spawn(async move {
-        // Keep the level barrier through panic recovery as well as execution.
-        let _level_retry = level_retry;
-        if let Err(e) = handle.await {
-            eprintln!("rerun driver for '{watch_node}' died: {e:?}");
-            release_claim(
-                &watch,
-                &watch_node,
-                prev,
-                &format!("rerun driver died: {e}"),
-            );
+        if let Err(e) = m.tracked.rerun_claimed(&emitter, claim).await {
+            eprintln!("rerun '{}' failed: {e:#}", req.node);
         }
     });
     Ok(Json(ack))
@@ -430,39 +308,10 @@ pub(super) async fn rerun_stale(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
-    let emitter = m.emitter.clone();
-    let lock = m.op_lock.clone();
-    let tracked = m.tracked.clone();
-    let ack = emitter.snapshot();
-    // Review F09: the node ids `rerun_stale` can claim are exactly the ones
-    // Stale right now (run_all's in-flight nodes are Running, not Stale, so a
-    // later revert can never steal a node another driver owns).
-    let candidates: Vec<String> = ack
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.status == TaskStatus::Stale)
-        .map(|(id, _)| id.clone())
-        .collect();
-    // (cloned before the move into the worker below — the F09 watcher needs it)
-    let watch = emitter.clone();
-    let handle = tokio::spawn(async move {
-        let _guard = lock.lock().await;
-        tracked.rerun_stale(&emitter).await;
-    });
-    // A panic mid-sweep would leave already-claimed nodes `Running` forever;
-    // on a JoinError, roll those back to `Stale` — where they started.
+    let epoch = m.tracked.epoch();
+    let ack = m.emitter.snapshot();
     tokio::spawn(async move {
-        if let Err(e) = handle.await {
-            eprintln!("rerun_stale driver died: {e:?}");
-            for node in candidates {
-                release_claim(
-                    &watch,
-                    &node,
-                    Some(TaskStatus::Stale),
-                    &format!("stale-sweep driver died: {e}"),
-                );
-            }
-        }
+        m.tracked.rerun_stale_at_epoch(&m.emitter, epoch).await;
     });
     Ok(Json(ack))
 }
@@ -475,12 +324,9 @@ pub(super) struct StopReq {
     node: Option<String>,
 }
 
-/// Stop a run or one of its nodes. No `op_lock`: the handler only fires the
-/// run's stop flags — the workers themselves kill their child groups and
-/// settle `Stopped` (an in-flight attempt keeps its session handle, so a
-/// steer can resume it). A `Pending` node's stop is planted and honoured at
-/// admission. Stopping an already-terminal node is a no-op the caller should
-/// not have asked for — refuse it.
+/// Signal the workers to stop. They kill any child groups and settle
+/// `Stopped` while keeping available session handles. Pending workers
+/// can settle before their dependencies finish.
 pub(super) async fn stop(
     State(state): State<std::sync::Arc<AppState>>,
     AxPath(id): AxPath<String>,
@@ -492,7 +338,10 @@ pub(super) async fn stop(
         Some(node) => {
             let status = m.emitter.snapshot().nodes.get(&node).map(|n| n.status);
             match status {
-                Some(s) if !s.is_terminal() => m.tracked.stop_node(&node),
+                Some(s) if !s.is_terminal() => m
+                    .tracked
+                    .request_node_stop(&m.emitter, &node)
+                    .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?,
                 Some(other) => {
                     return Err(ApiError(
                         StatusCode::CONFLICT,
@@ -522,6 +371,7 @@ pub(super) async fn patch_graph(
             "a planner chat has no editable graph".into(),
         ));
     }
+    let epoch = m.tracked.epoch();
     let added = m
         .tracked
         .apply_patch(&m.emitter, &patch)
@@ -531,7 +381,7 @@ pub(super) async fn patch_graph(
     }
     for node in added {
         let (tracked, emitter) = (m.tracked.clone(), m.emitter.clone());
-        tokio::spawn(async move { tracked.launch(&emitter, &node).await });
+        tokio::spawn(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
     }
     Ok(Json(m.emitter.snapshot()))
 }
@@ -570,125 +420,6 @@ fn persist_run_flow(m: &RunHandle) {
 // code path (`plan` + `connectors::resolve`) that a real run will use decides
 // here whether the spec is runnable, so the builder can never save a flow the
 // runner would reject.
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum NodeAction {
-    Steer,
-    Rerun,
-    /// The scheduler will await this retry before launching pending descendants.
-    RetryInLevel,
-}
-
-/// Atomically move a node from one of `from` statuses to `Running`, or
-/// return the reason it cannot be claimed. Under the emitter's lock the
-/// checks and the flip are ONE mutation, so nothing can slip between them
-/// (the old order — check outside, flip inside — let a first-pass level
-/// launch a descendant between the two and double-drive the subtree).
-///
-/// Active descendants prevent changes to a producer whose output they use.
-/// A failed producer reserved in the current level can safely retry with
-/// pending descendants because the scheduler holds those at the barrier.
-/// Reruns also require their strict dependencies to be done before replacing
-/// the previous session and output.
-pub(super) fn claim_node(
-    emitter: &Emitter,
-    node: &str,
-    from: &[TaskStatus],
-    action: NodeAction,
-) -> Result<(), String> {
-    let from = from.to_vec();
-    let node = node.to_string();
-    let mut reason: Option<String> = None;
-    emitter.mutate(|st| {
-        let Some(n) = st.nodes.get(&node) else {
-            reason = Some(format!("no node '{node}'"));
-            return;
-        };
-        if !from.contains(&n.status) {
-            reason = Some(format!(
-                "node '{node}' is busy (now {}), try again",
-                n.status.label()
-            ));
-            return;
-        }
-        if action != NodeAction::Steer {
-            let blockers: Vec<&String> = n
-                .depends_on
-                .iter()
-                .filter(|d| {
-                    !st.nodes
-                        .get(*d)
-                        .is_some_and(|p| p.status == TaskStatus::Done || p.optional)
-                })
-                .collect();
-            if !blockers.is_empty() {
-                let list: Vec<&str> = blockers.iter().map(|s| s.as_str()).collect();
-                reason = Some(format!(
-                    "node '{node}' waits on unfinished dependencies: {}",
-                    list.join(", ")
-                ));
-                return;
-            }
-        }
-        // Transitively: is any descendant still owed work? (edges point
-        // child → parent, so walk children; the DAG guarantees no cycles.)
-        let mut frontier = vec![node.clone()];
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut busy: Vec<&str> = Vec::new();
-        while let Some(cur) = frontier.pop() {
-            for (id, t) in &st.nodes {
-                if !t.depends_on.iter().any(|d| d == &cur) || !seen.insert(id.clone()) {
-                    continue;
-                }
-                if matches!(t.status, TaskStatus::Running | TaskStatus::Waiting)
-                    || (t.status == TaskStatus::Pending && action != NodeAction::RetryInLevel)
-                {
-                    busy.push(id.as_str());
-                }
-                frontier.push(id.clone());
-            }
-        }
-        if !busy.is_empty() {
-            reason = Some(format!(
-                "the run is still working downstream of '{node}': {} — wait for the flow to settle",
-                busy.join(", ")
-            ));
-            return;
-        }
-        if let Some(n) = st.nodes.get_mut(&node) {
-            n.status = TaskStatus::Running;
-        }
-    });
-    reason.map_or(Ok(()), Err)
-}
-
-/// Review F09: undo a claim whose driver died (a `JoinError` on the spawned
-/// task — a panic would otherwise leave the node `Running` forever, with
-/// nothing ever touching it again). The node returns to `prev` — its status
-/// before the claim, which is the honest value to restore since the rerun
-/// never really ran — or `Failed` when no previous status was known, with the
-/// reason recorded in `stderr` rather than swallowed. Only a node still
-/// marked `Running` is rolled back: if a fresh claim has since flipped it,
-/// that driver owns the status now and this stale report must not steal it.
-fn release_claim(emitter: &Emitter, node: &str, prev: Option<TaskStatus>, reason: &str) {
-    let reason = reason.to_string();
-    let restore = prev.unwrap_or(TaskStatus::Failed);
-    let node = node.to_string();
-    emitter.mutate(move |st| {
-        if let Some(n) = st.nodes.get_mut(&node) {
-            if n.status == TaskStatus::Running {
-                n.status = restore;
-                n.stderr = reason.clone();
-                n.finished_at = Some(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
-                );
-            }
-        }
-    });
-}
 
 // --------------------------------------------------------------------------
 // Boot / persistence helpers
@@ -818,49 +549,21 @@ pub(super) async fn boot_flow(
         );
     }
 
+    let epoch = tracked.epoch();
     // Register BEFORE spawning execution so a fast client can GET immediately.
     runs_guard(&state.runs).insert(
         run_id.clone(),
         ManagedRun {
             emitter: emitter.clone(),
             tracked: tracked.clone(),
-            op_lock: Arc::new(tokio::sync::Mutex::new(())),
         },
     );
 
     // Persistence: every broadcast snapshot → state.json. A lagged writer just
     // skips a frame and writes the next; the last write is authoritative.
     spawn_persister(emitter.subscribe(), run_dir);
-    // Execution: run every node, level by level (siblings within a level run
-    // concurrently, capped by the flow's max_parallel). The op_lock is NOT
-    // held here — steering a *done* node must be possible while later levels
-    // still execute. Two drivers can never touch one node: a node that is
-    // currently running is refused by the status gate above, and a node is
-    // terminal once its own exec finishes.
-    let exec_emitter = emitter.clone();
-    let exec_node_report = emitter.clone();
-    let handle = tokio::spawn(async move {
-        tracked.run_all(&exec_emitter).await;
-    });
-    // Review F09: a panic in the execution driver would leave every not-yet
-    // finished node stuck in whatever status it had — a `Running` one stuck
-    // forever. Surface the JoinError and mark still-Running nodes Failed so
-    // the console reflects reality instead of hanging on a phantom task.
     tokio::spawn(async move {
-        if let Err(e) = handle.await {
-            eprintln!("run_all driver died: {e:?}");
-            let snap = exec_node_report.snapshot();
-            for (node, n) in snap.nodes {
-                if n.status == TaskStatus::Running {
-                    release_claim(
-                        &exec_node_report,
-                        &node,
-                        Some(TaskStatus::Failed),
-                        &format!("run driver died: {e}"),
-                    );
-                }
-            }
-        }
+        tracked.run_all_at_epoch(&emitter, epoch).await;
     });
 
     Ok(run_id)

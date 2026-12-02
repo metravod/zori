@@ -2,11 +2,7 @@ use super::*;
 
 /// How to drive one node: a first run (build from scratch) or a resume (steer).
 pub(super) enum ExecMode {
-    /// Build from scratch. Carries the upstream outputs map frozen *before
-    /// this node's level started* so same-level siblings running
-    /// concurrently can never observe each other's output: a
-    /// `${steps.x.output}` without a declared dep fails deterministically
-    /// instead of resolving by scheduler luck.
+    /// Build from scratch with a snapshot of the task's upstream outputs.
     FirstRun { outputs: HashMap<String, String> },
     /// Resume an existing session with this human/system message (the
     /// watchdog's nudges and canned answers take the same path as a steer).
@@ -47,6 +43,18 @@ pub(super) fn verdict_failure(verdict: &Verdict) -> Option<String> {
     }
 }
 
+pub(super) fn verdict_label(verdict: &Verdict) -> &'static str {
+    match verdict {
+        Verdict::Ok => "accepted",
+        Verdict::Ask(_) => "ask",
+        Verdict::Retry(_) => "retry",
+        Verdict::Nudge(_) => "nudge",
+        Verdict::CoddyStepLimit(_) => "coddy-step-limit",
+        Verdict::Incomplete => "incomplete",
+        Verdict::Stopped => "stopped",
+    }
+}
+
 /// A nonce distinguishing artifact files per attempt: a first run is `r0`,
 /// its watchdog retries `r1`, `r2`, …, and every resume (steer, nudge, ask
 /// answer) is the current second — so artifacts never overwrite each other.
@@ -78,6 +86,8 @@ pub(super) fn resumable(session: &Option<SessionRef>) -> bool {
 
 /// Result of one tracked child execution.
 pub(crate) struct TrackedOutcome {
+    pub started_at: u64,
+    pub process: Option<artifacts::ProcessExit>,
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,

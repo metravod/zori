@@ -39,10 +39,14 @@ pub enum RunStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskStatus {
-    /// Not started (its level has not been reached, or it waits on a dep).
+    /// Awaiting dependencies or initial scheduling.
     Pending,
-    /// Child process is running.
+    /// A driver owns the node and is preparing or waiting for execution.
+    Queued,
+    /// The child has started, or a built-in is executing in process.
     Running,
+    /// Execution ended. The driver is collecting output or deciding the next turn.
+    Supervising,
     /// Completed successfully; `output` holds its stdout.
     Done,
     /// Failed (non-zero exit, timeout, or spawn error).
@@ -55,9 +59,7 @@ pub enum TaskStatus {
     Stale,
     /// The agent asked the operator a question (`ASK:`) and the run is
     /// parked waiting for the answer (`ask` holds it). Not terminal: the
-    /// answer resumes the same session and the node finishes. The level
-    /// barrier holds the rest of the flow meanwhile (D3), so a parked
-    /// question pauses exactly its own downstream, nothing else.
+    /// answer queues a turn in the same session. Consumers await its result.
     Waiting,
     /// Stopped by the operator (a run- or node-level stop): the child was
     /// killed with its process group and the attempt settled deliberately —
@@ -77,10 +79,25 @@ impl TaskStatus {
                 | TaskStatus::Stopped
         )
     }
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Running | Self::Supervising | Self::Waiting
+        )
+    }
+
+    /// Statuses in which an open question can still be answered: while the
+    /// turn streams, while its verdict is decided, and while it is parked.
+    pub fn accepts_answers(&self) -> bool {
+        matches!(self, Self::Running | Self::Supervising | Self::Waiting)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             TaskStatus::Pending => "pending",
+            TaskStatus::Queued => "queued",
             TaskStatus::Running => "running",
+            TaskStatus::Supervising => "supervising",
             TaskStatus::Done => "done",
             TaskStatus::Failed => "failed",
             TaskStatus::Skipped => "skipped",
@@ -243,16 +260,22 @@ pub struct FlowProposal {
     pub ts: u64,
 }
 
-/// One stretch of a node in `Running`, for the console's timeline. Opened and
-/// closed centrally in [`Emitter::mutate`] on every status transition, so
-/// first runs, retries, reruns and steers all show up without bookkeeping at
-/// each call site.
+/// One executed turn, from a successful spawn (or built-in execution)
+/// through the supervisor's decision. A parked question can extend beyond it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AttemptSpan {
     pub started_at: u64,
     pub ended_at: Option<u64>,
-    /// The status the span ended in (`done`, `failed`, `waiting`, …).
+    /// The attempt's outcome, independent of the node's eventual status.
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_ended_at: Option<u64>,
 }
 
 /// One DAG node: its identity, status, session handle, transcript and result.
@@ -274,6 +297,8 @@ pub struct TaskNode {
     pub stderr: String,
     pub exit_code: Option<i32>,
     pub progress: Progress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<u64>,
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
     /// The parked question while the node is `Waiting` (the `ASK:` line),
@@ -319,6 +344,7 @@ impl TaskNode {
             stderr: String::new(),
             exit_code: None,
             progress: Progress::default(),
+            queued_at: None,
             started_at: None,
             finished_at: None,
             ask: None,
@@ -390,10 +416,7 @@ impl RunState {
     /// failed or was skipped-by-failure. Optional failures are degraded.
     /// A `Waiting` node keeps the run `Running` while it awaits an answer.
     pub fn recompute_status(&mut self) {
-        let any_alive = self
-            .nodes
-            .values()
-            .any(|n| matches!(n.status, TaskStatus::Running | TaskStatus::Waiting));
+        let any_alive = self.nodes.values().any(|n| n.status.is_active());
         if any_alive {
             self.status = RunStatus::Running;
             return;
@@ -514,14 +537,14 @@ impl Emitter {
     /// Mutate the state under the lock, stamp `updated_at`, recompute the run
     /// status, then broadcast the fresh snapshot. The closure runs while the
     /// lock is held, so keep it cheap.
-    pub fn mutate<F: FnOnce(&mut RunState)>(&self, f: F) {
+    pub fn mutate<F: FnOnce(&mut RunState) -> T, T>(&self, f: F) -> T {
         let mut st = self.state.lock().unwrap();
         let before: Vec<(String, TaskStatus)> = st
             .nodes
             .iter()
             .map(|(id, n)| (id.clone(), n.status))
             .collect();
-        f(&mut st);
+        let result = f(&mut st);
         let now = now_secs();
         for (id, was) in before {
             let Some(n) = st.nodes.get_mut(&id) else {
@@ -530,36 +553,73 @@ impl Emitter {
             if n.status == was {
                 continue;
             }
-            if was == TaskStatus::Running {
+            if n.status == TaskStatus::Queued {
+                n.queued_at = Some(now);
+                n.started_at = None;
+                n.progress = Progress::default();
+                n.exit_code = None;
+            }
+            if was == TaskStatus::Waiting {
+                if let Some(a) = n.attempts.last_mut() {
+                    a.waiting_ended_at = Some(now);
+                }
+            }
+            if n.status.is_terminal() {
+                // A driver error or stop can settle a node outside an ordinary
+                // attempt verdict. Close a span only if execution really began.
                 if let Some(a) = n.attempts.last_mut().filter(|a| a.ended_at.is_none()) {
                     a.ended_at = Some(now);
                     a.status = Some(n.status.label().to_string());
                 }
-            }
-            if n.status == TaskStatus::Running {
-                n.attempts.push(AttemptSpan {
-                    started_at: now,
-                    ended_at: None,
-                    status: None,
-                });
+                if !was.is_terminal() {
+                    n.finished_at = Some(now);
+                }
+            } else {
+                n.finished_at = None;
             }
         }
         st.recompute_status();
-        st.updated_at = now_secs();
+        st.updated_at = now;
         // A broadcast error only means there are no subscribers right now;
         // the state is still correct and persisted by the caller.
         let _ = self.tx.send(st.clone());
+        result
     }
 
-    /// Mark a node's status, keeping `updated_at`/status bookkeeping centralised.
     pub fn set_status(&self, id: &str, status: TaskStatus) {
         self.mutate(|st| {
             if let Some(n) = st.nodes.get_mut(id) {
                 n.status = status;
-                if status == TaskStatus::Running {
-                    n.started_at = Some(now_secs());
-                }
             }
+        });
+    }
+
+    pub(crate) fn start_execution(&self, id: &str, started_at: u64) {
+        let harness = self.mutate(|st| {
+            let n = st.nodes.get_mut(id).expect("claimed node");
+            n.status = TaskStatus::Running;
+            n.started_at = Some(started_at);
+            n.attempts.push(AttemptSpan {
+                started_at,
+                ended_at: None,
+                status: None,
+                verdict: None,
+                queued_at: n.queued_at,
+                execution_ended_at: None,
+                waiting_ended_at: None,
+            });
+            n.harness.clone()
+        });
+        self.emit(RunEvent::Started(id, &harness));
+    }
+
+    pub(crate) fn end_execution(&self, id: &str, ended_at: u64) {
+        self.mutate(|st| {
+            let n = st.nodes.get_mut(id).expect("claimed node");
+            if let Some(a) = n.attempts.last_mut() {
+                a.execution_ended_at = Some(ended_at);
+            }
+            n.status = TaskStatus::Supervising;
         });
     }
 
@@ -663,8 +723,8 @@ mod tests {
     async fn emitter_mutates_and_broadcasts_snapshot() {
         let em = Emitter::new(state());
         let mut rx = em.subscribe();
-        em.set_status("a", TaskStatus::Running);
-        let snap = rx.recv().await.expect("a snapshot after set_status");
+        em.start_execution("a", now_secs());
+        let snap = rx.recv().await.expect("a snapshot after execution starts");
         assert_eq!(snap.nodes["a"].status, TaskStatus::Running);
         assert!(
             snap.nodes["a"].started_at.is_some(),
@@ -678,25 +738,45 @@ mod tests {
         assert_eq!(snap.nodes["a"].turns[0].text, "clarify X");
     }
 
-    // The console's timeline reads attempt spans straight from the snapshot:
-    // every entry into Running opens one, every exit closes it with the
-    // status it ended in, whichever code path flipped the status.
+    // The terminal prompt and the engine share this gate. A question streamed
+    // while Running must stay open through Supervising into Waiting, or the
+    // CLI tears down the prompt and asks again after every child exit.
     #[test]
-    fn status_transitions_record_attempt_spans() {
+    fn open_questions_stay_answerable_through_supervision() {
+        use TaskStatus::*;
+        for status in [Running, Supervising, Waiting] {
+            assert!(status.accepts_answers(), "{status:?}");
+        }
+        for status in [Pending, Queued, Done, Failed, Skipped, Stale, Stopped] {
+            assert!(!status.accepts_answers(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn only_execution_opens_an_attempt_span() {
         let em = Emitter::new(state());
-        em.set_status("a", TaskStatus::Running);
+        em.set_status("a", TaskStatus::Queued);
+        let queued = em.snapshot();
+        assert!(queued.nodes["a"].queued_at.is_some());
+        assert_eq!(queued.nodes["a"].started_at, None);
+        assert_eq!(queued.nodes["a"].finished_at, None);
+        assert!(queued.nodes["a"].attempts.is_empty());
+
+        let now = now_secs();
+        em.start_execution("a", now);
+        em.end_execution("a", now);
+        let supervising = em.snapshot();
+        assert_eq!(supervising.nodes["a"].status, TaskStatus::Supervising);
+        assert_eq!(supervising.nodes["a"].finished_at, None);
+        let attempt = &supervising.nodes["a"].attempts[0];
+        assert_eq!(attempt.execution_ended_at, Some(now));
+        assert_eq!(attempt.ended_at, None, "verdict still pending");
+
         em.set_status("a", TaskStatus::Failed);
-        em.mutate(|st| st.nodes.get_mut("a").unwrap().status = TaskStatus::Running);
-        let spans = em.snapshot().nodes["a"].attempts.clone();
-        assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].status.as_deref(), Some("failed"));
-        assert!(spans[0].ended_at.is_some());
-        assert_eq!(spans[1].ended_at, None, "the live attempt stays open");
-        em.set_status("a", TaskStatus::Done);
-        assert_eq!(
-            em.snapshot().nodes["a"].attempts[1].status.as_deref(),
-            Some("done")
-        );
+        let done = em.snapshot();
+        let attempt = &done.nodes["a"].attempts[0];
+        assert_eq!(attempt.status.as_deref(), Some("failed"));
+        assert_eq!(attempt.ended_at, done.nodes["a"].finished_at);
     }
 
     #[test]

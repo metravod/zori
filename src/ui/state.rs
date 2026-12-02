@@ -1,12 +1,9 @@
 use super::*;
 
-/// One managed run: the observable state, the (immutable) driver that can
-/// re-execute it, and a lock serialising user-initiated operations (steer,
-/// rerun) so two clicks on the same run can't interleave and fight.
+/// One managed run and its observable state.
 pub(super) struct ManagedRun {
     pub(super) emitter: Emitter,
     pub(super) tracked: TrackedRun,
-    pub(super) op_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Model-catalog cache key: the harness's resolved identity (review F11) —
@@ -73,7 +70,6 @@ pub(super) fn lookup(state: &AppState, id: &str) -> Result<RunHandle, ApiError> 
     Ok(RunHandle {
         emitter: m.emitter.clone(),
         tracked: m.tracked.clone(),
-        op_lock: m.op_lock.clone(),
     })
 }
 
@@ -82,7 +78,6 @@ pub(super) fn lookup(state: &AppState, id: &str) -> Result<RunHandle, ApiError> 
 pub(super) struct RunHandle {
     pub(super) emitter: Emitter,
     pub(super) tracked: TrackedRun,
-    pub(super) op_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 /// An HTTP error with an explicit status code and a message body.
