@@ -2870,6 +2870,64 @@ async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A supervisor shutdown can land in the narrow window between admission and
+/// the OS spawn itself. The spawn gate then refuses the prepared command:
+/// no child ever ran, so no execution span exists to close and the attempt
+/// is accounted like a pre-execution stop instead of panicking on the
+/// missing span.
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_after_admission_before_spawn_settles_stopped() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-spawn-gate"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: spawn-gate
+harnesses:
+  never:
+    command: [sh, -c, 'echo must-not-run']
+tasks:
+  - {id: work, harness: never, in: go}
+"#,
+    )
+    .unwrap();
+    let (mut tr, em) = supervised_fixture(&dir, flow).await;
+    let gate = tr.clone();
+    tr.pre_spawn_probe = Some(Arc::new(move |_| gate.shutdown()));
+    tr.run_all(&em).await;
+
+    let s = em.snapshot();
+    let n = &s.nodes["work"];
+    assert_eq!(n.status, TaskStatus::Stopped);
+    assert!(
+        n.stderr.starts_with("interrupted by zori shutdown"),
+        "{:?}",
+        n.stderr
+    );
+    assert!(
+        n.attempts.is_empty(),
+        "no execution span without a spawned child"
+    );
+    assert!(n.finished_at.is_some());
+    assert_eq!(s.status, crate::state::RunStatus::Stopped);
+
+    // One honest "stopped" manifest record — no retry, no child exit. The
+    // prepared attempt dir keeps only its orphaned prompt.txt.
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
+    let attempts = &manifest.tasks["work"].attempts;
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    let stopped = &attempts["stopped"];
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(
+        stopped.error.as_deref(),
+        Some("interrupted by zori shutdown before the attempt started")
+    );
+    assert!(stopped.started_at.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A single-node stop kills just that attempt: its dependents settle
 /// `Skipped` (their input never completed — the dep rule, not the stop),
 /// while untouched nodes run on.
