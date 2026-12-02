@@ -16,7 +16,8 @@ pub(super) struct ManagedRun {
 /// of racing the asynchronous writer.
 #[derive(Clone)]
 pub(super) struct PersisterHandle {
-    pub(super) flush_tx: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    pub(super) flush_tx:
+        tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<std::io::Result<()>>>,
 }
 
 impl PersisterHandle {
@@ -25,7 +26,7 @@ impl PersisterHandle {
         if self.flush_tx.send(tx).is_err() {
             return false;
         }
-        rx.await.is_ok()
+        matches!(rx.await, Ok(Ok(())))
     }
 }
 

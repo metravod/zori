@@ -608,6 +608,7 @@ tasks:
         status: None,
     });
     let b = snapshot.nodes.get_mut("b").unwrap();
+    b.stderr = "earlier diagnostic".into();
     b.ask = Some("ASK: continue?".into());
     b.questions.push(crate::state::OperatorQuestion {
         id: 1,
@@ -647,9 +648,26 @@ tasks:
             n.stderr
         );
     }
+    assert!(snap.nodes["b"].stderr.contains("earlier diagnostic"));
     assert!(snap.nodes["b"].ask.is_none());
     assert!(snap.nodes["b"].questions.iter().all(|q| q.closed));
     assert_eq!(snap.status, crate::state::RunStatus::Stopped);
+    let mut persisted: RunState =
+        serde_json::from_slice(&std::fs::read(run_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(persisted.nodes["a"].status, TaskStatus::Stale);
+    persisted.recompute_status();
+    assert_eq!(persisted.status, crate::state::RunStatus::Stopped);
+    let run = lookup(&state, &id).unwrap();
+    run.tracked.rerun(&run.emitter, "a").await.unwrap();
+    assert_eq!(
+        run.emitter.snapshot().status,
+        crate::state::RunStatus::Stopped
+    );
+    run.tracked.rerun_stale(&run.emitter).await;
+    assert_eq!(
+        run.emitter.snapshot().status,
+        crate::state::RunStatus::Completed
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

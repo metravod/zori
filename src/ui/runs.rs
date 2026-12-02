@@ -145,14 +145,13 @@ pub(super) async fn transcript(
     })))
 }
 
-async fn write_state_snapshot(path: &Path, snap: &RunState) {
-    let json = serde_json::to_vec_pretty(snap).unwrap_or_default();
+async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(snap)?;
     // write-then-rename so a crash mid-write never truncates a
     // previously-good state.json.
     let tmp = path.with_extension("json.tmp");
-    if tokio::fs::write(&tmp, &json).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp, &path).await;
-    }
+    tokio::fs::write(&tmp, &json).await?;
+    tokio::fs::rename(tmp, path).await
 }
 
 /// Spawn a task that writes each snapshot to `<dir>/state.json` until the
@@ -164,34 +163,39 @@ pub(super) fn spawn_persister(
     dir: PathBuf,
 ) -> PersisterHandle {
     let (flush_tx, mut flush_rx) =
-        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::io::Result<()>>>();
     tokio::spawn(async move {
         let path = dir.join("state.json");
+        let mut dirty = None;
         loop {
-            tokio::select! {
-                flush = flush_rx.recv() => {
-                    let Some(ack) = flush else { continue };
-                    let mut latest = None;
-                    loop {
-                        match rx.try_recv() {
-                            Ok(snap) => latest = Some(snap),
-                            Err(broadcast::error::TryRecvError::Empty) => break,
-                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::TryRecvError::Closed) => break,
-                        }
-                    }
-                    if let Some(snap) = latest {
-                        write_state_snapshot(&path, &snap).await;
-                    }
-                    let _ = ack.send(());
+            let ack = tokio::select! {
+                biased;
+                Some(ack) = flush_rx.recv() => Some(ack),
+                msg = rx.recv() => match msg {
+                    Ok(snap) => { dirty = Some(snap); None }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            loop {
+                match rx.try_recv() {
+                    Ok(snap) => dirty = Some(snap),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
                 }
-                msg = rx.recv() => {
-                    match msg {
-                        Ok(snap) => write_state_snapshot(&path, &snap).await,
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
+            }
+            let result = if let Some(snap) = &dirty {
+                let result = write_state_snapshot(&path, snap).await;
+                match &result {
+                    Ok(()) => dirty = None,
+                    Err(e) => eprintln!("warning: writing {}: {e}", path.display()),
                 }
+                result
+            } else {
+                Ok(())
+            };
+            if let Some(ack) = ack {
+                let _ = ack.send(result);
             }
         }
     });
@@ -249,25 +253,21 @@ pub async fn load_run(
     // otherwise a crashed server reloads into a terminal-looking node whose
     // timeline still contains a zombie open attempt.
     let mut interrupted = false;
-    let recovered_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let recovered_at = epoch_secs();
     for n in snap.nodes.values_mut() {
-        if matches!(
-            n.status,
-            TaskStatus::Pending | TaskStatus::Running | TaskStatus::Waiting
-        ) {
+        if !n.status.is_terminal() {
             interrupted = true;
             n.status = TaskStatus::Stale;
             n.ask = None;
-            if n.stderr.trim().is_empty() {
-                n.stderr = "interrupted by zori shutdown or restart; marked stale on reload".into();
-            }
-            if n.finished_at.is_none() {
-                n.finished_at = Some(recovered_at);
-            }
-            if let Some(a) = n.attempts.last_mut().filter(|a| a.ended_at.is_none()) {
+            let reason = "interrupted by zori shutdown or restart; marked stale on reload";
+            n.stderr = if n.stderr.is_empty() {
+                reason.to_owned()
+            } else {
+                format!("{reason}\n{}", n.stderr)
+            };
+            n.recovered_at = Some(recovered_at);
+            n.finished_at = Some(recovered_at);
+            for a in n.attempts.iter_mut().filter(|a| a.ended_at.is_none()) {
                 a.ended_at = Some(recovered_at);
                 a.status = Some(TaskStatus::Stale.label().to_string());
             }
@@ -277,12 +277,11 @@ pub async fn load_run(
         }
     }
     snap.recompute_status();
-    if interrupted && snap.status == crate::state::RunStatus::Completed {
-        // A crash/restart is not a successful completion of the original DAG.
-        // `Stopped` is the existing terminal run state that honestly says the
-        // orchestrator ended before every node finished; individual nodes are
-        // Stale and rerunnable.
-        snap.status = crate::state::RunStatus::Stopped;
+    if interrupted {
+        snap.updated_at = recovered_at;
+        if let Err(e) = write_state_snapshot(&dir.join("state.json"), &snap).await {
+            eprintln!("warning: persisting recovered run '{}': {e}", snap.run_id);
+        }
     }
 
     let run_dir = runs_root.join(&snap.run_id);
