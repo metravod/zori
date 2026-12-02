@@ -5,7 +5,10 @@ by: devin/SWE-2.1
 ---
 # Stale node status after a dead attempt
 
-**Where we got:** implemented on local branch `fix/orchestrator-recovery`.
+**Where we got:** implemented on local branch `fix/orchestrator-recovery`,
+merged with the scheduler rewrite on `integration/orchestrator-scheduler-recovery`
+(merge `765c8d1`). The integration added a spawn-gate regression
+(`0447f36`) and kept the shutdown reason honest at the pre-spawn stop check.
 `zori ui` now owns SIGINT/SIGTERM/SIGHUP shutdown instead of the runner's
 legacy process-exiting death handler. Shutdown closes SSE streams, interrupts
 every managed `TrackedRun` through the existing stop/process-group path, blocks

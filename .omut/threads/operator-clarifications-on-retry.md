@@ -5,7 +5,11 @@ by: devin/SWE-2.1
 ---
 # Preserve operator clarifications across fresh retries
 
-**Where we got:** implemented on local branch `fix/orchestrator-recovery`.
+**Where we got:** implemented on local branch `fix/orchestrator-recovery`,
+merged with the scheduler rewrite on `integration/orchestrator-scheduler-recovery`
+(merge `765c8d1`). In the merged engine the clarification context rides
+`ExecMode::FirstRun.operator_context`, so the fresh-retry prompt still
+carries it alongside the now upstream-only outputs.
 An automatic fresh retry now carries an `# Operator clarifications from the
 interrupted attempt` section in its reconstructed prompt. The section contains
 answered operator questions (question text plus answer) and non-duplicate

@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
+The orchestrator repair for the 2026-12-01 incident is integrated on `integration/orchestrator-scheduler-recovery` (awaiting operator review before main): per-node claims and honest `Queued`/`Supervising`/`Waiting` states replaced the serializing `op_lock`, attempt spans open only after a real spawn, graceful shutdown stops being mis-accounted as a failed attempt, interrupted nodes reload as rerunnable `Stale`, and fresh retries keep operator clarifications. [Stale-status thread](threads/stale-status-after-dead-attempt.md) · [clarifications thread](threads/operator-clarifications-on-retry.md)
+
 Claude Code, pi and Qwen Code are built into main with model selection, streamed replies and session resume. A live Claude Code smoke on the merged code verified `ASK`, session resume and downstream output. The pi and Qwen Code branch reviews exercised their CLIs with local model stubs. [Harness verification](threads/harness-verification.md)
 
 CI gates every push to main and every PR: `cargo fmt --check`, clippy `-D warnings`, `cargo test` and the web unit suites — a regression surfaces before a release tag, not at it. [CI workflow](../.github/workflows/ci.yml)
@@ -48,7 +50,7 @@ Release history and the checks behind each feature are in the [log](log.md).
 **Verified 2026-11-22:** harnesses resolve built-in → `~/.zori/harnesses.yml` → a flow's `harnesses:` block everywhere (CLI listings, console picker, Fleet, planner brief); the ⚓ Fleet stores harness/model pairs in `~/.zori/fleet.json`; workflow skills live in `~/.zori/skills/` (D10, D11). See the [guide](../docs/guide.md#adding-a-harness-the-personal-store).
 **Verified 2026-11-22:** planner chats run in the chosen project folder and proposals merge onto a live canvas (layered tests, no live browser session). See [combined verification](threads/planner-canvas-verification.md).
 **Not verified:** full interactive planner-to-run coverage with real agents. See [console verification](threads/console-verification.md).
-**Known defect:** stopping `zori ui` mid-attempt counts as a failure, starts a retry and leaves `state.json` non-terminal. See the [thread](threads/stale-status-after-dead-attempt.md).
+**Known defect, fixed on the integration branch:** stopping `zori ui` mid-attempt counted as a failure, started a retry and left `state.json` non-terminal — resolved on `integration/orchestrator-scheduler-recovery`, pending operator review and merge to main. See the [thread](threads/stale-status-after-dead-attempt.md).
 
 ## Next
 - Smoke-test pi and Qwen Code through `zori` with configured providers after installing any missing CLI. Verify model discovery, a first turn and console steering. [Harness verification](threads/harness-verification.md)
