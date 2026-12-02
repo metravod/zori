@@ -698,6 +698,25 @@ async fn timeout_kills_a_hung_task_instead_of_hanging() {
     );
 }
 
+/// A descendant can inherit stdin without ever reading it. A blocked write
+/// must not hide the harness's own exit or turn it into a watchdog timeout.
+#[tokio::test]
+async fn failed_leader_with_blocked_stdin_keeps_its_exit_code() {
+    let root = test_runs_root();
+    let mut flow = sh_flow("input-leak", "worker", "exec 3<&0; sleep 12 <&3 & exit 7");
+    flow.tasks[0].in_field = "x".repeat(2 * 1024 * 1024);
+    flow.tasks[0].timeout_secs = Some(2);
+    flow.tasks[0].watchdog = Some(crate::config::Watchdog {
+        retry: Some(0),
+        ..Default::default()
+    });
+    let state = run_fixture(&flow, &root).await;
+    let n = &state.nodes["worker"];
+    assert_eq!(n.status, TaskStatus::Failed);
+    assert_eq!(n.exit_code, Some(7), "{}", n.stderr);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A coddy print-mode run writes its session store (session.json,
 /// tool_calls/, messages.json) while stdout stays silent until the final
 /// answer. The capture loop must surface that store as the node card's
@@ -744,6 +763,7 @@ sleep 5
         node: StopFlag::default(),
         epoch: 0,
         stop_epoch: Arc::new(AtomicU64::new(0)),
+        shutdown: StopFlag::default(),
     };
     let out = tokio::time::timeout(
         Duration::from_secs(30),

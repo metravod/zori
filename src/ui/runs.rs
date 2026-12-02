@@ -100,14 +100,18 @@ pub(super) async fn events(
     // channel carries whole snapshots, so each frame is self-contained: the
     // browser re-renders from the latest it holds. A lagged receiver refetches
     // via GET and simply misses a frame; Closed ends the stream.
+    let shutdown = state.shutdown.clone();
     let stream = async_stream::stream! {
         yield Ok(snap_event(&current));
         let mut rx = rx;
         loop {
-            match rx.recv().await {
-                Ok(snap) => yield Ok(snap_event(&snap)),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            tokio::select! {
+                _ = shutdown.fired() => break,
+                msg = rx.recv() => match msg {
+                    Ok(snap) => yield Ok(snap_event(&snap)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     };
@@ -141,27 +145,80 @@ pub(super) async fn transcript(
     })))
 }
 
+/// Only the console that owns this run may recover or persist its snapshots.
+/// The kernel releases the lock even if that console is killed mid-attempt.
+pub(super) fn lock_run_directory(dir: &Path) -> anyhow::Result<std::fs::File> {
+    #[cfg(unix)]
+    let lock = std::fs::File::open(dir)?;
+    #[cfg(not(unix))]
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".console.lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("cannot take ownership of {}", dir.display()))?;
+    Ok(lock)
+}
+
+pub(super) async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(snap)?;
+    // write-then-rename so a crash mid-write never truncates a
+    // previously-good state.json.
+    let tmp = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp, &json).await?;
+    tokio::fs::rename(tmp, path).await
+}
+
 /// Spawn a task that writes each snapshot to `<dir>/state.json` until the
-/// channel closes (the run's emitter is dropped).
-pub(super) fn spawn_persister(mut rx: broadcast::Receiver<RunState>, dir: PathBuf) {
+/// channel closes (the run's emitter is dropped). The returned handle can ask
+/// the writer to drain every already-queued snapshot and acknowledge — the
+/// shutdown path relies on that instead of racing an asynchronous write.
+pub(super) fn spawn_persister(
+    mut rx: broadcast::Receiver<RunState>,
+    dir: PathBuf,
+    ownership: std::fs::File,
+) -> PersisterHandle {
+    let (flush_tx, mut flush_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::io::Result<()>>>();
     tokio::spawn(async move {
+        let _ownership = ownership;
         let path = dir.join("state.json");
+        let mut dirty = None;
         loop {
-            match rx.recv().await {
-                Ok(snap) => {
-                    let json = serde_json::to_vec_pretty(&snap).unwrap_or_default();
-                    // write-then-rename so a crash mid-write never truncates a
-                    // previously-good state.json.
-                    let tmp = path.with_extension("json.tmp");
-                    if tokio::fs::write(&tmp, &json).await.is_ok() {
-                        let _ = tokio::fs::rename(&tmp, &path).await;
-                    }
+            let ack = tokio::select! {
+                biased;
+                Some(ack) = flush_rx.recv() => Some(ack),
+                msg = rx.recv() => match msg {
+                    Ok(snap) => { dirty = Some(snap); None }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            loop {
+                match rx.try_recv() {
+                    Ok(snap) => dirty = Some(snap),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            }
+            let result = if let Some(snap) = &dirty {
+                let result = write_state_snapshot(&path, snap).await;
+                match &result {
+                    Ok(()) => dirty = None,
+                    Err(e) => eprintln!("warning: writing {}: {e}", path.display()),
+                }
+                result
+            } else {
+                Ok(())
+            };
+            if let Some(ack) = ack {
+                let _ = ack.send(result);
             }
         }
     });
+    PersisterHandle { flush_tx }
 }
 
 /// The run's *effective* inputs as recorded in `manifest.json` (flow defaults
@@ -193,57 +250,88 @@ pub(super) fn manifest_run_inputs(dir: &Path, run_id: &str) -> Vec<(String, Stri
 /// transcript, node statuses and session handles survive; any node that was
 /// `Running` at shutdown cannot resume (its child is gone) and comes back
 /// `Stale` so the human re-runs it. Registered under the stored run id.
-pub async fn load_run(
-    state: std::sync::Arc<AppState>,
-    dir: &Path,
-    runs_root: &Path,
-) -> anyhow::Result<String> {
+pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Result<String> {
     use anyhow::Context;
-    let text = std::fs::read_to_string(dir.join("state.json"))
+    let ownership = lock_run_directory(dir)?;
+    let text = tokio::fs::read_to_string(dir.join("state.json"))
+        .await
         .with_context(|| format!("reading {}/state.json", dir.display()))?;
     let mut snap: RunState = serde_json::from_str(&text).context("parsing state.json")?;
 
-    let flow_text = std::fs::read_to_string(&snap.flow_path)
+    anyhow::ensure!(
+        dir.file_name() == Some(std::ffi::OsStr::new(&snap.run_id)),
+        "stored run id '{}' does not match run directory {}",
+        snap.run_id,
+        dir.display()
+    );
+    let flow_text = tokio::fs::read_to_string(&snap.flow_path)
+        .await
         .with_context(|| format!("flow file missing: {}", snap.flow_path.display()))?;
     let flow: Flow = serde_yaml::from_str(&flow_text).context("parsing flow")?;
     let plan = plan(&flow)?;
 
     // No scheduler survives a restart. Queued nodes also need a manual
     // retry, or they would forever block their failed ancestors from rerunning.
+    // Directly editing the loaded snapshot bypasses the Emitter's transition
+    // hooks, so close their open attempt spans and finish timestamps here —
+    // otherwise a crashed server reloads into a terminal-looking node whose
+    // timeline still contains a zombie open attempt.
+    let mut interrupted = false;
+    let recovered_at = epoch_secs();
     for n in snap.nodes.values_mut() {
         if !n.status.is_terminal() {
+            interrupted = true;
             n.status = TaskStatus::Stale;
             n.ask = None;
+            let reason = "interrupted by zori shutdown or restart; marked stale on reload";
+            n.stderr = if n.stderr.is_empty() {
+                reason.to_owned()
+            } else {
+                format!("{reason}\n{}", n.stderr)
+            };
+            n.recovered_at = Some(recovered_at);
+            n.finished_at = Some(recovered_at);
+            for a in n.attempts.iter_mut().filter(|a| a.ended_at.is_none()) {
+                a.ended_at = Some(recovered_at);
+                a.status = Some(TaskStatus::Stale.label().to_string());
+            }
             for q in &mut n.questions {
                 q.closed = true;
             }
         }
     }
     snap.recompute_status();
+    if interrupted {
+        snap.updated_at = recovered_at;
+        if let Err(e) = write_state_snapshot(&dir.join("state.json"), &snap).await {
+            eprintln!("warning: persisting recovered run '{}': {e}", snap.run_id);
+        }
+    }
 
-    let run_dir = runs_root.join(&snap.run_id);
     let sessions_dir = dir.join("sessions");
     let manifest_inputs = manifest_run_inputs(dir, &snap.run_id);
     let tracked = TrackedRun::new(
         flow.clone(),
         plan.clone(),
         &manifest_inputs,
-        run_dir.clone(),
+        dir.to_owned(),
         sessions_dir,
     )
-    .with_context(|| format!("reinitialising run '{}'", snap.run_id))?;
+    .with_context(|| format!("reinitialising run '{}'", snap.run_id))?
+    .with_external_shutdown();
 
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);
     let id = emitter.snapshot().run_id.clone();
+    let persister = spawn_persister(emitter.subscribe(), dir.to_owned(), ownership);
     runs_guard(&state.runs).insert(
         id.clone(),
         ManagedRun {
             emitter: emitter.clone(),
             tracked,
+            persister,
         },
     );
-    spawn_persister(emitter.subscribe(), run_dir.clone());
 
     // Reloaded runs never auto-execute: the human steers or clicks rerun. But a
     // reloaded run can be advanced by retrying interrupted nodes on demand.
@@ -264,7 +352,7 @@ pub async fn load_existing_runs(
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.is_dir() && path.join("state.json").is_file() {
-            match load_run(state.clone(), &path, runs_root).await {
+            match load_run(state.clone(), &path).await {
                 Ok(id) => loaded.push(id),
                 Err(e) => eprintln!("skipping run {}: {e:#}", path.display()),
             }

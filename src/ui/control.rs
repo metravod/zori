@@ -171,7 +171,9 @@ pub(super) async fn steer(
         .claim_manual(&emitter, &req.node, NodeAction::Steer)
         .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
     let ack = emitter.snapshot();
-    tokio::spawn(async move {
+    // Tracked as a driver so a console shutdown waits for it to settle. The
+    // worker itself always releases the claim (panic included).
+    state.spawn_driver(async move {
         if let Err(e) = m
             .tracked
             .steer_claimed(&emitter, claim, &req.text, req.graph, &context)
@@ -295,7 +297,8 @@ pub(super) async fn rerun(
     }
 
     let ack = emitter.snapshot();
-    tokio::spawn(async move {
+    // Tracked as a driver so a console shutdown waits for it to settle.
+    state.spawn_driver(async move {
         if let Err(e) = m.tracked.rerun_claimed(&emitter, claim).await {
             eprintln!("rerun '{}' failed: {e:#}", req.node);
         }
@@ -310,7 +313,9 @@ pub(super) async fn rerun_stale(
     let m = lookup(&state, &id)?;
     let epoch = m.tracked.epoch();
     let ack = m.emitter.snapshot();
-    tokio::spawn(async move {
+    // Tracked as a driver so a console shutdown waits for the sweep; each
+    // node it claims settles through the same worker path as a manual rerun.
+    state.spawn_driver(async move {
         m.tracked.rerun_stale_at_epoch(&m.emitter, epoch).await;
     });
     Ok(Json(ack))
@@ -381,7 +386,7 @@ pub(super) async fn patch_graph(
     }
     for node in added {
         let (tracked, emitter) = (m.tracked.clone(), m.emitter.clone());
-        tokio::spawn(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
+        state.spawn_driver(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
     }
     Ok(Json(m.emitter.snapshot()))
 }
@@ -435,6 +440,10 @@ pub(super) async fn boot_flow(
     focus: Option<&str>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
+    anyhow::ensure!(
+        !state.shutdown.is_fired(),
+        "console is shutting down; not booting a new run"
+    );
     let flow: Flow = serde_yaml::from_str(flow_text).context("parsing flow YAML")?;
     let full_plan = plan(&flow)?;
 
@@ -495,6 +504,7 @@ pub(super) async fn boot_flow(
     let wanted = crate::artifacts::new_run_id(&flow.name);
     let (run_dir, run_id) = crate::artifacts::reserve_run_dir(&state.runs_root, &wanted)
         .with_context(|| format!("reserving run dir for '{wanted}'"))?;
+    let ownership = super::runs::lock_run_directory(&run_dir)?;
     let sessions_dir = run_dir.join("sessions");
 
     let tracked = TrackedRun::new(
@@ -504,7 +514,8 @@ pub(super) async fn boot_flow(
         run_dir.clone(),
         sessions_dir,
     )
-    .with_context(|| format!("initialising run '{run_id}'"))?;
+    .with_context(|| format!("initialising run '{run_id}'"))?
+    .with_external_shutdown();
 
     let tasks_meta: Vec<crate::state::TaskMeta> = flow
         .tasks
@@ -550,19 +561,37 @@ pub(super) async fn boot_flow(
     }
 
     let epoch = tracked.epoch();
+    // A supervisor can die as soon as the first child spawns. Leave a
+    // recoverable snapshot even if the asynchronous writer never gets a turn.
+    super::runs::write_state_snapshot(&run_dir.join("state.json"), &emitter.snapshot())
+        .await
+        .context("persisting the initial run state")?;
+
+    // Persistence: every broadcast snapshot → state.json. Subscribe before
+    // registration/execution so the writer cannot miss the first transition.
+    let persister = spawn_persister(emitter.subscribe(), run_dir, ownership);
+
     // Register BEFORE spawning execution so a fast client can GET immediately.
     runs_guard(&state.runs).insert(
         run_id.clone(),
         ManagedRun {
             emitter: emitter.clone(),
             tracked: tracked.clone(),
+            persister,
         },
     );
-
-    // Persistence: every broadcast snapshot → state.json. A lagged writer just
-    // skips a frame and writes the next; the last write is authoritative.
-    spawn_persister(emitter.subscribe(), run_dir);
-    tokio::spawn(async move {
+    // Close the boot/shutdown race: a boot already in flight when the signal
+    // arrived may have missed the signal handler's registry snapshot. Such a
+    // run is interrupted immediately; no late child may outlive the console.
+    if state.shutdown.is_fired() {
+        tracked.shutdown();
+    }
+    // Execution: each node launches as soon as its own inputs settle, under
+    // the shared admission lock. No run-level lock is held here, so a manual
+    // steer or rerun on a settled node is not serialized behind other branches;
+    // the state-based claim guarantees one owner per node. Each worker settles
+    // its own node, a panic included.
+    state.spawn_driver(async move {
         tracked.run_all_at_epoch(&emitter, epoch).await;
     });
 

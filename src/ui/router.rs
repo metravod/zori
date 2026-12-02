@@ -37,16 +37,72 @@ pub async fn start(
 
     let state = std::sync::Arc::new(AppState {
         runs: Mutex::new(HashMap::new()),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: runs_root.clone(),
         flows_root: flows_root.clone(),
         models_cache: Mutex::new(HashMap::new()),
         allowed_hosts: AllowedHosts::for_bind(bind),
     });
 
+    // Bind and subscribe before any child can start. In particular, a port
+    // conflict must never leave an initial flow running without its console.
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let signal = crate::runner::shutdown_signal()?;
+
+    // Recovery and reading the initial flow may block on storage. Poll the
+    // signal during startup too, before admitting the initial driver.
+    tokio::pin!(signal);
+    tokio::select! {
+        biased;
+        code = &mut signal => {
+            interrupt_runs(&state);
+            settle_shutdown(&state).await;
+            std::process::exit(code);
+        }
+        ready = load_console_runs(&state, initial_flow, initial_inputs) => ready?,
+    }
+
+    let app = build_router(state.clone());
+    println!(
+        "zori ui on http://{bind}  (runs under {})",
+        runs_root.display()
+    );
+    use std::future::IntoFuture;
+    let stop = state.shutdown.clone();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move { stop.fired().await })
+        .into_future();
+    tokio::pin!(server);
+    let code = tokio::select! {
+        sig = signal => sig,
+        result = &mut server => {
+            interrupt_runs(&state);
+            settle_shutdown(&state).await;
+            return Ok(result?);
+        }
+    };
+    interrupt_runs(&state);
+    // A stalled HTTP connection must not hold the supervisor alive.
+    if tokio::time::timeout(std::time::Duration::from_secs(3), server)
+        .await
+        .is_err()
+    {
+        eprintln!("warning: timed out draining console connections");
+    }
+    settle_shutdown(&state).await;
+    std::process::exit(code);
+}
+
+async fn load_console_runs(
+    state: &std::sync::Arc<AppState>,
+    initial_flow: Option<PathBuf>,
+    initial_inputs: Vec<(String, String)>,
+) -> anyhow::Result<()> {
     // Reload any runs left on disk by a previous server (reopen-across-restart):
     // their transcripts and session handles come back; children that were still
     // running come back `Stale` for the human to re-run.
-    match load_existing_runs(state.clone(), &runs_root).await {
+    match load_existing_runs(state.clone(), &state.runs_root).await {
         Ok(ids) if !ids.is_empty() => {
             println!("reloaded {} prior run(s): {}", ids.len(), ids.join(", "))
         }
@@ -55,7 +111,8 @@ pub async fn start(
     }
 
     if let Some(path) = &initial_flow {
-        let text = std::fs::read_to_string(path)
+        let text = tokio::fs::read_to_string(path)
+            .await
             .with_context(|| format!("reading flow {}", path.display()))?;
         match boot_flow(
             state.clone(),
@@ -70,16 +127,6 @@ pub async fn start(
             Err(e) => eprintln!("warning: could not boot initial flow: {e:#}"),
         }
     }
-
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    println!(
-        "zori ui on http://{bind}  (runs under {})",
-        runs_root.display()
-    );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
     Ok(())
 }
 
@@ -157,7 +204,66 @@ async fn web_file(AxPath(file): AxPath<String>) -> axum::response::Response {
         .into_response()
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    println!("\nshutting down");
+fn interrupt_runs(state: &AppState) {
+    state.shutdown.fire();
+    let tracked: Vec<TrackedRun> = runs_guard(&state.runs)
+        .values()
+        .map(|m| m.tracked.clone())
+        .collect();
+    for run in tracked {
+        run.shutdown();
+    }
+}
+
+/// Give the interrupted workers a bounded window to kill their child groups
+/// and settle, then persist the newest snapshot of every run. A pathological
+/// worker cannot keep the server alive forever: after the deadline every
+/// still-nonterminal node is settled as interrupted so the reload path never
+/// sees a zombie `Running`/`Waiting`/`Pending` status from a graceful stop.
+async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
+    let runs: Vec<(Emitter, PersisterHandle)> = runs_guard(&state.runs)
+        .values()
+        .map(|m| (m.emitter.clone(), m.persister.clone()))
+        .collect();
+    // A node can transiently publish a terminal verdict between attempts.
+    // Wait for the workers themselves (including their final manifest writes).
+    if tokio::time::timeout(std::time::Duration::from_secs(25), state.drivers.closed())
+        .await
+        .is_err()
+    {
+        eprintln!("warning: shutdown settle timed out");
+    }
+    let now = epoch_secs();
+    for (emitter, _) in &runs {
+        if emitter
+            .snapshot()
+            .nodes
+            .values()
+            .any(|n| !n.status.is_terminal())
+        {
+            emitter.mutate(|st| {
+                for n in st.nodes.values_mut() {
+                    if n.status.is_terminal() {
+                        continue;
+                    }
+                    n.status = TaskStatus::Stopped;
+                    n.ask = None;
+                    for q in &mut n.questions {
+                        q.closed = true;
+                    }
+                    n.stderr = format!("interrupted by zori shutdown\n{}", n.stderr);
+                    n.finished_at = Some(now);
+                }
+            });
+        }
+    }
+    futures_util::future::join_all(runs.into_iter().map(|(_, persister)| async move {
+        if !tokio::time::timeout(std::time::Duration::from_secs(3), persister.flush())
+            .await
+            .unwrap_or(false)
+        {
+            eprintln!("warning: shutdown persistence flush failed or timed out");
+        }
+    }))
+    .await;
 }

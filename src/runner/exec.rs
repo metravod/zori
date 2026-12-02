@@ -3,7 +3,13 @@ use super::*;
 /// How to drive one node: a first run (build from scratch) or a resume (steer).
 pub(super) enum ExecMode {
     /// Build from scratch with a snapshot of the task's upstream outputs.
-    FirstRun { outputs: HashMap<String, String> },
+    FirstRun {
+        outputs: HashMap<String, String>,
+        /// Operator answers/clarifications carried into an automatic fresh
+        /// retry. `None` for a genuine first run or a manual rerun, where the
+        /// brief is intentionally reconstructed clean.
+        operator_context: Option<String>,
+    },
     /// Resume an existing session with this human/system message (the
     /// watchdog's nudges and canned answers take the same path as a steer).
     Resume(SessionRef, String),
@@ -86,7 +92,8 @@ pub(super) fn resumable(session: &Option<SessionRef>) -> bool {
 
 /// Result of one tracked child execution.
 pub(crate) struct TrackedOutcome {
-    pub started_at: u64,
+    /// When the child started; `None` when the spawn gate refused the attempt.
+    pub started_at: Option<u64>,
     pub process: Option<artifacts::ProcessExit>,
     pub stdout: String,
     pub stderr: String,
@@ -97,4 +104,25 @@ pub(crate) struct TrackedOutcome {
     /// The operator's stop flag killed the child (distinguished from a
     /// timeout kill so the attempt settles `Stopped`, never `Failed`).
     pub stopped: bool,
+    /// The stop came from supervisor shutdown rather than an operator click.
+    /// Only meaningful when `stopped` is true.
+    pub shutdown: bool,
+    /// A zero-exit leader still pins its group until the protocol verdict.
+    pub(super) exited_group: Option<(GroupRegistration, tokio::process::Child)>,
+}
+
+impl TrackedOutcome {
+    pub(super) fn finish_group(&mut self, terminate: bool) -> std::io::Result<()> {
+        if let Some((group, mut child)) = self.exited_group.take() {
+            if terminate {
+                group.kill_remaining();
+            }
+            // Unregister before reaping: after the wait the pid can be reused.
+            drop(group);
+            child
+                .try_wait()?
+                .ok_or_else(|| std::io::Error::other("expected an exited harness"))?;
+        }
+        Ok(())
+    }
 }

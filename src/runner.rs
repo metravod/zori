@@ -45,6 +45,7 @@ use exec::{
     TrackedOutcome,
 };
 pub use graph::GraphPatch;
+pub use groups::shutdown_signal;
 use groups::{install_death_handlers, GroupRegistration};
 pub(crate) use paths::effective_cwd;
 #[cfg(test)]
@@ -65,7 +66,8 @@ use questions::{publish_questions, question_verdict};
 pub(crate) use run::claim_node;
 pub use run::TrackedRun;
 pub(crate) use run::{rerunnable, NodeAction};
-use util::{new_coddy_session_id, now_secs, StopFlag, StopSet};
+pub(crate) use util::StopFlag;
+use util::{new_coddy_session_id, now_secs, StopSet};
 
 #[cfg(all(test, unix))]
 mod tests;

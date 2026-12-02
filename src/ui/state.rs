@@ -4,6 +4,27 @@ use super::*;
 pub(super) struct ManagedRun {
     pub(super) emitter: Emitter,
     pub(super) tracked: TrackedRun,
+    pub(super) persister: PersisterHandle,
+}
+
+/// A flush request to a run's persistence writer. The writer drains every
+/// snapshot already queued in its broadcast receiver before acknowledging, so
+/// shutdown can persist the final interrupted state deterministically instead
+/// of racing the asynchronous writer.
+#[derive(Clone)]
+pub(super) struct PersisterHandle {
+    pub(super) flush_tx:
+        tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<std::io::Result<()>>>,
+}
+
+impl PersisterHandle {
+    pub(super) async fn flush(&self) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.flush_tx.send(tx).is_err() {
+            return false;
+        }
+        matches!(rx.await, Ok(Ok(())))
+    }
 }
 
 /// Model-catalog cache key: the harness's resolved identity (review F11) —
@@ -13,6 +34,11 @@ type ModelsCacheKey = (String, Vec<String>, Vec<String>);
 /// Shared server state, cheaply cloned into every handler.
 pub struct AppState {
     pub(super) runs: Mutex<HashMap<String, ManagedRun>>,
+    /// A receiver is held until each driver and its panic recovery finish.
+    pub(super) drivers: tokio::sync::watch::Sender<()>,
+    /// Fired once when the console itself is shutting down. SSE streams close
+    /// on it so axum's graceful shutdown cannot wait forever on live clients.
+    pub(super) shutdown: crate::runner::StopFlag,
     /// Root directory under which each run gets `<run-id>/{state.json,sessions}`.
     pub(super) runs_root: PathBuf,
     /// Directory the flow builder saves to (`zori ui --flows-dir`). Saved and
@@ -30,6 +56,19 @@ pub struct AppState {
     /// Review F10: the Host/Origin allow-set derived from the bound address
     /// at startup; see [`boundary_guard`].
     pub(super) allowed_hosts: AllowedHosts,
+}
+
+impl AppState {
+    pub(super) fn spawn_driver(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let guard = self.drivers.subscribe();
+        tokio::spawn(async move {
+            work.await;
+            drop(guard);
+        });
+    }
 }
 
 /// Lock with explicit poison recovery: a poisoned mutex is entered anyway,

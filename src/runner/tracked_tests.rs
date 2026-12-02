@@ -1513,6 +1513,70 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fresh retry is a new process, but it is not a reset of the operator's
+/// decisions: answered questions and later human clarifications are carried
+/// into the reconstructed prompt exactly once.
+#[tokio::test]
+async fn fresh_retry_prompt_preserves_operator_clarifications() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-retry-context"));
+    let flow: Flow = serde_yaml::from_str(r#"
+name: retry-context
+watchdog: {retry: 1, nudges: 0}
+harnesses:
+  codex:
+    command:
+      - sh
+      - -c
+      - |
+        if [ -f asked ]; then exit 7; fi
+        touch asked
+        echo '{"type":"thread.started","thread_id":"session"}'
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"ASK: Which checkout?"}}'
+        echo '{"type":"turn.completed"}'
+tasks:
+  - {id: a, harness: codex, in: implement the original plan}
+"#).unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let operator = async {
+        let mut rx = em.subscribe();
+        while em.snapshot().nodes["a"].status != TaskStatus::Waiting {
+            rx.recv().await.unwrap();
+        }
+        tr.answer(&em, "a", "Use checkout B").await.unwrap();
+        em.append_turn("a", Role::Human, "Keep the deployment local");
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(tr.run_all(&em), operator);
+    })
+    .await
+    .unwrap();
+    let task_dir = dir.join("run/tasks/a");
+    let prompt =
+        |nonce: &str| std::fs::read_to_string(task_dir.join(nonce).join("prompt.txt")).unwrap();
+    let retry = prompt("r1");
+    for text in [
+        "implement the original plan",
+        "Which checkout?",
+        "Use checkout B",
+        "Keep the deployment local",
+    ] {
+        assert_eq!(retry.matches(text).count(), 1, "{retry}");
+    }
+    assert!(!prompt("r0").contains("Use checkout B"));
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Failed);
+
+    // A manual restart gets its own retry budget and context boundary.
+    tr.rerun(&em, "a").await.unwrap();
+    for nonce in ["r0-2", "r1-2"] {
+        let text = prompt(nonce);
+        assert!(
+            !text.contains("Use checkout B") && !text.contains("Keep the deployment local"),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Postmortem bug 1 (tracked driver): both dead zori-review nodes showed
 /// `error: null` with empty stderr. A failed tracked attempt now names
 /// its cause in the manifest, on the node, and in `err.txt`.
@@ -2591,6 +2655,216 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
     assert!(
         tr.admit("a", epoch).is_some(),
         "a stopped node admits a rerun"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_during_pipe_drain_kills_descendant_and_keeps_leader_verdict() {
+    fn running(pid: &str) -> bool {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8(ps.stdout).unwrap();
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-drain"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: drain
+harnesses:
+  fork:
+    command: [sh, -c, 'trap "" TERM; sleep 45 & echo "$$ $!" > pids; echo complete; exit 0']
+tasks:
+  - {id: work, harness: fork, in: go}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let worker = {
+        let (tr, em) = (tr.clone(), em.clone());
+        tokio::spawn(async move { tr.run_all(&em).await })
+    };
+    let descendant = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(pids) = std::fs::read_to_string(dir.join("run/tasks/work/work/pids")) {
+                if let Some((leader, sleeper)) = pids.trim().split_once(' ') {
+                    if !running(leader) && running(sleeper) {
+                        break sleeper.to_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("leader exited while a descendant still owns its pipes");
+    tr.shutdown();
+    tokio::time::timeout(Duration::from_secs(6), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!running(&descendant), "descendant survived shutdown");
+    let state = em.snapshot();
+    assert_eq!(state.nodes["work"].status, TaskStatus::Done);
+    assert_eq!(state.nodes["work"].exit_code, Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protocol_failure_retires_the_group_before_fresh_retry() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failed-protocol-group"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: failed-protocol-group
+watchdog: {retry: 1, nudges: 0}
+harnesses:
+  codex:
+    command:
+      - sh
+      - -c
+      - |
+        if test -f helper.pid; then
+          ps -o stat= -p "$(cat helper.pid)" > retry-observed || :
+          echo '{"type":"item.completed","item":{"type":"agent_message","text":"Retry complete."}}'
+          echo '{"type":"turn.completed"}'
+        else
+          sleep 15 </dev/null >/dev/null 2>&1 &
+          echo $! > helper.pid
+          echo '{"type":"turn.failed","error":{"message":"task failed"}}'
+        fi
+        exit 0
+tasks:
+  - {id: work, harness: codex, in: go}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let observed = std::fs::read_to_string(dir.join("run/tasks/work/work/retry-observed")).unwrap();
+    assert!(
+        observed.trim().is_empty() || observed.trim().starts_with('Z'),
+        "fresh retry overlapped a helper from the failed attempt: {observed}"
+    );
+    assert_eq!(em.snapshot().nodes["work"].status, TaskStatus::Done);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Supervisor shutdown uses the same process-group kill path as an operator
+/// stop, but it is not a failed attempt and it must not consume a watchdog
+/// retry. It is also terminal for this in-memory driver: once shutdown starts,
+/// no later admission may spawn more work.
+#[tokio::test]
+async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
+    let dir = std::env::temp_dir().join(format!("zori-shutdown-run-{}", now_secs()));
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "sleeper".to_string(),
+        crate::config::HarnessOverride {
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "sleep 60".to_string(),
+            ]),
+            ..Default::default()
+        },
+    );
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(2),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "shutdown-run".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(60),
+        max_parallel: Some(1),
+        tasks: vec![
+            Task {
+                harness: "sleeper".into(),
+                in_field: "go".into(),
+                ..echo_task("a", &[])
+            },
+            Task {
+                harness: "sleeper".into(),
+                in_field: "go".into(),
+                ..echo_task("b", &["a"])
+            },
+        ],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let drive = {
+        let (tr, em) = (tr.clone(), em.clone());
+        tokio::spawn(async move { tr.run_all(&em).await })
+    };
+    for _ in 0..100 {
+        if em.snapshot().nodes["a"].status == TaskStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Running);
+
+    // A command admitted before the signal can still be rendering its
+    // prompt. It must never reach the OS spawn after shutdown has returned.
+    let preparing = tr.admit("preparing", tr.epoch()).unwrap();
+    tr.shutdown();
+    assert!(preparing
+        .spawn(&mut Command::new(dir.join("must-never-execute")))
+        .unwrap()
+        .is_none());
+    tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .expect("run_all returns promptly after shutdown")
+        .expect("run_all joins");
+
+    let s = em.snapshot();
+    assert_eq!(s.nodes["a"].status, TaskStatus::Stopped);
+    assert!(
+        s.nodes["a"]
+            .stderr
+            .starts_with("interrupted by zori shutdown"),
+        "{:?}",
+        s.nodes["a"].stderr
+    );
+    assert_eq!(s.nodes["b"].status, TaskStatus::Stopped);
+    assert!(
+        s.nodes["b"].stderr.contains("interrupted by zori shutdown"),
+        "{:?}",
+        s.nodes["b"].stderr
+    );
+    assert_eq!(s.status, crate::state::RunStatus::Stopped);
+
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
+    let attempts = &manifest.tasks["a"].attempts;
+    assert_eq!(
+        attempts.len(),
+        1,
+        "shutdown must not spawn retry r1: {attempts:?}"
+    );
+    assert_eq!(attempts["r0"].status, "stopped");
+    assert!(
+        attempts["r0"]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("interrupted by zori shutdown")),
+        "{:?}",
+        attempts["r0"].error
+    );
+    assert!(
+        tr.admit("a", tr.epoch()).is_none(),
+        "shutdown is terminal for this in-memory driver"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -478,6 +478,8 @@ async fn corrected_model_rejoins_the_active_level_before_the_join() {
     std::fs::create_dir_all(&flows).unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.join("runs"),
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
@@ -560,6 +562,8 @@ async fn manual_reruns_overlap_and_live_nodes_use_the_same_slots() {
     std::fs::create_dir_all(&dir).unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.join("runs"),
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
@@ -702,17 +706,120 @@ tasks:
     .unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.clone(),
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    let id = load_run(state.clone(), &run_dir, &dir).await.unwrap();
+    let id = load_run(state.clone(), &run_dir).await.unwrap();
     let em = lookup(&state, &id).unwrap().emitter;
     assert_eq!(em.snapshot().nodes["b"].status, TaskStatus::Stale);
     assert_eq!(em.snapshot().nodes["c"].status, TaskStatus::Stale);
     claim_node(&em, "a", NodeAction::Rerun).unwrap();
     wait_for_persisted_snapshot(&em).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reloaded_interrupted_nodes_are_stale_with_closed_attempt_spans() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("reload-interrupted"));
+    let run_dir = dir.join("gate-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let flow_path = dir.join("flow.yml");
+    std::fs::write(
+        &flow_path,
+        r#"
+name: recovered
+tasks:
+  - {id: a, harness: echo, in: root}
+  - {id: b, harness: echo, in: middle, depends_on: [a]}
+  - {id: c, harness: echo, in: end, depends_on: [b]}
+"#,
+    )
+    .unwrap();
+    let mut snapshot = gate_emitter([
+        TaskStatus::Running,
+        TaskStatus::Waiting,
+        TaskStatus::Pending,
+    ])
+    .snapshot();
+    snapshot.flow_path = flow_path;
+    let a = snapshot.nodes.get_mut("a").unwrap();
+    a.started_at = Some(100);
+    a.attempts.push(crate::state::AttemptSpan {
+        started_at: 100,
+        ended_at: None,
+        status: None,
+        verdict: None,
+        queued_at: None,
+        // The child was never observed to exit before the crash.
+        execution_ended_at: None,
+        waiting_ended_at: None,
+    });
+    let b = snapshot.nodes.get_mut("b").unwrap();
+    b.stderr = "earlier diagnostic".into();
+    b.ask = Some("ASK: continue?".into());
+    b.questions.push(crate::state::OperatorQuestion {
+        id: 1,
+        text: "continue?".into(),
+        options: vec![],
+        inline: false,
+        answer: None,
+        closed: false,
+    });
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.clone(),
+        flows_root: dir.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+    });
+
+    let id = load_run(state.clone(), &run_dir).await.unwrap();
+    let snap = lookup(&state, &id).unwrap().emitter.snapshot();
+    for id in ["a", "b", "c"] {
+        let n = &snap.nodes[id];
+        assert_eq!(n.status, TaskStatus::Stale, "{id} must not reload zombie");
+        assert!(n.finished_at.is_some(), "{id} has a terminal timestamp");
+        assert!(
+            n.attempts.iter().all(|a| a.ended_at.is_some()),
+            "{id} spans closed"
+        );
+        assert!(
+            n.stderr.contains("interrupted by zori shutdown or restart"),
+            "{id} names the recovery cause: {:?}",
+            n.stderr
+        );
+    }
+    assert!(snap.nodes["b"].stderr.contains("earlier diagnostic"));
+    assert!(snap.nodes["b"].ask.is_none());
+    assert!(snap.nodes["b"].questions.iter().all(|q| q.closed));
+    assert_eq!(snap.status, crate::state::RunStatus::Stopped);
+    let mut persisted: RunState =
+        serde_json::from_slice(&std::fs::read(run_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(persisted.nodes["a"].status, TaskStatus::Stale);
+    persisted.recompute_status();
+    assert_eq!(persisted.status, crate::state::RunStatus::Stopped);
+    let run = lookup(&state, &id).unwrap();
+    run.tracked.rerun(&run.emitter, "a").await.unwrap();
+    assert_eq!(
+        run.emitter.snapshot().status,
+        crate::state::RunStatus::Stopped
+    );
+    run.tracked.rerun_stale(&run.emitter).await;
+    assert_eq!(
+        run.emitter.snapshot().status,
+        crate::state::RunStatus::Completed
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -965,6 +1072,8 @@ async fn live_patch_adds_wires_and_removes_nodes() {
     std::fs::create_dir_all(&flows).unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.join("runs"),
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
@@ -1134,6 +1243,8 @@ async fn rerun_fix_persists_to_the_run_owned_flow_file_across_a_restart() {
     std::fs::create_dir_all(&b).unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.join("runs"),
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
@@ -1161,6 +1272,13 @@ tasks:
         .await
         .unwrap();
     let m = lookup(&state, &run).unwrap();
+    // This current-thread runtime has not polled the spawned driver yet.
+    // Recovery must already be possible if the first worker beats the writer.
+    let first: RunState = serde_json::from_slice(
+        &std::fs::read(state.runs_root.join(&run).join("state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first.nodes["work"].status, TaskStatus::Pending);
     let status = || m.emitter.snapshot().nodes["work"].status;
     let wait_for = |wanted: TaskStatus| async move {
         tokio::time::timeout(std::time::Duration::from_secs(6), async {
@@ -1248,15 +1366,29 @@ tasks:
     let run_dir = m.emitter.snapshot().out_dir.as_ref().unwrap().clone();
     let fresh = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
         runs_root: state.runs_root.clone(),
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    wait_for_persisted_snapshot(&m.emitter).await;
-    let reloaded = load_run(fresh.clone(), &run_dir, &state.runs_root)
-        .await
-        .unwrap();
+    // A second console pointed at this root cannot recover a live owner's run.
+    let root = state.runs_root.clone();
+    assert!(load_run(fresh.clone(), &run_dir).await.is_err());
+    state.drivers.closed().await;
+    let writer = runs_guard(&state.runs)[&run].persister.clone();
+    assert!(writer.flush().await);
+    // A backup beside the live run must not grant another console write
+    // access to the original run by reusing the run_id in its snapshot.
+    let backup = root.join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::copy(run_dir.join("state.json"), backup.join("state.json")).unwrap();
+    assert!(load_run(fresh.clone(), &backup).await.is_err());
+    drop(m);
+    drop(state);
+    writer.flush_tx.closed().await;
+    let reloaded = load_run(fresh.clone(), &run_dir).await.unwrap();
     let rm = lookup(&fresh, &reloaded).unwrap();
     assert_eq!(
         rm.tracked.task("work").unwrap().cwd.as_deref(),

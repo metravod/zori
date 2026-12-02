@@ -290,6 +290,10 @@ pub struct TaskNode {
     #[serde(default)]
     pub depends_on: Vec<String>,
     pub status: TaskStatus,
+    /// A crash-recovered Stale node has unfinished work. Other stale nodes
+    /// previously completed and merely need refreshing after a graph edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<u64>,
     /// Present once the node has run far enough to record a session.
     pub session: Option<SessionRef>,
     pub turns: Vec<Turn>,
@@ -338,6 +342,7 @@ impl TaskNode {
             optional,
             depends_on,
             status: TaskStatus::Pending,
+            recovered_at: None,
             session: None,
             turns: Vec::new(),
             output: String::new(),
@@ -431,10 +436,10 @@ impl RunState {
             .nodes
             .values()
             .any(|n| !n.optional && matches!(n.status, TaskStatus::Failed | TaskStatus::Skipped));
-        let hard_stopped = self
-            .nodes
-            .values()
-            .any(|n| !n.optional && n.status == TaskStatus::Stopped);
+        let hard_stopped = self.nodes.values().any(|n| {
+            (!n.optional && n.status == TaskStatus::Stopped)
+                || (n.status == TaskStatus::Stale && n.recovered_at.is_some())
+        });
         self.status = if hard_failed {
             RunStatus::Failed
         } else if hard_stopped {
@@ -563,6 +568,9 @@ impl Emitter {
                 if let Some(a) = n.attempts.last_mut() {
                     a.waiting_ended_at = Some(now);
                 }
+            }
+            if n.status == TaskStatus::Done {
+                n.recovered_at = None;
             }
             if n.status.is_terminal() {
                 // A driver error or stop can settle a node outside an ordinary
