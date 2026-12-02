@@ -13,13 +13,13 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-11-26
-- [Release v0.4.6](https://github.com/metravod/zori/releases/tag/v0.4.6), four native archives and SHA256SUMS · how: gh release view v0.4.6 --repo metravod/zori · seen 2026-12-01
+- [Release v0.4.7](https://github.com/metravod/zori/releases/tag/v0.4.7), four native archives and SHA256SUMS · how: gh release view v0.4.7 --repo metravod/zori · seen 2026-12-02
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
 The [README](../README.md) now pitches the console first: install plus `zori ui`, a graph drawn on the canvas or proposed by the planner, YAML only as an export. Its [Planned](../README.md#planned) section is now where Compare, the husky kennel (harness + model + cwd + skills as one chip) and a phone-sized console are promised. Two screenshots are pending from the human (`docs/img/`), and the GitHub repo description still needs applying by hand.
 
-The orchestrator repair for the 2026-12-01 incident is integrated on `integration/orchestrator-scheduler-recovery` (awaiting operator review before main): per-node claims and honest `Queued`/`Supervising`/`Waiting` states replaced the serializing `op_lock`, attempt spans open only after a real spawn, graceful shutdown stops being mis-accounted as a failed attempt, interrupted nodes reload as rerunnable `Stale`, and fresh retries keep operator clarifications. [Stale-status thread](threads/stale-status-after-dead-attempt.md) · [clarifications thread](threads/operator-clarifications-on-retry.md)
+The orchestrator repair for the 2026-12-01 incident shipped in v0.4.7 (the D3/D6 amendments still await operator confirmation): per-node claims and honest `Queued`/`Supervising`/`Waiting` states replaced the serializing `op_lock`, attempt spans open only after a real spawn, graceful shutdown stops being mis-accounted as a failed attempt, interrupted nodes reload as rerunnable `Stale`, and fresh retries keep operator clarifications. [Stale-status thread](threads/stale-status-after-dead-attempt.md) · [clarifications thread](threads/operator-clarifications-on-retry.md)
 
 Claude Code, pi and Qwen Code are built into main with model selection, streamed replies and session resume. A live Claude Code smoke on the merged code verified `ASK`, session resume and downstream output. The pi and Qwen Code branch reviews exercised their CLIs with local model stubs. [Harness verification](threads/harness-verification.md)
 
@@ -43,6 +43,7 @@ The canvas no longer shows output-size labels on selected dependencies. [Operato
 
 [v0.3.1](https://github.com/metravod/zori/releases/tag/v0.3.1) shipped the themed timeline filters and Brief `optional` switch. All four archives matched SHA256SUMS, and Homebrew installed 0.3.1. [Browser and release verification](threads/checkbox-theme-restyle.md)
 Release history and the checks behind each feature are in the [log](log.md).
+**2026-12-02:** [v0.4.7](https://github.com/metravod/zori/releases/tag/v0.4.7) shipped the orchestrator scheduler+recovery repair and the console-first README. The first tag push failed on the runners' new clippy 1.100.0 (`type_complexity`); the fix was merged and the unpublished tag moved — the rerun went green on all four targets, every archive matched SHA256SUMS and the linux x86_64 binary reports `zori 0.4.7`. The Homebrew formula updates on the tap's daily run.
 **2026-12-01:** [v0.4.6](https://github.com/metravod/zori/releases/tag/v0.4.6) shipped the Claude Code, pi and Qwen Code harnesses. All four builds passed and every archive matched SHA256SUMS. The Homebrew formula updates on the tap's daily run.
 **2026-12-01:** v0.4.5 sets Coddy's `--permission-mode bypass` on first runs and follow-ups under D15. Tasks can set `ask` or `accept_edits`. Codex uses `-s danger-full-access` and resumes with the stored policy. OpenCode carries `--auto` across turns, and Devin gets `--permission-mode dangerous --respect-workspace-trust false` from the personal store. [Harness permissions](../docs/guide.md#model-selection-differs-per-cli--read-this)
 **Verified 2026-11-26:** F1 (D13) is merged into main: the CLI and console drive `TrackedRun` and share its watchdog, questions and process spawn path; `zori run` retries, nudges and answers `ASK:` on a TTY, unattended with redirected stdin. Live coddy+opencode fan-out/join gave the same result under `zori run` and the console. [F1 verification](threads/f1-one-engine.md)
@@ -52,7 +53,7 @@ Release history and the checks behind each feature are in the [log](log.md).
 **Verified 2026-11-22:** harnesses resolve built-in → `~/.zori/harnesses.yml` → a flow's `harnesses:` block everywhere (CLI listings, console picker, Fleet, planner brief); the ⚓ Fleet stores harness/model pairs in `~/.zori/fleet.json`; workflow skills live in `~/.zori/skills/` (D10, D11). See the [guide](../docs/guide.md#adding-a-harness-the-personal-store).
 **Verified 2026-11-22:** planner chats run in the chosen project folder and proposals merge onto a live canvas (layered tests, no live browser session). See [combined verification](threads/planner-canvas-verification.md).
 **Not verified:** full interactive planner-to-run coverage with real agents. See [console verification](threads/console-verification.md).
-**Known defect, fixed on the integration branch:** stopping `zori ui` mid-attempt counted as a failure, started a retry and left `state.json` non-terminal — resolved on `integration/orchestrator-scheduler-recovery`, pending operator review and merge to main. See the [thread](threads/stale-status-after-dead-attempt.md).
+**Fixed defect, shipped in v0.4.7:** stopping `zori ui` mid-attempt counted as a failure, started a retry and left `state.json` non-terminal — resolved via `integration/orchestrator-scheduler-recovery`, now on main. See the [thread](threads/stale-status-after-dead-attempt.md).
 
 ## Next
 - Smoke-test pi and Qwen Code through `zori` with configured providers after installing any missing CLI. Verify model discovery, a first turn and console steering. [Harness verification](threads/harness-verification.md)
