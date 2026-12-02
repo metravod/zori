@@ -4,7 +4,7 @@
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine } from './icons.js';
-import { W, H } from './graph.js';
+import { W, H, inputKey } from './graph.js';
 
 export { W, H };
 export const canvasApi = { el: null };
@@ -63,7 +63,9 @@ export function activityOf(n) {
   return firstLine(n.output) || n.status;
 }
 
-function Card({ n, sel, single, target, spark, onDown, onPort }) {
+// `flow` renders the card statically in a phone level row: no position, drag,
+// ports or tool bar; a tap calls `onTap`. Desktop callers leave it off.
+export function Card({ n, sel, single, target, spark, onDown, onPort, flow = false, onTap }) {
   const st = STATUS[n.status] || STATUS.pending;
   const fresh = n.born && Date.now() - n.born < 1200;
   const failed = n.status === 'failed';
@@ -71,9 +73,11 @@ function Card({ n, sel, single, target, spark, onDown, onPort }) {
   const liveDevin = n.harness === 'devin' && n.status === 'running';
   const events = n.progress?.activity_events;
   const bytes = n.progress?.bytes || (!liveDevin && n.output?.length) || 0;
-  return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}`}
-      style=${{ left: n.x, top: n.y }} onPointerDown=${(e) => onDown(e, n)} onDblClick=${(e) => { e.stopPropagation(); focusNode(n.id); }}>
-    ${single && html`<div class="card-tools" onPointerDown=${(e) => e.stopPropagation()}>
+  const evs = flow
+    ? { role: 'button', tabIndex: 0, onClick: () => onTap?.(n), onKeyDown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onTap?.(n)) }
+    : { style: { left: n.x, top: n.y }, onPointerDown: (e) => onDown(e, n), onDblClick: (e) => { e.stopPropagation(); focusNode(n.id); } };
+  return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}${flow ? ' flow' : ''}`} ...${evs}>
+    ${single && !flow && html`<div class="card-tools" onPointerDown=${(e) => e.stopPropagation()}>
       ${!n.draft && liveNode(n.status) && html`<button class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
       ${n.draft
         ? html`<button title="Run this node" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /></button>`
@@ -85,7 +89,9 @@ function Card({ n, sel, single, target, spark, onDown, onPort }) {
     </div>`}
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
       <span class="badge"><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span></div>
-    <div class="card-sub">${n.harness} · ${n.model || 'default model'}${n.optional ? html` · <em>optional</em>` : ''}</div>
+    ${flow
+      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${n.optional ? html`<em>optional</em>` : ''}</div>`
+      : html`<div class="card-sub">${n.harness} · ${n.model || 'default model'}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
     <div class="card-metrics">
       <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n))}</span><i />
       <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span>
@@ -95,18 +101,17 @@ function Card({ n, sel, single, target, spark, onDown, onPort }) {
       ${(n.nudges || []).length > 0 && html`<i /><span title="watchdog interventions" class="nud">⚑ ${n.nudges.length}</span>`}
     </div>
     <div class="card-act" title=${activityOf(n)}>${failed ? '>' : '▸'} ${activityOf(n)}</div>
-    ${failed && html`<button class="card-retry" onPointerDown=${(e) => e.stopPropagation()} onClick=${() => rerun(n.id)}><${Icon} n="refresh" s=${12} /> Retry</button>`}
+    ${failed && html`<button class="card-retry" onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Retry</button>`}
     ${ask && html`<span class="card-ask" title="asks you">?</span>`}
     <${Spark} v=${spark || []} st=${n.status} />
-    <div class="port in" />
-    <div class="port out" title="Drag to connect" onPointerDown=${(e) => onPort(e, n)} />
+    ${!flow && html`<div class="port in" />
+    <div class="port out" title="Drag to connect" onPointerDown=${(e) => onPort(e, n)} />`}
   </div>`;
 }
 
 export function siblings(id) {
   const ns = nodes(), n = ns.find((m) => m.id === id);
-  const key = (m) => JSON.stringify([...m.depends_on].sort());
-  const sib = ns.filter((m) => m.id !== id && !m.draft && key(m) === key(n));
+  const sib = ns.filter((m) => m.id !== id && !m.draft && inputKey(m) === inputKey(n));
   return [id, ...sib.map((m) => m.id)].slice(0, 4);
 }
 
@@ -122,7 +127,10 @@ export function Canvas({ s }) {
       set({ view: { ...S.view, x: S.view.x - e.deltaX, y: S.view.y - e.deltaY } });
     };
     ref.current.addEventListener('wheel', wheel, { passive: false });
-    return () => ref.current?.removeEventListener('wheel', wheel);
+    return () => {
+      ref.current?.removeEventListener('wheel', wheel);
+      if (canvasApi.el === ref.current) canvasApi.el = null;
+    };
   }, []);
 
   const bgDown = (e) => {

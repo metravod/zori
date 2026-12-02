@@ -10,6 +10,8 @@ const P = {
   node: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>',
   planner: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
   inbox: '<path d="M6 16v-5a6 6 0 1 1 12 0v5l2 2H4z"/><path d="M10 21h4"/>',
+  bell: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
+  arrowUp: '<path d="M12 19V5M6 11l6-6 6 6"/>',
   play: '<path d="M7 5l11 7-11 7z"/>', stop: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
   compare: '<path d="M8 3v14M5 14l3 3 3-3M16 21V7M13 10l3-3 3 3"/>',

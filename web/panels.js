@@ -3,7 +3,7 @@ import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal,
   openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, siblings, activityOf, H, W } from './canvas.js';
-import { nearestOut } from './graph.js';
+import { nearestOut, freeSpot } from './graph.js';
 import { Icon, STATUS, liveNode, dur, clock, size, runSecs, nowSecs, firstLine } from './icons.js';
 
 const Head = ({ title, children }) => html`<div class="ph"><span class="ph-t">${title}</span><span class="ph-a">${children}</span></div>`;
@@ -13,15 +13,15 @@ const ago = (t) => { const s = nowSecs() - t; return s < 60 ? 'now' : s < 3600 ?
 const mdHtml = (t) => ({ __html: MD.render(t || '') });
 
 // ── left: Runs ─────────────────────────────────────────────────────────────
-export function Runs({ s }) {
+export function Runs({ s, onOpenRun = openRun, onNewCanvas = newCanvas }) {
   const [q, setQ] = useState('');
   const runs = s.runs.filter((r) => !r.chat_title && `${r.flow_name} ${r.run_id}`.includes(q));
-  return html`<${Head} title="Runs"><button title="New canvas" class="ib" onClick=${newCanvas}><${Icon} n="plus" /></button><//>
+  return html`<${Head} title="Runs"><button title="New canvas" class="ib" onClick=${onNewCanvas}><${Icon} n="plus" /></button><//>
     <div class="pad"><input class="inp" placeholder="filter runs…" value=${q} onInput=${(e) => setQ(e.target.value)} /></div>
     <div class="list">
-      <div class=${'row' + (!s.runId ? ' cur' : '')} onClick=${newCanvas}><div class="row-t"><${Icon} n="plus" s=${13} /> New canvas</div><div class="row-s">compose a flow, then ▶ Run</div></div>
+      <div class=${'row' + (!s.runId ? ' cur' : '')} onClick=${onNewCanvas}><div class="row-t"><${Icon} n="plus" s=${13} /> New canvas</div><div class="row-s">compose a flow, then ▶ Run</div></div>
       ${runs.map((r) => html`
-      <div class=${'row' + (r.run_id === s.runId ? ' cur' : '')} onClick=${() => openRun(r.run_id)}>
+      <div class=${'row' + (r.run_id === s.runId ? ' cur' : '')} onClick=${() => onOpenRun(r.run_id)}>
         <div class="row-t"><${Dot} st=${runSt(r.status)} /> ${r.flow_name}</div>
         <div class="row-s">${r.status} · ${r.nodes} nodes · ${ago(r.updated_at)}</div>
       </div>`)}
@@ -29,11 +29,11 @@ export function Runs({ s }) {
 }
 
 // ── left: Pipelines (saved flows) ──────────────────────────────────────────
-export function Pipelines({ s }) {
+export function Pipelines({ s, onOpenPipeline = openPipeline }) {
   return html`<${Head} title="Pipelines"><button class="ib" title="Refresh" onClick=${refreshPipelines}><${Icon} n="refresh" /></button>
       <button class="ib" title="Save the canvas as a pipeline" onClick=${savePipeline}><${Icon} n="plus" /></button><//>
     <div class="list">${s.pipelines.map((p) => html`
-      <div class=${'row' + (s.pipelinePath === p.path && !s.runId ? ' cur' : '')} onClick=${() => openPipeline(p.path)} title=${p.path}>
+      <div class=${'row' + (s.pipelinePath === p.path && !s.runId ? ' cur' : '')} onClick=${() => onOpenPipeline(p.path)} title=${p.path}>
         <div class="row-t"><${Icon} n="pipelines" s=${13} /> ${p.name.replace(/\.ya?ml$/, '')}</div>
         <div class="row-s">${ago(p.modified)}</div>
       </div>`)}
@@ -65,7 +65,12 @@ export function fleetDrag(e, harness, model) {
   });
 }
 export function addCentered(harness, model) {
-  const r = canvasApi.el.getBoundingClientRect(), from = S.sel.length === 1 ? nodes().find((n) => n.id === S.sel[0]) : null;
+  const from = S.sel.length === 1 ? nodes().find((n) => n.id === S.sel[0]) : null;
+  if (!canvasApi.el || canvasApi.el.isConnected === false) {
+    const y = freeSpot(nodes(), 0, 0);
+    return addNode({ harness, model, x: 0, y, ...(from ? { from: from.id } : {}) });
+  }
+  const r = canvasApi.el.getBoundingClientRect();
   const c = toWorld(r.left + r.width / 2, r.top + r.height / 2);
   addNode(from ? { harness, model, x: from.x + 300, y: from.y, from: from.id } : { harness, model, x: Math.round(c.x - W / 2), y: Math.round(c.y - H / 2) });
 }
@@ -250,45 +255,65 @@ function Brief({ n }) {
           ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`}</div>
   </div>`;
 }
-function RerunMenu({ n, up = true }) {
+// `split` (phone): a plain Rerun button next to a menu of other fleet models.
+export function RerunMenu({ n, up = true, current = true, label = 'Rerun', split = false }) {
   const [menu, setMenu] = useState(false);
   const alts = S.fleet.filter((f) => !(f.harness === n.harness && f.model === n.model)).slice(0, 8);
-  return html`<span class="menu-wrap"><button class="btn" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}><${Icon} n="refresh" s=${12} /> Rerun <${Icon} n="chevD" s=${11} /></button>
+  if (split) return html`<button class="btn" onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Rerun</button>
+    <span class="menu-wrap"><button class="btn" aria-expanded=${menu} onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}>Rerun on another model</button>
+    ${menu && html`<div class="menu-scrim" onClick=${(e) => { e.stopPropagation(); setMenu(false); }} /><div class="menu up">
+      ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>on ${f.harness} · ${f.model}</button>`)}
+      ${!alts.length && html`<div class="dim pad">add models to your fleet to retry on them</div>`}</div>`}</span>`;
+  return html`<span class="menu-wrap"><button class="btn" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}><${Icon} n="refresh" s=${12} /> ${label} <${Icon} n="chevD" s=${11} /></button>
     ${menu && html`<div class=${'menu' + (up ? ' up' : '')} onMouseLeave=${() => setMenu(false)}>
-      <button onClick=${(e) => { e.stopPropagation(); rerun(n.id); setMenu(false); }}>Rerun on ${n.model || n.harness}</button>
+      ${current && html`<button onClick=${(e) => { e.stopPropagation(); rerun(n.id); setMenu(false); }}>Rerun on ${n.model || n.harness}</button>`}
       ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>on ${f.harness} · ${f.model}</button>`)}
       ${!alts.length && html`<div class="dim pad">add models to your fleet to retry on them</div>`}</div>`}</span>`;
 }
-export function NodePanel({ s }) {
+// `phone`: full-screen node screen — no prev/next/✕, harness pill header,
+// Transcript/Output/Brief order, node actions above a one-line composer.
+export function NodePanel({ s, phone = false }) {
   const id = s.sel[0], n = nodes(s).find((x) => x.id === id);
   const [tab, setTab] = useState('Transcript');
   const [msg, setMsg] = useState('');
   useEffect(() => { n && setTab(n.draft ? 'Brief' : 'Transcript'); }, [id, !!n?.draft]);
   const bodyRef = useRef();
   useEffect(() => { if (tab === 'Transcript' && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight; }, [id, tab, n?.turns?.length]);
-  if (!n) return html`<${Head} title="Node"><button class="ib" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="empty big">Select a card on the canvas.<br /><span class="dim">Shift-click several to compare.</span></div>`;
+  if (!n) return html`<${Head} title="Node"><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="empty big">Select a card on the canvas.<br /><span class="dim">Shift-click several to compare.</span></div>`;
   const ids = nodes(s).map((x) => x.id), i = ids.indexOf(id);
   const st = STATUS[n.status] || STATUS.pending;
   const q = (n.questions || []).find((x) => !x.closed && x.answer == null);
   const send = () => { if (msg.trim()) { steer(id, msg.trim()); setMsg(''); } };
   const live = liveNode(n.status);
   const canSteer = !!q || (['done', 'failed', 'stale', 'stopped'].includes(n.status) && n.session);
-  return html`<div class="np">
-    <div class="np-h"><b>${n.id}</b><span class="ph-a">
+  return html`<div class=${'np' + (phone ? ' np-phone' : '')}>
+    <div class="np-h"><b>${n.id}</b>${!phone && html`<span class="ph-a">
       <button class="ib" onClick=${() => select(ids[(i - 1 + ids.length) % ids.length])}><${Icon} n="chevL" /></button>
       <button class="ib" onClick=${() => select(ids[(i + 1) % ids.length])}><${Icon} n="chevR" /></button>
-      <button class="ib" onClick=${() => set({ right: null })}><${Icon} n="x" /></button></span></div>
-    <div class="np-sub">${n.harness} · ${n.model || 'default model'}</div>
-    <div class="np-m"><span class=${'pill st-' + n.status}><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span>
+      <button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button></span>`}</div>
+    ${phone
+      ? html`<div class="np-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span> · ${n.model || 'default model'} · <span class=${'st-' + n.status} style=${{ color: 'var(--c)' }}><${Dot} st=${n.status} /> ${st.label}</span></div>`
+      : html`<div class="np-sub">${n.harness} · ${n.model || 'default model'}</div>`}
+    <div class="np-m">${!phone && html`<span class=${'pill st-' + n.status}><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span>`}
       <span><${Icon} n="clock" s=${13} /> ${dur(runSecs(n))}</span><span><${Icon} n="logs" s=${13} /> ${(n.turns || []).length} turns</span>
       <span><${Icon} n="artifacts" s=${13} /> ${size(n.output?.length || 0)}</span>${(n.attempts || []).length > 1 && html`<span>${n.attempts.length} attempts</span>`}</div>
-    <div class="tabs">${['Transcript', 'Brief', 'Output'].map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
+    <div class="tabs">${(phone ? ['Transcript', 'Output', 'Brief'] : ['Transcript', 'Brief', 'Output']).map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
     <div class="np-body" ref=${bodyRef}>
       ${tab === 'Transcript' && html`${q && html`<${AskBox} n=${n} q=${q} />`}<${Transcript} n=${n} />`}
       ${tab === 'Brief' && html`<${Brief} key=${n.id + ":" + n.draft} n=${n} />`}
       ${tab === 'Output' && (n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
     </div>
     ${n.draft ? html`<div class="steer"><div class="row-in"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim">or ▶ Run all new nodes in the top bar</span></div></div>`
+      : phone ? html`<div class="steer steer-phone">
+        <div class="row-in np-acts">
+          ${live && html`<button class="btn stop" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop node</button>`}
+          <${RerunMenu} n=${n} split /></div>
+        <div class="row-in np-compose">
+          <textarea class="inp ta" rows="1" aria-label=${q ? `Answer ${n.id}` : `Steer ${n.id}`} disabled=${!canSteer}
+            placeholder=${q ? '› answer' : canSteer ? 'Steer this agent…' : n.status === 'running' ? 'working — steer once it settles' : 'nothing to steer yet'}
+            value=${msg} onInput=${(e) => setMsg(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
+          <button class="btn pri send-round" aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim()} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button></div>
+      </div>`
       : html`<div class="steer">
       <textarea class="inp ta" rows="2" disabled=${!canSteer} placeholder=${q ? `› answer ${n.id}…` : canSteer ? '› steer the agent (continues its session)…' : n.status === 'running' ? 'working — steer once it settles' : 'nothing to steer yet'}
         value=${msg} onInput=${(e) => setMsg(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
@@ -300,7 +325,7 @@ export function NodePanel({ s }) {
 }
 
 // ── right: Planner (chat with the supermodel) ──────────────────────────────
-export function Planner({ s }) {
+export function Planner({ s, onPlaceProposal = applyProposal }) {
   const [v, setV] = useState('');
   const chats = s.runs.filter((r) => r.chat_title);
   const agents = s.harnesses.filter((h) => h.is_agent && h.supports_model && h.supports_resume);
@@ -317,7 +342,7 @@ export function Planner({ s }) {
   const p = node?.proposal;
   return html`<div class="np"><${Head} title="Planner">
       <select class="inp sm" onChange=${(e) => openChat(e.target.value || null)}><option value="">${s.chat ? '+ new chat' : 'new chat'}</option>${chats.map((c) => html`<option value=${c.run_id} selected=${c.run_id === s.chat}>${c.chat_title || c.run_id}</option>`)}</select>
-      <button class="ib" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
+      <button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
     ${!s.chat && html`<div class="pad col">
       <div class="row-in planner-model-head"><label class="lbl" for="planner-model">Planner model</label>
         <button class="btn" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${editFleet}>Configure fleet</button></div>
@@ -332,7 +357,7 @@ export function Planner({ s }) {
       ${p && html`<div class="prop"><div class="prop-h"><${Icon} n="planner" s=${13} /> proposal · ${p.spec?.tasks?.length || 0} nodes · ${p.status}</div>
         ${!p.valid && html`<div class="err">${(p.errors || []).join('; ')}</div>`}
         ${p.valid && p.spec?.tasks?.map((t) => html`<div class="prop-n"><b>${t.id}</b><span class="dim">${t.harness}${t.model ? ' · ' + t.model : ''}</span>${(t.depends_on || []).length ? html`<span class="dim">← ${t.depends_on.join(', ')}</span>` : ''}</div>`)}
-        ${p.valid && p.status === 'proposed' && html`<div class="row-in"><button class="btn pri" onClick=${() => applyProposal(p)}>Place on canvas</button><button class="btn" onClick=${() => runProposal(p)}>Run as new run</button></div>`}
+        ${p.valid && p.status === 'proposed' && html`<div class="row-in"><button class="btn pri" onClick=${() => onPlaceProposal(p)}>Place on canvas</button><button class="btn" onClick=${() => runProposal(p)}>Run as new run</button></div>`}
         ${p.run_id && html`<button class="btn" onClick=${() => openRun(p.run_id)}>Open ${p.run_id}</button>`}</div>`}
     </div>
     <div class="steer"><textarea class="inp ta" rows="3" placeholder=${s.chat ? '› reply to the planner…' : 'what to do, in which folder…'} value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
@@ -340,7 +365,7 @@ export function Planner({ s }) {
 }
 
 // ── right / dropdown: Attention inbox ──────────────────────────────────────
-function Reply({ n, q }) {
+export function Reply({ n, q }) {
   const [v, setV] = useState('');
   return html`<div class="row-in"><input class="inp" placeholder="reply…" value=${v} onClick=${(e) => e.stopPropagation()} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && v && answer(n.id, v, q.id)} />
     <button class="ib" onClick=${(e) => { e.stopPropagation(); v && answer(n.id, v, q.id); }}><${Icon} n="send" /></button></div>`;
@@ -359,4 +384,4 @@ export function InboxList({ s }) {
       <div class="row-in"><button class="btn pri" onClick=${(e) => { e.stopPropagation(); applyProposal(a.proposal); }}>Place on canvas</button><button class="btn" onClick=${(e) => { e.stopPropagation(); set({ right: 'planner' }); }}>Open chat</button></div>`}
   </div>`)}</div>`;
 }
-export const Inbox = ({ s }) => html`<div class="np"><${Head} title=${`Attention inbox (${attention().length})`}><button class="ib" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="np-body"><${InboxList} s=${s} /></div></div>`;
+export const Inbox = ({ s }) => html`<div class="np"><${Head} title=${`Attention inbox (${attention().length})`}><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="np-body"><${InboxList} s=${s} /></div></div>`;

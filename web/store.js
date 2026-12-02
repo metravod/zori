@@ -10,12 +10,13 @@ const blankFlow = () => ({ name: 'new-flow', tasks: [] });
 export let S = {
   runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
   drafts: {}, pos: {}, spark: {}, logs: [],
-  harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
+  hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
   settings: null, settingsLoading: false, settingsError: null,
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
   left: 'runs', bottom: null, right: null, size: { left: 268, bottom: 232, right: 420 },
   inbox: false, palette: null, compare: null, quick: null, drag: null, toast: null,
+  narrow: false, m: { tab: 'inbox', stacks: { inbox: [], runs: [], launch: [], planner: [], fleet: [] } },
   timeline: { attempts: true, nudges: true, zoom: 1 },
 };
 export function set(patch) {
@@ -46,6 +47,18 @@ export function toast(text, kind = 'info') {
 const fail = (e) => toast(e.message || e, 'error');
 const enc = encodeURIComponent;
 const now = () => Math.floor(Date.now() / 1000);
+
+function writeHash(hash) {
+  if (typeof location === 'undefined') return;
+  if (S.narrow && typeof history !== 'undefined') {
+    try {
+      const base = location.pathname + location.search;
+      history.replaceState(history.state, '', hash ? `${base}#${hash}` : base);
+      return;
+    } catch { /* restrictive embedding: fall back to a normal hash write */ }
+  }
+  location.hash = hash;
+}
 
 // ── derived graph ──────────────────────────────────────────────────────────
 // One list of canvas nodes: run tasks merged with their live snapshot, then
@@ -92,8 +105,8 @@ export async function boot() {
     api('/api/fleet').catch((e) => (fail(e), { models: [] })),
     api('/api/settings').catch((e) => { set({ settingsError: e.message }); fail(e); return null; }),
   ]);
-  set({ harnesses, fleet: fleet.models || [], settings });
-  refreshRuns();
+  set({ harnesses, fleet: fleet.models || [], settings, hostLoaded: true });
+  await refreshRuns();
   refreshPipelines();
   setInterval(refreshRuns, 5000);
   const want = new URLSearchParams(location.hash.slice(1)).get('run');
@@ -163,7 +176,7 @@ function closeStream() { if (es) es.close(); es = null; }
 export async function openRun(id) {
   closeStream();
   set({ runId: id, snap: null, drafts: {}, sel: [], selEdge: null, compare: null, logs: [], spark: {}, conn: 'connecting' });
-  location.hash = `run=${enc(id)}`;
+  writeHash(`run=${enc(id)}`);
   try {
     const [snap, flow] = await Promise.all([api(`/api/runs/${enc(id)}`), api(`/api/runs/${enc(id)}/flow`)]);
     if (S.runId !== id) return;
@@ -199,14 +212,14 @@ async function onSnapshot(id, snap) {
 }
 export function newCanvas() {
   closeStream();
-  location.hash = '';
+  writeHash('');
   set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, pos: {}, sel: [], compare: null, logs: [], conn: 'idle' });
 }
 export async function openPipeline(path) {
   try {
     const { flow } = await api(`/api/flows/open?path=${enc(path)}`);
     closeStream();
-    location.hash = '';
+    writeHash('');
     set({ runId: null, snap: null, flow, drafts: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
     requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
   } catch (e) { fail(e); }
@@ -457,6 +470,17 @@ export function applyProposal(p) {
     setTimeout(() => import('./canvas.js').then((c) => c.fitView()), 80);
   }
   toast(fresh.length ? `Placed ${fresh.length} node${fresh.length > 1 ? 's' : ''} — Run when ready` : 'Nothing new in the proposal');
+}
+export async function rejectProposal(p) {
+  if (!S.chat) return;
+  try {
+    await api(`/api/runs/${enc(S.chat)}/reject-proposal`, { node: 'chat' });
+    const chat = S.chatSnap?.nodes?.chat;
+    if (chat?.proposal && (!p?.hash || chat.proposal.hash === p.hash)) {
+      set({ chatSnap: { ...S.chatSnap, nodes: { ...S.chatSnap.nodes, chat: { ...chat, proposal: { ...chat.proposal, status: 'rejected' } } } } });
+    }
+    toast('Planner proposal rejected');
+  } catch (e) { fail(e); }
 }
 export async function runProposal(p) {
   try {
