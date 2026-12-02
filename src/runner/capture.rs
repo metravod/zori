@@ -179,34 +179,6 @@ pub(super) async fn spawn_captured(
     let mut stopped = false;
     let mut shutdown = false;
 
-    {
-        let mut si = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("no stdin handle"))?;
-        if matches!(prompt_via, PromptVia::Stdin) {
-            let text = stdin_prompt.unwrap_or("");
-            tokio::select! {
-                biased;
-                r = si.write_all(text.as_bytes()) => {
-                    if let Err(e) = r {
-                        if e.kind() != std::io::ErrorKind::BrokenPipe {
-                            emitter.emit(RunEvent::Notice(node_id, &format!("stdin write error: {e}")));
-                        }
-                    }
-                }
-                _ = stop.fired() => {
-                    stopped = true;
-                    shutdown = stop.is_shutdown();
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    emitter.emit(RunEvent::Notice(node_id, &format!("TIMED OUT feeding stdin ({}s)", timeout.as_secs())));
-                    timed_out = true;
-                }
-            }
-        }
-    }
-
     let mut ticker = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -252,9 +224,37 @@ pub(super) async fn spawn_captured(
 
     let mut exit_res = None;
     {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("no stdin handle"))?;
         let wait = groups::wait_for_exit(&mut child);
         tokio::pin!(wait);
-        while !timed_out && !stopped {
+        if matches!(prompt_via, PromptVia::Stdin) {
+            // A descendant may keep stdin open after the harness exits. Observe
+            // the leader here too, before classifying a timeout or shutdown.
+            tokio::select! {
+                biased;
+                r = &mut wait => exit_res = Some(r),
+                r = stdin.write_all(stdin_prompt.unwrap_or("").as_bytes()) => {
+                    if let Err(e) = r {
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            emitter.emit(RunEvent::Notice(node_id, &format!("stdin write error: {e}")));
+                        }
+                    }
+                }
+                _ = stop.fired() => {
+                    stopped = true;
+                    shutdown = stop.is_shutdown();
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    emitter.emit(RunEvent::Notice(node_id, &format!("TIMED OUT feeding stdin ({}s)", timeout.as_secs())));
+                    timed_out = true;
+                }
+            }
+        }
+        drop(stdin);
+        while exit_res.is_none() && !timed_out && !stopped {
             tokio::select! {
                 biased;
                 r = &mut wait => { exit_res = Some(r); break; }
