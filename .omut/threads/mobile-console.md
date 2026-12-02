@@ -56,7 +56,7 @@ by: claude-code/opus-5.5
 | Tab bar on node screen | shell; the origin tab stays active | shell |
 
 ## Skipped (no data in the API, or out of scope)
-- **Cross-run inbox.** The mockup's per-card run name and global counts need nodes from all runs. `attention()`, `answer()` and `rerun()` are bound to `S.runId`, and `RunSummary` has only `status`/`nodes`. Getting them needs N snapshot fetches or a backend field, so the inbox covers only the open run (`boot` opens the latest running one). See Open.
+- **Cross-run inbox.** The mockup's per-card run name and global counts need nodes from all runs. `attention()`, `answer()` and `rerun()` are bound to `S.runId`, and `RunSummary` has only `status`/`nodes`. Getting them needs N snapshot fetches or a backend field, so the inbox covers only the open run (`boot` opens the latest running one). Operator decision, 2026-12-02.
 - **"tailnet" network label.** The server exposes no host or network name, so the phone shows `location.hostname`. No backend change.
 - **Proposal mini-graph.** Decorative; the card text carries the content.
 - **"2 inputs changed" on stale.** There is no per-input change record; the card shows "upstream changed" (`activityOf`).
@@ -68,5 +68,5 @@ by: claude-code/opus-5.5
 
 **Verified:** the API shapes above were read in src/ui/runs.rs, state.rs, proposal.rs and router.rs; web components were read in full.
 **Not verified:** no layout yet; the desktop no-regression check is still to come (web suites + 1440px screenshot before/after).
-**Open:** cross-run inbox via a client fan-out over running runs, or a `RunSummary` count field? Launch = Pipelines + `Run flow`, is that right?
+**Open:** none. Settled by the operator 2026-12-02: the inbox covers the open run only for now (no fan-out, no backend field); Launch = Pipelines list → draft vertical DAG + `Run flow`.
 **Next step:** shell (step 2): `phone.js` with `S.narrow`/`S.m`, top bar, tab bar, `PhoneInbox`, nav and history, panel tabs, `.phone` CSS; commit. Then screens (step 3): `Card flow`, vertical DAG, Compare, NodePanel `phone`, RerunMenu `split`, sticky composer; commit.
