@@ -122,7 +122,10 @@ export function Canvas({ s }) {
       set({ view: { ...S.view, x: S.view.x - e.deltaX, y: S.view.y - e.deltaY } });
     };
     ref.current.addEventListener('wheel', wheel, { passive: false });
-    return () => ref.current?.removeEventListener('wheel', wheel);
+    return () => {
+      ref.current?.removeEventListener('wheel', wheel);
+      if (canvasApi.el === ref.current) canvasApi.el = null;
+    };
   }, []);
 
   const bgDown = (e) => {

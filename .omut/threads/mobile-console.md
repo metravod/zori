@@ -7,7 +7,7 @@ by: claude-code/opus-5.5
 
 **Goal:** a narrow mode (≤768px) for the console. It reuses web/ components and leaves desktop unchanged. Mockups: Inbox, Run (vertical DAG), Node (transcript + steer). Branch `feature/mobile-console`.
 
-**Where we got:** this contract only. No UI code yet.
+**Where we got:** the shell (step 2) is implemented on the branch; the screens (step 3) have not been started.
 
 ## Breakpoint, isolation, navigation
 - `matchMedia('(max-width: 768px)')`, with a change listener, sets `S.narrow`. `App` returns `<Phone>` (new `web/phone.js`) when it is set; otherwise the desktop tree renders untouched. Every phone rule is scoped under `.phone`, with no bare `@media`. Desktop code may gain only optional props (default off), exports, `ph-x` classes and the `bell` icon.
@@ -66,7 +66,7 @@ by: claude-code/opus-5.5
 - **Steer while running.** D12/server allow steer only once a node settles; the composer stays disabled with a hint, as on desktop.
 - **Canvas editing on phone** (drag, wire, double-click add, ⌘K, Timeline, Logs, Artifacts): not in this pass.
 
-**Verified:** the API shapes above were read in src/ui/runs.rs, state.rs, proposal.rs and router.rs; web components were read in full.
-**Not verified:** no layout yet; the desktop no-regression check is still to come (web suites + 1440px screenshot before/after).
+**Verified:** shell web suites are green (128 cases); `cargo fmt --check` is clean; the embedded binary serves `/web/phone.js`. API shapes were read in src/ui/runs.rs, state.rs, proposal.rs and router.rs.
+**Not verified:** no real browser/device layout pass; the desktop no-regression check is still to come (1440px screenshot before/after). Full `cargo test` still has the unrelated `devin_activity_reaches_running_node_without_polluting_its_reply` timeout (266/267 pass).
 **Open:** none. Settled by the operator 2026-12-02: the inbox covers the open run only for now (no fan-out, no backend field); Launch = Pipelines list → draft vertical DAG + `Run flow`.
-**Next step:** shell (step 2): `phone.js` with `S.narrow`/`S.m`, top bar, tab bar, `PhoneInbox`, nav and history, panel tabs, `.phone` CSS; commit. Then screens (step 3): `Card flow`, vertical DAG, Compare, NodePanel `phone`, RerunMenu `split`, sticky composer; commit.
+**Next step:** screens (step 3): `Card flow`, vertical DAG, Compare, NodePanel `phone`, RerunMenu `split`, sticky composer; commit.

@@ -4,6 +4,7 @@ import { S, set, useStore, boot, toggle, attention, urgent, draftCount, runDraft
 import { Canvas, fitView, siblings, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, STATUS, dur, clock, size, runSecs, nowSecs } from './icons.js';
+import { Phone, initPhoneMode } from './phone.js';
 
 const TOOLS = {
   left: [['runs', 'Runs', 1], ['pipelines', 'Pipelines', 2], ['fleet', 'Fleet · harness × model', 3], ['artifacts', 'Artifacts', 4]],
@@ -188,6 +189,7 @@ function App() {
   useEffect(() => { const u = urgent(); const name = s.snap?.flow_name || s.flow.name; document.title = u ? `(${u}) zori · ${name}` : `zori · ${name}`; });
   useEffect(() => { const t = setInterval(() => S.snap?.status === 'running' && set({}), 1000); return () => clearInterval(t); }, []);
   useEffect(() => { if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true); }, [s.settings?.default_cwd]);
+  if (s.narrow) return html`<${Phone} s=${s} />`;
   return html`<div class=${'app' + (s.drag ? ' dragging' : '')}>
     <${Top} s=${s} />
     <div class="main">
@@ -223,5 +225,6 @@ addEventListener('keydown', (e) => {
 });
 
 try { const sz = JSON.parse(localStorage.getItem('zori-size') || 'null'); if (sz) S.size = { ...S.size, ...sz }; } catch { /* default sizes */ }
+initPhoneMode();
 render(html`<${App} />`, document.getElementById('app'));
 boot();

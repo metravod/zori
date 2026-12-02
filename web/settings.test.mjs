@@ -1,7 +1,9 @@
 // Run: node web/settings.test.mjs
 // Tests for settings, cwd propagation and graph serialization.
-import { serverTask, proposedTask, layout } from './graph.js';
+import { serverTask, proposedTask, layout, STEP_Y } from './graph.js';
 import * as store from './store.js';
+import { addCentered } from './panels.js';
+import { canvasApi } from './canvas.js';
 
 let failed = 0, passed = 0;
 const ok = (name, cond, detail = '') => { if (cond) passed++; else { failed++; console.error(`FAIL ${name} ${detail}`); } };
@@ -75,6 +77,13 @@ eq('compose merge serializes dependency from new to old', serverTask(store.S.flo
 reset();
 store.applyProposal({ spec: { tasks: [{ id: 'a', harness: 'probe' }, { id: 'b', harness: 'probe', cwd: '/own' }] } });
 eq('empty canvas proposal resolves cwd', store.S.flow.tasks.map(t => t.cwd), ['/tmp/A', '/own']);
+// Without a live canvas element (the phone shell), Fleet click-add still places nodes at free spots.
+reset();
+canvasApi.el = { isConnected: false };
+addCentered('probe', 'm');
+addCentered('probe', 'm');
+eq('phone fleet fallback stacks free spots', store.S.flow.tasks.map((t) => [t.x, t.y]), [[0, 0], [0, STEP_Y]]);
+canvasApi.el = null;
 // Saving failures preserve the last confirmed setting and release loading.
 globalThis.fetch = async () => new Response('disk full', { status: 500 });
 try { await store.saveSettings('/tmp/B'); ok('save rejects failure', false); } catch (e) { eq('save exposes failure', e.message, 'disk full'); }
@@ -104,6 +113,14 @@ globalThis.fetch = async p => {
 };
 await store.rerun('a');
 eq('late queued acknowledgement keeps newer live status', store.S.snap, finished);
+// Phone inbox rejection uses the existing proposal-close endpoint and closes the card optimistically.
+let seenPath, seenBody;
+globalThis.fetch = async (path, opts) => { seenPath = path; seenBody = JSON.parse(opts.body); return new Response(JSON.stringify({ ok: true })); };
+store.set({ chat: 'chat-1', chatSnap: { nodes: { chat: { proposal: { hash: 'h1', status: 'proposed' } } } } });
+await store.rejectProposal({ hash: 'h1' });
+eq('reject proposal posts to the chat run endpoint', seenPath, '/api/runs/chat-1/reject-proposal');
+eq('reject proposal sends the chat node', seenBody, { node: 'chat' });
+eq('reject proposal closes the local card', store.S.chatSnap.nodes.chat.proposal.status, 'rejected');
 globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimeout;
 
 if (failed) { console.error(`settings: ${failed} failed, ${passed} passed`); process.exit(1); }
