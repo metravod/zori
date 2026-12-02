@@ -250,17 +250,19 @@ pub(super) fn manifest_run_inputs(dir: &Path, run_id: &str) -> Vec<(String, Stri
 /// transcript, node statuses and session handles survive; any node that was
 /// `Running` at shutdown cannot resume (its child is gone) and comes back
 /// `Stale` so the human re-runs it. Registered under the stored run id.
-pub async fn load_run(
-    state: std::sync::Arc<AppState>,
-    dir: &Path,
-    runs_root: &Path,
-) -> anyhow::Result<String> {
+pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Result<String> {
     use anyhow::Context;
     let ownership = lock_run_directory(dir)?;
     let text = std::fs::read_to_string(dir.join("state.json"))
         .with_context(|| format!("reading {}/state.json", dir.display()))?;
     let mut snap: RunState = serde_json::from_str(&text).context("parsing state.json")?;
 
+    anyhow::ensure!(
+        dir.file_name() == Some(std::ffi::OsStr::new(&snap.run_id)),
+        "stored run id '{}' does not match run directory {}",
+        snap.run_id,
+        dir.display()
+    );
     let flow_text = std::fs::read_to_string(&snap.flow_path)
         .with_context(|| format!("flow file missing: {}", snap.flow_path.display()))?;
     let flow: Flow = serde_yaml::from_str(&flow_text).context("parsing flow")?;
@@ -304,14 +306,13 @@ pub async fn load_run(
         }
     }
 
-    let run_dir = runs_root.join(&snap.run_id);
     let sessions_dir = dir.join("sessions");
     let manifest_inputs = manifest_run_inputs(dir, &snap.run_id);
     let tracked = TrackedRun::new(
         flow.clone(),
         plan.clone(),
         &manifest_inputs,
-        run_dir.clone(),
+        dir.to_owned(),
         sessions_dir,
     )
     .with_context(|| format!("reinitialising run '{}'", snap.run_id))?
@@ -320,7 +321,7 @@ pub async fn load_run(
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);
     let id = emitter.snapshot().run_id.clone();
-    let persister = spawn_persister(emitter.subscribe(), run_dir.clone(), ownership);
+    let persister = spawn_persister(emitter.subscribe(), dir.to_owned(), ownership);
     runs_guard(&state.runs).insert(
         id.clone(),
         ManagedRun {
@@ -350,7 +351,7 @@ pub async fn load_existing_runs(
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.is_dir() && path.join("state.json").is_file() {
-            match load_run(state.clone(), &path, runs_root).await {
+            match load_run(state.clone(), &path).await {
                 Ok(id) => loaded.push(id),
                 Err(e) => eprintln!("skipping run {}: {e:#}", path.display()),
             }

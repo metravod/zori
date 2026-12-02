@@ -570,7 +570,7 @@ tasks:
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
-    let id = load_run(state.clone(), &run_dir, &dir).await.unwrap();
+    let id = load_run(state.clone(), &run_dir).await.unwrap();
     let em = lookup(&state, &id).unwrap().emitter;
     assert_eq!(em.snapshot().nodes["b"].status, TaskStatus::Stale);
     assert_eq!(em.snapshot().nodes["c"].status, TaskStatus::Stale);
@@ -635,7 +635,7 @@ tasks:
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
 
-    let id = load_run(state.clone(), &run_dir, &dir).await.unwrap();
+    let id = load_run(state.clone(), &run_dir).await.unwrap();
     let snap = lookup(&state, &id).unwrap().emitter.snapshot();
     for id in ["a", "b", "c"] {
         let n = &snap.nodes[id];
@@ -1234,14 +1234,20 @@ tasks:
     });
     // A second console pointed at this root cannot recover a live owner's run.
     let root = state.runs_root.clone();
-    assert!(load_run(fresh.clone(), &run_dir, &root).await.is_err());
+    assert!(load_run(fresh.clone(), &run_dir).await.is_err());
     state.drivers.closed().await;
     let writer = runs_guard(&state.runs)[&run].persister.clone();
     assert!(writer.flush().await);
+    // A backup beside the live run must not grant another console write
+    // access to the original run by reusing the run_id in its snapshot.
+    let backup = root.join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::copy(run_dir.join("state.json"), backup.join("state.json")).unwrap();
+    assert!(load_run(fresh.clone(), &backup).await.is_err());
     drop(m);
     drop(state);
     writer.flush_tx.closed().await;
-    let reloaded = load_run(fresh.clone(), &run_dir, &root).await.unwrap();
+    let reloaded = load_run(fresh.clone(), &run_dir).await.unwrap();
     let rm = lookup(&fresh, &reloaded).unwrap();
     assert_eq!(
         rm.tracked.task("work").unwrap().cwd.as_deref(),
