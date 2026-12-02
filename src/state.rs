@@ -86,6 +86,12 @@ impl TaskStatus {
         )
     }
 
+    /// Statuses in which an open question can still be answered: while the
+    /// turn streams, while its verdict is decided, and while it is parked.
+    pub fn accepts_answers(&self) -> bool {
+        matches!(self, Self::Running | Self::Supervising | Self::Waiting)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             TaskStatus::Pending => "pending",
@@ -730,6 +736,20 @@ mod tests {
         assert_eq!(snap.nodes["a"].turns.len(), 1);
         assert_eq!(snap.nodes["a"].turns[0].role, Role::Human);
         assert_eq!(snap.nodes["a"].turns[0].text, "clarify X");
+    }
+
+    // The terminal prompt and the engine share this gate. A question streamed
+    // while Running must stay open through Supervising into Waiting, or the
+    // CLI tears down the prompt and asks again after every child exit.
+    #[test]
+    fn open_questions_stay_answerable_through_supervision() {
+        use TaskStatus::*;
+        for status in [Running, Supervising, Waiting] {
+            assert!(status.accepts_answers(), "{status:?}");
+        }
+        for status in [Pending, Queued, Done, Failed, Skipped, Stale, Stopped] {
+            assert!(!status.accepts_answers(), "{status:?}");
+        }
     }
 
     #[test]

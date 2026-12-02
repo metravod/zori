@@ -328,7 +328,7 @@ export function Planner({ s }) {
     <div class="np-body chat" ref=${ref}>
       ${!s.chat && html`<div class="empty">Describe the job. The planner proposes a graph; you place it on the canvas, edit it, run it.</div>`}
       ${(node?.turns || []).map((t) => t.role === 'system' ? null : html`<div class=${'bub ' + (t.role === 'human' ? 'me' : 'ai md')} dangerouslySetInnerHTML=${t.role === 'human' ? undefined : mdHtml(t.text.replace(/```zori-flow[\s\S]*?```/g, '_(graph proposal below)_'))}>${t.role === 'human' ? t.text : null}</div>`)}
-      ${node?.status === 'running' && html`<div class="bub ai typing"><i /><i /><i /></div>`}
+      ${['queued', 'running', 'supervising'].includes(node?.status) && html`<div class="bub ai typing"><i /><i /><i /></div>`}
       ${p && html`<div class="prop"><div class="prop-h"><${Icon} n="planner" s=${13} /> proposal · ${p.spec?.tasks?.length || 0} nodes · ${p.status}</div>
         ${!p.valid && html`<div class="err">${(p.errors || []).join('; ')}</div>`}
         ${p.valid && p.spec?.tasks?.map((t) => html`<div class="prop-n"><b>${t.id}</b><span class="dim">${t.harness}${t.model ? ' · ' + t.model : ''}</span>${(t.depends_on || []).length ? html`<span class="dim">← ${t.depends_on.join(', ')}</span>` : ''}</div>`)}

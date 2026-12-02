@@ -1219,10 +1219,7 @@ impl TrackedRun {
             let Some(n) = st.nodes.get_mut(id) else {
                 return;
             };
-            if !matches!(
-                n.status,
-                TaskStatus::Running | TaskStatus::Supervising | TaskStatus::Waiting
-            ) {
+            if !n.status.accepts_answers() {
                 return;
             }
             let mut matching = n.questions.iter_mut().filter(|q| {

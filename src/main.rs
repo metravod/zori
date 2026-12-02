@@ -373,7 +373,8 @@ async fn answer_questions(tracked: &runner::TrackedRun, emitter: &Emitter) -> Re
     loop {
         let snapshot = emitter.snapshot();
         let Some((id, question)) = snapshot.nodes.iter().find_map(|(id, node)| {
-            matches!(node.status, TaskStatus::Waiting | TaskStatus::Running)
+            node.status
+                .accepts_answers()
                 .then(|| {
                     node.questions
                         .iter()
@@ -418,7 +419,7 @@ async fn answer_questions(tracked: &runner::TrackedRun, emitter: &Emitter) -> Re
                 _ = updates.recv() => {
                     let current = emitter.snapshot();
                     let node = &current.nodes[id];
-                    let still_open = matches!(node.status, TaskStatus::Waiting | TaskStatus::Running)
+                    let still_open = node.status.accepts_answers()
                         && node.questions.iter().any(|q| q.id == question.id && !q.closed && q.answer.is_none());
                     if !still_open {
                         eprintln!();
