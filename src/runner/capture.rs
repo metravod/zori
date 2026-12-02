@@ -195,8 +195,6 @@ pub(super) async fn spawn_captured(
         }
     }
 
-    let wait = child.wait();
-    tokio::pin!(wait);
     let mut ticker = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -240,51 +238,55 @@ pub(super) async fn spawn_captured(
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     live.tick().await;
 
-    let mut exit_res: Option<std::io::Result<std::process::ExitStatus>> = None;
-    while !timed_out && !stopped {
-        tokio::select! {
-            biased;
-            r = &mut wait => { exit_res = Some(r); break; }
-            _ = stop.fired() => {
-                shutdown = stop.is_shutdown();
-                let reason = if shutdown {
-                    "zori shutdown — killing group"
-                } else {
-                    "stopped by operator — killing group"
-                };
-                emitter.emit(RunEvent::Notice(node_id, reason));
-                stopped = true;
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                let evidence = activity.as_mut().and_then(|a| a.take_recent(Instant::now(), std::time::SystemTime::now()));
-                if let Some(reason) = evidence {
-                    deadline = tokio::time::Instant::now() + EXTENSION;
-                    let note = format!("[watchdog] {reason}. Deadline extended by 10 minutes.");
-                    emitter.emit(RunEvent::Notice(node_id, &note));
-                    emitter.append_turn(node_id, Role::System, note);
-                    emitter.mutate(|st| if let Some(n) = st.nodes.get_mut(node_id) { n.nudges.push(now_secs()) });
-                } else {
-                    timed_out = true;
+    let mut exit_res = None;
+    {
+        let wait = groups::wait_for_exit(&mut child);
+        tokio::pin!(wait);
+        while !timed_out && !stopped {
+            tokio::select! {
+                biased;
+                r = &mut wait => { exit_res = Some(r); break; }
+                _ = stop.fired() => {
+                    shutdown = stop.is_shutdown();
+                    let reason = if shutdown {
+                        "zori shutdown — killing group"
+                    } else {
+                        "stopped by operator — killing group"
+                    };
+                    emitter.emit(RunEvent::Notice(node_id, reason));
+                    stopped = true;
                 }
-            }
-            _ = ticker.tick() => {
-                let secs = start.elapsed().as_secs();
-                // Transcript bytes while a coddy session is the only output;
-                // pipe bytes for every harness that streams.
-                emitter.emit(RunEvent::Progress(node_id, secs,
-                    session_live.as_ref().map_or(out_buf.bytes(), |s| s.bytes as usize)));
-                push_progress(secs, session_live.as_ref(), devin_live.as_ref());
-            }
-            _ = live.tick() => {
-                if let Some(activity) = &mut activity {
-                    if let Some(fresh) = activity.poll() {
-                        session_live = Some(fresh);
-                    }
-                    if let Some(fresh) = activity.poll_devin() {
-                        devin_live = Some(fresh);
+                _ = tokio::time::sleep_until(deadline) => {
+                    let evidence = activity.as_mut().and_then(|a| a.take_recent(Instant::now(), std::time::SystemTime::now()));
+                    if let Some(reason) = evidence {
+                        deadline = tokio::time::Instant::now() + EXTENSION;
+                        let note = format!("[watchdog] {reason}. Deadline extended by 10 minutes.");
+                        emitter.emit(RunEvent::Notice(node_id, &note));
+                        emitter.append_turn(node_id, Role::System, note);
+                        emitter.mutate(|st| if let Some(n) = st.nodes.get_mut(node_id) { n.nudges.push(now_secs()) });
+                    } else {
+                        timed_out = true;
                     }
                 }
-                push_progress(start.elapsed().as_secs(), session_live.as_ref(), devin_live.as_ref());
+                _ = ticker.tick() => {
+                    let secs = start.elapsed().as_secs();
+                    // Transcript bytes while a coddy session is the only output;
+                    // pipe bytes for every harness that streams.
+                    emitter.emit(RunEvent::Progress(node_id, secs,
+                        session_live.as_ref().map_or(out_buf.bytes(), |s| s.bytes as usize)));
+                    push_progress(secs, session_live.as_ref(), devin_live.as_ref());
+                }
+                _ = live.tick() => {
+                    if let Some(activity) = &mut activity {
+                        if let Some(fresh) = activity.poll() {
+                            session_live = Some(fresh);
+                        }
+                        if let Some(fresh) = activity.poll_devin() {
+                            devin_live = Some(fresh);
+                        }
+                    }
+                    push_progress(start.elapsed().as_secs(), session_live.as_ref(), devin_live.as_ref());
+                }
             }
         }
     }
@@ -296,16 +298,37 @@ pub(super) async fn spawn_captured(
             &format!("TIMED OUT after {}s — killing group", timeout.as_secs()),
         ));
     }
-    if timed_out || stopped {
+    if timed_out || stopped || matches!(exit_res, Some(Err(_))) {
         group.kill_group().await;
-        let _ = tokio::time::timeout(Duration::from_secs(10), &mut wait).await;
+        // Also terminates the direct child on platforms without process groups.
+        let _ = child.start_kill();
+    }
+    #[cfg(unix)]
+    if matches!(exit_res, Some(Ok(false))) {
+        // A failed harness must not leave tools running into the fresh retry.
+        group.kill_remaining();
     }
 
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        let _ = (&mut stdout_task).await;
-        let _ = (&mut stderr_task).await;
-    })
-    .await;
+    let drain = async {
+        let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+    };
+    {
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            _ = &mut drain => {}
+            _ = stop.fired(), if !stopped && !timed_out => {
+                // The leader exited independently. Keep its verdict, but end
+                // the remaining group before releasing the pid or retrying.
+                group.kill_group().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                #[cfg(unix)]
+                group.kill_remaining();
+            }
+        }
+    }
     stdout_task.abort();
     stderr_task.abort();
 
@@ -314,12 +337,13 @@ pub(super) async fn spawn_captured(
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();
 
+    drop(group);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
     let (success, exit_code) = if timed_out || stopped {
         (false, None)
     } else {
-        let st = exit_res
-            .unwrap()
-            .with_context(|| format!("waiting on '{node_id}'"))?;
+        exit_res.expect("observed child exit")?;
+        let st = status.with_context(|| format!("reaping '{node_id}'"))??;
         (st.success(), st.code())
     };
 

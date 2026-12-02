@@ -22,6 +22,14 @@ impl GroupRegistration {
         Self { pgid }
     }
 
+    #[cfg(unix)]
+    pub(super) fn kill_remaining(&self) {
+        if let Some(pg) = self.pgid {
+            // The leader has not been reaped, so its group ID cannot be reused.
+            unsafe { libc::killpg(pg, libc::SIGKILL) };
+        }
+    }
+
     /// SIGTERM the group, give it a moment to exit on its own, then SIGKILL.
     /// Reaching the whole group (not just the direct child) is the point: the
     /// agent CLIs spawn their own tool subprocesses.
@@ -35,6 +43,47 @@ impl GroupRegistration {
             unsafe { libc::killpg(pg, libc::SIGKILL) };
         }
     }
+}
+
+/// Observe the leader's exit without releasing its pid. Descendants can keep
+/// an output pipe open after that exit. Until capture has drained or killed
+/// them it must still be safe to address the original process group.
+#[cfg(unix)]
+pub(super) async fn wait_for_exit(child: &mut tokio::process::Child) -> std::io::Result<bool> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let pid = child.id().expect("unreaped child");
+    let mut changes = signal(SignalKind::child())?;
+    loop {
+        // WNOHANG leaves si_pid zero when no exit is available. Subscribe
+        // before the check so a child exiting during the check wakes us.
+        {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if result == -1 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if unsafe { info.si_pid() } != 0 {
+                return Ok(info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0);
+            }
+        }
+        changes.recv().await;
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) async fn wait_for_exit(child: &mut tokio::process::Child) -> std::io::Result<bool> {
+    child.wait().await.map(|s| s.success())
 }
 
 impl Drop for GroupRegistration {

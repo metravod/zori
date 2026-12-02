@@ -182,6 +182,11 @@ tasks:
         .unwrap();
     assert!(pid_exists(sleeper_pid));
 
+    // An established request with a stalled body must not prevent the final
+    // snapshot or keep the supervisor alive after its workers have exited.
+    use std::io::Write;
+    let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stalled, "POST /api/runs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{").unwrap();
     signal(server_pid, "-TERM");
     let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
         .await

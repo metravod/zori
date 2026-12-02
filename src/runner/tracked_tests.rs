@@ -2452,6 +2452,60 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_during_pipe_drain_kills_descendant_and_keeps_leader_verdict() {
+    fn running(pid: &str) -> bool {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8(ps.stdout).unwrap();
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-drain"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: drain
+harnesses:
+  fork:
+    command: [sh, -c, 'trap "" TERM; sleep 45 & echo "$$ $!" > pids; echo complete; exit 0']
+tasks:
+  - {id: work, harness: fork, in: go}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let worker = {
+        let (tr, em) = (tr.clone(), em.clone());
+        tokio::spawn(async move { tr.run_all(&em).await })
+    };
+    let descendant = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(pids) = std::fs::read_to_string(dir.join("run/tasks/work/work/pids")) {
+                if let Some((leader, sleeper)) = pids.trim().split_once(' ') {
+                    if !running(leader) && running(sleeper) {
+                        break sleeper.to_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("leader exited while a descendant still owns its pipes");
+    tr.shutdown();
+    tokio::time::timeout(Duration::from_secs(6), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!running(&descendant), "descendant survived shutdown");
+    let state = em.snapshot();
+    assert_eq!(state.nodes["work"].status, TaskStatus::Done);
+    assert_eq!(state.nodes["work"].exit_code, Some(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Supervisor shutdown uses the same process-group kill path as an operator
 /// stop, but it is not a failed attempt and it must not consume a watchdog
 /// retry. It is also terminal for this in-memory driver: once shutdown starts,
