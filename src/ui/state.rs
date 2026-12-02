@@ -37,6 +37,8 @@ type ModelsCacheKey = (String, Vec<String>, Vec<String>);
 /// Shared server state, cheaply cloned into every handler.
 pub struct AppState {
     pub(super) runs: Mutex<HashMap<String, ManagedRun>>,
+    /// A receiver is held until each driver and its panic recovery finish.
+    pub(super) drivers: tokio::sync::watch::Sender<()>,
     /// Fired once when the console itself is shutting down. SSE streams close
     /// on it so axum's graceful shutdown cannot wait forever on live clients.
     pub(super) shutdown: crate::runner::StopFlag,
@@ -57,6 +59,19 @@ pub struct AppState {
     /// Review F10: the Host/Origin allow-set derived from the bound address
     /// at startup; see [`boundary_guard`].
     pub(super) allowed_hosts: AllowedHosts,
+}
+
+impl AppState {
+    pub(super) fn spawn_driver(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let guard = self.drivers.subscribe();
+        tokio::spawn(async move {
+            work.await;
+            drop(guard);
+        });
+    }
 }
 
 /// Lock with explicit poison recovery: a poisoned mutex is entered anyway,

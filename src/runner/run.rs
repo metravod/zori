@@ -226,7 +226,7 @@ impl TrackedRun {
     /// or a stop landed between attempts. A terminal node is left alone — a
     /// stop that arrives after the last verdict must not rewrite a real
     /// `Failed`/`Done`.
-    fn settle_stopped(&self, emitter: &Emitter, id: &str) {
+    pub(super) fn settle_stopped(&self, emitter: &Emitter, id: &str) {
         let reason = self.stop_reason();
         emitter.mutate(|st| {
             if let Some(n) = st.nodes.get_mut(id) {
@@ -238,9 +238,11 @@ impl TrackedRun {
                 }
                 n.ask = None;
                 n.status = TaskStatus::Stopped;
-                if n.stderr.is_empty() {
-                    n.stderr = reason.into();
-                }
+                n.stderr = if n.stderr.is_empty() {
+                    reason.into()
+                } else {
+                    format!("{reason}\n{}", n.stderr)
+                };
                 n.finished_at = Some(now_secs());
             }
         });
@@ -367,7 +369,7 @@ impl TrackedRun {
                 // The run was stopped since this drive started: the node
                 // never ran — settle it `Stopped`, not `Skipped` (a skip is
                 // dep-driven; this one is the operator's or supervisor's call).
-                if self.epoch() != epoch {
+                if self.shutdown_in_progress() || self.epoch() != epoch {
                     let reason = self.stop_reason();
                     emitter.emit(RunEvent::Finished(
                         id,
@@ -982,6 +984,10 @@ impl TrackedRun {
                 break;
             };
 
+            if stop.is_fired() {
+                self.settle_stopped(emitter, &task.id);
+                break;
+            }
             // A failed summary must never replay the original task. The last
             // attempt and its partial output are already in the manifest.
             if matches!(mode, ExecMode::CoddySummary { .. }) && verdict != Verdict::Ok {

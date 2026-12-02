@@ -292,6 +292,10 @@ impl TrackedRun {
         {
             return;
         }
+        if self.shutdown_in_progress() {
+            self.settle_stopped(emitter, id);
+            return;
+        }
         if self.blocked(emitter, &task) {
             emitter.emit(RunEvent::Finished(
                 id,

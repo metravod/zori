@@ -227,7 +227,7 @@ pub(super) async fn steer(
     // status — the only statuses the gate above admits, so the honest value —
     // with the failure recorded, so the console shows why.
     let watch_node = req.node.clone();
-    tokio::spawn(async move {
+    state.spawn_driver(async move {
         if let Err(e) = handle.await {
             eprintln!("steer driver for '{watch_node}' died: {e:?}");
             release_claim(
@@ -409,7 +409,7 @@ pub(super) async fn rerun(
     // the failure recorded (keeping the previous status rather than Failed
     // when we had one is honest: this rerun never really started).
     let watch_node = req.node.clone();
-    tokio::spawn(async move {
+    state.spawn_driver(async move {
         // Keep the level barrier through panic recovery as well as execution.
         let _level_retry = level_retry;
         if let Err(e) = handle.await {
@@ -451,7 +451,7 @@ pub(super) async fn rerun_stale(
     });
     // A panic mid-sweep would leave already-claimed nodes `Running` forever;
     // on a JoinError, roll those back to `Stale` — where they started.
-    tokio::spawn(async move {
+    state.spawn_driver(async move {
         if let Err(e) = handle.await {
             eprintln!("rerun_stale driver died: {e:?}");
             for node in candidates {
@@ -531,7 +531,7 @@ pub(super) async fn patch_graph(
     }
     for node in added {
         let (tracked, emitter) = (m.tracked.clone(), m.emitter.clone());
-        tokio::spawn(async move { tracked.launch(&emitter, &node).await });
+        state.spawn_driver(async move { tracked.launch(&emitter, &node).await });
     }
     Ok(Json(m.emitter.snapshot()))
 }
@@ -858,7 +858,7 @@ pub(super) async fn boot_flow(
     // finished node stuck in whatever status it had — a `Running` one stuck
     // forever. Surface the JoinError and mark still-Running nodes Failed so
     // the console reflects reality instead of hanging on a phantom task.
-    tokio::spawn(async move {
+    state.spawn_driver(async move {
         if let Err(e) = handle.await {
             eprintln!("run_all driver died: {e:?}");
             let snap = exec_node_report.snapshot();

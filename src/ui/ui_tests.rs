@@ -451,6 +451,7 @@ async fn corrected_model_rejoins_the_active_level_before_the_join() {
     std::fs::create_dir_all(&flows).unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
         shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.join("runs"),
         flows_root: flows.clone(),
@@ -562,6 +563,7 @@ tasks:
     .unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
         shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.clone(),
         flows_root: dir.clone(),
@@ -625,6 +627,7 @@ tasks:
     .unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
         shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.clone(),
         flows_root: dir.clone(),
@@ -931,6 +934,7 @@ async fn live_patch_adds_wires_and_removes_nodes() {
     std::fs::create_dir_all(&flows).unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
         shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.join("runs"),
         flows_root: flows.clone(),
@@ -1082,6 +1086,7 @@ async fn rerun_fix_persists_to_the_run_owned_flow_file_across_a_restart() {
     std::fs::create_dir_all(&b).unwrap();
     let state = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
         shutdown: crate::runner::StopFlag::default(),
         runs_root: dir.join("runs"),
         flows_root: flows.clone(),
@@ -1220,6 +1225,7 @@ tasks:
     let run_dir = m.emitter.snapshot().out_dir.as_ref().unwrap().clone();
     let fresh = Arc::new(AppState {
         runs: Mutex::default(),
+        drivers: Default::default(),
         shutdown: crate::runner::StopFlag::default(),
         runs_root: state.runs_root.clone(),
         flows_root: flows.clone(),

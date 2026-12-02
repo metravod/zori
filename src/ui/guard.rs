@@ -103,7 +103,11 @@ pub(super) async fn boundary_guard(
             }
         }
     }
-    next.run(req).await
+    tokio::select! {
+        biased;
+        _ = state.shutdown.fired() => deny(StatusCode::SERVICE_UNAVAILABLE, "console is shutting down"),
+        response = next.run(req) => response,
+    }
 }
 
 /// Plain-text rejection with a short reason, per the review: the body must
