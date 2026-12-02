@@ -253,7 +253,8 @@ pub(super) fn manifest_run_inputs(dir: &Path, run_id: &str) -> Vec<(String, Stri
 pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Result<String> {
     use anyhow::Context;
     let ownership = lock_run_directory(dir)?;
-    let text = std::fs::read_to_string(dir.join("state.json"))
+    let text = tokio::fs::read_to_string(dir.join("state.json"))
+        .await
         .with_context(|| format!("reading {}/state.json", dir.display()))?;
     let mut snap: RunState = serde_json::from_str(&text).context("parsing state.json")?;
 
@@ -263,7 +264,8 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
         snap.run_id,
         dir.display()
     );
-    let flow_text = std::fs::read_to_string(&snap.flow_path)
+    let flow_text = tokio::fs::read_to_string(&snap.flow_path)
+        .await
         .with_context(|| format!("flow file missing: {}", snap.flow_path.display()))?;
     let flow: Flow = serde_yaml::from_str(&flow_text).context("parsing flow")?;
     let plan = plan(&flow)?;

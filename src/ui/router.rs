@@ -50,32 +50,17 @@ pub async fn start(
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let signal = crate::runner::shutdown_signal()?;
 
-    // Reload any runs left on disk by a previous server (reopen-across-restart):
-    // their transcripts and session handles come back; children that were still
-    // running come back `Stale` for the human to re-run.
-    match load_existing_runs(state.clone(), &runs_root).await {
-        Ok(ids) if !ids.is_empty() => {
-            println!("reloaded {} prior run(s): {}", ids.len(), ids.join(", "))
+    // Recovery and reading the initial flow may block on storage. Poll the
+    // signal during startup too, before admitting the initial driver.
+    tokio::pin!(signal);
+    tokio::select! {
+        biased;
+        code = &mut signal => {
+            interrupt_runs(&state);
+            settle_shutdown(&state).await;
+            std::process::exit(code);
         }
-        Ok(_) => {}
-        Err(e) => eprintln!("warning: could not scan for prior runs: {e:#}"),
-    }
-
-    if let Some(path) = &initial_flow {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading flow {}", path.display()))?;
-        match boot_flow(
-            state.clone(),
-            &text,
-            Some(path.clone()),
-            initial_inputs,
-            None,
-        )
-        .await
-        {
-            Ok(id) => println!("booted run '{id}' from {}", path.display()),
-            Err(e) => eprintln!("warning: could not boot initial flow: {e:#}"),
-        }
+        ready = load_console_runs(&state, initial_flow, initial_inputs) => ready?,
     }
 
     let app = build_router(state.clone());
@@ -107,6 +92,42 @@ pub async fn start(
     }
     settle_shutdown(&state).await;
     std::process::exit(code);
+}
+
+async fn load_console_runs(
+    state: &std::sync::Arc<AppState>,
+    initial_flow: Option<PathBuf>,
+    initial_inputs: Vec<(String, String)>,
+) -> anyhow::Result<()> {
+    // Reload any runs left on disk by a previous server (reopen-across-restart):
+    // their transcripts and session handles come back; children that were still
+    // running come back `Stale` for the human to re-run.
+    match load_existing_runs(state.clone(), &state.runs_root).await {
+        Ok(ids) if !ids.is_empty() => {
+            println!("reloaded {} prior run(s): {}", ids.len(), ids.join(", "))
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("warning: could not scan for prior runs: {e:#}"),
+    }
+
+    if let Some(path) = &initial_flow {
+        let text = tokio::fs::read_to_string(path)
+            .await
+            .with_context(|| format!("reading flow {}", path.display()))?;
+        match boot_flow(
+            state.clone(),
+            &text,
+            Some(path.clone()),
+            initial_inputs,
+            None,
+        )
+        .await
+        {
+            Ok(id) => println!("booted run '{id}' from {}", path.display()),
+            Err(e) => eprintln!("warning: could not boot initial flow: {e:#}"),
+        }
+    }
+    Ok(())
 }
 
 fn build_router(state: std::sync::Arc<AppState>) -> Router {
