@@ -115,6 +115,7 @@ eq('run crumb names the tab', crumbLabel([{ v: 'run' }], 'launch', 'x'), 'Launch
   eq('a draft canvas has draft status', runStatus({ runId: null }), 'draft');
   eq('run meta without a snapshot is zero', runMeta({ runId: null, pos: {}, drafts: {}, flow: { tasks: [] }, snap: null }).elapsed, 0);
 }
+eq('before boot loads, the host dot is neutral', phoneHostStatus({ runId: null, harnesses: [], hostLoaded: false }), 'pending');
 
 if (failed) { console.error(`phone: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`phone: ${passed} cases passed`);

@@ -261,7 +261,7 @@ export function RerunMenu({ n, up = true, current = true, label = 'Rerun', split
   const alts = S.fleet.filter((f) => !(f.harness === n.harness && f.model === n.model)).slice(0, 8);
   if (split) return html`<button class="btn" onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Rerun</button>
     <span class="menu-wrap"><button class="btn" aria-expanded=${menu} onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}>Rerun on another model</button>
-    ${menu && html`<div class="menu up">
+    ${menu && html`<div class="menu-scrim" onClick=${(e) => { e.stopPropagation(); setMenu(false); }} /><div class="menu up">
       ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>on ${f.harness} · ${f.model}</button>`)}
       ${!alts.length && html`<div class="dim pad">add models to your fleet to retry on them</div>`}</div>`}</span>`;
   return html`<span class="menu-wrap"><button class="btn" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}><${Icon} n="refresh" s=${12} /> ${label} <${Icon} n="chevD" s=${11} /></button>

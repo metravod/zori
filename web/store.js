@@ -10,7 +10,7 @@ const blankFlow = () => ({ name: 'new-flow', tasks: [] });
 export let S = {
   runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
   drafts: {}, pos: {}, spark: {}, logs: [],
-  harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
+  hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
   settings: null, settingsLoading: false, settingsError: null,
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
@@ -105,8 +105,8 @@ export async function boot() {
     api('/api/fleet').catch((e) => (fail(e), { models: [] })),
     api('/api/settings').catch((e) => { set({ settingsError: e.message }); fail(e); return null; }),
   ]);
-  set({ harnesses, fleet: fleet.models || [], settings });
-  refreshRuns();
+  set({ harnesses, fleet: fleet.models || [], settings, hostLoaded: true });
+  await refreshRuns();
   refreshPipelines();
   setInterval(refreshRuns, 5000);
   const want = new URLSearchParams(location.hash.slice(1)).get('run');

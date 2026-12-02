@@ -4,7 +4,7 @@
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine } from './icons.js';
-import { W, H } from './graph.js';
+import { W, H, inputKey } from './graph.js';
 
 export { W, H };
 export const canvasApi = { el: null };
@@ -111,8 +111,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
 
 export function siblings(id) {
   const ns = nodes(), n = ns.find((m) => m.id === id);
-  const key = (m) => JSON.stringify([...m.depends_on].sort());
-  const sib = ns.filter((m) => m.id !== id && !m.draft && key(m) === key(n));
+  const sib = ns.filter((m) => m.id !== id && !m.draft && inputKey(m) === inputKey(n));
   return [id, ...sib.map((m) => m.id)].slice(0, 4);
 }
 

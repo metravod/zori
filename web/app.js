@@ -161,7 +161,7 @@ function QuickAdd({ q }) {
     onClose=${() => set({ quick: null })} /></div>`;
 }
 
-function Compare({ s, onOpen = focusNode }) {
+function Compare({ s, onOpen = focusNode, keepOpen = false }) {
   const all = nodes(s), ids = s.compare.filter((id) => all.some((n) => n.id === id)), get = (id) => all.find((n) => n.id === id);
   const rows = [['time', (n) => dur(runSecs(n))], ['turns', (n) => (n.turns || []).length], ['output', (n) => size(n.output?.length || 0)],
     ['attempts', (n) => (n.attempts || []).length], ['watchdog', (n) => (n.nudges || []).length], ['exit', (n) => n.exit_code ?? '—']];
@@ -177,7 +177,7 @@ function Compare({ s, onOpen = focusNode }) {
         <div class="dim">${n.harness} · ${n.model || 'default model'}</div>
         <table>${rows.map(([k, f]) => html`<tr><td>${k}</td><td class=${k === 'time' && best != null && n.status === 'done' && runSecs(n) === best ? 'win' : ''}>${f(n)}</td></tr>`)}</table>
         <div class="cmp-r md" dangerouslySetInnerHTML=${{ __html: MD.render(n.output || n.stderr || '') }} />
-        <button class="btn" onClick=${() => { if (onOpen === focusNode) set({ compare: null }); onOpen(id); }}><${Icon} n="node" s=${12} /> Open</button></div>`;
+        <button class="btn" onClick=${() => { if (!keepOpen) set({ compare: null }); onOpen(id); }}><${Icon} n="node" s=${12} /> Open</button></div>`;
     })}</div></div>`;
 }
 

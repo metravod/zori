@@ -70,3 +70,8 @@ by: claude-code/opus-5.5
 **Not verified:** no real phone or iOS Safari (safe-area, soft keyboard over the sticky composer); no pixel diff of desktop against the pre-branch build, only a visual check. The ASK path was not driven in the browser (the probe harness asks nothing); it reuses the desktop `AskBox`/`answer()` unchanged. Full `cargo test` still has the unrelated `devin_activity_reaches_running_node_without_polluting_its_reply` timeout (266/267 pass).
 **Open:** none.
 **Next step:** a device pass on a real phone over the tailnet; then merge review.
+
+## Review fixes — Verified / Not verified
+Verified: web unit suites pass (graph 16, md 48, phone 57, settings 34); all web/*.js parse.
+Fixed: split Rerun menu tap-away scrim; flow-card Retry 44px; Fleet .g-click 44px min; shared `inputKey` (graph.js) for siblings/compareGroup; Compare `keepOpen` prop replaces the callback-identity check; openPhonePipeline guards on the launch tab; host dot neutral until boot loaded (`hostLoaded`); boot() awaits refreshRuns (also fixes the pre-existing cold-start auto-open race, desktop too).
+Not verified: none of the CSS/UI changes were re-run in a browser (scrim stacking inside the phone node screen, the 44px sizes, the Fleet header layout); no real-device/iOS check; the boot() change on desktop was not exercised live.

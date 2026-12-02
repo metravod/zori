@@ -6,7 +6,7 @@ import { S, set, select, nodes, attention, answer, rerun, rerunStale, rejectProp
   openRun, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
-import { levels } from './graph.js';
+import { levels, inputKey } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
 
 export const PHONE_TABS = ['inbox', 'runs', 'launch', 'planner', 'fleet'];
@@ -72,6 +72,7 @@ export function phoneHostStatus(s) {
     if (s.conn === 'idle') return 'pending';
     return 'failed';
   }
+  if (s.hostLoaded === false) return 'pending';
   return (s.harnesses || []).length ? 'done' : 'failed';
 }
 // Run header numbers, shared with the desktop top bar.
@@ -112,7 +113,7 @@ export function compareGroup(ns) {
   const groups = new Map();
   for (const n of ns) {
     if (n.draft) continue;
-    const k = JSON.stringify([...(n.depends_on || [])].sort());
+    const k = inputKey(n);
     groups.set(k, [...(groups.get(k) || []), n.id]);
   }
   let best = [];
@@ -172,7 +173,7 @@ export function openPhoneRun(id) {
 }
 export async function openPhonePipeline(path) {
   await openPipeline(path);
-  if (!S.runId && S.pipelinePath === path) {
+  if (!S.runId && S.pipelinePath === path && normalizePhoneNav(S.m).tab === 'launch') {
     set({ m: phoneTabNav(S.m, 'launch', true) });
     pushPhone({ v: 'run' });
   }
@@ -366,7 +367,7 @@ function PhoneScreen({ s, nav, parts }) {
   if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone /></div>`;
   if (top?.v === 'compare') {
     const C = parts?.Compare;
-    return C && s.compare ? html`<div class="phone-compare"><${C} s=${s} onOpen=${openPhoneNode} /></div>` : null;
+    return C && s.compare ? html`<div class="phone-compare"><${C} s=${s} onOpen=${openPhoneNode} keepOpen /></div>` : null;
   }
   if (nav.tab === 'inbox') return html`<${PhoneInbox} s=${s} />`;
   if (nav.tab === 'runs') return html`<div class="phone-panel"><${Runs} s=${s} onOpenRun=${openPhoneRun} onNewCanvas=${openPhoneDraft} /></div>`;
