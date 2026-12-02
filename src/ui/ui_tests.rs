@@ -1115,6 +1115,13 @@ tasks:
         .await
         .unwrap();
     let m = lookup(&state, &run).unwrap();
+    // This current-thread runtime has not polled the spawned driver yet.
+    // Recovery must already be possible if the first worker beats the writer.
+    let first: RunState = serde_json::from_slice(
+        &std::fs::read(state.runs_root.join(&run).join("state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first.nodes["work"].status, TaskStatus::Pending);
     let status = || m.emitter.snapshot().nodes["work"].status;
     let wait_for = |wanted: TaskStatus| async move {
         tokio::time::timeout(std::time::Duration::from_secs(6), async {

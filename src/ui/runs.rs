@@ -162,7 +162,7 @@ pub(super) fn lock_run_directory(dir: &Path) -> anyhow::Result<std::fs::File> {
     Ok(lock)
 }
 
-async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::io::Result<()> {
+pub(super) async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(snap)?;
     // write-then-rename so a crash mid-write never truncates a
     // previously-good state.json.

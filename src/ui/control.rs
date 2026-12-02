@@ -824,6 +824,12 @@ pub(super) async fn boot_flow(
         );
     }
 
+    // A supervisor can die as soon as the first child spawns. Leave a
+    // recoverable snapshot even if the asynchronous writer never gets a turn.
+    super::runs::write_state_snapshot(&run_dir.join("state.json"), &emitter.snapshot())
+        .await
+        .context("persisting the initial run state")?;
+
     // Persistence: every broadcast snapshot → state.json. Subscribe before
     // registration/execution so the writer cannot miss the first transition.
     let persister = spawn_persister(emitter.subscribe(), run_dir, ownership);
