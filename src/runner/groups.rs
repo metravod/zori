@@ -22,8 +22,8 @@ impl GroupRegistration {
         Self { pgid }
     }
 
-    #[cfg(unix)]
     pub(super) fn kill_remaining(&self) {
+        #[cfg(unix)]
         if let Some(pg) = self.pgid {
             // The leader has not been reaped, so its group ID cannot be reused.
             unsafe { libc::killpg(pg, libc::SIGKILL) };

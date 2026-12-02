@@ -118,6 +118,7 @@ pub(super) async fn spawn_captured(
             success: false,
             stopped: true,
             shutdown: stop.is_shutdown(),
+            exited_group: None,
         });
     };
     let group = GroupRegistration::register(child.id());
@@ -349,14 +350,22 @@ pub(super) async fn spawn_captured(
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();
 
-    drop(group);
-    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
-    let (success, exit_code) = if timed_out || stopped {
-        (false, None)
+    let (exit_code, exited_group) = if matches!(exit_res, Some(Ok(true))) {
+        // The protocol can report failure after a zero exit. Keep the leader
+        // unreaped until exec_once knows whether its helpers may survive.
+        (Some(0), Some((group, child)))
     } else {
-        exit_res.expect("observed child exit")?;
-        let st = status.with_context(|| format!("reaping '{node_id}'"))??;
-        (st.success(), st.code())
+        drop(group);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        let code = if timed_out || stopped {
+            None
+        } else {
+            exit_res.expect("observed child exit")?;
+            status
+                .with_context(|| format!("reaping '{node_id}'"))??
+                .code()
+        };
+        (code, None)
     };
 
     Ok(TrackedOutcome {
@@ -365,8 +374,9 @@ pub(super) async fn spawn_captured(
         exit_code,
         timed_out,
         timeout,
-        success,
+        success: exit_code == Some(0),
         stopped,
         shutdown,
+        exited_group,
     })
 }

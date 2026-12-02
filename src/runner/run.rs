@@ -1738,7 +1738,7 @@ impl TrackedRun {
         )
         .await;
 
-        let out = out?;
+        let mut out = out?;
 
         // Turn the raw capture into (a) what flows downstream and (b) the
         // transcript line. Only assistant text from JSONL goes downstream.
@@ -1939,6 +1939,8 @@ impl TrackedRun {
         } else {
             verdict_failure(&verdict)
         };
+        out.finish_group(stop.is_fired() || fail_reason.is_some())
+            .context("reaping the exited harness")?;
         let status = if out.stopped {
             TaskStatus::Stopped
         } else if fail_reason.is_some() {

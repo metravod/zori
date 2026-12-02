@@ -2506,6 +2506,46 @@ tasks:
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn protocol_failure_retires_the_group_before_fresh_retry() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failed-protocol-group"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: failed-protocol-group
+watchdog: {retry: 1, nudges: 0}
+harnesses:
+  codex:
+    command:
+      - sh
+      - -c
+      - |
+        if test -f helper.pid; then
+          ps -o stat= -p "$(cat helper.pid)" > retry-observed || :
+          echo '{"type":"item.completed","item":{"type":"agent_message","text":"Retry complete."}}'
+          echo '{"type":"turn.completed"}'
+        else
+          sleep 15 </dev/null >/dev/null 2>&1 &
+          echo $! > helper.pid
+          echo '{"type":"turn.failed","error":{"message":"task failed"}}'
+        fi
+        exit 0
+tasks:
+  - {id: work, harness: codex, in: go}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let observed = std::fs::read_to_string(dir.join("run/tasks/work/work/retry-observed")).unwrap();
+    assert!(
+        observed.trim().is_empty() || observed.trim().starts_with('Z'),
+        "fresh retry overlapped a helper from the failed attempt: {observed}"
+    );
+    assert_eq!(em.snapshot().nodes["work"].status, TaskStatus::Done);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Supervisor shutdown uses the same process-group kill path as an operator
 /// stop, but it is not a failed attempt and it must not consume a watchdog
 /// retry. It is also terminal for this in-memory driver: once shutdown starts,

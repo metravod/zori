@@ -96,4 +96,22 @@ pub(crate) struct TrackedOutcome {
     /// The stop came from supervisor shutdown rather than an operator click.
     /// Only meaningful when `stopped` is true.
     pub shutdown: bool,
+    /// A zero-exit leader still pins its group until the protocol verdict.
+    pub(super) exited_group: Option<(GroupRegistration, tokio::process::Child)>,
+}
+
+impl TrackedOutcome {
+    pub(super) fn finish_group(&mut self, terminate: bool) -> std::io::Result<()> {
+        if let Some((group, mut child)) = self.exited_group.take() {
+            if terminate {
+                group.kill_remaining();
+            }
+            // Unregister before reaping: after the wait the pid can be reused.
+            drop(group);
+            child
+                .try_wait()?
+                .ok_or_else(|| std::io::Error::other("expected an exited harness"))?;
+        }
+        Ok(())
+    }
 }
