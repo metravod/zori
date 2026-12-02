@@ -3,6 +3,7 @@
 import {
   PHONE_TABS, initialPhoneNav, normalizePhoneNav, phonePushNav, phoneTabNav, phonePopNav, phoneTop,
   inboxSummary, orderedAttention, phoneHostStatus, chatTitle,
+  flowRows, busGeometry, compareGroup, crumbLabel, runMeta, runStatus,
 } from './phone.js';
 import { S } from './store.js';
 
@@ -69,6 +70,51 @@ eq('without a run, harnesses prove the server is healthy', phoneHostStatus({ run
 eq('without a run or harnesses, the host dot is red', phoneHostStatus({ runId: null, harnesses: [] }), 'failed');
 eq('planner proposal title comes from the chat run', chatTitle({ chat: 'c2', runs: [{ run_id: 'c2', chat_title: 'add isolation' }] }), 'add isolation');
 eq('planner proposal title falls back', chatTitle({ chat: 'missing', runs: [] }), 'planner chat');
+
+// ── run screen helpers ─────────────────────────────────────────────────────
+{
+  const n = (id, deps = [], extra = {}) => ({ id, depends_on: deps, x: 0, y: 0, ...extra });
+  // brief → reviewer/checks/audit → join (the Run mockup)
+  const mock = [n('join', ['reviewer', 'checks', 'audit']), n('audit', ['brief'], { y: 320 }), n('brief'),
+    n('reviewer', ['brief'], { y: 0 }), n('checks', ['brief'], { y: 160 })];
+  const rows = flowRows(mock);
+  eq('flow rows follow longest-path levels', rows.map((r) => r.map((x) => x.id)), [['brief'], ['reviewer', 'checks', 'audit'], ['join']]);
+  eq('siblings keep canvas order (y)', rows[1].map((x) => x.id), ['reviewer', 'checks', 'audit']);
+  eq('a skip edge puts the node at its longest path', flowRows([n('a'), n('b', ['a']), n('c', ['a', 'b'])]).map((r) => r.map((x) => x.id)), [['a'], ['b'], ['c']]);
+  eq('independent nodes share the first row', flowRows([n('a'), n('b')]).map((r) => r.map((x) => x.id)), [['a', 'b']]);
+  eq('empty graph has no rows', flowRows([]), []);
+  eq('a dependency outside the graph does not leave an empty level', flowRows([n('a', ['gone'])]).map((r) => r.map((x) => x.id)), [['a']]);
+  eq('a cycle still renders every node', flowRows([n('a', ['b']), n('b', ['a'])]).flat().map((x) => x.id).sort(), ['a', 'b']);
+
+  const fan = busGeometry(rows[0], rows[1], mock);
+  eq('fan-out bus: one stem from the single parent', fan.stems, [50]);
+  eq('fan-out bus: drops into each sibling centre', fan.drops.map((x) => +x.toFixed(2)), [16.67, 50, 83.33]);
+  eq('fan-out bus: bar spans the outer centres', fan.bar.map((x) => +x.toFixed(2)), [16.67, 83.33]);
+  const join = busGeometry(rows[1], rows[2], mock);
+  eq('join bus: stems from all three parents, one drop', [join.stems.length, join.drops], [3, [50]]);
+  eq('no bus between unconnected rows', busGeometry([n('a')], [n('b')], [n('a'), n('b')]), null);
+  eq('a leaf parent gets no stem', busGeometry([n('a'), n('leaf')], [n('b', ['a'])], [n('a'), n('leaf'), n('b', ['a'])]).stems, [25]);
+
+  eq('compare picks the largest sibling group', compareGroup(mock), ['audit', 'reviewer', 'checks']);
+  eq('compare ignores drafts', compareGroup([n('a', [], { draft: true }), n('b', [], { draft: true })]), []);
+  eq('compare needs at least two', compareGroup([n('a'), n('b', ['a'])]), []);
+  eq('compare caps at four', compareGroup(['a', 'b', 'c', 'd', 'e'].map((id) => n(id, ['x']))).length, 4);
+  eq('compare treats input order as irrelevant', compareGroup([n('a', ['x', 'y']), n('b', ['y', 'x'])]), ['a', 'b']);
+}
+eq('node crumb names the run below it', crumbLabel([{ v: 'run' }, { v: 'node' }], 'runs', 'parser-review'), 'parser-review');
+eq('inbox node crumb names the tab', crumbLabel([{ v: 'node' }], 'inbox', 'x'), 'Inbox');
+eq('node over compare crumb', crumbLabel([{ v: 'run' }, { v: 'compare' }, { v: 'node' }], 'runs', 'x'), 'Compare');
+eq('run crumb names the tab', crumbLabel([{ v: 'run' }], 'launch', 'x'), 'Launch');
+{
+  const t0 = 1_000_000;
+  const st = { runId: 'r', pos: {}, drafts: {}, flow: { tasks: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] },
+    snap: { status: 'completed', created_at: t0, updated_at: t0 + 761, nodes: { a: { status: 'done' }, b: { status: 'done' }, c: { status: 'running' } } } };
+  const m = runMeta(st);
+  eq('run meta counts done of total and settled elapsed', [m.done, m.total, m.elapsed, m.live], [2, 3, 761, true]);
+  eq('run status maps completed to done', runStatus(st), 'done');
+  eq('a draft canvas has draft status', runStatus({ runId: null }), 'draft');
+  eq('run meta without a snapshot is zero', runMeta({ runId: null, pos: {}, drafts: {}, flow: { tasks: [] }, snap: null }).elapsed, 0);
+}
 
 if (failed) { console.error(`phone: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`phone: ${passed} cases passed`);

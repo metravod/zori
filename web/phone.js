@@ -3,9 +3,11 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, rejectProposal, applyProposal,
-  openRun, openPipeline, newCanvas, runDrafts, draftCount } from './store.js';
+  openRun, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
-import { Icon, STATUS, dur, runSecs, firstLine } from './icons.js';
+import { Card } from './canvas.js';
+import { levels } from './graph.js';
+import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
 
 export const PHONE_TABS = ['inbox', 'runs', 'launch', 'planner', 'fleet'];
 const TAB_DEFS = [
@@ -71,6 +73,59 @@ export function phoneHostStatus(s) {
     return 'failed';
   }
   return (s.harnesses || []).length ? 'done' : 'failed';
+}
+// Run header numbers, shared with the desktop top bar.
+export function runMeta(s) {
+  const ns = nodes(s).filter((n) => !n.draft), done = ns.filter((n) => n.status === 'done').length;
+  const t0 = s.snap?.created_at, live = s.snap?.status === 'running';
+  const elapsed = t0 ? (live ? nowSecs() : s.snap.updated_at) - t0 : 0;
+  return { ns, done, total: ns.length, elapsed: Math.max(0, elapsed), live: ns.some((n) => liveNode(n.status)) };
+}
+export const runStatus = (s) => (s.runId ? ({ completed: 'done', created: 'pending' }[s.snap?.status] || s.snap?.status || 'pending') : 'draft');
+
+// Nodes grouped into level rows (longest-path level from graph.js); within a
+// level the canvas order (y, then x) is kept so phone and desktop agree.
+export function flowRows(ns) {
+  const lv = levels(ns), rows = [];
+  for (const n of ns) {
+    const l = Math.max(0, lv.get(n.id) ?? 0);
+    (rows[l] ||= []).push(n);
+  }
+  return rows.filter(Boolean).map((r) => r.sort((a, b) => (a.y ?? 0) - (b.y ?? 0) || (a.x ?? 0) - (b.x ?? 0)));
+}
+// The connector bus between two level rows, as percentages of the row width
+// (slots are equal-width, gapless flex children). Stems rise from parents that
+// feed anything below; drops fall into children that have inputs.
+export function busGeometry(upper, lower, ns) {
+  const center = (i, len) => ((i + 0.5) / len) * 100;
+  const feeds = new Set(ns.flatMap((n) => n.depends_on || []));
+  const ids = new Set(ns.map((n) => n.id));
+  const stems = upper.map((n, i) => (feeds.has(n.id) ? center(i, upper.length) : null)).filter((x) => x != null);
+  const drops = lower.map((n, i) => ((n.depends_on || []).some((d) => ids.has(d)) ? center(i, lower.length) : null)).filter((x) => x != null);
+  if (!stems.length || !drops.length) return null;
+  const all = [...stems, ...drops];
+  return { stems, drops, bar: [Math.min(...all), Math.max(...all)] };
+}
+// The Compare group: the largest set of run (non-draft) nodes sharing the same
+// inputs — the same key as `siblings` on desktop — at least 2, capped at 4.
+export function compareGroup(ns) {
+  const groups = new Map();
+  for (const n of ns) {
+    if (n.draft) continue;
+    const k = JSON.stringify([...(n.depends_on || [])].sort());
+    groups.set(k, [...(groups.get(k) || []), n.id]);
+  }
+  let best = [];
+  for (const g of groups.values()) if (g.length > best.length) best = g;
+  return best.length >= 2 ? best.slice(0, 4) : [];
+}
+// Back-crumb label: what the previous stack entry shows.
+export function crumbLabel(stack, tab, run) {
+  const prev = stack[stack.length - 2];
+  if (!prev) return TAB_LABEL[tab] || tab;
+  if (prev.v === 'run') return run;
+  if (prev.v === 'compare') return 'Compare';
+  return 'Node';
 }
 export const chatTitle = (s) => (s.runs || []).find((r) => r.run_id === s.chat)?.chat_title || 'planner chat';
 
@@ -179,11 +234,8 @@ function PhoneTabs({ s, nav, count }) {
       <span>${label}</span></button>`)}
   </nav>`;
 }
-function BackCrumb({ s, nav, top }) {
-  const stack = nav.stacks[nav.tab];
-  const label = stack.length <= 1 ? TAB_LABEL[nav.tab]
-    : top.v === 'node' ? (s.snap?.flow_name || s.flow?.name || 'run')
-    : top.v === 'compare' ? (s.snap?.flow_name || s.flow?.name || 'run') : TAB_LABEL[nav.tab];
+function BackCrumb({ s, nav }) {
+  const label = crumbLabel(nav.stacks[nav.tab], nav.tab, runName(s));
   return html`<button class="phone-back" onClick=${phoneBack}><${Icon} n="chevL" s=${15} /> ${label}</button>`;
 }
 
@@ -252,37 +304,70 @@ function PhoneInbox({ s }) {
   </section>`;
 }
 
-// ── temporary run surface ──────────────────────────────────────────────────
-// Step 3 replaces this ordered list with the vertical level DAG. The shell
-// already needs it so Runs/Launch navigation and “Run flow” are functional.
-function PhoneRun({ s }) {
-  const ns = nodes(s), dr = draftCount();
-  const rst = s.runId ? ({ completed: 'done', created: 'pending' }[s.snap?.status] || s.snap?.status || 'pending') : 'draft';
-  const title = s.runId ? (s.snap?.flow_name || s.runId) : s.flow?.name;
+// ── run: vertical level DAG ────────────────────────────────────────────────
+function Bus({ g }) {
+  return html`<div class="pf-bus" aria-hidden="true">
+    ${g.stems.map((x) => html`<i class="pf-stem" style=${{ left: `${x}%` }} />`)}
+    <i class="pf-bar" style=${{ left: `${g.bar[0]}%`, width: `${g.bar[1] - g.bar[0]}%` }} />
+    ${g.drops.map((x) => html`<i class="pf-drop" style=${{ left: `${x}%` }} />`)}
+  </div>`;
+}
+function RunSheet({ s, onClose, onFolder }) {
+  const stale = nodes(s).filter((n) => n.status === 'stale').length, dr = draftCount();
+  const act = (f) => () => { onClose(); f(); };
+  return html`<div class="ph-sheet-scrim" onClick=${onClose}>
+    <div class="ph-sheet" role="menu" onClick=${(e) => e.stopPropagation()}>
+      ${stale > 0 && html`<button class="btn" onClick=${act(rerunStale)}><${Icon} n="refresh" s=${14} /> Rerun stale (${stale})</button>`}
+      ${dr > 0 && html`<button class="btn" onClick=${act(() => runDrafts())}><${Icon} n="play" s=${14} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
+      <button class="btn" onClick=${act(onFolder)}><${Icon} n="folder" s=${14} /> ${s.settings?.default_cwd || 'Choose project folder'}</button>
+      <button class="btn" onClick=${onClose}>Cancel</button>
+    </div></div>`;
+}
+function PhoneRun({ s, parts }) {
+  const [sheet, setSheet] = useState(false), [folder, setFolder] = useState(false);
+  const ns = nodes(s), rows = flowRows(ns), dr = draftCount(), m = runMeta(s), rst = runStatus(s);
+  const group = s.runId ? compareGroup(ns) : [];
+  const cols = Math.max(0, ...rows.map((r) => r.length));
+  const { Title, FolderPicker } = parts || {};
   return html`<section class="phone-run">
     <div class="phone-run-head">
-      <h1>${title}</h1>
-      <div class="phone-run-meta"><i class=${'dot st-' + rst} />
-        ${s.runId ? s.snap?.status || 'loading' : 'draft flow'} · ${ns.length} nodes</div>
+      ${Title ? html`<${Title} s=${s} />` : html`<h1>${runName(s)}</h1>`}
+      <div class="pr-bar">
+        <div class=${'phone-run-meta st-' + rst}><i class="dot" />
+          <span class="pr-st">${s.runId ? (s.snap?.status || 'loading') : 'draft'}</span>
+          ${s.runId && html`<span>· ${clock(m.elapsed)} · ${m.done}/${m.total}</span>`}
+          ${!s.runId && html`<span>· ${ns.length} nodes</span>`}</div>
+        ${s.runId && m.live && html`<button class="btn stop" onClick=${() => stopRun()}>Stop run</button>`}
+        <button class="ib pr-more" aria-label="More run actions" onClick=${() => setSheet(true)}>···</button>
+      </div>
       ${dr > 0 && html`<button class="btn go run-flow" onClick=${() => runDrafts()}><${Icon} n="play" s=${13} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     </div>
-    <div class="phone-node-list">${ns.map((n) => {
-      const st = STATUS[n.status] || STATUS.pending;
-      return html`<button class=${'phone-node-row st-' + n.status} onClick=${() => openPhoneNode(n.id)}>
-        <span class="pn-main"><i class="dot" /><b>${n.id}</b><span class=${'hz hz-' + n.harness}>${n.harness}</span></span>
-        <span class="pn-sub"><span style=${{ color: 'var(--c)' }}>${st.label}</span> · ${n.model || 'default model'} · ${firstLine(n.output) || firstLine(n.stderr) || ''}</span>
-      </button>`;
-    })}${!ns.length && html`<div class="empty big">No nodes yet.<br /><span class="dim">Open Launch or ask the Planner.</span></div>`}</div>
+    <div class="pf-scroll">
+      <div class="pf-dag" style=${cols > 3 ? { minWidth: `${cols * 128}px` } : null}>
+        ${rows.map((r, li) => html`
+          ${li > 0 && (() => { const g = busGeometry(rows[li - 1], r, ns); return g ? html`<${Bus} g=${g} />` : html`<div class="pf-gap" />`; })()}
+          <div class=${'pf-row' + (r.length === 1 ? ' one' : '')}>${r.map((n) => html`<div class="pf-slot" key=${n.id}>
+            <${Card} n=${n} flow sel=${s.sel[0] === n.id} spark=${s.spark?.[n.id]} onTap=${() => openPhoneNode(n.id)} /></div>`)}</div>`)}
+        ${!ns.length && html`<div class="empty big">No nodes yet.<br /><span class="dim">Open Launch or ask the Planner.</span></div>`}
+      </div>
+      ${group.length >= 2 && html`<button class="btn pri pr-compare" onClick=${() => openPhoneCompare(group)}><${Icon} n="compare" s=${16} /> Compare ${group.length}</button>`}
+    </div>
+    ${sheet && html`<${RunSheet} s=${s} onClose=${() => setSheet(false)} onFolder=${() => setFolder(true)} />`}
+    ${folder && FolderPicker && html`<${FolderPicker} cwd=${s.settings?.default_cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setFolder(false)} />`}
   </section>`;
 }
-function ComparePlaceholder() {
-  return html`<div class="empty big">Compare opens with the run screen in the next step.</div>`;
+export function openPhoneCompare(ids) {
+  set({ compare: ids });
+  pushPhone({ v: 'compare' });
 }
-function PhoneScreen({ s, nav }) {
+function PhoneScreen({ s, nav, parts }) {
   const top = phoneTop(nav);
-  if (top?.v === 'run') return html`<${PhoneRun} s=${s} />`;
-  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} /></div>`;
-  if (top?.v === 'compare') return html`<${ComparePlaceholder} />`;
+  if (top?.v === 'run') return html`<${PhoneRun} s=${s} parts=${parts} />`;
+  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone /></div>`;
+  if (top?.v === 'compare') {
+    const C = parts?.Compare;
+    return C && s.compare ? html`<div class="phone-compare"><${C} s=${s} onOpen=${openPhoneNode} /></div>` : null;
+  }
   if (nav.tab === 'inbox') return html`<${PhoneInbox} s=${s} />`;
   if (nav.tab === 'runs') return html`<div class="phone-panel"><${Runs} s=${s} onOpenRun=${openPhoneRun} onNewCanvas=${openPhoneDraft} /></div>`;
   if (nav.tab === 'launch') return html`<div class="phone-panel"><${Pipelines} s=${s} onOpenPipeline=${openPhonePipeline} /></div>`;
@@ -290,14 +375,15 @@ function PhoneScreen({ s, nav }) {
   return html`<div class="phone-panel"><${Fleet} s=${s} /></div>`;
 }
 
-export function Phone({ s }) {
+export function Phone({ s, parts }) {
   useEffect(() => { wirePhoneHistory(); }, []);
   const nav = normalizePhoneNav(s.m), top = phoneTop(nav), count = attention().length;
-  // A node can disappear when a live graph is patched or the open run changes.
+  // A node can disappear when a live graph is patched or the open run changes;
+  // Compare's own ✕ (or Escape) clears `compare` under the pushed entry.
   useEffect(() => {
-    if (top?.v !== 'node') return;
-    const id = S.sel[0];
-    if (!id || !nodes().some((n) => n.id === id)) {
+    const gone = top?.v === 'node' ? !S.sel[0] || !nodes().some((n) => n.id === S.sel[0])
+      : top?.v === 'compare' ? !S.compare : false;
+    if (gone) {
       const next = phonePopNav(S.m);
       set({ m: next });
       replaceHist(next);
@@ -306,8 +392,8 @@ export function Phone({ s }) {
   return html`<div class="phone">
     <${PhoneTop} s=${s} count=${count} />
     <div class="phone-body">
-      ${top && html`<${BackCrumb} s=${s} nav=${nav} top=${top} />`}
-      <div class="phone-content"><${PhoneScreen} s=${s} nav=${nav} /></div>
+      ${top && html`<${BackCrumb} s=${s} nav=${nav} />`}
+      <div class="phone-content"><${PhoneScreen} s=${s} nav=${nav} parts=${parts} /></div>
     </div>
     <${PhoneTabs} s=${s} nav=${nav} count=${count} />
     ${s.toast && html`<div class=${'toast t-' + s.toast.kind} key=${s.toast.at}>${s.toast.text}</div>`}

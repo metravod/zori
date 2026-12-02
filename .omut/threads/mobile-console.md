@@ -7,7 +7,7 @@ by: claude-code/opus-5.5
 
 **Goal:** a narrow mode (≤768px) for the console. It reuses web/ components and leaves desktop unchanged. Mockups: Inbox, Run (vertical DAG), Node (transcript + steer). Branch `feature/mobile-console`.
 
-**Where we got:** the shell (step 2) is implemented on the branch; the screens (step 3) have not been started.
+**Where we got:** shell (step 2) and screens (step 3) are implemented on the branch. Left: a real-device pass and the release-binary rebuild.
 
 ## Breakpoint, isolation, navigation
 - `matchMedia('(max-width: 768px)')`, with a change listener, sets `S.narrow`. `App` returns `<Phone>` (new `web/phone.js`) when it is set; otherwise the desktop tree renders untouched. Every phone rule is scoped under `.phone`, with no bare `@media`. Desktop code may gain only optional props (default off), exports, `ph-x` classes and the `bell` icon.
@@ -44,7 +44,7 @@ by: claude-code/opus-5.5
 | `…` sheet | Rerun stale (n), Run n new, project folder (`FolderPicker`) from `Top` | branch |
 | Vertical DAG | `levels()` (graph.js) groups `nodes(s)`; one flex row per level, siblings side by side, horizontal scroll if >3 | branch |
 | Cards | `Card` (export from canvas.js) + prop `flow`: no `left/top`, ports, card-tools or drag; tap → `select` + push node; harness as `hz` pill; `activityOf`; `Spark` kept | branch in Card + CSS (static width) |
-| Connectors | CSS level bus (stem, bar, arrow) between rows | CSS |
+| Connectors | level bus between rows: `busGeometry()` gives stem/drop/bar percentages (slots are equal-width, gapless), CSS draws them | branch + CSS |
 | `Compare N` | largest group of non-draft nodes sharing `depends_on` (≥2, cap 4, as `siblings`) → `set({compare})`, push compare; `Compare` full-screen, columns stacked | branch + CSS |
 | Node: `< parser-review` | back crumb = label of the previous stack entry | branch |
 | Title, `hz · model · ● status` | `NodePanel` header with prop `phone`: no prev/next/✕ | branch in NodePanel |
@@ -66,7 +66,7 @@ by: claude-code/opus-5.5
 - **Steer while running.** D12/server allow steer only once a node settles; the composer stays disabled with a hint, as on desktop.
 - **Canvas editing on phone** (drag, wire, double-click add, ⌘K, Timeline, Logs, Artifacts): not in this pass.
 
-**Verified:** shell web suites are green (128 cases); `cargo fmt --check` is clean; the embedded binary serves `/web/phone.js`. API shapes were read in src/ui/runs.rs, state.rs, proposal.rs and router.rs.
-**Not verified:** no real browser/device layout pass; the desktop no-regression check is still to come (1440px screenshot before/after). Full `cargo test` still has the unrelated `devin_activity_reaches_running_node_without_polluting_its_reply` timeout (266/267 pass).
-**Open:** none. Settled by the operator 2026-12-02: the inbox covers the open run only for now (no fan-out, no backend field); Launch = Pipelines list → draft vertical DAG + `Run flow`.
-**Next step:** screens (step 3): `Card flow`, vertical DAG, Compare, NodePanel `phone`, RerunMenu `split`, sticky composer; commit.
+**Verified:** web suites green (graph 16, md 48, phone 56, settings 34 = 154). Step 3 headless-Chromium walk at 390×844 against a real `zori ui` with a 5-node probe flow (brief → reviewer/checks/audit → join): level rows `[brief] [reviewer, checks, audit] [join]`, 2 connector buses, no visible button under 44px on the Run screen, card → Node (crumb = run name, tabs Transcript/Output/Brief), browser back → Run, Compare 3 → stacked columns, Open → Node (crumb "Compare"), Compare ✕ → Run, `…` sheet; resizing to 1440px brings back the desktop canvas with ports, tool bar and wires. API shapes were read in src/ui/runs.rs, state.rs, proposal.rs and router.rs.
+**Not verified:** no real phone or iOS Safari (safe-area, soft keyboard over the sticky composer); no pixel diff of desktop against the pre-branch build, only a visual check. The ASK path was not driven in the browser (the probe harness asks nothing); it reuses the desktop `AskBox`/`answer()` unchanged. Full `cargo test` still has the unrelated `devin_activity_reaches_running_node_without_polluting_its_reply` timeout (266/267 pass).
+**Open:** none.
+**Next step:** a device pass on a real phone over the tailnet; then merge review.

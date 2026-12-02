@@ -4,7 +4,7 @@ import { S, set, useStore, boot, toggle, attention, urgent, draftCount, runDraft
 import { Canvas, fitView, siblings, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, STATUS, dur, clock, size, runSecs, nowSecs } from './icons.js';
-import { Phone, initPhoneMode } from './phone.js';
+import { Phone, initPhoneMode, runMeta } from './phone.js';
 
 const TOOLS = {
   left: [['runs', 'Runs', 1], ['pipelines', 'Pipelines', 2], ['fleet', 'Fleet · harness × model', 3], ['artifacts', 'Artifacts', 4]],
@@ -72,9 +72,7 @@ function FolderPicker({ cwd, onSave, onClose }) {
     </div></div>`;
 }
 function Top({ s }) {
-  const ns = nodes(s).filter((n) => !n.draft), done = ns.filter((n) => n.status === 'done').length;
-  const t0 = s.snap?.created_at, live = s.snap?.status === 'running';
-  const elapsed = t0 ? (live ? nowSecs() : s.snap.updated_at) - t0 : 0;
+  const { ns, done, elapsed } = runMeta(s);
   const u = attention().length, dr = draftCount(), stale = ns.filter((n) => n.status === 'stale').length;
   const cwd = s.settings?.default_cwd;
   const [showPicker, setShowPicker] = useState(false);
@@ -163,7 +161,7 @@ function QuickAdd({ q }) {
     onClose=${() => set({ quick: null })} /></div>`;
 }
 
-function Compare({ s }) {
+function Compare({ s, onOpen = focusNode }) {
   const all = nodes(s), ids = s.compare.filter((id) => all.some((n) => n.id === id)), get = (id) => all.find((n) => n.id === id);
   const rows = [['time', (n) => dur(runSecs(n))], ['turns', (n) => (n.turns || []).length], ['output', (n) => size(n.output?.length || 0)],
     ['attempts', (n) => (n.attempts || []).length], ['watchdog', (n) => (n.nudges || []).length], ['exit', (n) => n.exit_code ?? '—']];
@@ -179,17 +177,18 @@ function Compare({ s }) {
         <div class="dim">${n.harness} · ${n.model || 'default model'}</div>
         <table>${rows.map(([k, f]) => html`<tr><td>${k}</td><td class=${k === 'time' && best != null && n.status === 'done' && runSecs(n) === best ? 'win' : ''}>${f(n)}</td></tr>`)}</table>
         <div class="cmp-r md" dangerouslySetInnerHTML=${{ __html: MD.render(n.output || n.stderr || '') }} />
-        <button class="btn" onClick=${() => { set({ compare: null }); focusNode(id); }}><${Icon} n="node" s=${12} /> Open</button></div>`;
+        <button class="btn" onClick=${() => { if (onOpen === focusNode) set({ compare: null }); onOpen(id); }}><${Icon} n="node" s=${12} /> Open</button></div>`;
     })}</div></div>`;
 }
 
+const PHONE_PARTS = { Title, FolderPicker, Compare };
 function App() {
   const s = useStore();
   const [bootPickerOpen, setBootPickerOpen] = useState(false);
   useEffect(() => { const u = urgent(); const name = s.snap?.flow_name || s.flow.name; document.title = u ? `(${u}) zori · ${name}` : `zori · ${name}`; });
   useEffect(() => { const t = setInterval(() => S.snap?.status === 'running' && set({}), 1000); return () => clearInterval(t); }, []);
   useEffect(() => { if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true); }, [s.settings?.default_cwd]);
-  if (s.narrow) return html`<${Phone} s=${s} />`;
+  if (s.narrow) return html`<${Phone} s=${s} parts=${PHONE_PARTS} />`;
   return html`<div class=${'app' + (s.drag ? ' dragging' : '')}>
     <${Top} s=${s} />
     <div class="main">

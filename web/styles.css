@@ -452,16 +452,68 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .phone .btn.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 55%, var(--line-2)); }
 .phone .pib-reply { padding-top: 2px; }
 
-/* functional run list placeholder; step 3 turns this surface into the vertical DAG */
+/* phone run: vertical level DAG of the canvas cards */
 .phone .phone-run { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.phone .phone-run-head { flex: none; padding: 13px 12px 10px; }
-.phone .phone-run-meta { display: flex; align-items: center; gap: 7px; min-height: 30px; padding: 4px 9px; border: 1px solid var(--line-2); border-radius: 7px; color: var(--dim); background: var(--bg-2); }
-.phone .run-flow { width: 100%; justify-content: center; margin-top: 9px; }
-.phone .phone-node-list { flex: 1; min-height: 0; overflow: auto; padding: 2px 12px 18px; display: flex; flex-direction: column; gap: 8px; }
-.phone .phone-node-row { width: 100%; min-height: 58px; padding: 9px 10px; border: 1.5px solid var(--c); border-radius: 9px; background: color-mix(in srgb, var(--c) 5%, var(--bg-2)); text-align: left; display: flex; flex-direction: column; justify-content: center; gap: 5px; }
-.phone .pn-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.phone .pn-main b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.phone .pn-sub { color: var(--dim); font-size: 10.8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone .phone-run-head { flex: none; padding: 10px 12px 8px; }
+.phone .phone-run-head h1 { margin-bottom: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone .phone-run-head .title-in { width: 100%; font-size: 18px; margin-bottom: 8px; }
+.phone .pr-bar { display: flex; align-items: center; gap: 8px; }
+.phone .phone-run-meta { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 4px 10px; border: 1px solid var(--line-2); border-radius: 8px; color: var(--text); background: var(--bg-2); white-space: nowrap; overflow: hidden; }
+.phone .phone-run-meta .pr-st { color: var(--c); }
+.phone .pr-bar .btn.stop { border-color: var(--red); flex: none; }
+.phone .pr-more { flex: none; border: 1px solid var(--line-2); border-radius: 8px; font-size: 16px; letter-spacing: 1px; }
+.phone .run-flow { width: 100%; justify-content: center; margin-top: 8px; }
+.phone .pf-scroll { flex: 1; min-height: 0; overflow: auto; padding: 8px 8px 20px; overscroll-behavior: contain; display: flex; flex-direction: column; }
+.phone .pf-dag { display: flex; flex-direction: column; }
+.phone .pf-row { display: flex; align-items: stretch; }
+.phone .pf-slot { flex: 1 1 0; min-width: 0; padding: 0 3px; display: flex; justify-content: center; }
+.phone .pf-row.one .pf-slot > .card { width: min(100%, 236px); }
+.phone .pf-gap { height: 14px; }
+.phone .pf-bus { position: relative; height: 34px; }
+.phone .pf-bus i { position: absolute; background: #6e7a87; }
+.phone .pf-stem { top: 0; height: 50%; width: 1.5px; margin-left: -.75px; }
+.phone .pf-bar { top: 50%; height: 1.5px; margin-top: -.75px; }
+.phone .pf-drop { top: 50%; bottom: 6px; width: 1.5px; margin-left: -.75px; }
+.phone .pf-drop::after { content: ""; position: absolute; bottom: -6px; left: -4px; border: 4.75px solid transparent; border-top: 6px solid #6e7a87; border-bottom: 0; }
+.phone .card.flow { position: relative; left: auto; top: auto; width: 100%; height: auto; min-height: 112px; padding: 9px 10px 0; cursor: pointer; display: flex; flex-direction: column; }
+.phone .card.flow:active { box-shadow: 0 0 0 2px color-mix(in srgb, var(--c) 45%, transparent); }
+.phone .card.flow .card-top { flex-wrap: wrap; row-gap: 3px; }
+.phone .card.flow .card-sub { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; white-space: normal; margin-top: 5px; }
+.phone .card.flow .card-model { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone .card.flow .card-metrics { flex-wrap: wrap; row-gap: 3px; margin-top: 7px; }
+.phone .card.flow .card-act { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.35; }
+.phone .card.flow .card-retry { position: static; align-self: flex-start; margin-top: 6px; min-height: 36px; }
+.phone .card.flow .spark { margin-top: auto; padding-top: 6px; }
+.phone .pr-compare { align-self: center; margin-top: 18px; min-width: 60%; height: 48px; justify-content: center; font-size: 14px; }
+.phone .ph-sheet-scrim { position: fixed; inset: 0; z-index: 70; background: rgba(3,6,10,.55); display: flex; align-items: flex-end; animation: fade .1s; }
+.phone .ph-sheet { width: 100%; display: flex; flex-direction: column; gap: 8px; padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line-2); border-radius: 14px 14px 0 0; background: var(--bg-1); }
+.phone .ph-sheet .btn { width: 100%; justify-content: flex-start; overflow: hidden; text-overflow: ellipsis; }
+.phone .scrim .picker { width: calc(100vw - 24px); }
+
+/* phone compare: full screen, columns stacked */
+.phone .phone-compare { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.phone .phone-compare .compare { position: static; inset: auto; flex: 1; min-height: 0; border: 0; border-radius: 0; box-shadow: none; animation: none; background: var(--bg); }
+.phone .phone-compare .cmp-h { flex-wrap: wrap; }
+.phone .phone-compare .cmp-cols { display: flex; flex-direction: column; overflow: auto; }
+.phone .phone-compare .cmp-col { flex: none; overflow: visible; }
+
+/* phone node screen */
+.phone .np-phone .np-h { padding: 4px 14px 0; } .phone .np-phone .np-h b { font-size: 22px; }
+.phone .np-phone .np-sub { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 4px 14px 0; }
+.phone .np-phone .np-m { padding: 6px 14px 8px; gap: 10px; color: var(--dim); }
+.phone .np-phone .tabs { padding: 0 6px; }
+.phone .np-phone .tabs button { flex: 1; }
+.phone .np-phone .tabs button.on { color: #57a7ff; }
+.phone .steer-phone { padding: 8px 10px; background: var(--bg-1); }
+.phone .np-acts { flex-wrap: wrap; }
+.phone .np-acts > .btn, .phone .np-acts > .menu-wrap { flex: 1 1 auto; }
+.phone .np-acts .btn { justify-content: center; padding: 0 9px; }
+.phone .np-acts > .menu-wrap > .btn { width: 100%; }
+.phone .np-acts .btn.stop { border-color: var(--red); }
+.phone .np-acts .menu.up { left: auto; right: 0; }
+.phone .np-compose { align-items: flex-end; }
+.phone .np-compose .inp.ta { flex: 1; min-height: 44px; max-height: 120px; resize: none; padding-top: 12px; }
+.phone .send-round { flex: none; width: 48px; height: 44px; padding: 0; justify-content: center; border-radius: 10px; }
 .phone .phone-node-panel .np-h { padding-top: 6px; }
 .phone .phone-node-panel .np-body { overscroll-behavior: contain; }
 .phone .toast { bottom: calc(78px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 28px); text-align: center; }
