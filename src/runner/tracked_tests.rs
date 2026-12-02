@@ -1319,6 +1319,91 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fresh retry is a new process, but it is not a reset of the operator's
+/// decisions: answered questions and later human clarifications are carried
+/// into the reconstructed prompt exactly once.
+#[tokio::test]
+async fn fresh_retry_prompt_preserves_operator_clarifications() {
+    let dir = std::env::temp_dir().join(format!("zori-retry-context-{}", now_secs()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let capture = dir.join("prompts.txt");
+    let script = format!(
+        "cat >> '{}'; printf '\\n--- attempt ---\\n' >> '{}'; exit 1",
+        capture.display(),
+        capture.display()
+    );
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "capture-fail".to_string(),
+        crate::config::HarnessOverride {
+            command: Some(vec!["sh".to_string(), "-c".to_string(), script]),
+            prompt_via: Some(crate::config::PromptVia::Stdin),
+            ..Default::default()
+        },
+    );
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        name: "retry-context".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(20),
+        max_parallel: Some(1),
+        watchdog: None, // default retry budget: one fresh retry
+        tasks: vec![Task {
+            harness: "capture-fail".into(),
+            in_field: "implement the original plan".into(),
+            ..echo_task("a", &[])
+        }],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+
+    // The same durable shape a real ASK/answer exchange leaves behind, plus
+    // an unstructured operator correction. `run_all` then fails r0 and the
+    // watchdog reconstructs r1 from this state.
+    em.mutate(|st| {
+        let n = st.nodes.get_mut("a").unwrap();
+        n.questions.push(crate::state::OperatorQuestion {
+            id: 1,
+            text: "Which checkout should be used?".into(),
+            options: vec![],
+            inline: false,
+            answer: Some("Use /srv/dev/zori-wt/orchestrator-recovery".into()),
+            closed: true,
+        });
+        n.turns.push(crate::state::Turn {
+            role: Role::Human,
+            text: "Do not touch the scheduler branch".into(),
+            ts: now_secs(),
+        });
+    });
+
+    tr.run_all(&em).await;
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Failed);
+    let prompts = std::fs::read_to_string(&capture).unwrap();
+    assert_eq!(
+        prompts
+            .matches("# Operator clarifications from the interrupted attempt")
+            .count(),
+        1,
+        "only the fresh retry carries the clarification block:\n{prompts}"
+    );
+    for expected in [
+        "implement the original plan",
+        "Which checkout should be used?",
+        "Use /srv/dev/zori-wt/orchestrator-recovery",
+        "Do not touch the scheduler branch",
+    ] {
+        assert!(
+            prompts.contains(expected),
+            "missing {expected:?}:\n{prompts}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Postmortem bug 1 (tracked driver): both dead zori-review nodes showed
 /// `error: null` with empty stderr. A failed tracked attempt now names
 /// its cause in the manifest, on the node, and in `err.txt`.
@@ -2383,6 +2468,115 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
     assert!(
         tr.admit("a", epoch).is_some(),
         "a stopped node admits a rerun"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Supervisor shutdown uses the same process-group kill path as an operator
+/// stop, but it is not a failed attempt and it must not consume a watchdog
+/// retry. It is also terminal for this in-memory driver: once shutdown starts,
+/// no later admission may spawn more work.
+#[tokio::test]
+async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
+    let dir = std::env::temp_dir().join(format!("zori-shutdown-run-{}", now_secs()));
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "sleeper".to_string(),
+        crate::config::HarnessOverride {
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "sleep 60".to_string(),
+            ]),
+            ..Default::default()
+        },
+    );
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(2),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "shutdown-run".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(60),
+        max_parallel: Some(1),
+        tasks: vec![
+            Task {
+                harness: "sleeper".into(),
+                in_field: "go".into(),
+                ..echo_task("a", &[])
+            },
+            Task {
+                harness: "sleeper".into(),
+                in_field: "go".into(),
+                ..echo_task("b", &["a"])
+            },
+        ],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let drive = {
+        let (tr, em) = (tr.clone(), em.clone());
+        tokio::spawn(async move { tr.run_all(&em).await })
+    };
+    for _ in 0..100 {
+        if em.snapshot().nodes["a"].status == TaskStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Running);
+
+    tr.shutdown();
+    tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .expect("run_all returns promptly after shutdown")
+        .expect("run_all joins");
+
+    let s = em.snapshot();
+    assert_eq!(s.nodes["a"].status, TaskStatus::Stopped);
+    assert!(
+        s.nodes["a"]
+            .stderr
+            .starts_with("interrupted by zori shutdown"),
+        "{:?}",
+        s.nodes["a"].stderr
+    );
+    assert_eq!(s.nodes["b"].status, TaskStatus::Stopped);
+    assert!(
+        s.nodes["b"].stderr.contains("interrupted by zori shutdown"),
+        "{:?}",
+        s.nodes["b"].stderr
+    );
+    assert_eq!(s.status, crate::state::RunStatus::Stopped);
+
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
+    let attempts = &manifest.tasks["a"].attempts;
+    assert_eq!(
+        attempts.len(),
+        1,
+        "shutdown must not spawn retry r1: {attempts:?}"
+    );
+    assert_eq!(attempts["r0"].status, "stopped");
+    assert!(
+        attempts["r0"]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("interrupted by zori shutdown")),
+        "{:?}",
+        attempts["r0"].error
+    );
+    assert!(
+        tr.admit("a", tr.epoch()).is_none(),
+        "shutdown is terminal for this in-memory driver"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

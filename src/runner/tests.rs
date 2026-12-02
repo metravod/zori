@@ -744,6 +744,7 @@ sleep 5
         node: StopFlag::default(),
         epoch: 0,
         stop_epoch: Arc::new(AtomicU64::new(0)),
+        shutdown: Arc::new(AtomicBool::new(false)),
     };
     let out = tokio::time::timeout(
         Duration::from_secs(30),

@@ -279,7 +279,9 @@ impl TrackedRun {
     /// Run an added node once its inputs settle: skipped when a required
     /// input did not complete, otherwise a supervised first run.
     pub async fn launch(&self, emitter: &Emitter, id: &str) {
-        install_death_handlers();
+        if self.death_handlers {
+            install_death_handlers();
+        }
         self.wait_deps_settled(emitter, id).await;
         let Some(task) = self.task(id) else { return };
         if emitter

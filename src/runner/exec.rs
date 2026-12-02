@@ -7,7 +7,13 @@ pub(super) enum ExecMode {
     /// concurrently can never observe each other's output: a
     /// `${steps.x.output}` without a declared dep fails deterministically
     /// instead of resolving by scheduler luck.
-    FirstRun { outputs: HashMap<String, String> },
+    FirstRun {
+        outputs: HashMap<String, String>,
+        /// Operator answers/clarifications carried into an automatic fresh
+        /// retry. `None` for a genuine first run or a manual rerun, where the
+        /// brief is intentionally reconstructed clean.
+        operator_context: Option<String>,
+    },
     /// Resume an existing session with this human/system message (the
     /// watchdog's nudges and canned answers take the same path as a steer).
     Resume(SessionRef, String),
@@ -87,4 +93,7 @@ pub(crate) struct TrackedOutcome {
     /// The operator's stop flag killed the child (distinguished from a
     /// timeout kill so the attempt settles `Stopped`, never `Failed`).
     pub stopped: bool,
+    /// The stop came from supervisor shutdown rather than an operator click.
+    /// Only meaningful when `stopped` is true.
+    pub shutdown: bool,
 }

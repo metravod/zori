@@ -70,7 +70,8 @@ use prompt::interpolate;
 use prompt::{missing_output, render_prompt, skill_block, PromptCtx};
 use questions::{publish_questions, question_status, question_verdict};
 pub use run::TrackedRun;
-use util::{new_coddy_session_id, now_secs, StopFlag, StopSet};
+pub(crate) use util::StopFlag;
+use util::{new_coddy_session_id, now_secs, StopSet};
 
 #[cfg(all(test, unix))]
 mod tests;

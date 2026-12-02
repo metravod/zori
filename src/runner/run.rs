@@ -48,6 +48,15 @@ pub struct TrackedRun {
     /// a refresh) captures the *current* epoch — a stale stop can never
     /// reach into it.
     stop_epoch: Arc<AtomicU64>,
+    /// Supervisor shutdown is deliberately separate from the operator's stop:
+    /// both interrupt attempts through the same flags, but only the latter is
+    /// reported as "stopped by operator". Once set, no admission may spawn a
+    /// fresh child even if its captured epoch happens to match.
+    shutdown: Arc<AtomicBool>,
+    /// Terminal `zori run` keeps the legacy signal handler that kills child
+    /// groups before exiting. The UI owns shutdown itself, so its runs disable
+    /// that process-exiting handler and settle attempts through `shutdown()`.
+    pub(super) death_handlers: bool,
     /// Per-node stop flags, created on demand by `stop_node` so a click on a
     /// `Pending` node is honoured when the scheduler reaches it. Each fresh
     /// admission atomically checks-and-replaces its flag (see [`Self::admit`]),
@@ -102,8 +111,18 @@ impl TrackedRun {
             canvas: Arc::new(StdMutex::new(None)),
             topology: Default::default(),
             stop_epoch: Arc::new(AtomicU64::new(0)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            death_handlers: true,
             stop_nodes: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    /// Enable or disable the legacy process-exiting signal handlers. Terminal
+    /// runs keep them enabled; the console disables them because it must first
+    /// settle and persist every managed run.
+    pub(crate) fn with_death_handlers(mut self, enabled: bool) -> Self {
+        self.death_handlers = enabled;
+        self
     }
 
     /// Force unattended supervision when the terminal has no interactive input.
@@ -122,6 +141,28 @@ impl TrackedRun {
     /// admission it takes is checked against it.
     pub(super) fn epoch(&self) -> u64 {
         self.stop_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Interrupt every attempt because the supervising process is going away.
+    /// This deliberately uses the stop machinery (so child process groups are
+    /// killed and the watchdog never retries), while keeping a distinct cause
+    /// for artifacts and transcripts. Unlike an operator stop it is terminal
+    /// for this in-memory driver: no later admission may spawn work.
+    pub(crate) fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.stop_run();
+    }
+
+    pub(crate) fn shutdown_in_progress(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    fn stop_reason(&self) -> &'static str {
+        if self.shutdown_in_progress() {
+            "interrupted by zori shutdown"
+        } else {
+            "stopped by operator"
+        }
     }
 
     /// Stop the whole run (D12): bump the epoch so every pending admission is
@@ -156,7 +197,10 @@ impl TrackedRun {
     /// next admission (a rerun) starts clean.
     pub(super) fn admit(&self, id: &str, epoch: u64) -> Option<StopSet> {
         let mut map = self.stop_nodes.lock().expect("stop flags");
-        if self.epoch() != epoch || map.get(id).is_some_and(|f| f.is_fired()) {
+        if self.shutdown_in_progress()
+            || self.epoch() != epoch
+            || map.get(id).is_some_and(|f| f.is_fired())
+        {
             map.remove(id);
             return None;
         }
@@ -165,6 +209,7 @@ impl TrackedRun {
             node,
             epoch,
             stop_epoch: self.stop_epoch.clone(),
+            shutdown: self.shutdown.clone(),
         })
     }
 
@@ -182,6 +227,7 @@ impl TrackedRun {
     /// stop that arrives after the last verdict must not rewrite a real
     /// `Failed`/`Done`.
     fn settle_stopped(&self, emitter: &Emitter, id: &str) {
+        let reason = self.stop_reason();
         emitter.mutate(|st| {
             if let Some(n) = st.nodes.get_mut(id) {
                 if n.status.is_terminal() {
@@ -193,7 +239,7 @@ impl TrackedRun {
                 n.ask = None;
                 n.status = TaskStatus::Stopped;
                 if n.stderr.is_empty() {
-                    n.stderr = "stopped by operator".into();
+                    n.stderr = reason.into();
                 }
                 n.finished_at = Some(now_secs());
             }
@@ -306,7 +352,9 @@ impl TrackedRun {
     /// reaches a terminal state before the next spawns. A required node
     /// failure cascades `Skipped` to dependents (D3).
     pub async fn run_all(&self, emitter: &Emitter) {
-        install_death_handlers();
+        if self.death_handlers {
+            install_death_handlers();
+        }
         let epoch = self.epoch();
         for (li, level) in self.plan.levels.iter().enumerate() {
             emitter.emit(RunEvent::Level(li, level));
@@ -318,21 +366,27 @@ impl TrackedRun {
                 }
                 // The run was stopped since this drive started: the node
                 // never ran — settle it `Stopped`, not `Skipped` (a skip is
-                // dep-driven; this one is the operator's call).
+                // dep-driven; this one is the operator's or supervisor's call).
                 if self.epoch() != epoch {
+                    let reason = self.stop_reason();
                     emitter.emit(RunEvent::Finished(
                         id,
                         TaskStatus::Stopped,
-                        "(stopped by operator)",
+                        &format!("({reason})"),
                     ));
                     emitter.mutate(|st| {
                         if let Some(n) = st.nodes.get_mut(id) {
                             n.status = TaskStatus::Stopped;
-                            n.stderr = "stopped by operator".into();
+                            n.stderr = reason.into();
                             n.finished_at = Some(now_secs());
                         }
                     });
                     if let Some(task) = self.task(id) {
+                        let error = if self.shutdown_in_progress() {
+                            format!("{reason} before the attempt started")
+                        } else {
+                            "stopped: run stopped by operator".to_string()
+                        };
                         self.art.manifest.record_attempt(
                             &task.id,
                             &task.harness,
@@ -341,7 +395,7 @@ impl TrackedRun {
                             "stopped",
                             AttemptRecord {
                                 status: TaskStatus::Stopped.label().to_string(),
-                                error: Some("stopped: run stopped by operator".into()),
+                                error: Some(error),
                                 exit_code: None,
                                 started_at: None,
                                 ended_at: Some(now_secs()),
@@ -450,7 +504,15 @@ impl TrackedRun {
                     let _permit = this.permits.acquire().await.expect("semaphore closed");
                     emitter.emit(RunEvent::Started(&task.id, &task.harness));
                     if let Err(e) = this
-                        .exec(&emitter, &task, ExecMode::FirstRun { outputs }, epoch)
+                        .exec(
+                            &emitter,
+                            &task,
+                            ExecMode::FirstRun {
+                                outputs,
+                                operator_context: None,
+                            },
+                            epoch,
+                        )
                         .await
                     {
                         emitter.mutate(|st| {
@@ -586,7 +648,9 @@ impl TrackedRun {
         graph: Option<serde_json::Value>,
         context: &str,
     ) -> Result<()> {
-        install_death_handlers();
+        if self.death_handlers {
+            install_death_handlers();
+        }
         let task = self
             .task(id)
             .ok_or_else(|| anyhow!("no such task '{id}'"))?;
@@ -674,7 +738,15 @@ impl TrackedRun {
         self.reset_node(emitter, id);
         let outputs = self.outputs_snapshot(emitter);
         if let Err(e) = self
-            .exec(emitter, &task, ExecMode::FirstRun { outputs }, self.epoch())
+            .exec(
+                emitter,
+                &task,
+                ExecMode::FirstRun {
+                    outputs,
+                    operator_context: None,
+                },
+                self.epoch(),
+            )
             .await
         {
             // A driver-level failure must NOT leave the node zombie-Running:
@@ -819,14 +891,21 @@ impl TrackedRun {
     /// the human is right there to decide. Driver-level errors (bad argv,
     /// unresolvable prompt) are deterministic and propagate unchanged.
     ///
-    /// Every entry is gated on the operator's stop flags: `epoch` identifies
-    /// the drive the attempt belongs to (a stale run-stop denies it), and a
-    /// node-stop planted while `Pending` does the same — the node settles
-    /// `Stopped` without ever spawning. The admitted flag is retired on the
-    /// way out so a later rerun starts clean.
+    /// Every entry is gated on the operator's stop flags and on supervisor
+    /// shutdown: `epoch` identifies the drive the attempt belongs to (a stale
+    /// run-stop denies it), shutdown denies unconditionally, and a node-stop
+    /// planted while `Pending` does the same — the node settles `Stopped`
+    /// without ever spawning. The admitted flag is retired on the way out so
+    /// a later rerun starts clean.
     async fn exec(&self, emitter: &Emitter, task: &Task, mode: ExecMode, epoch: u64) -> Result<()> {
         let Some(stop) = self.admit(&task.id, epoch) else {
             self.settle_stopped(emitter, &task.id);
+            let reason = self.stop_reason();
+            let error = if self.shutdown_in_progress() {
+                format!("{reason} before the attempt started")
+            } else {
+                "stopped: stopped by operator before the attempt started".to_string()
+            };
             self.art.manifest.record_attempt(
                 &task.id,
                 &task.harness,
@@ -835,7 +914,7 @@ impl TrackedRun {
                 "stopped",
                 AttemptRecord {
                     status: TaskStatus::Stopped.label().to_string(),
-                    error: Some("stopped: stopped by operator before the attempt started".into()),
+                    error: Some(error),
                     exit_code: None,
                     started_at: None,
                     ended_at: Some(now_secs()),
@@ -891,7 +970,8 @@ impl TrackedRun {
             let verdict = self
                 .exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop)
                 .await?;
-            let node = emitter.snapshot().nodes.get(&task.id).cloned();
+            let snap = emitter.snapshot();
+            let node = snap.nodes.get(&task.id).cloned();
             let Some(n) = node else { break };
 
             // A failed summary must never replay the original task. The last
@@ -932,9 +1012,11 @@ impl TrackedRun {
                         &task.id,
                         format!("[watchdog] attempt failed ({reason}) — restarting from scratch, {retries_left} retries left"),
                     );
+                    let operator_context = self.operator_context(&snap, &task.id);
                     self.reset_node(emitter, &task.id);
                     mode = ExecMode::FirstRun {
                         outputs: self.outputs_snapshot(emitter),
+                        operator_context,
                     };
                     continue;
                 }
@@ -997,6 +1079,64 @@ impl TrackedRun {
             }
         }
         Ok(())
+    }
+
+    /// Render the operator's material clarifications for a fresh retry. The
+    /// structured question/answer pairs are authoritative; human transcript
+    /// turns are included only when they are not already one of those answers
+    /// or the original chat message (which the reconstructed prompt already
+    /// carries). This keeps a retry honest: it is a fresh process, not a reset
+    /// of the operator's decisions.
+    fn operator_context(&self, snap: &crate::state::RunState, id: &str) -> Option<String> {
+        let n = snap.nodes.get(id)?;
+        let original_message = self.inputs.get("message");
+        let mut answered = Vec::new();
+        for q in &n.questions {
+            if let Some(answer) = q
+                .answer
+                .as_ref()
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty())
+            {
+                answered.push(answer.to_string());
+            }
+        }
+        let mut out = String::new();
+        let mut count = 0usize;
+        for q in &n.questions {
+            let Some(answer) = q
+                .answer
+                .as_ref()
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty())
+            else {
+                continue;
+            };
+            count += 1;
+            out.push_str(&format!(
+                "{count}. Earlier the task asked:\n{}\n\nThe operator answered:\n{answer}\n\n",
+                q.text.trim()
+            ));
+        }
+        for turn in n.turns.iter().filter(|t| t.role == Role::Human) {
+            let text = turn.text.trim();
+            if text.is_empty()
+                || answered.iter().any(|a| a == text)
+                || original_message.is_some_and(|m| m.trim() == text)
+            {
+                continue;
+            }
+            count += 1;
+            out.push_str(&format!("{count}. Operator clarification:\n{text}\n\n"));
+        }
+        if count == 0 {
+            return None;
+        }
+        Some(format!(
+            "# Operator clarifications from the interrupted attempt\n\
+             Treat these operator statements as authoritative corrections and incorporate them into the fresh attempt.\n\n{}",
+            out.trim_end()
+        ))
     }
 
     fn watchdog_note(emitter: &Emitter, id: &str, text: String) {
@@ -1293,9 +1433,17 @@ impl TrackedRun {
             // render None, so echo's byte-exact test outputs are unaffected.
             let skills = skill_block(&self.flow, task)?;
             let reply = match mode {
-                ExecMode::FirstRun { outputs } => {
-                    render_prompt(task, &self.inputs, outputs, &ctx, None, skills.as_deref())?
-                }
+                ExecMode::FirstRun {
+                    outputs,
+                    operator_context,
+                } => render_prompt(
+                    task,
+                    &self.inputs,
+                    outputs,
+                    &ctx,
+                    operator_context.as_deref(),
+                    skills.as_deref(),
+                )?,
                 ExecMode::Resume(_, human) => human.clone(),
                 ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
             };
@@ -1389,11 +1537,22 @@ impl TrackedRun {
         // The ask-protocol preamble rides on first-run prompts of real agents
         // only (echo/prompt are handled above).
         let (mut sp, harness_session, prompt) = match &mode {
-            ExecMode::FirstRun { outputs } => {
+            ExecMode::FirstRun {
+                outputs,
+                operator_context,
+            } => {
                 let preamble = if crate::watchdog::preamble_applies(&conn) {
                     supervision.and_then(crate::watchdog::preamble)
                 } else {
                     None
+                };
+                // Clarifications belong in the reconstructed brief itself;
+                // the ask protocol still closes the prompt when it applies.
+                let extra = match (operator_context.as_deref(), preamble.as_deref()) {
+                    (Some(context), Some(protocol)) => Some(format!("{context}\n\n{protocol}")),
+                    (Some(context), None) => Some(context.to_string()),
+                    (None, Some(protocol)) => Some(protocol.to_string()),
+                    (None, None) => None,
                 };
                 let skills = skill_block(&self.flow, task)?;
                 let prompt = render_prompt(
@@ -1401,7 +1560,7 @@ impl TrackedRun {
                     &self.inputs,
                     outputs,
                     &ctx,
-                    preamble.as_deref(),
+                    extra.as_deref(),
                     skills.as_deref(),
                 )?;
                 let mut sp = connectors::plan(&conn, task, &prompt, flag_cwd.as_deref())?;
@@ -1764,7 +1923,14 @@ impl TrackedRun {
         // head (its exact prefix is a stable contract: watchdog retries grep
         // it) and append the stream reason, so the attempt names both causes.
         let fail_reason = if out.stopped {
-            Some("stopped by operator".to_string())
+            Some(
+                if out.shutdown {
+                    "interrupted by zori shutdown"
+                } else {
+                    "stopped by operator"
+                }
+                .to_string(),
+            )
         } else if out.timed_out {
             let mut reason = format!(
                 "TIMED OUT after {}s (killed with its process group)",

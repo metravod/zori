@@ -165,6 +165,7 @@ pub(super) async fn spawn_captured(
     let mut deadline = timer_start + timeout;
     let mut timed_out = false;
     let mut stopped = false;
+    let mut shutdown = false;
 
     {
         let mut si = child
@@ -182,7 +183,10 @@ pub(super) async fn spawn_captured(
                         }
                     }
                 }
-                _ = stop.fired() => { stopped = true; }
+                _ = stop.fired() => {
+                    stopped = true;
+                    shutdown = stop.is_shutdown();
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     emitter.emit(RunEvent::Notice(node_id, &format!("TIMED OUT feeding stdin ({}s)", timeout.as_secs())));
                     timed_out = true;
@@ -242,7 +246,13 @@ pub(super) async fn spawn_captured(
             biased;
             r = &mut wait => { exit_res = Some(r); break; }
             _ = stop.fired() => {
-                emitter.emit(RunEvent::Notice(node_id, "stopped by operator — killing group"));
+                shutdown = stop.is_shutdown();
+                let reason = if shutdown {
+                    "zori shutdown — killing group"
+                } else {
+                    "stopped by operator — killing group"
+                };
+                emitter.emit(RunEvent::Notice(node_id, reason));
                 stopped = true;
             }
             _ = tokio::time::sleep_until(deadline) => {
@@ -321,5 +331,6 @@ pub(super) async fn spawn_captured(
         timeout,
         success,
         stopped,
+        shutdown,
     })
 }

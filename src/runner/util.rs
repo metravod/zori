@@ -81,11 +81,19 @@ pub(crate) struct StopSet {
     pub(crate) node: StopFlag,
     pub(crate) epoch: u64,
     pub(crate) stop_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Set when the owning run is shutting down with its supervisor. The
+    /// attempt still stops through the same node flag, but the cause is not
+    /// the operator's per-run stop and must be accounted honestly.
+    pub(crate) shutdown: Arc<AtomicBool>,
 }
 
 impl StopSet {
     pub(crate) fn is_fired(&self) -> bool {
         self.node.is_fired() || self.stop_epoch.load(Ordering::SeqCst) != self.epoch
+    }
+
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
     }
 
     /// `fired()` only awaits the node flag: a run-stop fires every admitted
