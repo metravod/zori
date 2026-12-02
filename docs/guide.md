@@ -24,8 +24,10 @@ zori-runs/<flow>-<unix-millis>/
   wins over both.
 * The fully rendered prompt is kept per attempt — the provenance a re-run or
   a future `fork` replays. `meta.json` records the exact argv, env var *names*,
-  exit code, timings and checksums. `err.txt` is written always, not only on
-  failure.
+  child exit, supervision verdict, timings, checksums and zori executable
+  identity. `state.json` gives the live task state and its terminal time.
+  An attempt can finish with a question or a retry verdict while the task
+  remains active.
 * Prompts can name paths: `${run.dir}`, `${project.dir}` (the flow `cwd`, or
   zori's own), `${task.dir}`, `${task.work}`, and `${steps.<id>.dir}` — the
   upstream task's subtree, so a join can read the files its branches wrote
@@ -84,7 +86,8 @@ selects several cards, ⌫ deletes, ⌘Z undoes local edits, **F** fits the view
 
 **Editing a live run** works the same way (D12): drop a new node into a running
 or finished run and **Run N new** adds it — it starts as soon as its inputs are
-done, and a pending node wired to it waits for it instead of being skipped.
+done and an execution slot is available. The run's `max_parallel` applies
+to regular, manual and newly added tasks. Omit it to allow all ready tasks.
 Wire, unwire or delete nodes that are not working; a finished node whose inputs
 change goes stale. New nodes inherit the current project folder as their
 working directory; change it per-node in the **Brief** tab. The edited graph is
@@ -155,7 +158,8 @@ run continues unattended and auto-answers.
   run's **Questions** menu. The tab title flags pending questions.
 - At the end of the turn, the node waits for **all** outstanding answers.
   Replies can arrive in any order. Zori passes them together on the next turn
-  of the same session. The normal level barrier holds during the wait.
+  of the same session. The node releases its execution slot while parked.
+  Its dependents wait for its result while independent branches continue.
   `ask_timeout_secs` starts at this boundary and defaults to unlimited.
   Reloading the page restores the attached run and its pending questions.
   Restarting the server leaves interrupted nodes stale, with their saved

@@ -1258,6 +1258,176 @@ async fn watchdog_unattended_auto_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn parked_coddy_releases_capacity_and_records_the_question_turn() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("parked-coddy"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: parked
+max_parallel: 1
+watchdog: {retry: 0, nudges: 0, ask: true}
+harnesses:
+  coddy:
+    command:
+      - sh
+      - -c
+      - |
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --permission-mode) mode=$2; shift ;;
+            -no-stdin) headless=yes ;;
+            -p) prompt=$2; shift ;;
+          esac
+          shift
+        done
+        test "$mode:$headless" = bypass:yes || exit 12
+        if [ "$prompt" = "Use CSV" ]; then
+          echo 'Final answer in CSV'
+        else
+          echo 'ASK: Which format?'
+        fi
+      - coddy
+tasks:
+  - {id: a, harness: coddy, in: Ask about the format}
+  - {id: a-join, harness: echo, in: Combine, depends_on: [a]}
+  - {id: b, harness: echo, in: Independent}
+  - {id: b-join, harness: echo, in: Continue, depends_on: [b]}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let worker = tokio::spawn({
+        let (tr, em) = (tr.clone(), em.clone());
+        async move { tr.run_all(&em).await }
+    });
+    let wait_for = |id: &'static str, status| {
+        let emitter = em.clone();
+        async move {
+            let mut rx = emitter.subscribe();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while emitter.snapshot().nodes[id].status != status {
+                    let _ = rx.recv().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{id}: {:?}", emitter.snapshot().nodes[id]));
+        }
+    };
+
+    wait_for("a", TaskStatus::Waiting).await;
+    wait_for("b-join", TaskStatus::Done).await;
+    // This one was added only once the question held the node, so it cannot
+    // have snuck through the semaphore before the asking process.
+    tr.apply_patch(
+        &em,
+        &GraphPatch {
+            add: vec![echo_task("live", &[])],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), tr.launch(&em, "live"))
+        .await
+        .unwrap();
+
+    let parked = em.snapshot();
+    let node = &parked.nodes["a"];
+    assert_eq!(parked.nodes["a-join"].status, TaskStatus::Pending);
+    assert_eq!(parked.nodes["live"].status, TaskStatus::Done);
+    assert_eq!(node.status, TaskStatus::Waiting);
+    assert_eq!(node.finished_at, None);
+    assert_eq!(node.attempts.len(), 1);
+    let first = &node.attempts[0];
+    assert_eq!(first.status.as_deref(), Some("waiting"));
+    assert_eq!(first.waiting_ended_at, None);
+    let meta: AttemptMeta =
+        serde_json::from_slice(&std::fs::read(dir.join("run/tasks/a/r0/meta.json")).unwrap())
+            .unwrap();
+    let manifest = tr.art.manifest.snapshot();
+    let indexed = &manifest.tasks["a"].attempts["r0"];
+    assert_eq!(meta.status, indexed.status);
+    assert_eq!(meta.status, "waiting");
+    assert_eq!(meta.details.verdict.as_deref(), Some("ask"));
+    assert_eq!(indexed.details.verdict, meta.details.verdict);
+    assert_eq!(meta.started_at, Some(first.started_at));
+    assert_eq!(meta.ended_at, first.ended_at);
+    let process = meta.details.process.unwrap();
+    assert_eq!(process.code, Some(0));
+    assert_eq!(Some(process.exited_at), first.execution_ended_at);
+    assert_eq!(
+        meta.runtime.unwrap().zori_version,
+        env!("CARGO_PKG_VERSION")
+    );
+
+    tr.answer(&em, "a", "Use CSV").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    let finished = em.snapshot();
+    assert_eq!(finished.nodes["a"].status, TaskStatus::Done);
+    assert!(finished.nodes["a"].finished_at.is_some());
+    assert_eq!(finished.nodes["a"].attempts.len(), 2);
+    assert!(finished.nodes["a"].attempts[0].waiting_ended_at.is_some());
+    assert!(finished.nodes["a-join"]
+        .output
+        .contains("Final answer in CSV"));
+    let manifest = tr.art.manifest.snapshot();
+    let resume = manifest.tasks["a"]
+        .attempts
+        .iter()
+        .find(|(nonce, _)| nonce.starts_with('t'))
+        .unwrap();
+    assert_eq!(resume.1.details.verdict.as_deref(), Some("accepted"));
+    for nonce in ["r0", resume.0] {
+        let path = tr.art.dirs.attempt_dir("a", nonce).join("meta.json");
+        let meta: AttemptMeta = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            meta.argv
+                .iter()
+                .filter(|arg| *arg == "--permission-mode")
+                .count(),
+            1
+        );
+        assert!(meta
+            .argv
+            .windows(2)
+            .any(|args| args == ["--permission-mode", "bypass"]));
+        assert!(meta.argv.iter().any(|arg| arg == "-no-stdin"));
+    }
+    // A bulk refresh follows the same readiness rule.
+    em.mutate(|st| {
+        for id in ["a", "b"] {
+            st.nodes.get_mut(id).unwrap().status = TaskStatus::Stale;
+        }
+    });
+    let mut updates = em.subscribe();
+    let refresh = tokio::spawn({
+        let (tr, em) = (tr.clone(), em.clone());
+        async move { tr.rerun_stale(&em).await }
+    });
+    wait_for("a", TaskStatus::Waiting).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = em.snapshot();
+            let join = &snapshot.nodes["b-join"];
+            if join.status == TaskStatus::Done && join.attempts.len() == 2 {
+                break;
+            }
+            let _ = updates.recv().await;
+        }
+    })
+    .await
+    .expect("the independent stale branch refreshed while a was parked");
+    tr.answer(&em, "a", "Use CSV").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(em.snapshot().nodes["a-join"].attempts.len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A failed attempt is retried from scratch within budget: attempts r0
 /// AND r1 land in the manifest, the [watchdog] retry turn is recorded,
 /// and the node ends Failed once the budget is spent.
@@ -1289,7 +1459,26 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
         }],
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
+    let mut updates = em.subscribe();
     tr.run_all(&em).await;
+    let mut saw_retry_queue = false;
+    while let Ok(snapshot) = updates.try_recv() {
+        let node = &snapshot.nodes["a"];
+        if node.status == TaskStatus::Queued && node.attempts.len() == 1 {
+            saw_retry_queue = true;
+            assert_eq!(node.started_at, None);
+        }
+        if node.status.is_terminal() {
+            assert_eq!(
+                node.attempts.len(),
+                2,
+                "the first verdict cannot settle the node"
+            );
+        } else {
+            assert_eq!(node.finished_at, None);
+        }
+    }
+    assert!(saw_retry_queue);
 
     let s = em.snapshot();
     assert_eq!(s.nodes["a"].status, TaskStatus::Failed);
@@ -1309,6 +1498,11 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
     let manifest: artifacts::Manifest =
         serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
             .unwrap();
+    for record in manifest.tasks["a"].attempts.values() {
+        assert_eq!(record.status, "failed");
+        assert_eq!(record.details.verdict.as_deref(), Some("retry"));
+        assert_eq!(record.details.process.as_ref().unwrap().code, Some(1));
+    }
     let mut nonces: Vec<String> = manifest.tasks["a"].attempts.keys().cloned().collect();
     nonces.sort();
     assert_eq!(
@@ -1832,6 +2026,20 @@ async fn rerun_driver_error_marks_node_failed_not_running() {
     let n = &em.snapshot().nodes["a"];
     assert_eq!(n.status, TaskStatus::Failed, "zombie Running is the bug");
     assert!(n.stderr.contains("driver error"), "stderr: {}", n.stderr);
+    assert!(
+        n.attempts.is_empty(),
+        "failed spawn cannot start an execution span"
+    );
+    let manifest = tr.art.manifest.snapshot();
+    assert_eq!(manifest.tasks["a"].attempts.len(), 2);
+    for (nonce, record) in &manifest.tasks["a"].attempts {
+        assert_eq!(record.started_at, None);
+        assert_eq!(record.details.verdict.as_deref(), Some("driver-error"));
+        let path = tr.art.dirs.attempt_dir("a", nonce).join("meta.json");
+        let meta: AttemptMeta = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(meta.started_at, None);
+        assert!(meta.details.process.is_none());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -94,6 +94,16 @@ eq('rerun reports success', await store.rerun('a', { id: 'a', cwd: '/edited' }),
 eq('rerun refreshes client spec', store.S.flow.tasks[0].cwd, '/edited');
 globalThis.fetch = async () => new Response('invalid edit', { status: 400 });
 eq('rerun reports rejected edit', await store.rerun('a', { id: 'a' }), false);
+// SSE can advance the run before a queued control response reaches the UI.
+const queued = { nodes: { a: { status: 'queued' } } };
+const finished = { nodes: { a: { status: 'done', output: 'new' } } };
+globalThis.fetch = async p => {
+  if (p.endsWith('/flow')) return new Response(JSON.stringify({ tasks: [{ id: 'a' }] }));
+  store.set({ snap: finished });
+  return new Response(JSON.stringify(queued));
+};
+await store.rerun('a');
+eq('late queued acknowledgement keeps newer live status', store.S.snap, finished);
 globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimeout;
 
 if (failed) { console.error(`settings: ${failed} failed, ${passed} passed`); process.exit(1); }

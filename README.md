@@ -60,4 +60,4 @@ See the [usage guide](docs/guide.md) for the console, watchdog, model discovery 
 
 ## License
 
-[MIT](LICENSE). Zori's level-based scheduler is adapted from zymi-core.
+[MIT](LICENSE). Zori's DAG planner is adapted from zymi-core.
