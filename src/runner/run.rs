@@ -957,6 +957,13 @@ impl TrackedRun {
         let mut nudges_left = if manual { 0 } else { settings.nudges };
         let mut retries_left = if manual { 0 } else { settings.retry };
         let mut auto_answers_left = crate::watchdog::AUTO_ANSWERS_MAX;
+        // The transcript survives manual reruns and task edits. Only carry
+        // operator input received during this particular watchdog drive.
+        let (first_question, first_turn) = {
+            let snap = emitter.snapshot();
+            let n = &snap.nodes[&task.id];
+            (n.questions.len(), n.turns.len())
+        };
         let mut attempt_no: u32 = 0;
         let mut mode = mode;
 
@@ -971,8 +978,9 @@ impl TrackedRun {
                 .exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop)
                 .await?;
             let snap = emitter.snapshot();
-            let node = snap.nodes.get(&task.id).cloned();
-            let Some(n) = node else { break };
+            let Some(n) = snap.nodes.get(&task.id) else {
+                break;
+            };
 
             // A failed summary must never replay the original task. The last
             // attempt and its partial output are already in the manifest.
@@ -987,7 +995,7 @@ impl TrackedRun {
                     let Some(SessionRef::Coddy {
                         sessions_dir,
                         session_id,
-                    }) = n.session
+                    }) = n.session.clone()
                     else {
                         break;
                     };
@@ -1012,7 +1020,10 @@ impl TrackedRun {
                         &task.id,
                         format!("[watchdog] attempt failed ({reason}) — restarting from scratch, {retries_left} retries left"),
                     );
-                    let operator_context = self.operator_context(&snap, &task.id);
+                    let operator_context = Self::operator_context(
+                        &n.questions[first_question..],
+                        &n.turns[first_turn..],
+                    );
                     self.reset_node(emitter, &task.id);
                     mode = ExecMode::FirstRun {
                         outputs: self.outputs_snapshot(emitter),
@@ -1048,7 +1059,7 @@ impl TrackedRun {
                     // it before we wake here). Empty for a plain node that never
                     // sent a canvas, so this is a no-op off the chat path.
                     let prompt = format!("{answer}{}", self.graph_context());
-                    mode = ExecMode::Resume(n.session.expect("resumable checked"), prompt);
+                    mode = ExecMode::Resume(n.session.clone().expect("resumable checked"), prompt);
                     continue;
                 }
                 Verdict::Nudge(kind) if nudges_left > 0 && resumable(&n.session) => {
@@ -1081,61 +1092,37 @@ impl TrackedRun {
         Ok(())
     }
 
-    /// Render the operator's material clarifications for a fresh retry. The
-    /// structured question/answer pairs are authoritative; human transcript
-    /// turns are included only when they are not already one of those answers
-    /// or the original chat message (which the reconstructed prompt already
-    /// carries). This keeps a retry honest: it is a fresh process, not a reset
-    /// of the operator's decisions.
-    fn operator_context(&self, snap: &crate::state::RunState, id: &str) -> Option<String> {
-        let n = snap.nodes.get(id)?;
-        let original_message = self.inputs.get("message");
-        let mut answered = Vec::new();
-        for q in &n.questions {
-            if let Some(answer) = q
-                .answer
-                .as_ref()
-                .map(|a| a.trim())
-                .filter(|a| !a.is_empty())
-            {
-                answered.push(answer.to_string());
-            }
-        }
-        let mut out = String::new();
-        let mut count = 0usize;
-        for q in &n.questions {
-            let Some(answer) = q
-                .answer
-                .as_ref()
-                .map(|a| a.trim())
-                .filter(|a| !a.is_empty())
-            else {
-                continue;
-            };
-            count += 1;
-            out.push_str(&format!(
-                "{count}. Earlier the task asked:\n{}\n\nThe operator answered:\n{answer}\n\n",
-                q.text.trim()
-            ));
-        }
-        for turn in n.turns.iter().filter(|t| t.role == Role::Human) {
+    /// Preserve operator turns in the order they arrived. Answers also appear
+    /// as human turns, so annotate them with their question in place.
+    fn operator_context(
+        questions: &[crate::state::OperatorQuestion],
+        turns: &[crate::state::Turn],
+    ) -> Option<String> {
+        let mut answered: Vec<_> = questions.iter().filter(|q| q.answer.is_some()).collect();
+        let mut entries = Vec::new();
+        for turn in turns.iter().filter(|t| t.role == Role::Human) {
             let text = turn.text.trim();
-            if text.is_empty()
-                || answered.iter().any(|a| a == text)
-                || original_message.is_some_and(|m| m.trim() == text)
-            {
+            if text.is_empty() {
                 continue;
             }
-            count += 1;
-            out.push_str(&format!("{count}. Operator clarification:\n{text}\n\n"));
+            let entry = if let Some(i) = answered
+                .iter()
+                .position(|q| q.answer.as_deref().map(str::trim) == Some(text))
+            {
+                let q = answered.remove(i);
+                format!(
+                    "Earlier the task asked:\n{}\n\nThe operator answered:\n{text}",
+                    q.text
+                )
+            } else {
+                format!("Operator clarification:\n{text}")
+            };
+            entries.push(entry);
         }
-        if count == 0 {
-            return None;
-        }
-        Some(format!(
+        (!entries.is_empty()).then(|| format!(
             "# Operator clarifications from the interrupted attempt\n\
              Treat these operator statements as authoritative corrections and incorporate them into the fresh attempt.\n\n{}",
-            out.trim_end()
+            entries.join("\n\n")
         ))
     }
 

@@ -1324,84 +1324,63 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
 /// into the reconstructed prompt exactly once.
 #[tokio::test]
 async fn fresh_retry_prompt_preserves_operator_clarifications() {
-    let dir = std::env::temp_dir().join(format!("zori-retry-context-{}", now_secs()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let capture = dir.join("prompts.txt");
-    let script = format!(
-        "cat >> '{}'; printf '\\n--- attempt ---\\n' >> '{}'; exit 1",
-        capture.display(),
-        capture.display()
-    );
-    let mut harnesses = BTreeMap::new();
-    harnesses.insert(
-        "capture-fail".to_string(),
-        crate::config::HarnessOverride {
-            command: Some(vec!["sh".to_string(), "-c".to_string(), script]),
-            prompt_via: Some(crate::config::PromptVia::Stdin),
-            ..Default::default()
-        },
-    );
-    let flow = Flow {
-        skills: vec![],
-        skills_dirs: vec![],
-        name: "retry-context".into(),
-        harnesses,
-        inputs: BTreeMap::new(),
-        cwd: None,
-        default_timeout_secs: Some(20),
-        max_parallel: Some(1),
-        watchdog: None, // default retry budget: one fresh retry
-        tasks: vec![Task {
-            harness: "capture-fail".into(),
-            in_field: "implement the original plan".into(),
-            ..echo_task("a", &[])
-        }],
-    };
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-retry-context"));
+    let flow: Flow = serde_yaml::from_str(r#"
+name: retry-context
+watchdog: {retry: 1, nudges: 0}
+harnesses:
+  codex:
+    command:
+      - sh
+      - -c
+      - |
+        if [ -f asked ]; then exit 7; fi
+        touch asked
+        echo '{"type":"thread.started","thread_id":"session"}'
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"ASK: Which checkout?"}}'
+        echo '{"type":"turn.completed"}'
+tasks:
+  - {id: a, harness: codex, in: implement the original plan}
+"#).unwrap();
     let (tr, em) = supervised_fixture(&dir, flow).await;
-
-    // The same durable shape a real ASK/answer exchange leaves behind, plus
-    // an unstructured operator correction. `run_all` then fails r0 and the
-    // watchdog reconstructs r1 from this state.
-    em.mutate(|st| {
-        let n = st.nodes.get_mut("a").unwrap();
-        n.questions.push(crate::state::OperatorQuestion {
-            id: 1,
-            text: "Which checkout should be used?".into(),
-            options: vec![],
-            inline: false,
-            answer: Some("Use /srv/dev/zori-wt/orchestrator-recovery".into()),
-            closed: true,
-        });
-        n.turns.push(crate::state::Turn {
-            role: Role::Human,
-            text: "Do not touch the scheduler branch".into(),
-            ts: now_secs(),
-        });
-    });
-
-    tr.run_all(&em).await;
-    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Failed);
-    let prompts = std::fs::read_to_string(&capture).unwrap();
-    assert_eq!(
-        prompts
-            .matches("# Operator clarifications from the interrupted attempt")
-            .count(),
-        1,
-        "only the fresh retry carries the clarification block:\n{prompts}"
-    );
-    for expected in [
+    let operator = async {
+        let mut rx = em.subscribe();
+        while em.snapshot().nodes["a"].status != TaskStatus::Waiting {
+            rx.recv().await.unwrap();
+        }
+        tr.answer(&em, "a", "Use checkout B").await.unwrap();
+        em.append_turn("a", Role::Human, "Keep the deployment local");
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(tr.run_all(&em), operator);
+    })
+    .await
+    .unwrap();
+    let task_dir = dir.join("run/tasks/a");
+    let prompt =
+        |nonce: &str| std::fs::read_to_string(task_dir.join(nonce).join("prompt.txt")).unwrap();
+    let retry = prompt("r1");
+    for text in [
         "implement the original plan",
-        "Which checkout should be used?",
-        "Use /srv/dev/zori-wt/orchestrator-recovery",
-        "Do not touch the scheduler branch",
+        "Which checkout?",
+        "Use checkout B",
+        "Keep the deployment local",
     ] {
+        assert_eq!(retry.matches(text).count(), 1, "{retry}");
+    }
+    assert!(!prompt("r0").contains("Use checkout B"));
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Failed);
+
+    // A manual restart gets its own retry budget and context boundary.
+    tr.rerun(&em, "a").await.unwrap();
+    for nonce in ["r0-2", "r1-2"] {
+        let text = prompt(nonce);
         assert!(
-            prompts.contains(expected),
-            "missing {expected:?}:\n{prompts}"
+            !text.contains("Use checkout B") && !text.contains("Keep the deployment local"),
+            "{text}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Postmortem bug 1 (tracked driver): both dead zori-review nodes showed
