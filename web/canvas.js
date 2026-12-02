@@ -3,7 +3,7 @@
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
-import { Icon, STATUS, dur, size, runSecs, firstLine } from './icons.js';
+import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine } from './icons.js';
 import { W, H } from './graph.js';
 
 export { W, H };
@@ -74,7 +74,7 @@ function Card({ n, sel, single, target, spark, onDown, onPort }) {
   return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}`}
       style=${{ left: n.x, top: n.y }} onPointerDown=${(e) => onDown(e, n)} onDblClick=${(e) => { e.stopPropagation(); focusNode(n.id); }}>
     ${single && html`<div class="card-tools" onPointerDown=${(e) => e.stopPropagation()}>
-      ${!n.draft && ['pending', 'running', 'waiting'].includes(n.status) && html`<button class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
+      ${!n.draft && liveNode(n.status) && html`<button class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
       ${n.draft
         ? html`<button title="Run this node" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /></button>`
         : html`<button title="Rerun from scratch" onClick=${() => rerun(n.id)}><${Icon} n="refresh" s=${12} /></button>`}
@@ -186,7 +186,7 @@ export function Canvas({ s }) {
       style=${{ backgroundPosition: `${v.x}px ${v.y}px`, backgroundSize: `${22 * v.k}px ${22 * v.k}px` }}>
     <div class=${'world' + (s.glide ? ' glide' : '')} style=${{ transform: `translate(${v.x}px,${v.y}px) scale(${v.k})` }}>
       <svg class="edges" width="1" height="1">
-        <defs>${['done', 'running', 'failed', 'stale', 'waiting', 'pending', 'draft', 'skipped', 'stopped', 'sel'].map((k) => html`
+        <defs>${['done', 'running', 'failed', 'stale', 'waiting', 'queued', 'supervising', 'pending', 'draft', 'skipped', 'stopped', 'sel'].map((k) => html`
           <marker id=${'ar-' + k} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0,1 L9,5 L0,9 z" class=${'ah st-' + k} /></marker>`)}</defs>
         ${es.map(([a, b]) => {
@@ -208,7 +208,7 @@ export function Canvas({ s }) {
     ${!empty && html`<div class="cv-head cv-ui">
       <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span><span>·</span>
       ${Object.entries(counts).map(([k, c]) => html`<span class=${'cnt st-' + k}><i />${c} ${STATUS[k]?.label || k}</span>`)}
-      ${s.runId && ns.some((n) => ['pending', 'running', 'waiting'].includes(n.status)) && html`<button class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
+      ${s.runId && ns.some((n) => liveNode(n.status)) && html`<button class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
     </div>`}
     ${empty && html`<div class="cv-empty cv-ui"><div class="ce-t">An empty canvas</div>
       <div>Drag a model from <b>Fleet</b> (⌥3) and write its brief — or describe the job to the <b>Planner</b> (⌥8).</div>

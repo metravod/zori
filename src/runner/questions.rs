@@ -48,20 +48,3 @@ pub(super) fn question_verdict(
         verdict
     }
 }
-
-pub(super) fn question_status(
-    node: &mut crate::state::TaskNode,
-    status: TaskStatus,
-    verdict: &Verdict,
-) -> TaskStatus {
-    if matches!(verdict, Verdict::Ask(_)) && node.questions.iter().any(|q| !q.closed) {
-        return TaskStatus::Running;
-    }
-    if matches!(status, TaskStatus::Failed | TaskStatus::Stopped) {
-        for q in &mut node.questions {
-            q.closed = true;
-        }
-        node.ask = None;
-    }
-    status
-}

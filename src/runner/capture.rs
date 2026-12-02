@@ -109,6 +109,8 @@ pub(super) async fn spawn_captured(
         .spawn()
         .with_context(|| format!("spawning '{program}': {}", render_argv(argv)))?;
     let group = GroupRegistration::register(child.id());
+    let started_at = now_secs();
+    emitter.start_execution(node_id, started_at);
 
     let stdout = child
         .stdout
@@ -288,8 +290,13 @@ pub(super) async fn spawn_captured(
     }
     if timed_out || stopped {
         group.kill_group().await;
-        let _ = tokio::time::timeout(Duration::from_secs(10), &mut wait).await;
+        exit_res = tokio::time::timeout(Duration::from_secs(10), &mut wait)
+            .await
+            .ok();
     }
+
+    let execution_ended_at = now_secs();
+    emitter.end_execution(node_id, execution_ended_at);
 
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         let _ = (&mut stdout_task).await;
@@ -304,16 +311,36 @@ pub(super) async fn spawn_captured(
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();
 
+    let exit_status = if timed_out || stopped {
+        // Preserve the stop or timeout verdict even if reaping yields no status.
+        exit_res.and_then(std::result::Result::ok)
+    } else {
+        exit_res
+            .transpose()
+            .with_context(|| format!("waiting on '{node_id}'"))?
+    };
+    let process = exit_status.map(|status| {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        artifacts::ProcessExit {
+            exited_at: execution_ended_at,
+            code: status.code(),
+            #[cfg(unix)]
+            signal: status.signal(),
+            #[cfg(not(unix))]
+            signal: None,
+        }
+    });
     let (success, exit_code) = if timed_out || stopped {
         (false, None)
     } else {
-        let st = exit_res
-            .unwrap()
-            .with_context(|| format!("waiting on '{node_id}'"))?;
-        (st.success(), st.code())
+        let status = exit_status.expect("child wait completed");
+        (status.success(), status.code())
     };
 
     Ok(TrackedOutcome {
+        started_at,
+        process,
         stdout: stdout_text,
         stderr: stderr_text,
         exit_code,

@@ -316,12 +316,19 @@ export function duplicate(id) {
 }
 
 // ── run control ────────────────────────────────────────────────────────────
+// A control response may carry the queued snapshot after SSE delivered a
+// later state. Keep the latest snapshot already observed for this run.
+async function runAction(runId, action, body) {
+  const before = S.snap;
+  const snap = await api(`/api/runs/${enc(runId)}/${action}`, body);
+  if (S.runId === runId && S.snap === before) set({ snap });
+}
 async function patch(body, quiet) {
+  const runId = S.runId;
   try {
-    const snap = await api(`/api/runs/${enc(S.runId)}/patch`, body);
-    set({ snap });
-    const flow = await api(`/api/runs/${enc(S.runId)}/flow`);
-    set({ flow });
+    await runAction(runId, 'patch', body);
+    const flow = await api(`/api/runs/${enc(runId)}/flow`);
+    if (S.runId === runId) set({ flow });
     return null;
   } catch (e) {
     if (!quiet) return e.message;
@@ -368,21 +375,21 @@ export async function savePipeline() {
 export async function rerun(id, task) {
   const runId = S.runId;
   try {
-    const snap = await api(`/api/runs/${enc(runId)}/rerun`, { node: id, task: task ? serverTask(task) : undefined });
+    await runAction(runId, 'rerun', { node: id, task: task ? serverTask(task) : undefined });
     const flow = await api(`/api/runs/${enc(runId)}/flow`);
-    if (S.runId === runId) set({ snap, flow });
+    if (S.runId === runId) set({ flow });
     toast(`${id}: rerunning`);
     return true;
   } catch (e) { fail(e); return false; }
 }
 export async function rerunStale() {
-  try { set({ snap: await api(`/api/runs/${enc(S.runId)}/rerun-stale`, {}) }); toast('Rerunning stale nodes'); } catch (e) { fail(e); }
+  try { await runAction(S.runId, 'rerun-stale', {}); toast('Rerunning stale nodes'); } catch (e) { fail(e); }
 }
 // Stop the whole run (no arg) or one node. The server kills the child
 // process group; the node settles `stopped` and keeps its session.
 export async function stopRun(node) {
   try {
-    set({ snap: await api(`/api/runs/${enc(S.runId)}/stop`, node ? { node } : {}) });
+    await runAction(S.runId, 'stop', node ? { node } : {});
     toast(node ? `Stopping ${node}` : 'Stopping the run');
   } catch (e) { fail(e); }
 }
@@ -393,7 +400,7 @@ export async function steer(id, text) {
   const n = S.snap?.nodes?.[id];
   const open = n?.questions?.find((q) => !q.closed && q.answer == null);
   if (open) return answer(id, text, open.id);
-  try { set({ snap: await api(`/api/runs/${enc(S.runId)}/steer`, { node: id, text }) }); } catch (e) { fail(e); }
+  try { await runAction(S.runId, 'steer', { node: id, text }); } catch (e) { fail(e); }
 }
 export async function retryOn(id, harness, model) {
   const task = { ...S.flow.tasks.find((t) => t.id === id), harness, model };

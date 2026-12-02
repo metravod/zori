@@ -282,10 +282,63 @@ pub struct OutFile {
     pub bytes: usize,
 }
 
-/// One execution of one task (a first run or a steer/resume attempt).
+/// Additional attempt facts. Optional fields preserve reads of existing runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AttemptDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessExit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessExit {
+    /// When zori observed the child's exit or reaped it after a kill.
+    pub exited_at: u64,
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttemptRuntime {
+    pub zori_version: String,
+    pub zori_executable: Option<PathBuf>,
+    pub zori_executable_modified_at_ms: Option<u64>,
+}
+
+impl AttemptRuntime {
+    pub(crate) fn current() -> Self {
+        static RUNTIME: std::sync::OnceLock<AttemptRuntime> = std::sync::OnceLock::new();
+        RUNTIME
+            .get_or_init(|| {
+                let executable = std::env::current_exe().ok();
+                // Linux can identify the running image even after an on-disk update.
+                let image = if cfg!(target_os = "linux") {
+                    Some(Path::new("/proc/self/exe"))
+                } else {
+                    executable.as_deref()
+                };
+                let modified = image
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                Self {
+                    zori_version: env!("CARGO_PKG_VERSION").into(),
+                    zori_executable: executable,
+                    zori_executable_modified_at_ms: modified
+                        .and_then(|t| t.as_millis().try_into().ok()),
+                }
+            })
+            .clone()
+    }
+}
+
+/// One task attempt indexed in the manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttemptRecord {
-    /// Terminal status label: done / failed / skipped.
+    /// Attempt outcome. The task may continue after this turn.
     pub status: String,
     /// Why the attempt never produced a normal result: the spawn error text,
     /// or which dependency blocked a skip. `None` on a normal attempt. Old
@@ -300,6 +353,8 @@ pub struct AttemptRecord {
     /// Session handle, when the harness left a resumable one (tracked path).
     pub session: Option<crate::state::SessionRef>,
     pub out: Option<OutFile>,
+    #[serde(flatten)]
+    pub details: AttemptDetails,
 }
 
 /// Per-task manifest entry: identity plus its attempts, keyed by nonce.
@@ -319,6 +374,8 @@ pub struct Manifest {
     pub run_id: String,
     pub flow_name: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<AttemptRuntime>,
     /// Absolute path of the project the flow runs against (`flow.cwd` or the
     /// zori cwd) — what `${project.dir}` / `ZORI_PROJECT_DIR` point agents at.
     pub project_dir: Option<PathBuf>,
@@ -344,6 +401,7 @@ impl Manifest {
             run_id: run_id.to_string(),
             flow_name: flow_name.to_string(),
             created_at: now_millis() / 1000,
+            runtime: Some(AttemptRuntime::current()),
             project_dir,
             forked_from: None,
             inputs: inputs.clone(),
@@ -471,6 +529,10 @@ pub struct AttemptMeta {
     /// The process cwd (absolute).
     pub cwd: Option<PathBuf>,
     pub prompt_sha256: String,
+    #[serde(flatten)]
+    pub details: AttemptDetails,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<AttemptRuntime>,
 }
 
 /// Write one attempt's `meta.json` into its directory.
@@ -614,6 +676,7 @@ mod tests {
                     sha256: sha256_hex(b"hello"),
                     bytes: 5,
                 }),
+                details: AttemptDetails::default(),
             },
         );
         // A steer attempt must not clobber the first-run record.
@@ -632,6 +695,7 @@ mod tests {
                 cwd: None,
                 session: None,
                 out: None,
+                details: AttemptDetails::default(),
             },
         );
 
@@ -670,6 +734,7 @@ mod tests {
             cwd: None,
             session: None,
             out: None,
+            details: AttemptDetails::default(),
         };
         store.record_attempt("a", "coddy", Some("m1".into()), false, "r0", rec("done"));
         // A rerun under a different harness/model/optional flips the summary.
@@ -710,6 +775,8 @@ mod tests {
             ended_at: Some(2),
             cwd: Some("/tmp".into()),
             prompt_sha256: sha256_hex(b"hi"),
+            details: AttemptDetails::default(),
+            runtime: None,
         };
         write_meta(&att, &meta).unwrap();
 

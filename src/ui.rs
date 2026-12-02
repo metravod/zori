@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use anyhow::Context as _;
 use axum::extract::{Path as AxPath, Query, State};
@@ -82,13 +82,13 @@ use chat::ChatRequest;
 use chat::{chat_cwd, chat_flow_yaml, resolve_project_dir};
 use chat::{planner_run_context, start_chat};
 #[cfg(test)]
+use control::validate_task_edit;
+#[cfg(test)]
 use control::RerunReq;
 use control::{
     answer, boot_flow, epoch_secs, patch_graph, rerun, rerun_stale, run_flow, slug, steer, stop,
     BootReq,
 };
-#[cfg(test)]
-use control::{claim_node, rerunnable, validate_task_edit, NodeAction};
 #[cfg(test)]
 use guard::normalize_host;
 use guard::{boundary_guard, AllowedHosts};

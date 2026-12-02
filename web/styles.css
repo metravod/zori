@@ -17,6 +17,7 @@ button { background: none; border: 0; cursor: pointer; }
 kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 4px; padding: 0 4px; color: var(--dim); }
 .ic { flex: none; vertical-align: -2px; }
 .st-done { --c: var(--green); } .st-running { --c: var(--amber); } .st-failed { --c: var(--red); } .st-stale { --c: var(--purple); }
+.st-queued { --c: var(--gray); } .st-supervising { --c: var(--blue); }
 .st-waiting { --c: var(--gray); } .st-pending { --c: var(--dim); } .st-draft { --c: var(--cyan); } .st-skipped { --c: var(--faint); }
 .st-stopped { --c: var(--gray); }
 .st-retry { --c: var(--red); } .st-queued { --c: var(--dim); }
@@ -267,6 +268,7 @@ select.inp { padding: 0 4px; }
 .bar span { padding: 0 6px; font-size: 10.5px; line-height: 16px; white-space: nowrap; color: #fff; }
 .bar.st-done { background: color-mix(in srgb, var(--green) 55%, transparent); }
 .bar.est { border-style: dashed; background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--c) 30%, transparent) 0 4px, transparent 4px 8px); border-left: 0; border-radius: 0 4px 4px 0; }
+.bar.st-queued, .bar.st-supervising { background: color-mix(in srgb, var(--c) 22%, transparent); border-color: var(--c); }
 .bar.st-waiting { background: color-mix(in srgb, var(--amber) 22%, transparent); border-color: var(--amber); }
 .nudge { position: absolute; top: 7px; width: 7px; height: 16px; border-left: 2px solid var(--blue); border-right: 2px solid var(--blue); margin-left: -3px; }
 .tl-cost { position: absolute; top: 7px; color: var(--dim); font-size: 10.5px; }

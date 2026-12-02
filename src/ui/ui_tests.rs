@@ -1,4 +1,6 @@
 use super::*;
+use crate::runner::{claim_node, rerunnable, NodeAction};
+use std::sync::Arc;
 
 // Review (minor): a handler panicking under the registry lock used to
 // poison the shared mutex so every later `lock().unwrap()` in every
@@ -193,7 +195,10 @@ fn rerunnable_covers_failed_and_skipped_but_not_inflight() {
     // The owner's case: a node died on a typo'd model — rerun must work.
     assert!(rerunnable(TaskStatus::Failed));
     assert!(rerunnable(TaskStatus::Skipped));
+    assert!(!rerunnable(TaskStatus::Queued));
     assert!(!rerunnable(TaskStatus::Running));
+    assert!(!rerunnable(TaskStatus::Supervising));
+    assert!(!rerunnable(TaskStatus::Waiting));
     assert!(!rerunnable(TaskStatus::Pending));
 }
 
@@ -440,8 +445,30 @@ fn gate_emitter(statuses: [TaskStatus; 3]) -> Emitter {
     );
     for (node, s) in st.nodes.values_mut().zip(statuses) {
         node.status = s;
+        node.session = Some(crate::state::SessionRef::Echo);
     }
     Emitter::new(st)
+}
+
+/// The disk snapshot is written asynchronously after the live status changes.
+async fn wait_for_persisted_snapshot(emitter: &Emitter) {
+    let snapshot = emitter.snapshot();
+    let path = snapshot.out_dir.as_ref().unwrap().join("state.json");
+    let expected = serde_json::to_value(&snapshot).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let actual = tokio::fs::read_to_string(&path)
+                .await
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            if actual.as_ref() == Some(&expected) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("run snapshot persisted");
 }
 
 #[tokio::test]
@@ -494,14 +521,6 @@ tasks:
     };
     wait_for("producer", TaskStatus::Failed).await;
     wait_for("sibling", TaskStatus::Running).await;
-    // The failed attempt may still be writing its manifest.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while m.tracked.reserve_level_retry("producer").is_err() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     flow.tasks[0].model = Some("fixed".into());
     let request = || {
         Json(RerunReq {
@@ -531,6 +550,127 @@ tasks:
             .as_deref(),
         Some("fixed")
     );
+    wait_for_persisted_snapshot(&m.emitter).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn manual_reruns_overlap_and_live_nodes_use_the_same_slots() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("manual-admission"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+    });
+    let mut flow = spec(
+        r#"
+name: admission
+max_parallel: 2
+default_timeout_secs: 10
+watchdog: {retry: 0, nudges: 0, ask: false}
+harnesses:
+  probe:
+    command: [sh, -c, 'while test -f armed && test ! -f "$2"; do sleep 0.02; done; echo result', probe]
+    model_flag: --model
+    prompt_via: stdin
+    transcript_chat: true
+tasks:
+  - {id: a, harness: probe, model: a, in: first}
+  - {id: b, harness: probe, model: b, in: second}
+  - {id: c, harness: probe, model: c, in: third}
+"#,
+    );
+    for task in &mut flow.tasks {
+        task.cwd = Some(dir.clone());
+    }
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let path = dir.join("admission.yml");
+    std::fs::write(&path, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    let wait_for = |id: &'static str, status| {
+        let emitter = m.emitter.clone();
+        async move {
+            let mut rx = emitter.subscribe();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while emitter
+                    .snapshot()
+                    .nodes
+                    .get(id)
+                    .is_none_or(|n| n.status != status)
+                {
+                    let _ = rx.recv().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{id} did not become {status:?}"));
+        }
+    };
+
+    wait_for("a", TaskStatus::Done).await;
+    wait_for("b", TaskStatus::Done).await;
+    wait_for("c", TaskStatus::Done).await;
+    std::fs::write(dir.join("armed"), "").unwrap();
+    let rerun_node = |node: &str| {
+        rerun(
+            State(state.clone()),
+            AxPath(run.clone()),
+            Json(RerunReq {
+                node: node.into(),
+                task: None,
+            }),
+        )
+    };
+    let Json(ack) = rerun_node("a").await.unwrap();
+    assert_eq!(ack.nodes["a"].status, TaskStatus::Queued);
+    assert_eq!(ack.nodes["a"].attempts.len(), 1);
+    assert_eq!(ack.nodes["a"].finished_at, None);
+    let _ack = rerun_node("b").await.unwrap();
+    wait_for("a", TaskStatus::Running).await;
+    wait_for("b", TaskStatus::Running).await;
+
+    let Json(steer_ack) = steer(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(serde_json::from_value(json!({"node": "c", "text": "Continue"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(steer_ack.nodes["c"].status, TaskStatus::Queued);
+    assert_eq!(steer_ack.nodes["c"].attempts.len(), 1);
+    let _ack = patch_graph(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(
+            serde_json::from_value(
+                json!({"add": [{"id": "live", "harness": "echo", "in": "added"}]}),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    wait_for("live", TaskStatus::Queued).await;
+    let queued = m.emitter.snapshot();
+    assert_eq!(queued.nodes["live"].started_at, None);
+    assert_eq!(queued.nodes["live"].finished_at, None);
+    assert!(queued.nodes["live"].attempts.is_empty());
+    assert_eq!(queued.nodes["c"].status, TaskStatus::Queued);
+
+    std::fs::write(dir.join("a"), "").unwrap();
+    wait_for("c", TaskStatus::Running).await;
+    std::fs::write(dir.join("c"), "").unwrap();
+    wait_for("c", TaskStatus::Done).await;
+    wait_for("live", TaskStatus::Done).await;
+    assert_eq!(m.emitter.snapshot().nodes["b"].status, TaskStatus::Running);
+    std::fs::write(dir.join("b"), "").unwrap();
+    wait_for("b", TaskStatus::Done).await;
+    wait_for_persisted_snapshot(&m.emitter).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -554,6 +694,7 @@ tasks:
     let mut snapshot =
         gate_emitter([TaskStatus::Failed, TaskStatus::Pending, TaskStatus::Pending]).snapshot();
     snapshot.flow_path = flow_path;
+    snapshot.out_dir = Some(run_dir.clone());
     std::fs::write(
         run_dir.join("state.json"),
         serde_json::to_vec(&snapshot).unwrap(),
@@ -570,7 +711,8 @@ tasks:
     let em = lookup(&state, &id).unwrap().emitter;
     assert_eq!(em.snapshot().nodes["b"].status, TaskStatus::Stale);
     assert_eq!(em.snapshot().nodes["c"].status, TaskStatus::Stale);
-    claim_node(&em, "a", &[TaskStatus::Failed], NodeAction::Rerun).unwrap();
+    claim_node(&em, "a", NodeAction::Rerun).unwrap();
+    wait_for_persisted_snapshot(&em).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -580,7 +722,7 @@ fn claim_gate_refuses_while_a_descendant_is_still_owed_work() {
     // finished, `b` is running, `c` is pending. Steering or re-running
     // `a` now must be refused, naming the in-flight descendant.
     let em = gate_emitter([TaskStatus::Done, TaskStatus::Running, TaskStatus::Pending]);
-    let e = claim_node(&em, "a", &[TaskStatus::Done], NodeAction::Steer).unwrap_err();
+    let e = claim_node(&em, "a", NodeAction::Steer).unwrap_err();
     assert!(e.contains("b") && e.contains("c"), "{e}");
     assert!(e.contains("downstream"), "{e}");
     // The refusal must leave the node exactly as it was.
@@ -592,19 +734,19 @@ fn claim_gate_blocks_transitively_not_only_children() {
     // `b` is terminal but `c` — two levels down — is still Pending:
     // the walk is transitive, so `a` is still owed.
     let em = gate_emitter([TaskStatus::Done, TaskStatus::Done, TaskStatus::Pending]);
-    let e = claim_node(&em, "a", &[TaskStatus::Done], NodeAction::Rerun).unwrap_err();
+    let e = claim_node(&em, "a", NodeAction::Rerun).unwrap_err();
     assert!(e.contains("c"), "{e}");
 }
 
 #[test]
 fn claim_gate_allows_a_settled_run_and_flips_the_claim() {
     // A fully settled run (all Done): free to steer/rerun, and the claim
-    // flips the node to Running atomically.
+    // flips the node to Queued atomically.
     let em = gate_emitter([TaskStatus::Done, TaskStatus::Done, TaskStatus::Done]);
-    claim_node(&em, "a", &[TaskStatus::Done], NodeAction::Rerun).unwrap();
-    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Running);
+    claim_node(&em, "a", NodeAction::Rerun).unwrap();
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Queued);
     // The second click loses the race — status is no longer in `from`.
-    let e = claim_node(&em, "a", &[TaskStatus::Done], NodeAction::Rerun).unwrap_err();
+    let e = claim_node(&em, "a", NodeAction::Rerun).unwrap_err();
     assert!(e.contains("busy"), "{e}");
 }
 
@@ -613,7 +755,7 @@ fn claim_gate_terminal_descendants_are_not_owed_work() {
     // Failed/Skipped descendants are terminal: a settled-but-failed run
     // must stay re-runnable (the F03 owner's case), even deep.
     let em = gate_emitter([TaskStatus::Done, TaskStatus::Skipped, TaskStatus::Failed]);
-    claim_node(&em, "a", &[TaskStatus::Done], NodeAction::Steer).unwrap();
+    claim_node(&em, "a", NodeAction::Steer).unwrap();
 }
 
 #[test]
@@ -644,18 +786,7 @@ fn claim_gate_rerun_requires_done_deps_first() {
         s.nodes.get_mut("a").unwrap().status = TaskStatus::Failed;
         s.nodes.get_mut("b").unwrap().status = TaskStatus::Skipped;
     });
-    let e = claim_node(
-        &em,
-        "b",
-        &[
-            TaskStatus::Done,
-            TaskStatus::Stale,
-            TaskStatus::Failed,
-            TaskStatus::Skipped,
-        ],
-        NodeAction::Rerun,
-    )
-    .unwrap_err();
+    let e = claim_node(&em, "b", NodeAction::Rerun).unwrap_err();
     assert!(e.contains("unfinished dependencies: a"), "{e}");
     // Refused before the flip: still Skipped, nothing claimed.
     assert_eq!(em.snapshot().nodes["b"].status, TaskStatus::Skipped);
@@ -688,7 +819,7 @@ fn claim_gate_optional_failed_dep_does_not_block_rerun() {
         s.nodes.get_mut("b").unwrap().status = TaskStatus::Done;
         s.nodes.get_mut("c").unwrap().status = TaskStatus::Done;
     });
-    claim_node(&em, "b", &[TaskStatus::Done], NodeAction::Rerun).unwrap();
+    claim_node(&em, "b", NodeAction::Rerun).unwrap();
 }
 
 #[test]
@@ -698,11 +829,11 @@ fn claim_gate_steer_ignores_upstream_but_not_downstream() {
     // descendant rule still applies. Here `b` (ancestor of c, pending)
     // is Stale and `c` is Done: steering `c` is fine.
     let em = gate_emitter([TaskStatus::Stale, TaskStatus::Stale, TaskStatus::Done]);
-    claim_node(&em, "c", &[TaskStatus::Done], NodeAction::Steer).unwrap();
+    claim_node(&em, "c", NodeAction::Steer).unwrap();
     // …while steering `b` is refused for the same reason it always was:
     // `c` is not what's owed — nothing downstream is — but `b`'s own
     // status is Stale, outside the steer's from-set.
-    let e = claim_node(&em, "b", &[TaskStatus::Done], NodeAction::Steer).unwrap_err();
+    let e = claim_node(&em, "b", NodeAction::Steer).unwrap_err();
     assert!(e.contains("busy"), "{e}");
 }
 
@@ -888,6 +1019,24 @@ tasks:
     };
     wait_for("producer", TaskStatus::Running).await;
 
+    // The original graph size does not cap independent live additions
+    // when max_parallel is unset.
+    let _ack = patch(json!({"add": [
+        {"id": "side-a", "harness": "probe", "model": "side-a", "in": "side", "cwd": dir},
+        {"id": "side-b", "harness": "probe", "model": "side-b", "in": "side", "cwd": dir}
+    ]}))
+    .await
+    .unwrap();
+    wait_for("side-a", TaskStatus::Running).await;
+    wait_for("side-b", TaskStatus::Running).await;
+    for id in ["side-a", "side-b"] {
+        std::fs::write(dir.join(id), "").unwrap();
+        wait_for(id, TaskStatus::Done).await;
+    }
+    let _ack = patch(json!({"remove": ["side-a", "side-b"]}))
+        .await
+        .unwrap();
+
     let _ack = patch(json!({
         "add": [{"id": "extra", "harness": "echo", "in": "extra-brief", "pos": {"x": 300.0, "y": 0.0}}],
         "wire": [["extra", "join"]],
@@ -963,6 +1112,7 @@ tasks:
         2,
         "the saved pipeline is untouched"
     );
+    wait_for_persisted_snapshot(&m.emitter).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1022,38 +1172,15 @@ tasks:
         .unwrap_or_else(|_| panic!("work did not reach {wanted:?}"));
     };
     wait_for(TaskStatus::Done).await;
-    // A rerun re-runs from scratch, so its nonce is r0 again and the artifact
-    // layer disambiguates with a suffix (r0-2): read attempts by recency,
-    // not by a guessed name.
-    let newest_attempt = || {
-        let tasks = m
-            .emitter
-            .snapshot()
-            .out_dir
-            .as_ref()
-            .unwrap()
-            .join("tasks")
-            .join("work");
-        std::fs::read_dir(&tasks)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                n.starts_with('r') || n.starts_with('t')
-            })
-            .max_by_key(|e| e.metadata().unwrap().modified().unwrap())
-            .unwrap()
-            .path()
-    };
-    let ran_in = || {
-        let att = newest_attempt();
-        std::fs::read_to_string(att.join("out.txt"))
+    let attempt_path = |nonce| m.tracked.art.dirs.attempt_dir("work", nonce);
+    let ran_in = |nonce| {
+        std::fs::read_to_string(attempt_path(nonce).join("out.txt"))
             .unwrap()
             .trim()
             .to_string()
     };
     assert_eq!(
-        ran_in(),
+        ran_in("r0"),
         b.canonicalize().unwrap().to_str().unwrap(),
         "first attempt runs in b"
     );
@@ -1088,12 +1215,12 @@ tasks:
     .unwrap();
     wait_for(TaskStatus::Done).await;
     assert_eq!(
-        ran_in(),
+        ran_in("r0-2"),
         a.canonicalize().unwrap().to_str().unwrap(),
         "the rerun really runs in a"
     );
     assert_eq!(
-        newest_attempt()
+        attempt_path("r0-2")
             .join("meta.json")
             .to_str()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -1126,6 +1253,7 @@ tasks:
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
     });
+    wait_for_persisted_snapshot(&m.emitter).await;
     let reloaded = load_run(fresh.clone(), &run_dir, &state.runs_root)
         .await
         .unwrap();
