@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-02 · claude-code/opus-5.5 · v0.5.0 (phone console) published. The 18:59 tag push fired no workflows during GitHub's Actions outage; they ran on recovery: CI on main and the release run green on all four targets, all archives match SHA256SUMS, linux x86_64 reports `zori 0.5.0`. Tap updated by dispatching Update Zori right after the release (now step 4 of the procedure) instead of the daily run → [release](https://github.com/metravod/zori/releases/tag/v0.5.0), [procedure](../docs/releases.md)
+
 - 2026-12-02 · claude-code/opus-5.5 · Phone console screens (step 3) on `feature/mobile-console`: vertical level DAG of the existing `Card` (`flow` prop), connector bus, Stop run/`…` sheet/Compare N, full-screen Compare, `NodePanel phone` + `RerunMenu split` + sticky composer. Pure helpers tested (web suites 154 cases); headless-Chromium walk at 390×844 plus a desktop check at 1440 → [thread](threads/mobile-console.md)
 
 - 2026-12-02 · devin/swe-2-high · Implemented the phone console shell on `feature/mobile-console`: ≤768px detection, top bar/host/bell, bottom Inbox/Runs/Launch/Planner/Fleet tabs, per-tab history stacks, phone inbox quick actions (answer/rerun/reject proposal/rerun stale), full-screen existing panels, scoped `.phone` CSS and the required `phone.js` embed entry. Web suites green (128 cases); embedded asset smoke passed. Run/Node screen layouts remain in step 3 → [thread](threads/mobile-console.md)
