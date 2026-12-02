@@ -38,19 +38,21 @@ pub(super) fn new_coddy_session_id(run_id: &str, node: &str) -> String {
 /// admission, never by un-firing this one.
 #[derive(Clone, Default)]
 pub(crate) struct StopFlag {
-    fired: Arc<AtomicBool>,
+    fired: Arc<StdMutex<bool>>,
     wake: Arc<tokio::sync::Notify>,
 }
 
 impl StopFlag {
     pub(crate) fn fire(&self) {
-        if !self.fired.swap(true, Ordering::SeqCst) {
+        let mut fired = self.fired.lock().expect("stop flag");
+        if !*fired {
+            *fired = true;
             self.wake.notify_waiters();
         }
     }
 
     pub(crate) fn is_fired(&self) -> bool {
-        self.fired.load(Ordering::SeqCst)
+        *self.fired.lock().expect("stop flag")
     }
 
     /// Resolves once the flag fires — immediately if it already has. The
@@ -74,8 +76,8 @@ impl StopFlag {
 /// The stop channels one attempt answers to: its own node's flag plus the
 /// run-stop epoch it was admitted under. A run-level stop fires every live
 /// node flag AND bumps the epoch, so `fired()` only needs to listen on the
-/// node flag — the epoch check matters at admission time (a stop clicked
-/// before the attempt existed denies it without ever spawning).
+/// node and shutdown flags. The epoch check also denies an admission made
+/// with a run-stop already pending.
 #[derive(Clone)]
 pub(crate) struct StopSet {
     pub(crate) node: StopFlag,
@@ -84,22 +86,38 @@ pub(crate) struct StopSet {
     /// Set when the owning run is shutting down with its supervisor. The
     /// attempt still stops through the same node flag, but the cause is not
     /// the operator's per-run stop and must be accounted honestly.
-    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) shutdown: StopFlag,
 }
 
 impl StopSet {
     pub(crate) fn is_fired(&self) -> bool {
-        self.node.is_fired() || self.stop_epoch.load(Ordering::SeqCst) != self.epoch
+        self.is_shutdown()
+            || self.node.is_fired()
+            || self.stop_epoch.load(Ordering::SeqCst) != self.epoch
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst)
+        self.shutdown.is_fired()
     }
 
-    /// `fired()` only awaits the node flag: a run-stop fires every admitted
-    /// node's flag directly, and an epoch bump without a flag only concerns
-    /// admissions, which are already gated on it.
+    /// Admission can precede prompt rendering and artifact I/O. Serialize the
+    /// actual spawn against shutdown so a prepared command cannot start late.
+    pub(super) fn spawn(
+        &self,
+        cmd: &mut Command,
+    ) -> std::io::Result<Option<tokio::process::Child>> {
+        let shutdown = self.shutdown.fired.lock().expect("shutdown flag");
+        if *shutdown || self.node.is_fired() || self.stop_epoch.load(Ordering::SeqCst) != self.epoch
+        {
+            return Ok(None);
+        }
+        cmd.spawn().map(Some)
+    }
+
     pub(crate) async fn fired(&self) {
-        self.node.fired().await
+        tokio::select! {
+            _ = self.shutdown.fired() => {},
+            _ = self.node.fired() => {},
+        }
     }
 }

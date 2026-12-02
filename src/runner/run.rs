@@ -52,7 +52,7 @@ pub struct TrackedRun {
     /// both interrupt attempts through the same flags, but only the latter is
     /// reported as "stopped by operator". Once set, no admission may spawn a
     /// fresh child even if its captured epoch happens to match.
-    shutdown: Arc<AtomicBool>,
+    shutdown: StopFlag,
     /// Keep the legacy process-exiting handler for embedded callers that
     /// have not opted into owning shutdown. Both frontends manage it explicitly.
     pub(super) death_handlers: bool,
@@ -110,7 +110,7 @@ impl TrackedRun {
             canvas: Arc::new(StdMutex::new(None)),
             topology: Default::default(),
             stop_epoch: Arc::new(AtomicU64::new(0)),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: StopFlag::default(),
             death_handlers: true,
             stop_nodes: Arc::new(StdMutex::new(HashMap::new())),
         })
@@ -146,12 +146,12 @@ impl TrackedRun {
     /// for artifacts and transcripts. Unlike an operator stop it is terminal
     /// for this in-memory driver: no later admission may spawn work.
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.fire();
         self.stop_run();
     }
 
     pub(crate) fn shutdown_in_progress(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst)
+        self.shutdown.is_fired()
     }
 
     fn stop_reason(&self) -> &'static str {

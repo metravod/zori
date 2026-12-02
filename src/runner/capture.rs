@@ -105,9 +105,21 @@ pub(super) async fn spawn_captured(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning '{program}': {}", render_argv(argv)))?;
+    let Some(mut child) = stop
+        .spawn(&mut cmd)
+        .with_context(|| format!("spawning '{program}': {}", render_argv(argv)))?
+    else {
+        return Ok(TrackedOutcome {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: None,
+            timed_out: false,
+            timeout,
+            success: false,
+            stopped: true,
+            shutdown: stop.is_shutdown(),
+        });
+    };
     let group = GroupRegistration::register(child.id());
 
     let stdout = child

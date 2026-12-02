@@ -2566,7 +2566,14 @@ async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
     }
     assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Running);
 
+    // A command admitted before the signal can still be rendering its
+    // prompt. It must never reach the OS spawn after shutdown has returned.
+    let preparing = tr.admit("preparing", tr.epoch()).unwrap();
     tr.shutdown();
+    assert!(preparing
+        .spawn(&mut Command::new(dir.join("must-never-execute")))
+        .unwrap()
+        .is_none());
     tokio::time::timeout(Duration::from_secs(20), drive)
         .await
         .expect("run_all returns promptly after shutdown")
