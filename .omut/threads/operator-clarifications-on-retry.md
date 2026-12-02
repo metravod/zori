@@ -22,13 +22,13 @@ when it is already the prompt input.
 
 **Regression coverage:**
 `runner::tracked_tests::fresh_retry_prompt_preserves_operator_clarifications`
-seeds the durable ASK/answer state plus a later operator correction, fails the
-first attempt, and verifies that exactly the retry prompt contains the original
-plan, the answered checkout correction, and the later constraint.
+runs a harness that asks which checkout to use. The test answers the parked
+question, appends a later correction and makes the resumed process exit 7.
+It checks the fresh retry prompt for both statements. A manual rerun and its
+own retry start with a clean brief.
 
-**Verification note:** the focused regression passes; all Rust tests except
-one unrelated pre-existing Devin-activity timeout pass, and CLI integration
-tests pass. Web tests could not run because `node` is unavailable.
+The independent Linux review passed the full Rust and web baselines, including
+the Devin activity test. See the [shutdown review](stale-status-after-dead-attempt.md).
 
 ## Original report
 

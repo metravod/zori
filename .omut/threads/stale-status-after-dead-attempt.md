@@ -30,10 +30,20 @@ persisted terminal state, and the same honest state after a restart/reload.
 Runner and reload unit regressions cover shutdown-vs-operator accounting and
 zombie `Running`/`Waiting`/`Pending` recovery.
 
-**Verification note:** the Rust suite has one unrelated pre-existing failure on
-the base commit (`devin_activity_reaches_running_node_without_polluting_its_reply`
-times out); all other Rust and CLI tests pass. Web tests could not run because
-`node` is unavailable in this environment.
+The independent review exercised SIGTERM while reading the initial flow and
+SIGHUP during a terminal run. A real SIGKILL fixture reloaded with a closed
+attempt span and a stale node, then completed through the console rerun API.
+The fixture explicitly released the surviving child after killing its supervisor.
+Other regressions cover a blocked stdin write hiding a genuine exit code and a
+helper surviving into a fresh retry after an explicit harness protocol failure.
+
+A console now locks the run directory, writes an initial snapshot before
+launching a worker, and rejects a backup whose stored run ID belongs to a
+different directory. Fresh retries retain only operator turns from their own
+watchdog drive.
+
+Linux verification passed formatting, Clippy, 263 library tests, five CLI tests
+and all 93 web checks. The web suites used Qwen Code's bundled Node v22.23.5.
 
 **Remaining risk:** SIGKILL cannot run user-space shutdown or kill the child
 group; reload recovery is the mitigation. A pathological worker that does not
