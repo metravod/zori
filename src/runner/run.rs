@@ -64,8 +64,12 @@ pub struct TrackedRun {
     /// before the OS spawn — the one admission window the public stop APIs
     /// cannot reach from outside.
     #[cfg(test)]
-    pub(super) pre_spawn_probe: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(super) pre_spawn_probe: Option<PreSpawnProbe>,
 }
+
+/// A probe that runs in `exec_once` right before `spawn_captured`.
+#[cfg(test)]
+pub(super) type PreSpawnProbe = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeAction {
