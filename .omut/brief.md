@@ -1,9 +1,9 @@
 ---
 status: active
-updated: 2026-12-01
+updated: 2026-12-02
 verified: 2026-12-01
 dreamed: 2026-11-25
-by: codex/GPT-6
+by: claude/Opus 5
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
+The [README](../README.md) now pitches the console first: install plus `zori ui`, a graph drawn on the canvas or proposed by the planner, YAML only as an export. Its [Planned](../README.md#planned) section is now where Compare, the husky kennel (harness + model + cwd + skills as one chip) and a phone-sized console are promised. Two screenshots are pending from the human (`docs/img/`), and the GitHub repo description still needs applying by hand.
+
 The orchestrator repair for the 2026-12-01 incident is integrated on `integration/orchestrator-scheduler-recovery` (awaiting operator review before main): per-node claims and honest `Queued`/`Supervising`/`Waiting` states replaced the serializing `op_lock`, attempt spans open only after a real spawn, graceful shutdown stops being mis-accounted as a failed attempt, interrupted nodes reload as rerunnable `Stale`, and fresh retries keep operator clarifications. [Stale-status thread](threads/stale-status-after-dead-attempt.md) · [clarifications thread](threads/operator-clarifications-on-retry.md)
 
 Claude Code, pi and Qwen Code are built into main with model selection, streamed replies and session resume. A live Claude Code smoke on the merged code verified `ASK`, session resume and downstream output. The pi and Qwen Code branch reviews exercised their CLIs with local model stubs. [Harness verification](threads/harness-verification.md)

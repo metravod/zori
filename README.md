@@ -1,62 +1,50 @@
 # Zori
 
-Run a coding task through several local CLI agents in parallel, then give their findings to another agent to reconcile. A YAML flow defines who does what and which outputs each task receives. Run it in the terminal or open the same flow in the browser to inspect a reply, answer a question, or rerun a branch.
+Hand one task to several CLI coding agents at once, watch them work side by side, and pass their answers to whoever reconciles them. You draw the graph in the browser — or describe the job and let the planner draw it.
 
-## Install
+<!-- ![The Zori console: a fan-out graph mid-run](docs/img/console.png) -->
+
+## Start
 
 ```sh
 brew install metravod/tap/zori
-zori --version
+zori ui
 ```
 
-Prebuilt binaries for macOS and Linux on arm64 and x86_64 are available on [GitHub Releases](https://github.com/metravod/zori/releases). To install manually, download the archive for your machine and `SHA256SUMS` from the same release. Check the archive with `shasum -a 256`, compare its digest with the matching entry, then extract `zori` into a directory on your PATH. To build from a checkout, run `cargo install --locked --path .`.
+That is the whole setup. `zori ui` serves a local console at `http://127.0.0.1:8787`; pick a project folder on first boot and you are on the canvas. Prebuilt macOS and Linux binaries for arm64 and x86_64 are on [GitHub Releases](https://github.com/metravod/zori/releases) — verify the archive against `SHA256SUMS`, drop `zori` on your PATH, and from then on `zori update` upgrades it in place (Homebrew installs use `brew upgrade`).
 
-A manual install upgrades itself: `zori update` downloads the latest release, verifies it against `SHA256SUMS` and swaps the binary in place (`zori update --check` only reports). Homebrew installs keep using `brew upgrade`.
+You also need the agents themselves: install and sign in to the CLIs you want. Zori drives **Codex**, **Coddy**, **OpenCode**, **Claude Code**, **pi** and **Qwen Code**, each with your own account and models. `zori harnesses` shows which ones it can find.
 
-## Try a flow
+## Build the graph
 
-Save this as `hello.yml`. Both steps run locally without a model or an account.
+Drag a harness·model chip from **Fleet** onto the canvas, write the task's brief, pull a card's **●** onto another card to wire them. An edge carries data: the downstream prompt receives each input's result under `# <id>`. Then **▶ Run**.
 
-```yaml
-name: hello
-tasks:
-  - id: brief
-    harness: prompt
-    in: "Review the parser for empty input."
-  - id: reviewer
-    harness: echo
-    depends_on: [brief]
-    in: "Check this requirement."
-```
+Or skip all of that: open **Planner**, describe the job, and the supermodel proposes a graph. Zori validates the proposal before you see it and nothing launches until you say so — **Place on canvas** to edit it first, or run it as is.
 
-```sh
-zori run hello.yml --dry-run
-zori run hello.yml
-cat zori-runs/hello-*/tasks/reviewer/r0/out.txt
-```
+<!-- ![The planner proposing a review graph](docs/img/planner.png) -->
 
-On a first run the file contains the reviewer's instruction followed by a `# brief` section with the requirement. To watch the same flow in the browser, run `zori ui hello.yml` and open the printed local address. Run `zori ui` by itself to build a flow visually or reopen a previous run.
+No YAML to write, no config file to learn — the fleet, the briefs, the wiring and the working directories all live in the console. (Zori does save each graph as a flow file, so you can commit one and replay it headlessly with `zori run <flow>.yml`. Writing one by hand is an option, not a step.)
 
-## Use your agents
+## While it runs
 
-Install and sign in to the CLI you want to use. Zori can run **Codex**, **Coddy**, **OpenCode**, **Claude Code**, **pi** and **Qwen Code**, each with its own provider configuration. To try one, change the `reviewer` harness in the example from `echo` to `codex`. Set `workspace: flow` on a task that needs the current checkout. By default each task starts in its own isolated working directory; the console asks for a project folder on first boot and uses it for new nodes and planner chats. Real agent calls use the account configured in that CLI.
+- Each card shows its status, elapsed time, turns, output size and the agent's current line — including print-mode agents that keep their pipes quiet until the end.
+- A watchdog extends a deadline when there is real progress, retries what fails, nudges a stalled reply, and brings an agent's question to your **Inbox** instead of letting the run hang.
+- Open a node to read the transcript or send a follow-up: it resumes that agent's own session. A changed answer marks everything downstream stale, and **Rerun stale** refreshes it.
+- A live run stays editable: add a node and it starts once its inputs are done; wire, unwire or delete anything that is not currently working.
 
-The [parallel review example](examples/fanout-review.yml) sends one brief to Codex and Coddy, then passes both reports to a third task. From the repository root:
+Every run keeps its prompts, outputs and attempt metadata under `zori-runs/`.
 
-```sh
-zori models codex
-zori run examples/fanout-review.yml --input prompt="Review the uncommitted diff"
-```
+## Planned
 
-## Work with a running flow
+- **A real Compare.** Siblings already open side by side with their time, turns and attempts, but reading two long answers against each other still means scrolling both. Aligning and diffing them properly is the next step.
+- **A kennel of huskies.** A husky is a whole working setup in one chip — harness, model, working directory and skills — that you drop on the canvas ready to pull. Fleet today pairs only a harness with a model.
+- **A console that fits a phone.** Check on a run, read an answer, unblock a question from wherever you are.
 
-- Set `max_parallel` to cap concurrent tasks. A failed task skips its dependents. Mark a branch `optional: true` to let a join proceed with the other reports.
-- Drag a harness and model from **Fleet** onto the canvas, connect its output to another card, and launch the flow. Open **Compare** to read sibling outputs side by side or **Timeline** to inspect their attempts.
-- Open a task on the console canvas to inspect its transcript or continue its agent session. A changed reply marks downstream results stale so you can rerun them.
-- The planner can propose a flow in chat. Zori validates the proposal and shows its graph for you to accept or reject before launch.
-- Each run records prompts, outputs and attempt metadata under `zori-runs/`. Keep these files local when they contain private project material. The console binds to loopback and has no authentication. Run trusted flows and skills with the permissions you intend to give their commands.
+## Before you point it at real work
 
-See the [usage guide](docs/guide.md) for the console, watchdog, model discovery and skills. The [examples](examples/) include an offline fan-out and individual agent smoke tests.
+The console binds to loopback and has **no authentication** — keep it there unless you front it yourself. Agents run with their permission prompts bypassed by default, because a headless agent cannot answer one; a task can choose a narrower mode. Run flows and skills whose commands you are willing to grant that.
+
+The [usage guide](docs/guide.md) covers the console in full, the watchdog, model discovery per CLI, skills and the personal stores. [examples/](examples/) has an offline fan-out you can run without any account.
 
 ## License
 
