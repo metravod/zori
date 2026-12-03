@@ -2,9 +2,9 @@
 // drag cards, pull a wire from a card's ● output onto another card, drop a
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
+import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine } from './icons.js';
-import { W, H, inputKey } from './graph.js';
+import { W, H } from './graph.js';
 
 export { W, H };
 export const canvasApi = { el: null };
@@ -88,7 +88,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
         : html`<button title="Rerun from scratch" onClick=${() => rerun(n.id)}><${Icon} n="refresh" s=${12} /></button>`}
       <button title="Chat with this agent" onClick=${() => focusNode(n.id)}><${Icon} n="steer" s=${12} /></button>
       <button title="Duplicate (try another model)" onClick=${() => duplicate(n.id)}><${Icon} n="dup" s=${12} /></button>
-      ${!n.draft && html`<button title="Compare with siblings" onClick=${() => set({ compare: siblings(n.id) })}><${Icon} n="compare" s=${12} /></button>`}
+      ${n.task?.view === 'compare' && html`<button disabled=${n.draft} title="Open analysis" aria-label="Open analysis" onClick=${() => openAnalysis(n.id)}><${Icon} n="compare" s=${12} /></button>`}
       <button title="Delete (⌫)" onClick=${removeSelected}><${Icon} n="trash" s=${12} /></button>
     </div>`}
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
@@ -111,12 +111,6 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
     ${!flow && html`<div class="port in" />
     <div class="port out" title="Drag to connect" onPointerDown=${(e) => onPort(e, n)} />`}
   </div>`;
-}
-
-export function siblings(id) {
-  const ns = nodes(), n = ns.find((m) => m.id === id);
-  const sib = ns.filter((m) => m.id !== id && !m.draft && inputKey(m) === inputKey(n));
-  return [id, ...sib.map((m) => m.id)].slice(0, 4);
 }
 
 export function Canvas({ s }) {

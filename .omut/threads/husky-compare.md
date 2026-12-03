@@ -357,7 +357,7 @@ Every implementer works only on their branch, in their worktree, branched from `
 
 ## Open
 
-- [ ] A: fleet huskies
-- [x] B: compare server
-- [ ] C: analysis window UI
+- [x] A: fleet huskies on `feature/husky-fleet`
+- [x] B: compare server on `feature/husky-compare-server`
+- [x] C: analysis window UI on `feature/husky-compare-ui`. Chromium at 1440×900 and 390×844 verified chat entry, idea/report navigation, centered spike highlights, unanchored quotes, missing and invalid reports, selection attribution, steer/answer requests, and Back.
 - [ ] Integration, smoke, docs

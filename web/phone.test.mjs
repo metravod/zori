@@ -3,7 +3,7 @@
 import {
   PHONE_TABS, initialPhoneNav, normalizePhoneNav, phonePushNav, phoneTabNav, phonePopNav, phoneTop,
   inboxSummary, orderedAttention, phoneHostStatus, chatTitle,
-  flowRows, busGeometry, compareGroup, crumbLabel, runMeta, runStatus,
+  flowRows, busGeometry, crumbLabel, runMeta, runStatus,
 } from './phone.js';
 import { S } from './store.js';
 
@@ -95,15 +95,15 @@ eq('planner proposal title falls back', chatTitle({ chat: 'missing', runs: [] })
   eq('no bus between unconnected rows', busGeometry([n('a')], [n('b')], [n('a'), n('b')]), null);
   eq('a leaf parent gets no stem', busGeometry([n('a'), n('leaf')], [n('b', ['a'])], [n('a'), n('leaf'), n('b', ['a'])]).stems, [25]);
 
-  eq('compare picks the largest sibling group', compareGroup(mock), ['audit', 'reviewer', 'checks']);
-  eq('compare ignores drafts', compareGroup([n('a', [], { draft: true }), n('b', [], { draft: true })]), []);
-  eq('compare needs at least two', compareGroup([n('a'), n('b', ['a'])]), []);
-  eq('compare caps at four', compareGroup(['a', 'b', 'c', 'd', 'e'].map((id) => n(id, ['x']))).length, 4);
-  eq('compare treats input order as irrelevant', compareGroup([n('a', ['x', 'y']), n('b', ['y', 'x'])]), ['a', 'b']);
 }
 eq('node crumb names the run below it', crumbLabel([{ v: 'run' }, { v: 'node' }], 'runs', 'parser-review'), 'parser-review');
 eq('inbox node crumb names the tab', crumbLabel([{ v: 'node' }], 'inbox', 'x'), 'Inbox');
-eq('node over compare crumb', crumbLabel([{ v: 'run' }, { v: 'compare' }, { v: 'node' }], 'runs', 'x'), 'Compare');
+const analysisNav = phonePushNav(nodeNav, { v: 'analysis', node: 'review' });
+const ideaNav = phonePushNav(analysisNav, { v: 'analysis', node: 'review', idea: 'i2' });
+eq('idea pushes a detail on the node analysis', phoneTop(ideaNav), { v: 'analysis', node: 'review', idea: 'i2' });
+eq('idea crumb names its analysis', crumbLabel(ideaNav.stacks.runs, 'runs', 'x'), 'Analysis');
+eq('back from an idea restores analysis', phonePopNav(ideaNav), analysisNav);
+eq('back from analysis restores node', phonePopNav(analysisNav), nodeNav);
 eq('run crumb names the tab', crumbLabel([{ v: 'run' }], 'launch', 'x'), 'Launch');
 {
   const t0 = 1_000_000;

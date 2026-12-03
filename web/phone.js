@@ -3,10 +3,10 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, rejectProposal, applyProposal,
-  openRun, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings } from './store.js';
+  openRun, openAnalysis, closeAnalysis, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
-import { levels, inputKey } from './graph.js';
+import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
 
 export const PHONE_TABS = ['inbox', 'runs', 'launch', 'planner', 'fleet'];
@@ -24,13 +24,14 @@ export function normalizePhoneNav(m) {
   if (!m || typeof m !== 'object') return base;
   const tab = PHONE_TABS.includes(m.tab) ? m.tab : base.tab;
   const stacks = { ...base.stacks };
-  for (const t of PHONE_TABS) if (Array.isArray(m.stacks?.[t])) stacks[t] = m.stacks[t].filter((e) => e && ['run', 'node', 'compare'].includes(e.v));
+  for (const t of PHONE_TABS) if (Array.isArray(m.stacks?.[t])) stacks[t] = m.stacks[t].filter((e) => e && ['run', 'node', 'analysis'].includes(e.v));
   return { tab, stacks };
 }
 export function phonePushNav(m, entry) {
   const nav = normalizePhoneNav(m), cur = nav.stacks[nav.tab];
-  if (!entry || !['run', 'node', 'compare'].includes(entry.v)) return nav;
-  if (cur[cur.length - 1]?.v === entry.v) return nav;
+  if (!entry || !['run', 'node', 'analysis'].includes(entry.v)) return nav;
+  const prev = cur[cur.length - 1];
+  if (prev?.v === entry.v && (entry.v !== 'analysis' || (prev.node === entry.node && prev.idea === entry.idea))) return nav;
   return { ...nav, stacks: { ...nav.stacks, [nav.tab]: [...cur, entry] } };
 }
 export function phoneTabNav(m, tab, root = false) {
@@ -107,25 +108,12 @@ export function busGeometry(upper, lower, ns) {
   const all = [...stems, ...drops];
   return { stems, drops, bar: [Math.min(...all), Math.max(...all)] };
 }
-// The Compare group: the largest set of run (non-draft) nodes sharing the same
-// inputs — the same key as `siblings` on desktop — at least 2, capped at 4.
-export function compareGroup(ns) {
-  const groups = new Map();
-  for (const n of ns) {
-    if (n.draft) continue;
-    const k = inputKey(n);
-    groups.set(k, [...(groups.get(k) || []), n.id]);
-  }
-  let best = [];
-  for (const g of groups.values()) if (g.length > best.length) best = g;
-  return best.length >= 2 ? best.slice(0, 4) : [];
-}
 // Back-crumb label: what the previous stack entry shows.
 export function crumbLabel(stack, tab, run) {
   const prev = stack[stack.length - 2];
   if (!prev) return TAB_LABEL[tab] || tab;
   if (prev.v === 'run') return run;
-  if (prev.v === 'compare') return 'Compare';
+  if (prev.v === 'analysis') return 'Analysis';
   return 'Node';
 }
 export const chatTitle = (s) => (s.runs || []).find((r) => r.run_id === s.chat)?.chat_title || 'planner chat';
@@ -188,10 +176,21 @@ export function phoneBack() {
   const st = browser() ? history.state : null;
   if (st?.phone && st.tab === nav.tab && st.depth > 0) return history.back();
   const next = phonePopNav(nav);
-  set({ m: next });
+  applyBack(next);
   replaceHist(next);
 }
 
+function applyBack(next) {
+  if (phoneTop(S.m)?.v === 'analysis' && S.analysis) {
+    const entry = phoneTop(next);
+    if (entry?.v !== 'analysis') closeAnalysis();
+    else {
+      const a = S.analysis;
+      set({ analysis: { ...a, idea: entry.idea || null, view: entry.idea || !a.report ? 'idea' : 'report' } });
+    }
+  }
+  set({ m: next });
+}
 let historyWired = false;
 export function wirePhoneHistory() {
   if (historyWired || typeof addEventListener === 'undefined') return;
@@ -202,7 +201,7 @@ export function wirePhoneHistory() {
     // Hash or external navigation can produce entries without phone state.
     const tab = st?.phone && PHONE_TABS.includes(st.tab) ? st.tab : S.m.tab;
     const depth = st?.phone && Number.isFinite(st.depth) ? st.depth : 0;
-    set({ m: phonePopNav(S.m, tab, depth) });
+    applyBack(phonePopNav(S.m, tab, depth));
   });
 }
 export function initPhoneMode() {
@@ -210,7 +209,13 @@ export function initPhoneMode() {
   const mq = matchMedia('(max-width: 768px)');
   const sync = () => {
     if (S.narrow !== mq.matches) set({ narrow: mq.matches });
-    if (mq.matches) replaceHist(S.m);
+    if (mq.matches) {
+      replaceHist(S.m);
+      if (S.analysis && phoneTop(S.m)?.v !== 'analysis') {
+        pushPhone({ v: 'analysis', node: S.analysis.node });
+        if (S.analysis.idea) pushPhone({ v: 'analysis', node: S.analysis.node, idea: S.analysis.idea });
+      }
+    }
   };
   sync();
   if (mq.addEventListener) mq.addEventListener('change', sync);
@@ -327,7 +332,6 @@ function RunSheet({ s, onClose, onFolder }) {
 function PhoneRun({ s, parts }) {
   const [sheet, setSheet] = useState(false), [folder, setFolder] = useState(false);
   const ns = nodes(s), rows = flowRows(ns), dr = draftCount(), m = runMeta(s), rst = runStatus(s);
-  const group = s.runId ? compareGroup(ns) : [];
   const cols = Math.max(0, ...rows.map((r) => r.length));
   const { Title, FolderPicker } = parts || {};
   return html`<section class="phone-run">
@@ -351,23 +355,19 @@ function PhoneRun({ s, parts }) {
             <${Card} n=${n} flow sel=${s.sel[0] === n.id} spark=${s.spark?.[n.id]} onTap=${() => openPhoneNode(n.id)} /></div>`)}</div>`)}
         ${!ns.length && html`<div class="empty big">No nodes yet.<br /><span class="dim">Open Launch or ask the Planner.</span></div>`}
       </div>
-      ${group.length >= 2 && html`<button class="btn pri pr-compare" onClick=${() => openPhoneCompare(group)}><${Icon} n="compare" s=${16} /> Compare ${group.length}</button>`}
     </div>
     ${sheet && html`<${RunSheet} s=${s} onClose=${() => setSheet(false)} onFolder=${() => setFolder(true)} />`}
     ${folder && FolderPicker && html`<${FolderPicker} cwd=${s.settings?.default_cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setFolder(false)} />`}
   </section>`;
 }
-export function openPhoneCompare(ids) {
-  set({ compare: ids });
-  pushPhone({ v: 'compare' });
-}
 function PhoneScreen({ s, nav, parts }) {
   const top = phoneTop(nav);
   if (top?.v === 'run') return html`<${PhoneRun} s=${s} parts=${parts} />`;
-  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone /></div>`;
-  if (top?.v === 'compare') {
-    const C = parts?.Compare;
-    return C && s.compare ? html`<div class="phone-compare"><${C} s=${s} onOpen=${openPhoneNode} keepOpen /></div>` : null;
+  const open = (node) => { openAnalysis(node); pushPhone({ v: 'analysis', node }); };
+  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone onOpenAnalysis=${open} /></div>`;
+  if (top?.v === 'analysis') {
+    const Analysis = parts.Analysis;
+    return s.analysis?.node === top.node && html`<${Analysis} key=${top.node} s=${s} phone />`;
   }
   if (nav.tab === 'inbox') return html`<${PhoneInbox} s=${s} />`;
   if (nav.tab === 'runs') return html`<div class="phone-panel"><${Runs} s=${s} onOpenRun=${openPhoneRun} onNewCanvas=${openPhoneDraft} /></div>`;
@@ -379,11 +379,10 @@ function PhoneScreen({ s, nav, parts }) {
 export function Phone({ s, parts }) {
   useEffect(() => { wirePhoneHistory(); }, []);
   const nav = normalizePhoneNav(s.m), top = phoneTop(nav), count = attention().length;
-  // A node can disappear when a live graph is patched or the open run changes;
-  // Compare's own ✕ (or Escape) clears `compare` under the pushed entry.
+  // Discard entries whose node no longer belongs to this run.
   useEffect(() => {
     const gone = top?.v === 'node' ? !S.sel[0] || !nodes().some((n) => n.id === S.sel[0])
-      : top?.v === 'compare' ? !S.compare : false;
+      : top?.v === 'analysis' ? S.analysis?.node !== top.node || !S.snap?.nodes?.[top.node] : false;
     if (gone) {
       const next = phonePopNav(S.m);
       set({ m: next });

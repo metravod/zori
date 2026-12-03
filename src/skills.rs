@@ -355,7 +355,6 @@ mod tests {
             view: None,
             id: "t".into(),
             harness: "echo".into(),
-            view: None,
             model: None,
             in_field: "hi".into(),
             out: None,

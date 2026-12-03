@@ -107,6 +107,7 @@ mod tests {
             watchdog: None,
             id: id.into(),
             harness: harness.into(),
+            husky: None,
             view: view.map(str::to_string),
             model: None,
             in_field: format!("say {id}"),

@@ -7,6 +7,12 @@ const INDEX_HTML: &str = include_str!("../../web/index.html");
 const WEB_FILES: &[(&str, &str)] = &[
     ("app.js", include_str!("../../web/app.js")),
     ("canvas.js", include_str!("../../web/canvas.js")),
+    ("compare.js", include_str!("../../web/compare.js")),
+    #[cfg(debug_assertions)]
+    (
+        "fixtures/compare-report.json",
+        include_str!("../../tests/fixtures/compare-report.json"),
+    ),
     ("graph.js", include_str!("../../web/graph.js")),
     ("husky.js", include_str!("../../web/husky.js")),
     ("icons.js", include_str!("../../web/icons.js")),
@@ -194,6 +200,8 @@ async fn web_file(AxPath(file): AxPath<String>) -> axum::response::Response {
     let body = dev_file(&file).unwrap_or_else(|| embedded.to_string());
     let kind = if name.ends_with(".css") {
         "text/css; charset=utf-8"
+    } else if name.ends_with(".json") {
+        "application/json; charset=utf-8"
     } else {
         "text/javascript; charset=utf-8"
     };
