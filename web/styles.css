@@ -123,7 +123,6 @@ select.inp { padding: 0 4px; }
 .fleet-choice[aria-pressed="true"] > .ic:first-child { color: var(--green); }
 .fleet-choice:disabled { opacity: .45; cursor: default; }
 .fleet-group { display: flex; align-items: center; gap: 5px; }
-.planner-model-head { justify-content: space-between; }
 .hz { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--bg-3); color: var(--dim); }
 .hz-coddy { color: #7ee2a8; } .hz-codex { color: #9cc6ff; } .hz-opencode { color: #f0b860; } .hz-devin { color: #c9a8ff; }
 .hz-claude { color: #f0a38b; }
@@ -324,11 +323,40 @@ select.inp { padding: 0 4px; }
 .bub { padding: 8px 10px; border-radius: 9px; max-width: 92%; white-space: pre-wrap; }
 .bub.me { align-self: flex-end; background: rgba(31,111,235,.18); border: 1px solid rgba(59,140,255,.35); }
 .bub.ai { align-self: flex-start; background: var(--bg-2); border: 1px solid var(--line-2); }
-.typing { display: flex; gap: 4px; } .typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); animation: shimmer .9s infinite; }
-.typing i:nth-child(2) { animation-delay: .15s; } .typing i:nth-child(3) { animation-delay: .3s; }
-.prop { margin-top: 8px; border: 1px solid var(--cyan); border-radius: 8px; padding: 8px; background: rgba(57,197,207,.06); display: flex; flex-direction: column; gap: 6px; white-space: normal; }
-.prop-h { color: var(--cyan); font-weight: 600; display: flex; gap: 6px; align-items: center; }
-.prop-n { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+/* Planner chat */
+.planner-panel .ph-t { color: var(--cyan); }
+.planner-controls { border-bottom: 1px solid var(--line); }
+.planner-controls .inp { flex: 1; min-width: 0; }
+.planner-model { overflow-wrap: anywhere; }
+.planner-model .lbl { flex: none; }
+.planner-log { min-height: 0; overflow-wrap: anywhere; overscroll-behavior: contain; }
+.planner-entry { display: flex; flex: none; flex-direction: column; gap: 8px; }
+.planner-turn.bub { white-space: normal; }
+.planner-turn.me > div + div { white-space: pre-wrap; }
+.planner-turn.ai { border-left: 2px solid var(--cyan); }
+.planner-role { flex-wrap: wrap; margin-bottom: 4px; }
+.planner-turn.ai .planner-role { color: var(--cyan); }
+.planner-live.live-line { color: var(--cyan); flex-wrap: wrap; }
+.planner-live .spin { margin-left: 0; border-color: currentColor; border-top-color: transparent; }
+@media (prefers-reduced-motion: reduce) { .planner-live .spin { animation: none; } }
+
+.prop { --proposal-color: var(--cyan); border: 1px solid var(--proposal-color); border-radius: 8px;
+  background: color-mix(in srgb, var(--proposal-color) 6%, var(--bg-1));
+  padding: 8px; display: flex; flex: none; flex-direction: column; gap: 8px; }
+.prop.invalid { --proposal-color: var(--red); }
+.prop-h { flex-wrap: wrap; color: var(--proposal-color); }
+.prop-h .pill { margin-left: auto; font-size: 10.5px; }
+.prop-nodes { list-style: none; border-block: 1px solid var(--line-2); }
+.prop-n { display: flex; align-items: baseline; gap: 2px 8px; flex-wrap: wrap; padding: 4px 0; }
+.prop-n + .prop-n { border-top: 1px solid var(--line); }
+.prop-deps { flex-basis: 100%; font-size: 11px; }
+.prop-errors { color: var(--red); }
+.prop-errors ul, .prop-warnings { padding-left: 18px; }
+.prop-warnings { color: var(--amber); }
+.prop-actions { flex-wrap: wrap; }
+.prop.prop-note { flex-direction: row; color: var(--dim); border-color: var(--line-2); background: var(--bg-2); }
+.planner-compose .btn { margin-left: auto; order: 1; }
+
 .steer { padding: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
 .brief { display: flex; flex-direction: column; gap: 6px; } .brief label:not(.ck) { color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 1px; margin-top: 6px; }
 .brief .chain { margin: 0; }
@@ -510,6 +538,9 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .phone .send-round { flex: none; width: 48px; height: 44px; padding: 0; justify-content: center; border-radius: 10px; }
 .phone .phone-node-panel .np-h { padding-top: 6px; }
 .phone .phone-node-panel .np-body { overscroll-behavior: contain; }
+.phone .planner-compose .inp.ta { min-height: 44px; }
+.phone .planner-compose kbd { display: none; }
+.phone .prop-actions .btn { flex: 1 1 auto; justify-content: center; }
 .phone .toast { bottom: calc(78px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 28px); text-align: center; }
 
 /* ── husky (A) ── */

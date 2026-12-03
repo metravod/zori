@@ -102,10 +102,11 @@ pub use router::start;
 use runs::{boot, events, get_run, list_runs, load_existing_runs, spawn_persister, transcript};
 #[cfg(test)]
 use runs::{load_run, manifest_run_inputs};
+pub(crate) use spec::merge_ref_deps;
 use spec::{
-    boot_spec, expand_spec, merge_ref_deps, missing_inputs, missing_inputs_error,
-    missing_inputs_filtered, missing_task_harness, parse_spec, save_flow, spec_to_yaml, step_refs,
-    upstream_closure, validate_flow, validate_spec, write_flow_file,
+    boot_spec, expand_spec, missing_inputs, missing_inputs_error, missing_inputs_filtered,
+    missing_task_harness, parse_spec, save_flow, spec_to_yaml, step_refs, upstream_closure,
+    validate_flow, validate_spec, write_flow_file,
 };
 #[cfg(test)]
 use spec::{claim_flow_file, input_refs};
