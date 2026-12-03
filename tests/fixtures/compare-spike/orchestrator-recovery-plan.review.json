@@ -1,0 +1,1065 @@
+{
+ "fixture": "orchestrator-recovery-plan.review",
+ "run_id": "orchestrator-2drecovery-2dplan-1796194838850",
+ "flow": "orchestrator-recovery-plan",
+ "compare_node": "compare (hypothetical — no compare node ran; this spike played it)",
+ "offsets": "quotes[].start/end are UTF-16 code units into sources[].output (JS String.slice); start_byte/end_byte are UTF-8 bytes (Rust &str)",
+ "sources": [
+  {
+   "id": "scheduler-review",
+   "harness": "devin",
+   "model": "claude-opus-5-5-high",
+   "attempt": "r0",
+   "path": "/srv/dev/zori-runs/orchestrator-2drecovery-2dplan-1796194838850/tasks/scheduler-2dreview/r0/out.txt",
+   "output": "I'll start by inspecting the worktree, the branch range, and the project guidance files.\n\nKey constraint noted: D3/D6 explicitly mandate level barriers, and this branch removes them. I'll check the incident report and the threads before reading the code diff.\n\nNow the code diff, starting with state, DAG and graph changes.\n\nNow the core: `run.rs`. I'll read the new file in full instead of the diff, since it's largely rewritten.\n\nThe runner core reads coherently so far. Next, the console control path, which is where the incident happened.\n\nNext I'll start the verification baseline in the background while I review the tests. First I need to find the Node binary the implementer unpacked.\n\nThe web client handles the new states. `src/main.rs` lines 376/421 still test only `Waiting | Running`, so I'll read that CLI question loop.\n\nA test failed on my run, although the implementer reported all green. I'll check the fmt/clippy results first, then look at the failing test.\n\nfmt and clippy pass. I'll check whether the Devin-activity failure is flaky or deterministic by running it alone several times on this branch and on the base commit.\n\nDeterministic failure, 4/4. I'll trace how Devin activity reaches the node to see whether this branch broke it.\n\n`capture()` deliberately disables itself when `CHISEL_PURE_ACP_STDERR` is already set in the parent environment. I'm running inside Devin, which probably sets it. Checking:\n\nNo repository flow references a non-ancestor output. I'll also check the incident's own flow and the run artifacts, since that is the operator's real usage.\n\nThe recovery branch touches 11 of the same files. I'll run a read-only trial merge (`git merge-tree`) so the integrator knows the conflict surface.\n\nNow a regression test. I'll check whether `tests/cli.rs` already drives `zori run` through an ASK, which would let me test the actual CLI loop instead of just the predicate.\n\nNo PTY harness exists, so the CLI loop can't be driven end to end without a larger fixture. I'll add a focused unit test on the shared predicate that both the engine and the CLI now use.\n\nI'll sweep for any other Rust consumers matching on status labels or `Running` strings that would miss the new states.\n\nBaseline is green. I'll stress the timing-sensitive new regressions to check for flakiness before committing.\n\n15/15 stable. As a mutation check, I'll make a parked ASK hold an execution slot again and confirm the ASK regression catches it, then revert.\n\nThe mutation is caught and reverted. The remaining `run.rs` diff is only my `accepts_answers` change. Committing the follow-up:\n\n# Review verdict: `fix/orchestrator-scheduler`: NEEDS-INTEGRATOR-ATTENTION\n\nThe code is sound and no code blockers remain. It needs integrator attention for two reasons. First, it deliberately departs from accepted decisions D3 and D6, and those need amending. Second, it conflicts heavily with `fix/orchestrator-recovery`.\n\n**Commits reviewed:** `0cbbf46..2f390a2` in `/srv/dev/zori-wt/orchestrator-scheduler`. That is the implementer's `325b945` and `583b2ec`, plus my follow-up `2f390a2`. Nothing was pushed.\n\n## Defects found and fixed\n\n**`2f390a2` — terminal questions were asked twice.** No regression test exists in `tests/cli.rs` for this path, which is how it slipped through. The terminal question loop in `src/main.rs` treated a question as open only while a node was `Running` or `Waiting`. The branch adds a `Supervising` step between the child exiting and the node parking, so:\n- An `ASK:` streamed during a turn was torn down when the child exited.\n- The same question was then asked again once the node parked.\n\nThe terminal loop and `answer_question` now use one shared check, `TaskStatus::accepts_answers()`. A unit test pins which statuses count. In the same commit I made the planner chat's typing indicator show while its turn is queued or supervising; before, it looked idle and a send got a 409 \"busy\" response.\n\n## Checked and correct\n\n- **Locks:** the admission lock is never held across an `.await`. Lock order is always admission → stop flags → state, with no reverse path, so no deadlock.\n- **Execution slots:** the slot is a scoped guard dropped on every path, including errors and panics. It is taken after the stop check and released before `Waiting`. Retries and answered questions queue for a slot again.\n- **One owner per node:** every path that starts work (scheduler, live-added nodes, manual rerun, steer, stale refresh) claims the node under the same admission lock. A worker always settles its node to a final state, panic included. I found no way to lose a claim or get two workers on one node.\n- **Stops:** stopping a queued, waiting or pending node settles it `Stopped`. A stop can't race the final settle of a node.\n- **ASK frees capacity:** I made a parked ASK hold its slot again and the new ASK regression test failed. I then reverted that change.\n- **Downstream semantics:** dependents of a parked node stay pending until it finishes.\n- **Timestamps and artifacts:** `finished_at` is set only at the final settle. An attempt span opens only after a successful spawn. `meta.json` and the manifest record process exit, verdict and queue time separately.\n\n## Non-blocking observations\n\n- **D3/D6 are now contradicted by the code.** Level barriers are gone and readiness is per node. Finding 3 requires this, because a parked ASK can't hold a level barrier and still let independent work run. But D1/D3/D6 in `.omut/decisions.md` still describe level barriers. The integrator should record an amendment, ideally confirmed by the operator, because past amendments came from the human.\n- **Prompts now see only upstream outputs.** A task can no longer read the output of an unrelated node from an earlier level. I checked `examples/` and the incident's `flow.yml` and none rely on that. Flow validation still doesn't warn about such references.\n- **Last-attempt verdict label.** On an attempt with no retry budget left, `verdict` still reads `\"retry\"`, because it records what the watchdog decided, not what zori actually did. The `status: \"failed\"` field is accurate.\n- **Level events in CLI output.** All level lines are now printed at start rather than as each level begins. This is cosmetic.\n- **Steer is refused while an ancestor is active.** The old code allowed it. The new behaviour is reasonable.\n- **Merge conflicts with `fix/orchestrator-recovery`.** A read-only trial merge shows 17 conflict hunks, 9 of them in `src/runner/run.rs`, plus `control.rs`, `runs.rs`, `state.rs`, `graph.rs`, `exec.rs` and `runner.rs`.\n\n## Verification\n\nNode isn't on the system PATH, so the web suites used the implementer's checksum-verified Node 22.14.0 in `target/verification-node/`.\n\n| Command | Result |\n|---|---|\n| `cargo fmt --check` | passed |\n| `cargo clippy --locked --all-targets -- -D warnings` | passed (only the existing `tower-http` warning) |\n| `cargo test --locked` | 259 passed, 1 failed in this reviewer's environment (see below) |\n| `env -u CHISEL_PURE_ACP_STDERR cargo test --locked` | 260 unit and 3 CLI tests passed |\n| `for suite in web/*.test.mjs; do node \"$suite\"; done` | 16 graph, 48 md and 30 settings cases passed |\n| `node --check web/{canvas,icons,panels,store}.js` | passed |\n| 4 key scheduler regression tests × 15 runs | 15/15 passed |\n\nThe one failure, `devin_activity_reaches_running_node_without_polluting_its_reply`, fails 4/4 when run inside Devin and passes once that variable is unset. Devin exports `CHISEL_PURE_ACP_STDERR`, and Devin activity capture deliberately switches itself off when that variable is set. This branch doesn't touch that test. If the integrator runs the baseline from inside Devin, they will hit the same failure.\n",
+   "metrics": {
+    "started_at": 1796198313,
+    "finished_at": 1796198871,
+    "secs": 558,
+    "turns": 1,
+    "attempts": 1
+   }
+  },
+  {
+   "id": "recovery-review",
+   "harness": "codex",
+   "model": "gpt-6.2-astra",
+   "attempt": "r0-2",
+   "path": "/srv/dev/zori-runs/orchestrator-2drecovery-2dplan-1796194838850/tasks/recovery-2dreview/r0-2/out.txt",
+   "output": "I’ll check the branch against its merge-base, trace shutdown and retry through the worker and persistence code, and run the verification baseline in the assigned worktree.\n\nThe worktree is ahead of the supplied report. I found six additional local commits and an uncommitted change that gates the actual child spawn against shutdown. I’ll review those alongside the reported implementation and verify the final branch tip.\n\nI reproduced a failure the existing tests missed. A harness exited with code 7, but a descendant kept stdin open while zori was writing the prompt. Zori recorded a timeout and lost the exit code. I’ll fix that path and verify it with the same fixture. The previously reported Devin test passed here, and I found a bundled Node runtime that runs the web suites.\n\nI also reproduced two persistence gaps. A copied snapshot could acquire a lock on its backup directory and then write into the original run. Separately, boot could return before `state.json` existed. Both now have regression checks. I’m checking signal delivery during startup before rerunning the full baseline.\n\nA fresh retry also exposed a surviving helper from the previous attempt. The harness had exited zero while explicitly reporting `turn.failed`. I fixed process cleanup at the existing verdict boundary, and the retry regression now passes. The startup signal probe also exits 143 while the flow read is still blocked.\n\nThe Linux baseline passed, including all 93 web checks. I also killed a live console with SIGKILL, confirmed that restart recovered its node as `Stale` with a closed span, and completed it through the normal rerun API. The fixture explicitly released the surviving child before rerun.\n\n**PASS** for `fix/orchestrator-recovery`. I reviewed `0cbbf46..84cac91` against the merge-base with `main` and verified the final tip on Linux. The assigned worktree is clean. Nothing was pushed or released.\n\nThe end-to-end regression sends SIGTERM to a real console with a live child. It verified exit 143, child cleanup, exactly one stopped manifest attempt, and the same terminal state after restart. A separate SIGKILL probe recovered the node as `Stale` with a closed attempt span, then completed it through the console rerun API.\n\n### Blocking issues fixed\n\n| Finding | Fix |\n|---|---|\n| A worker admitted before shutdown could still spawn afterward. | `a0d9c48` commits the reviewed spawn gate that was already uncommitted in the worktree. |\n| A descendant holding stdin open hid the harness’s genuine exit code 7 and produced a false timeout. | `85bd339` observes the leader while writing the prompt. |\n| A harness that exited zero with an explicit `turn.failed` left a helper running into the fresh retry. | `7774601` retains process-group ownership through the protocol verdict. |\n| A copied snapshot could lock its backup directory and write into the original run. A newly booted run could also lack `state.json` when its first worker started. | `4a6a5b0` binds recovery to the locked directory. `287f0f4` persists the initial snapshot before launch. |\n| SIGTERM remained pending while the console was blocked reading its initial flow. | `290aa83` handles signals during startup. The blocked-read probe exited 143 while its writer was still open. |\n\nSix follow-ups beyond the implementation report were already committed when review began. I verified retry-context isolation (`66b3403`), durable stale recovery and directory ownership (`12a947d`, `aa9a655`), console and terminal shutdown (`29dc9b9`, `ba070cc`), and process-group ownership during pipe drain (`4a04ab4`). The ASK regression confirms that an answer and later correction reach the automatic retry exactly once and stay out of a subsequent manual rerun. `84cac91` records verification in the two requested threads.\n\n### Verification\n\n| Command | Result |\n|---|---|\n| `cargo fmt --check` | Passed |\n| `cargo clippy --locked --all-targets -- -D warnings` | Passed. Cargo emitted the existing `tower-http` manifest warning. |\n| `cargo test --locked` | 263 library tests and 5 CLI tests passed, including the previously reported Devin timeout. |\n| `export PATH=/srv/dev/tools/local/lib/qwen-code/node/bin:$PATH; set -e; for suite in web/*.test.mjs; do node \"$suite\"; done` | All 93 checks passed using bundled Node v22.23.5. |\n| `git diff --check main...HEAD` | Passed |\n\n### Integration observations\n\nThe scheduler branch at `2f390a2` overlaps this branch in admission, capture, and state transitions. The merge needs to preserve the shutdown gate at the actual spawn, open an execution span only after spawn succeeds, and recover `Queued`, `Supervising`, and `Waiting` without inventing a child exit timestamp. Verification covered the standalone recovery branch.\n\nSIGKILL can leave a child alive. The hard-crash probe explicitly released that child before rerunning the node. Directory locks coordinate consoles running the new code, and reload now skips backup directories whose names disagree with their stored run IDs.",
+   "metrics": {
+    "started_at": 1796200746,
+    "finished_at": 1796202676,
+    "secs": 1930,
+    "turns": 4,
+    "attempts": 3
+   }
+  }
+ ],
+ "prompt": "The sections below are the outputs of the nodes to compare.\nBoth sources got the same reviewer brief (independent skeptical review of an orchestrator-repair branch from a different model family, verify the baseline, fix blockers, report a verdict). scheduler-review reviews fix/orchestrator-scheduler (status/admission), recovery-review reviews fix/orchestrator-recovery (watchdog/shutdown).\n\n# scheduler-review\nI'll start by inspecting the worktree, the branch range, and the project guidance files.\n\nKey constraint noted: D3/D6 explicitly mandate level barriers, and this branch removes them. I'll check the incident report and the threads before reading the code diff.\n\nNow the code diff, starting with state, DAG and graph changes.\n\nNow the core: `run.rs`. I'll read the new file in full instead of the diff, since it's largely rewritten.\n\nThe runner core reads coherently so far. Next, the console control path, which is where the incident happened.\n\nNext I'll start the verification baseline in the background while I review the tests. First I need to find the Node binary the implementer unpacked.\n\nThe web client handles the new states. `src/main.rs` lines 376/421 still test only `Waiting | Running`, so I'll read that CLI question loop.\n\nA test failed on my run, although the implementer reported all green. I'll check the fmt/clippy results first, then look at the failing test.\n\nfmt and clippy pass. I'll check whether the Devin-activity failure is flaky or deterministic by running it alone several times on this branch and on the base commit.\n\nDeterministic failure, 4/4. I'll trace how Devin activity reaches the node to see whether this branch broke it.\n\n`capture()` deliberately disables itself when `CHISEL_PURE_ACP_STDERR` is already set in the parent environment. I'm running inside Devin, which probably sets it. Checking:\n\nNo repository flow references a non-ancestor output. I'll also check the incident's own flow and the run artifacts, since that is the operator's real usage.\n\nThe recovery branch touches 11 of the same files. I'll run a read-only trial merge (`git merge-tree`) so the integrator knows the conflict surface.\n\nNow a regression test. I'll check whether `tests/cli.rs` already drives `zori run` through an ASK, which would let me test the actual CLI loop instead of just the predicate.\n\nNo PTY harness exists, so the CLI loop can't be driven end to end without a larger fixture. I'll add a focused unit test on the shared predicate that both the engine and the CLI now use.\n\nI'll sweep for any other Rust consumers matching on status labels or `Running` strings that would miss the new states.\n\nBaseline is green. I'll stress the timing-sensitive new regressions to check for flakiness before committing.\n\n15/15 stable. As a mutation check, I'll make a parked ASK hold an execution slot again and confirm the ASK regression catches it, then revert.\n\nThe mutation is caught and reverted. The remaining `run.rs` diff is only my `accepts_answers` change. Committing the follow-up:\n\n# Review verdict: `fix/orchestrator-scheduler`: NEEDS-INTEGRATOR-ATTENTION\n\nThe code is sound and no code blockers remain. It needs integrator attention for two reasons. First, it deliberately departs from accepted decisions D3 and D6, and those need amending. Second, it conflicts heavily with `fix/orchestrator-recovery`.\n\n**Commits reviewed:** `0cbbf46..2f390a2` in `/srv/dev/zori-wt/orchestrator-scheduler`. That is the implementer's `325b945` and `583b2ec`, plus my follow-up `2f390a2`. Nothing was pushed.\n\n## Defects found and fixed\n\n**`2f390a2` — terminal questions were asked twice.** No regression test exists in `tests/cli.rs` for this path, which is how it slipped through. The terminal question loop in `src/main.rs` treated a question as open only while a node was `Running` or `Waiting`. The branch adds a `Supervising` step between the child exiting and the node parking, so:\n- An `ASK:` streamed during a turn was torn down when the child exited.\n- The same question was then asked again once the node parked.\n\nThe terminal loop and `answer_question` now use one shared check, `TaskStatus::accepts_answers()`. A unit test pins which statuses count. In the same commit I made the planner chat's typing indicator show while its turn is queued or supervising; before, it looked idle and a send got a 409 \"busy\" response.\n\n## Checked and correct\n\n- **Locks:** the admission lock is never held across an `.await`. Lock order is always admission → stop flags → state, with no reverse path, so no deadlock.\n- **Execution slots:** the slot is a scoped guard dropped on every path, including errors and panics. It is taken after the stop check and released before `Waiting`. Retries and answered questions queue for a slot again.\n- **One owner per node:** every path that starts work (scheduler, live-added nodes, manual rerun, steer, stale refresh) claims the node under the same admission lock. A worker always settles its node to a final state, panic included. I found no way to lose a claim or get two workers on one node.\n- **Stops:** stopping a queued, waiting or pending node settles it `Stopped`. A stop can't race the final settle of a node.\n- **ASK frees capacity:** I made a parked ASK hold its slot again and the new ASK regression test failed. I then reverted that change.\n- **Downstream semantics:** dependents of a parked node stay pending until it finishes.\n- **Timestamps and artifacts:** `finished_at` is set only at the final settle. An attempt span opens only after a successful spawn. `meta.json` and the manifest record process exit, verdict and queue time separately.\n\n## Non-blocking observations\n\n- **D3/D6 are now contradicted by the code.** Level barriers are gone and readiness is per node. Finding 3 requires this, because a parked ASK can't hold a level barrier and still let independent work run. But D1/D3/D6 in `.omut/decisions.md` still describe level barriers. The integrator should record an amendment, ideally confirmed by the operator, because past amendments came from the human.\n- **Prompts now see only upstream outputs.** A task can no longer read the output of an unrelated node from an earlier level. I checked `examples/` and the incident's `flow.yml` and none rely on that. Flow validation still doesn't warn about such references.\n- **Last-attempt verdict label.** On an attempt with no retry budget left, `verdict` still reads `\"retry\"`, because it records what the watchdog decided, not what zori actually did. The `status: \"failed\"` field is accurate.\n- **Level events in CLI output.** All level lines are now printed at start rather than as each level begins. This is cosmetic.\n- **Steer is refused while an ancestor is active.** The old code allowed it. The new behaviour is reasonable.\n- **Merge conflicts with `fix/orchestrator-recovery`.** A read-only trial merge shows 17 conflict hunks, 9 of them in `src/runner/run.rs`, plus `control.rs`, `runs.rs`, `state.rs`, `graph.rs`, `exec.rs` and `runner.rs`.\n\n## Verification\n\nNode isn't on the system PATH, so the web suites used the implementer's checksum-verified Node 22.14.0 in `target/verification-node/`.\n\n| Command | Result |\n|---|---|\n| `cargo fmt --check` | passed |\n| `cargo clippy --locked --all-targets -- -D warnings` | passed (only the existing `tower-http` warning) |\n| `cargo test --locked` | 259 passed, 1 failed in this reviewer's environment (see below) |\n| `env -u CHISEL_PURE_ACP_STDERR cargo test --locked` | 260 unit and 3 CLI tests passed |\n| `for suite in web/*.test.mjs; do node \"$suite\"; done` | 16 graph, 48 md and 30 settings cases passed |\n| `node --check web/{canvas,icons,panels,store}.js` | passed |\n| 4 key scheduler regression tests × 15 runs | 15/15 passed |\n\nThe one failure, `devin_activity_reaches_running_node_without_polluting_its_reply`, fails 4/4 when run inside Devin and passes once that variable is unset. Devin exports `CHISEL_PURE_ACP_STDERR`, and Devin activity capture deliberately switches itself off when that variable is set. This branch doesn't touch that test. If the integrator runs the baseline from inside Devin, they will hit the same failure.\n\n\n# recovery-review\nI’ll check the branch against its merge-base, trace shutdown and retry through the worker and persistence code, and run the verification baseline in the assigned worktree.\n\nThe worktree is ahead of the supplied report. I found six additional local commits and an uncommitted change that gates the actual child spawn against shutdown. I’ll review those alongside the reported implementation and verify the final branch tip.\n\nI reproduced a failure the existing tests missed. A harness exited with code 7, but a descendant kept stdin open while zori was writing the prompt. Zori recorded a timeout and lost the exit code. I’ll fix that path and verify it with the same fixture. The previously reported Devin test passed here, and I found a bundled Node runtime that runs the web suites.\n\nI also reproduced two persistence gaps. A copied snapshot could acquire a lock on its backup directory and then write into the original run. Separately, boot could return before `state.json` existed. Both now have regression checks. I’m checking signal delivery during startup before rerunning the full baseline.\n\nA fresh retry also exposed a surviving helper from the previous attempt. The harness had exited zero while explicitly reporting `turn.failed`. I fixed process cleanup at the existing verdict boundary, and the retry regression now passes. The startup signal probe also exits 143 while the flow read is still blocked.\n\nThe Linux baseline passed, including all 93 web checks. I also killed a live console with SIGKILL, confirmed that restart recovered its node as `Stale` with a closed span, and completed it through the normal rerun API. The fixture explicitly released the surviving child before rerun.\n\n**PASS** for `fix/orchestrator-recovery`. I reviewed `0cbbf46..84cac91` against the merge-base with `main` and verified the final tip on Linux. The assigned worktree is clean. Nothing was pushed or released.\n\nThe end-to-end regression sends SIGTERM to a real console with a live child. It verified exit 143, child cleanup, exactly one stopped manifest attempt, and the same terminal state after restart. A separate SIGKILL probe recovered the node as `Stale` with a closed attempt span, then completed it through the console rerun API.\n\n### Blocking issues fixed\n\n| Finding | Fix |\n|---|---|\n| A worker admitted before shutdown could still spawn afterward. | `a0d9c48` commits the reviewed spawn gate that was already uncommitted in the worktree. |\n| A descendant holding stdin open hid the harness’s genuine exit code 7 and produced a false timeout. | `85bd339` observes the leader while writing the prompt. |\n| A harness that exited zero with an explicit `turn.failed` left a helper running into the fresh retry. | `7774601` retains process-group ownership through the protocol verdict. |\n| A copied snapshot could lock its backup directory and write into the original run. A newly booted run could also lack `state.json` when its first worker started. | `4a6a5b0` binds recovery to the locked directory. `287f0f4` persists the initial snapshot before launch. |\n| SIGTERM remained pending while the console was blocked reading its initial flow. | `290aa83` handles signals during startup. The blocked-read probe exited 143 while its writer was still open. |\n\nSix follow-ups beyond the implementation report were already committed when review began. I verified retry-context isolation (`66b3403`), durable stale recovery and directory ownership (`12a947d`, `aa9a655`), console and terminal shutdown (`29dc9b9`, `ba070cc`), and process-group ownership during pipe drain (`4a04ab4`). The ASK regression confirms that an answer and later correction reach the automatic retry exactly once and stay out of a subsequent manual rerun. `84cac91` records verification in the two requested threads.\n\n### Verification\n\n| Command | Result |\n|---|---|\n| `cargo fmt --check` | Passed |\n| `cargo clippy --locked --all-targets -- -D warnings` | Passed. Cargo emitted the existing `tower-http` manifest warning. |\n| `cargo test --locked` | 263 library tests and 5 CLI tests passed, including the previously reported Devin timeout. |\n| `export PATH=/srv/dev/tools/local/lib/qwen-code/node/bin:$PATH; set -e; for suite in web/*.test.mjs; do node \"$suite\"; done` | All 93 checks passed using bundled Node v22.23.5. |\n| `git diff --check main...HEAD` | Passed |\n\n### Integration observations\n\nThe scheduler branch at `2f390a2` overlaps this branch in admission, capture, and state transitions. The merge needs to preserve the shutdown gate at the actual spawn, open an execution span only after spawn succeeds, and recover `Queued`, `Supervising`, and `Waiting` without inventing a child exit timestamp. Verification covered the standalone recovery branch.\n\nSIGKILL can leave a child alive. The hard-crash probe explicitly released that child before rerunning the node. Directory locks coordinate consoles running the new code, and reload now skips backup directories whose names disagree with their stored run IDs.\n\n\n# Skill: compare\n\nSeveral agents answered the same input. Each `# <node>` section above is one\nagent's complete output; the section name is that agent's **source id**. A\n`# ` heading *inside* an agent's output (`# Review verdict`, `# Plan`) is part\nof that output, not another source. Your\njob is to let the operator **see the difference** between the answers. You are\nnot a judge: never say who is right, better or more complete. Describe.\n\n## What to find\n\nAn **idea** is one point a reader could compare across answers: a decision, a\nfinding, a claim, a risk, a verification fact, a proposed next step.\n\n- **shared** — every source addresses the point;\n- **partial** — at least two sources, but not all (impossible with two sources);\n- **orphan** — exactly one source has it.\n\nIf sources address the same point **differently** (stdin vs argument, \"passed\"\nvs \"never ran\"), it is still one idea: give every source's quote and say how\nthey differ in `note`. Contradictions are the most useful ideas — keep them.\n\nBefore you call something an orphan, re-read the other outputs for the same\npoint in other words. Fold boilerplate that the input itself demanded (\"did not\npush\", \"ran the gate\") into at most one idea, unless the sources differ on it.\n\nAim for 8–20 ideas. Fewer, sharper ideas beat a long list.\n\n## Quotes — the part zori checks mechanically\n\nEvery idea carries, for each source that has it, **one quote copied from that\nsource's own section**. zori searches for it in that output and highlights it;\na quote it cannot find is sent back to you to fix.\n\n1. **Copy, never retype.** The quote is a contiguous piece of the source text,\n   character for character: same words, same language, same punctuation, same\n   backticks and `**`. Do not translate, fix typos, expand abbreviations,\n   change quotes or dashes, or \"clean up\" markdown.\n2. **One line, one span.** Never cross a line break, a list item, a table cell\n   or a code-block line. No `...` / `…` to join two pieces — pick the one piece\n   that shows the idea.\n3. **4–25 words.** Long enough to be unique in that output (if the phrase\n   appears twice, e.g. in a progress note and in the final report, extend it\n   or quote the final report), short enough to be one clause.\n4. **The quote shows the idea by itself.** Someone who sees only the highlighted\n   fragment must recognise the idea. Quote the sentence that says it, not a\n   neighbouring one. Start at the subject: no leading \"it\", \"this\", \"that\"\n   whose referent is outside the quote, and not a bare file name or link.\n5. **Only that source.** Never quote the input, another source's section, a\n   `# Skill` section, or your own analysis. Prefer the final report over\n   \"I'll now…\" progress narration.\n6. **Valid JSON string.** Escape `\"` as `\\\"` and `\\` as `\\\\`. Prefer fragments\n   without double quotes when an equally good one exists.\n\n## Answer format\n\nFirst a short human-readable analysis in the language of the sources (a few\nparagraphs: the main differences in approach and outcome, then anything\nsurprising). Then **exactly one** fenced block tagged `zori-compare` with JSON,\nand nothing after it:\n\n```zori-compare\n{\n  \"sources\": [\"<source id>\", \"<source id>\"],\n  \"ideas\": [\n    {\n      \"id\": \"i1\",\n      \"kind\": \"shared\",\n      \"title\": \"<≤ 60 chars, names the point>\",\n      \"note\": \"<optional, ≤ 160 chars: how the sources differ on it>\",\n      \"quotes\": {\n        \"<source id>\": \"<verbatim quote>\",\n        \"<source id>\": \"<verbatim quote>\"\n      }\n    }\n  ]\n}\n```\n\n- `sources` lists every `# <node>` section, in order.\n- `quotes` has one key per source that has the idea; `kind` must match it\n  (all sources → `shared`, one → `orphan`, otherwise `partial`).\n- `id`s are `i1`, `i2`, … in order: shared first, then partial, then orphans\n  grouped by source in `sources` order.\n- Plain JSON: no comments, no trailing commas.\n\n## When zori sends quotes back\n\nIf zori replies that some quotes were not found, answer with the **whole**\n`zori-compare` block again, same ideas and ids, changing only the listed\nquotes: copy a fragment that really is in that source's section (zori shows the\nclosest text it found — use it only if it says the same thing). If the source\ndoes not actually say it, drop that source from the idea (and fix its `kind`)\nrather than inventing a quote. No new analysis is needed in that reply.\n\nLater the operator may select text and ask you about it. Answer in prose; send\na new `zori-compare` block only if your ideas actually change, and then send it\nwhole — the last block you sent is the one zori shows.\n",
+ "reply": "## Two reviews, two different kinds of verdict\n\n**scheduler-review** (devin/opus) ends with NEEDS-INTEGRATOR-ATTENTION. It says the code is sound, but the branch departs from accepted decisions D3/D6 and conflicts heavily with the recovery branch. **recovery-review** (codex/astra) ends with a plain PASS after fixing five blocking issues itself. Both reviewers committed follow-up fixes, and both independently flag the overlap between the two branches for the integrator.\n\nWhere they cover the same ground they agree on the facts: an attempt span opens only after a real spawn, and the web suites ran on a bundled Node because the system has none. They differ on the Devin-activity test. scheduler-review sees it fail 4/4 inside Devin and explains why; recovery-review reports it passing. The baselines differ too (260+3 against 263+5 tests), as you would expect from two different branches.\n\nThe orphans follow from each reviewer's focus. scheduler-review looks at locks, slots, ASK capacity, decision drift and a mutation check of its regression. recovery-review looks at process lifetimes and persistence: false timeouts, surviving helpers, snapshot locks, signals during startup, and SIGKILL/SIGTERM probes.\n\n```zori-compare\n{\n  \"sources\": [\"scheduler-review\", \"recovery-review\"],\n  \"ideas\": [\n    {\"id\": \"i1\", \"kind\": \"shared\", \"title\": \"Verdict\",\n     \"note\": \"needs integrator attention (decisions + conflicts) vs plain PASS\",\n     \"quotes\": {\n       \"scheduler-review\": \"The code is sound and no code blockers remain. It needs integrator attention for two reasons.\",\n       \"recovery-review\": \"**PASS** for `fix/orchestrator-recovery`.\"}},\n    {\"id\": \"i2\", \"kind\": \"shared\", \"title\": \"Reviewer fixed defects in the branch\",\n     \"note\": \"one defect (duplicate terminal questions) vs five blocking issues\",\n     \"quotes\": {\n       \"scheduler-review\": \"**`2f390a2` — terminal questions were asked twice.**\",\n       \"recovery-review\": \"A descendant holding stdin open hid the harness’s genuine exit code 7 and produced a false timeout.\"}},\n    {\"id\": \"i3\", \"kind\": \"shared\", \"title\": \"Overlap with the other orchestrator branch\",\n     \"quotes\": {\n       \"scheduler-review\": \"A read-only trial merge shows 17 conflict hunks, 9 of them in `src/runner/run.rs`\",\n       \"recovery-review\": \"The scheduler branch at `2f390a2` overlaps this branch in admission, capture, and state transitions.\"}},\n    {\"id\": \"i4\", \"kind\": \"shared\", \"title\": \"Attempt span opens only after a successful spawn\",\n     \"note\": \"verified on this branch vs a requirement for the merge\",\n     \"quotes\": {\n       \"scheduler-review\": \"An attempt span opens only after a successful spawn.\",\n       \"recovery-review\": \"open an execution span only after spawn succeeds\"}},\n    {\"id\": \"i5\", \"kind\": \"shared\", \"title\": \"The Devin-activity test\",\n     \"note\": \"fails 4/4 inside Devin (env var) vs passed here\",\n     \"quotes\": {\n       \"scheduler-review\": \"Devin exports `CHISEL_PURE_ACP_STDERR`, and Devin activity capture deliberately switches itself off when that variable is set.\",\n       \"recovery-review\": \"The previously reported Devin test passed here, and I found a bundled Node runtime that runs the web suites.\"}},\n    {\"id\": \"i6\", \"kind\": \"shared\", \"title\": \"Web suites on a bundled Node\",\n     \"quotes\": {\n       \"scheduler-review\": \"Node isn't on the system PATH, so the web suites used the implementer's checksum-verified Node 22.14.0 in `target/verification-node/`.\",\n       \"recovery-review\": \"All 93 checks passed using bundled Node v22.23.5.\"}},\n    {\"id\": \"i7\", \"kind\": \"shared\", \"title\": \"Rust baseline\",\n     \"note\": \"260 unit + 3 CLI vs 263 library + 5 CLI\",\n     \"quotes\": {\n       \"scheduler-review\": \"260 unit and 3 CLI tests passed\",\n       \"recovery-review\": \"263 library tests and 5 CLI tests passed, including the previously reported Devin timeout.\"}},\n    {\"id\": \"i8\", \"kind\": \"orphan\", \"title\": \"D3/D6 contradicted by the code\",\n     \"quotes\": {\n       \"scheduler-review\": \"**D3/D6 are now contradicted by the code.** Level barriers are gone and readiness is per node.\"}},\n    {\"id\": \"i9\", \"kind\": \"orphan\", \"title\": \"Lock order and admission lock\",\n     \"quotes\": {\n       \"scheduler-review\": \"the admission lock is never held across an `.await`.\"}},\n    {\"id\": \"i10\", \"kind\": \"orphan\", \"title\": \"Parked ASK releases its slot — checked by mutation\",\n     \"quotes\": {\n       \"scheduler-review\": \"I made a parked ASK hold its slot again and the new ASK regression test failed.\"}},\n    {\"id\": \"i11\", \"kind\": \"orphan\", \"title\": \"Prompts see only upstream outputs\",\n     \"quotes\": {\n       \"scheduler-review\": \"A task can no longer read the output of an unrelated node from an earlier level.\"}},\n    {\"id\": \"i12\", \"kind\": \"orphan\", \"title\": \"Verdict label still says retry\",\n     \"quotes\": {\n       \"scheduler-review\": \"On an attempt with no retry budget left, `verdict` still reads `\\\"retry\\\"`\"}},\n    {\"id\": \"i13\", \"kind\": \"orphan\", \"title\": \"Worktree was ahead of the report\",\n     \"quotes\": {\n       \"recovery-review\": \"I found six additional local commits and an uncommitted change that gates the actual child spawn against shutdown.\"}},\n    {\"id\": \"i14\", \"kind\": \"orphan\", \"title\": \"Snapshot copy wrote into the original run\",\n     \"quotes\": {\n       \"recovery-review\": \"A copied snapshot could lock its backup directory and write into the original run.\"}},\n    {\"id\": \"i15\", \"kind\": \"orphan\", \"title\": \"Surviving helper after turn.failed\",\n     \"quotes\": {\n       \"recovery-review\": \"A harness that exited zero with an explicit `turn.failed` left a helper running into the fresh retry.\"}},\n    {\"id\": \"i16\", \"kind\": \"orphan\", \"title\": \"Signals during startup\",\n     \"quotes\": {\n       \"recovery-review\": \"SIGTERM remained pending while the console was blocked reading its initial flow.\"}},\n    {\"id\": \"i17\", \"kind\": \"orphan\", \"title\": \"SIGKILL recovery probe\",\n     \"quotes\": {\n       \"recovery-review\": \"I also killed a live console with SIGKILL, confirmed that restart recovered its node as `Stale` with a closed span\"}},\n    {\"id\": \"i18\", \"kind\": \"orphan\", \"title\": \"Clarifications reach the retry exactly once\",\n     \"quotes\": {\n       \"recovery-review\": \"The ASK regression confirms that an answer and later correction reach the automatic retry exactly once\"}}\n  ]\n}\n```\n",
+ "report": {
+  "run_id": "orchestrator-2drecovery-2dplan-1796194838850",
+  "node": "compare",
+  "status": "ok",
+  "errors": [],
+  "warnings": [],
+  "analysis": "## Two reviews, two different kinds of verdict\n\n**scheduler-review** (devin/opus) ends with NEEDS-INTEGRATOR-ATTENTION. It says the code is sound, but the branch departs from accepted decisions D3/D6 and conflicts heavily with the recovery branch. **recovery-review** (codex/astra) ends with a plain PASS after fixing five blocking issues itself. Both reviewers committed follow-up fixes, and both independently flag the overlap between the two branches for the integrator.\n\nWhere they cover the same ground they agree on the facts: an attempt span opens only after a real spawn, and the web suites ran on a bundled Node because the system has none. They differ on the Devin-activity test. scheduler-review sees it fail 4/4 inside Devin and explains why; recovery-review reports it passing. The baselines differ too (260+3 against 263+5 tests), as you would expect from two different branches.\n\nThe orphans follow from each reviewer's focus. scheduler-review looks at locks, slots, ASK capacity, decision drift and a mutation check of its regression. recovery-review looks at process lifetimes and persistence: false timeouts, surviving helpers, snapshot locks, signals during startup, and SIGKILL/SIGTERM probes.",
+  "sources": [
+   "scheduler-review",
+   "recovery-review"
+  ],
+  "ideas": [
+   {
+    "id": "i1",
+    "kind": "shared",
+    "title": "Verdict",
+    "note": "needs integrator attention (decisions + conflicts) vs plain PASS",
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "The code is sound and no code blockers remain. It needs integrator attention for two reasons.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2683,
+      "end": 2776,
+      "start_byte": 2683,
+      "end_byte": 2776,
+      "occurrences": 1,
+      "words": 16,
+      "chars": 93
+     },
+     {
+      "source": "recovery-review",
+      "text": "**PASS** for `fix/orchestrator-recovery`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1703,
+      "end": 1744,
+      "start_byte": 1711,
+      "end_byte": 1752,
+      "occurrences": 1,
+      "words": 5,
+      "chars": 41
+     }
+    ]
+   },
+   {
+    "id": "i2",
+    "kind": "shared",
+    "title": "Reviewer fixed defects in the branch",
+    "note": "one defect (duplicate terminal questions) vs five blocking issues",
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "**`2f390a2` — terminal questions were asked twice.**",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3148,
+      "end": 3200,
+      "start_byte": 3148,
+      "end_byte": 3202,
+      "occurrences": 1,
+      "words": 6,
+      "chars": 52
+     },
+     {
+      "source": "recovery-review",
+      "text": "A descendant holding stdin open hid the harness’s genuine exit code 7 and produced a false timeout.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2454,
+      "end": 2553,
+      "start_byte": 2462,
+      "end_byte": 2563,
+      "occurrences": 1,
+      "words": 18,
+      "chars": 99
+     }
+    ]
+   },
+   {
+    "id": "i3",
+    "kind": "shared",
+    "title": "Overlap with the other orchestrator branch",
+    "note": null,
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "A read-only trial merge shows 17 conflict hunks, 9 of them in `src/runner/run.rs`",
+      "match": "exact",
+      "score": 1.0,
+      "start": 6410,
+      "end": 6491,
+      "start_byte": 6416,
+      "end_byte": 6497,
+      "occurrences": 1,
+      "words": 17,
+      "chars": 81
+     },
+     {
+      "source": "recovery-review",
+      "text": "The scheduler branch at `2f390a2` overlaps this branch in admission, capture, and state transitions.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4376,
+      "end": 4476,
+      "start_byte": 4386,
+      "end_byte": 4486,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 100
+     }
+    ]
+   },
+   {
+    "id": "i4",
+    "kind": "shared",
+    "title": "Attempt span opens only after a successful spawn",
+    "note": "verified on this branch vs a requirement for the merge",
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "An attempt span opens only after a successful spawn.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5068,
+      "end": 5120,
+      "start_byte": 5074,
+      "end_byte": 5126,
+      "occurrences": 1,
+      "words": 9,
+      "chars": 52
+     },
+     {
+      "source": "recovery-review",
+      "text": "open an execution span only after spawn succeeds",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4544,
+      "end": 4592,
+      "start_byte": 4554,
+      "end_byte": 4602,
+      "occurrences": 1,
+      "words": 8,
+      "chars": 48
+     }
+    ]
+   },
+   {
+    "id": "i5",
+    "kind": "shared",
+    "title": "The Devin-activity test",
+    "note": "fails 4/4 inside Devin (env var) vs passed here",
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "Devin exports `CHISEL_PURE_ACP_STDERR`, and Devin activity capture deliberately switches itself off when that variable is set.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 7468,
+      "end": 7594,
+      "start_byte": 7475,
+      "end_byte": 7601,
+      "occurrences": 1,
+      "words": 16,
+      "chars": 126
+     },
+     {
+      "source": "recovery-review",
+      "text": "The previously reported Devin test passed here, and I found a bundled Node runtime that runs the web suites.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 676,
+      "end": 784,
+      "start_byte": 682,
+      "end_byte": 790,
+      "occurrences": 1,
+      "words": 19,
+      "chars": 108
+     }
+    ]
+   },
+   {
+    "id": "i6",
+    "kind": "shared",
+    "title": "Web suites on a bundled Node",
+    "note": null,
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "Node isn't on the system PATH, so the web suites used the implementer's checksum-verified Node 22.14.0 in `target/verification-node/`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 6592,
+      "end": 6726,
+      "start_byte": 6598,
+      "end_byte": 6732,
+      "occurrences": 1,
+      "words": 25,
+      "chars": 134
+     },
+     {
+      "source": "recovery-review",
+      "text": "All 93 checks passed using bundled Node v22.23.5.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4249,
+      "end": 4298,
+      "start_byte": 4259,
+      "end_byte": 4308,
+      "occurrences": 1,
+      "words": 10,
+      "chars": 49
+     }
+    ]
+   },
+   {
+    "id": "i7",
+    "kind": "shared",
+    "title": "Rust baseline",
+    "note": "260 unit + 3 CLI vs 263 library + 5 CLI",
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "260 unit and 3 CLI tests passed",
+      "match": "exact",
+      "score": 1.0,
+      "start": 7047,
+      "end": 7078,
+      "start_byte": 7053,
+      "end_byte": 7084,
+      "occurrences": 1,
+      "words": 7,
+      "chars": 31
+     },
+     {
+      "source": "recovery-review",
+      "text": "263 library tests and 5 CLI tests passed, including the previously reported Devin timeout.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4027,
+      "end": 4117,
+      "start_byte": 4037,
+      "end_byte": 4127,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 90
+     }
+    ]
+   },
+   {
+    "id": "i8",
+    "kind": "orphan",
+    "title": "D3/D6 contradicted by the code",
+    "note": null,
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "**D3/D6 are now contradicted by the code.** Level barriers are gone and readiness is per node.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5239,
+      "end": 5333,
+      "start_byte": 5245,
+      "end_byte": 5339,
+      "occurrences": 1,
+      "words": 17,
+      "chars": 94
+     }
+    ]
+   },
+   {
+    "id": "i9",
+    "kind": "orphan",
+    "title": "Lock order and admission lock",
+    "note": null,
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "the admission lock is never held across an `.await`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3980,
+      "end": 4032,
+      "start_byte": 3982,
+      "end_byte": 4034,
+      "occurrences": 1,
+      "words": 9,
+      "chars": 52
+     }
+    ]
+   },
+   {
+    "id": "i10",
+    "kind": "orphan",
+    "title": "Parked ASK releases its slot — checked by mutation",
+    "note": null,
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "I made a parked ASK hold its slot again and the new ASK regression test failed.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4792,
+      "end": 4871,
+      "start_byte": 4798,
+      "end_byte": 4877,
+      "occurrences": 1,
+      "words": 16,
+      "chars": 79
+     }
+    ]
+   },
+   {
+    "id": "i11",
+    "kind": "orphan",
+    "title": "Prompts see only upstream outputs",
+    "note": null,
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "A task can no longer read the output of an unrelated node from an earlier level.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5679,
+      "end": 5759,
+      "start_byte": 5685,
+      "end_byte": 5765,
+      "occurrences": 1,
+      "words": 16,
+      "chars": 80
+     }
+    ]
+   },
+   {
+    "id": "i12",
+    "kind": "orphan",
+    "title": "Verdict label still says retry",
+    "note": null,
+    "quotes": [
+     {
+      "source": "scheduler-review",
+      "text": "On an attempt with no retry budget left, `verdict` still reads `\"retry\"`",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5927,
+      "end": 5999,
+      "start_byte": 5933,
+      "end_byte": 6005,
+      "occurrences": 1,
+      "words": 12,
+      "chars": 72
+     }
+    ]
+   },
+   {
+    "id": "i13",
+    "kind": "orphan",
+    "title": "Worktree was ahead of the report",
+    "note": null,
+    "quotes": [
+     {
+      "source": "recovery-review",
+      "text": "I found six additional local commits and an uncommitted change that gates the actual child spawn against shutdown.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 219,
+      "end": 333,
+      "start_byte": 221,
+      "end_byte": 335,
+      "occurrences": 1,
+      "words": 18,
+      "chars": 114
+     }
+    ]
+   },
+   {
+    "id": "i14",
+    "kind": "orphan",
+    "title": "Snapshot copy wrote into the original run",
+    "note": null,
+    "quotes": [
+     {
+      "source": "recovery-review",
+      "text": "A copied snapshot could lock its backup directory and write into the original run.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2796,
+      "end": 2878,
+      "start_byte": 2806,
+      "end_byte": 2888,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 82
+     }
+    ]
+   },
+   {
+    "id": "i15",
+    "kind": "orphan",
+    "title": "Surviving helper after turn.failed",
+    "note": null,
+    "quotes": [
+     {
+      "source": "recovery-review",
+      "text": "A harness that exited zero with an explicit `turn.failed` left a helper running into the fresh retry.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2616,
+      "end": 2717,
+      "start_byte": 2626,
+      "end_byte": 2727,
+      "occurrences": 1,
+      "words": 18,
+      "chars": 101
+     }
+    ]
+   },
+   {
+    "id": "i16",
+    "kind": "orphan",
+    "title": "Signals during startup",
+    "note": null,
+    "quotes": [
+     {
+      "source": "recovery-review",
+      "text": "SIGTERM remained pending while the console was blocked reading its initial flow.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3069,
+      "end": 3149,
+      "start_byte": 3079,
+      "end_byte": 3159,
+      "occurrences": 1,
+      "words": 12,
+      "chars": 80
+     }
+    ]
+   },
+   {
+    "id": "i17",
+    "kind": "orphan",
+    "title": "SIGKILL recovery probe",
+    "note": null,
+    "quotes": [
+     {
+      "source": "recovery-review",
+      "text": "I also killed a live console with SIGKILL, confirmed that restart recovered its node as `Stale` with a closed span",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1473,
+      "end": 1587,
+      "start_byte": 1481,
+      "end_byte": 1595,
+      "occurrences": 1,
+      "words": 20,
+      "chars": 114
+     }
+    ]
+   },
+   {
+    "id": "i18",
+    "kind": "orphan",
+    "title": "Clarifications reach the retry exactly once",
+    "note": null,
+    "quotes": [
+     {
+      "source": "recovery-review",
+      "text": "The ASK regression confirms that an answer and later correction reach the automatic retry exactly once",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3586,
+      "end": 3688,
+      "start_byte": 3596,
+      "end_byte": 3698,
+      "occurrences": 1,
+      "words": 16,
+      "chars": 102
+     }
+    ]
+   }
+  ],
+  "stats": {
+   "ideas": 18,
+   "quotes": 25,
+   "anchored": 25,
+   "exact": 25,
+   "rate_exact": 1.0,
+   "rate_exact_or_normalized": 1.0,
+   "rate_anchored": 1.0,
+   "tiers": {
+    "exact": 25
+   },
+   "kinds": {
+    "shared": 7,
+    "partial": 0,
+    "orphan": 11
+   }
+  }
+ },
+ "history": [
+  {
+   "label": "skill v2, first pass",
+   "reply": "## Two reviews, two different kinds of verdict\n\n**scheduler-review** (devin/opus) ends with NEEDS-INTEGRATOR-ATTENTION. It says the code is sound, but the branch departs from accepted decisions D3/D6 and conflicts heavily with the recovery branch. **recovery-review** (codex/astra) ends with a plain PASS after fixing five blocking issues itself. Both reviewers committed follow-up fixes, and both independently flag the overlap between the two branches for the integrator.\n\nWhere they cover the same ground they agree on the facts: an attempt span opens only after a real spawn, and the web suites ran on a bundled Node because the system has none. They differ on the Devin-activity test. scheduler-review sees it fail 4/4 inside Devin and explains why; recovery-review reports it passing. The baselines differ too (260+3 against 263+5 tests), as you would expect from two different branches.\n\nThe orphans follow from each reviewer's focus. scheduler-review looks at locks, slots, ASK capacity, decision drift and a mutation check of its regression. recovery-review looks at process lifetimes and persistence: false timeouts, surviving helpers, snapshot locks, signals during startup, and SIGKILL/SIGTERM probes.\n\n```zori-compare\n{\n  \"sources\": [\"scheduler-review\", \"recovery-review\"],\n  \"ideas\": [\n    {\"id\": \"i1\", \"kind\": \"shared\", \"title\": \"Verdict\",\n     \"note\": \"needs integrator attention (decisions + conflicts) vs plain PASS\",\n     \"quotes\": {\n       \"scheduler-review\": \"The code is sound and no code blockers remain. It needs integrator attention for two reasons.\",\n       \"recovery-review\": \"**PASS** for `fix/orchestrator-recovery`.\"}},\n    {\"id\": \"i2\", \"kind\": \"shared\", \"title\": \"Reviewer fixed defects in the branch\",\n     \"note\": \"one defect (duplicate terminal questions) vs five blocking issues\",\n     \"quotes\": {\n       \"scheduler-review\": \"**`2f390a2` — terminal questions were asked twice.**\",\n       \"recovery-review\": \"A descendant holding stdin open hid the harness’s genuine exit code 7 and produced a false timeout.\"}},\n    {\"id\": \"i3\", \"kind\": \"shared\", \"title\": \"Overlap with the other orchestrator branch\",\n     \"quotes\": {\n       \"scheduler-review\": \"A read-only trial merge shows 17 conflict hunks, 9 of them in `src/runner/run.rs`\",\n       \"recovery-review\": \"The scheduler branch at `2f390a2` overlaps this branch in admission, capture, and state transitions.\"}},\n    {\"id\": \"i4\", \"kind\": \"shared\", \"title\": \"Attempt span opens only after a successful spawn\",\n     \"note\": \"verified on this branch vs a requirement for the merge\",\n     \"quotes\": {\n       \"scheduler-review\": \"An attempt span opens only after a successful spawn.\",\n       \"recovery-review\": \"open an execution span only after spawn succeeds\"}},\n    {\"id\": \"i5\", \"kind\": \"shared\", \"title\": \"The Devin-activity test\",\n     \"note\": \"fails 4/4 inside Devin (env var) vs passed here\",\n     \"quotes\": {\n       \"scheduler-review\": \"Devin exports `CHISEL_PURE_ACP_STDERR`, and Devin activity capture deliberately switches itself off when that variable is set.\",\n       \"recovery-review\": \"The previously reported Devin test passed here, and I found a bundled Node runtime that runs the web suites.\"}},\n    {\"id\": \"i6\", \"kind\": \"shared\", \"title\": \"Web suites on a bundled Node\",\n     \"quotes\": {\n       \"scheduler-review\": \"Node isn't on the system PATH, so the web suites used the implementer's checksum-verified Node 22.14.0 in `target/verification-node/`.\",\n       \"recovery-review\": \"All 93 checks passed using bundled Node v22.23.5.\"}},\n    {\"id\": \"i7\", \"kind\": \"shared\", \"title\": \"Rust baseline\",\n     \"note\": \"260 unit + 3 CLI vs 263 library + 5 CLI\",\n     \"quotes\": {\n       \"scheduler-review\": \"260 unit and 3 CLI tests passed\",\n       \"recovery-review\": \"263 library tests and 5 CLI tests passed, including the previously reported Devin timeout.\"}},\n    {\"id\": \"i8\", \"kind\": \"orphan\", \"title\": \"D3/D6 contradicted by the code\",\n     \"quotes\": {\n       \"scheduler-review\": \"**D3/D6 are now contradicted by the code.** Level barriers are gone and readiness is per node.\"}},\n    {\"id\": \"i9\", \"kind\": \"orphan\", \"title\": \"Lock order and admission lock\",\n     \"quotes\": {\n       \"scheduler-review\": \"the admission lock is never held across an `.await`.\"}},\n    {\"id\": \"i10\", \"kind\": \"orphan\", \"title\": \"Parked ASK releases its slot — checked by mutation\",\n     \"quotes\": {\n       \"scheduler-review\": \"I made a parked ASK hold its slot again and the new ASK regression test failed.\"}},\n    {\"id\": \"i11\", \"kind\": \"orphan\", \"title\": \"Prompts see only upstream outputs\",\n     \"quotes\": {\n       \"scheduler-review\": \"A task can no longer read the output of an unrelated node from an earlier level.\"}},\n    {\"id\": \"i12\", \"kind\": \"orphan\", \"title\": \"Verdict label still says retry\",\n     \"quotes\": {\n       \"scheduler-review\": \"On an attempt with no retry budget left, `verdict` still reads `\\\"retry\\\"`\"}},\n    {\"id\": \"i13\", \"kind\": \"orphan\", \"title\": \"Worktree was ahead of the report\",\n     \"quotes\": {\n       \"recovery-review\": \"I found six additional local commits and an uncommitted change that gates the actual child spawn against shutdown.\"}},\n    {\"id\": \"i14\", \"kind\": \"orphan\", \"title\": \"Snapshot copy wrote into the original run\",\n     \"quotes\": {\n       \"recovery-review\": \"A copied snapshot could lock its backup directory and write into the original run.\"}},\n    {\"id\": \"i15\", \"kind\": \"orphan\", \"title\": \"Surviving helper after turn.failed\",\n     \"quotes\": {\n       \"recovery-review\": \"A harness that exited zero with an explicit `turn.failed` left a helper running into the fresh retry.\"}},\n    {\"id\": \"i16\", \"kind\": \"orphan\", \"title\": \"Signals during startup\",\n     \"quotes\": {\n       \"recovery-review\": \"SIGTERM remained pending while the console was blocked reading its initial flow.\"}},\n    {\"id\": \"i17\", \"kind\": \"orphan\", \"title\": \"SIGKILL recovery probe\",\n     \"quotes\": {\n       \"recovery-review\": \"I also killed a live console with SIGKILL, confirmed that restart recovered its node as `Stale` with a closed span\"}},\n    {\"id\": \"i18\", \"kind\": \"orphan\", \"title\": \"Clarifications reach the retry exactly once\",\n     \"quotes\": {\n       \"recovery-review\": \"The ASK regression confirms that an answer and later correction reach the automatic retry exactly once\"}}\n  ]\n}\n```\n",
+   "stats": {
+    "ideas": 18,
+    "quotes": 25,
+    "anchored": 25,
+    "exact": 25,
+    "rate_exact": 1.0,
+    "rate_exact_or_normalized": 1.0,
+    "rate_anchored": 1.0,
+    "tiers": {
+     "exact": 25
+    },
+    "kinds": {
+     "shared": 7,
+     "partial": 0,
+     "orphan": 11
+    }
+   },
+   "warnings": [],
+   "report": {
+    "run_id": "orchestrator-2drecovery-2dplan-1796194838850",
+    "node": "compare",
+    "status": "ok",
+    "errors": [],
+    "warnings": [],
+    "analysis": "## Two reviews, two different kinds of verdict\n\n**scheduler-review** (devin/opus) ends with NEEDS-INTEGRATOR-ATTENTION. It says the code is sound, but the branch departs from accepted decisions D3/D6 and conflicts heavily with the recovery branch. **recovery-review** (codex/astra) ends with a plain PASS after fixing five blocking issues itself. Both reviewers committed follow-up fixes, and both independently flag the overlap between the two branches for the integrator.\n\nWhere they cover the same ground they agree on the facts: an attempt span opens only after a real spawn, and the web suites ran on a bundled Node because the system has none. They differ on the Devin-activity test. scheduler-review sees it fail 4/4 inside Devin and explains why; recovery-review reports it passing. The baselines differ too (260+3 against 263+5 tests), as you would expect from two different branches.\n\nThe orphans follow from each reviewer's focus. scheduler-review looks at locks, slots, ASK capacity, decision drift and a mutation check of its regression. recovery-review looks at process lifetimes and persistence: false timeouts, surviving helpers, snapshot locks, signals during startup, and SIGKILL/SIGTERM probes.",
+    "sources": [
+     "scheduler-review",
+     "recovery-review"
+    ],
+    "ideas": [
+     {
+      "id": "i1",
+      "kind": "shared",
+      "title": "Verdict",
+      "note": "needs integrator attention (decisions + conflicts) vs plain PASS",
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "The code is sound and no code blockers remain. It needs integrator attention for two reasons.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2683,
+        "end": 2776,
+        "start_byte": 2683,
+        "end_byte": 2776,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 93
+       },
+       {
+        "source": "recovery-review",
+        "text": "**PASS** for `fix/orchestrator-recovery`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1703,
+        "end": 1744,
+        "start_byte": 1711,
+        "end_byte": 1752,
+        "occurrences": 1,
+        "words": 5,
+        "chars": 41
+       }
+      ]
+     },
+     {
+      "id": "i2",
+      "kind": "shared",
+      "title": "Reviewer fixed defects in the branch",
+      "note": "one defect (duplicate terminal questions) vs five blocking issues",
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "**`2f390a2` — terminal questions were asked twice.**",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3148,
+        "end": 3200,
+        "start_byte": 3148,
+        "end_byte": 3202,
+        "occurrences": 1,
+        "words": 6,
+        "chars": 52
+       },
+       {
+        "source": "recovery-review",
+        "text": "A descendant holding stdin open hid the harness’s genuine exit code 7 and produced a false timeout.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2454,
+        "end": 2553,
+        "start_byte": 2462,
+        "end_byte": 2563,
+        "occurrences": 1,
+        "words": 18,
+        "chars": 99
+       }
+      ]
+     },
+     {
+      "id": "i3",
+      "kind": "shared",
+      "title": "Overlap with the other orchestrator branch",
+      "note": null,
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "A read-only trial merge shows 17 conflict hunks, 9 of them in `src/runner/run.rs`",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6410,
+        "end": 6491,
+        "start_byte": 6416,
+        "end_byte": 6497,
+        "occurrences": 1,
+        "words": 17,
+        "chars": 81
+       },
+       {
+        "source": "recovery-review",
+        "text": "The scheduler branch at `2f390a2` overlaps this branch in admission, capture, and state transitions.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4376,
+        "end": 4476,
+        "start_byte": 4386,
+        "end_byte": 4486,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 100
+       }
+      ]
+     },
+     {
+      "id": "i4",
+      "kind": "shared",
+      "title": "Attempt span opens only after a successful spawn",
+      "note": "verified on this branch vs a requirement for the merge",
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "An attempt span opens only after a successful spawn.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5068,
+        "end": 5120,
+        "start_byte": 5074,
+        "end_byte": 5126,
+        "occurrences": 1,
+        "words": 9,
+        "chars": 52
+       },
+       {
+        "source": "recovery-review",
+        "text": "open an execution span only after spawn succeeds",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4544,
+        "end": 4592,
+        "start_byte": 4554,
+        "end_byte": 4602,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 48
+       }
+      ]
+     },
+     {
+      "id": "i5",
+      "kind": "shared",
+      "title": "The Devin-activity test",
+      "note": "fails 4/4 inside Devin (env var) vs passed here",
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "Devin exports `CHISEL_PURE_ACP_STDERR`, and Devin activity capture deliberately switches itself off when that variable is set.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 7468,
+        "end": 7594,
+        "start_byte": 7475,
+        "end_byte": 7601,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 126
+       },
+       {
+        "source": "recovery-review",
+        "text": "The previously reported Devin test passed here, and I found a bundled Node runtime that runs the web suites.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 676,
+        "end": 784,
+        "start_byte": 682,
+        "end_byte": 790,
+        "occurrences": 1,
+        "words": 19,
+        "chars": 108
+       }
+      ]
+     },
+     {
+      "id": "i6",
+      "kind": "shared",
+      "title": "Web suites on a bundled Node",
+      "note": null,
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "Node isn't on the system PATH, so the web suites used the implementer's checksum-verified Node 22.14.0 in `target/verification-node/`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6592,
+        "end": 6726,
+        "start_byte": 6598,
+        "end_byte": 6732,
+        "occurrences": 1,
+        "words": 25,
+        "chars": 134
+       },
+       {
+        "source": "recovery-review",
+        "text": "All 93 checks passed using bundled Node v22.23.5.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4249,
+        "end": 4298,
+        "start_byte": 4259,
+        "end_byte": 4308,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 49
+       }
+      ]
+     },
+     {
+      "id": "i7",
+      "kind": "shared",
+      "title": "Rust baseline",
+      "note": "260 unit + 3 CLI vs 263 library + 5 CLI",
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "260 unit and 3 CLI tests passed",
+        "match": "exact",
+        "score": 1.0,
+        "start": 7047,
+        "end": 7078,
+        "start_byte": 7053,
+        "end_byte": 7084,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 31
+       },
+       {
+        "source": "recovery-review",
+        "text": "263 library tests and 5 CLI tests passed, including the previously reported Devin timeout.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4027,
+        "end": 4117,
+        "start_byte": 4037,
+        "end_byte": 4127,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 90
+       }
+      ]
+     },
+     {
+      "id": "i8",
+      "kind": "orphan",
+      "title": "D3/D6 contradicted by the code",
+      "note": null,
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "**D3/D6 are now contradicted by the code.** Level barriers are gone and readiness is per node.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5239,
+        "end": 5333,
+        "start_byte": 5245,
+        "end_byte": 5339,
+        "occurrences": 1,
+        "words": 17,
+        "chars": 94
+       }
+      ]
+     },
+     {
+      "id": "i9",
+      "kind": "orphan",
+      "title": "Lock order and admission lock",
+      "note": null,
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "the admission lock is never held across an `.await`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3980,
+        "end": 4032,
+        "start_byte": 3982,
+        "end_byte": 4034,
+        "occurrences": 1,
+        "words": 9,
+        "chars": 52
+       }
+      ]
+     },
+     {
+      "id": "i10",
+      "kind": "orphan",
+      "title": "Parked ASK releases its slot — checked by mutation",
+      "note": null,
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "I made a parked ASK hold its slot again and the new ASK regression test failed.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4792,
+        "end": 4871,
+        "start_byte": 4798,
+        "end_byte": 4877,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 79
+       }
+      ]
+     },
+     {
+      "id": "i11",
+      "kind": "orphan",
+      "title": "Prompts see only upstream outputs",
+      "note": null,
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "A task can no longer read the output of an unrelated node from an earlier level.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5679,
+        "end": 5759,
+        "start_byte": 5685,
+        "end_byte": 5765,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 80
+       }
+      ]
+     },
+     {
+      "id": "i12",
+      "kind": "orphan",
+      "title": "Verdict label still says retry",
+      "note": null,
+      "quotes": [
+       {
+        "source": "scheduler-review",
+        "text": "On an attempt with no retry budget left, `verdict` still reads `\"retry\"`",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5927,
+        "end": 5999,
+        "start_byte": 5933,
+        "end_byte": 6005,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 72
+       }
+      ]
+     },
+     {
+      "id": "i13",
+      "kind": "orphan",
+      "title": "Worktree was ahead of the report",
+      "note": null,
+      "quotes": [
+       {
+        "source": "recovery-review",
+        "text": "I found six additional local commits and an uncommitted change that gates the actual child spawn against shutdown.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 219,
+        "end": 333,
+        "start_byte": 221,
+        "end_byte": 335,
+        "occurrences": 1,
+        "words": 18,
+        "chars": 114
+       }
+      ]
+     },
+     {
+      "id": "i14",
+      "kind": "orphan",
+      "title": "Snapshot copy wrote into the original run",
+      "note": null,
+      "quotes": [
+       {
+        "source": "recovery-review",
+        "text": "A copied snapshot could lock its backup directory and write into the original run.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2796,
+        "end": 2878,
+        "start_byte": 2806,
+        "end_byte": 2888,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 82
+       }
+      ]
+     },
+     {
+      "id": "i15",
+      "kind": "orphan",
+      "title": "Surviving helper after turn.failed",
+      "note": null,
+      "quotes": [
+       {
+        "source": "recovery-review",
+        "text": "A harness that exited zero with an explicit `turn.failed` left a helper running into the fresh retry.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2616,
+        "end": 2717,
+        "start_byte": 2626,
+        "end_byte": 2727,
+        "occurrences": 1,
+        "words": 18,
+        "chars": 101
+       }
+      ]
+     },
+     {
+      "id": "i16",
+      "kind": "orphan",
+      "title": "Signals during startup",
+      "note": null,
+      "quotes": [
+       {
+        "source": "recovery-review",
+        "text": "SIGTERM remained pending while the console was blocked reading its initial flow.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3069,
+        "end": 3149,
+        "start_byte": 3079,
+        "end_byte": 3159,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 80
+       }
+      ]
+     },
+     {
+      "id": "i17",
+      "kind": "orphan",
+      "title": "SIGKILL recovery probe",
+      "note": null,
+      "quotes": [
+       {
+        "source": "recovery-review",
+        "text": "I also killed a live console with SIGKILL, confirmed that restart recovered its node as `Stale` with a closed span",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1473,
+        "end": 1587,
+        "start_byte": 1481,
+        "end_byte": 1595,
+        "occurrences": 1,
+        "words": 20,
+        "chars": 114
+       }
+      ]
+     },
+     {
+      "id": "i18",
+      "kind": "orphan",
+      "title": "Clarifications reach the retry exactly once",
+      "note": null,
+      "quotes": [
+       {
+        "source": "recovery-review",
+        "text": "The ASK regression confirms that an answer and later correction reach the automatic retry exactly once",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3586,
+        "end": 3688,
+        "start_byte": 3596,
+        "end_byte": 3698,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 102
+       }
+      ]
+     }
+    ],
+    "stats": {
+     "ideas": 18,
+     "quotes": 25,
+     "anchored": 25,
+     "exact": 25,
+     "rate_exact": 1.0,
+     "rate_exact_or_normalized": 1.0,
+     "rate_anchored": 1.0,
+     "tiers": {
+      "exact": 25
+     },
+     "kinds": {
+      "shared": 7,
+      "partial": 0,
+      "orphan": 11
+     }
+    }
+   }
+  }
+ ]
+}

@@ -1096,14 +1096,20 @@ impl TrackedRun {
                 // Terminal: the agent's last reply is final. For a supermodel
                 // chat node this is where a ` ```zori-flow ` block becomes a
                 // server-checked proposal — and, if invalid, earns one bounded
-                // repair turn. For every other node this is a no-op `break`.
-                _ => match self.proposal_gate(emitter, task).await {
-                    Some(fix) => {
+                // repair turn. A compare node gets the same bounded repair
+                // opportunity for its machine-readable block. For every other
+                // node both gates are no-ops.
+                _ => {
+                    if let Some(fix) = self.proposal_gate(emitter, task).await {
                         mode = fix;
                         continue;
                     }
-                    None => return Ok(status),
-                },
+                    if let Some(fix) = self.compare_gate(emitter, task).await {
+                        mode = fix;
+                        continue;
+                    }
+                    return Ok(status);
+                }
             }
         }
     }
@@ -1254,6 +1260,162 @@ impl TrackedRun {
             }
         };
         emitter.mutate(store);
+        if let Some(text) = fix_text {
+            return Some(ExecMode::Resume(session.expect("resumable checked"), text));
+        }
+        None
+    }
+
+    /// The compare gate, run when a `view: compare` node's turn is final.
+    /// It validates the newest agent reply's `zori-compare` block and anchors
+    /// its quotes against the current source outputs. A correct block ends the
+    /// drive; a missing/invalid block or unanchored quotes earn a bounded
+    /// same-session repair turn. The node never fails because of its block —
+    /// when the budget or session is gone, the report simply remains partial
+    /// or invalid.
+    pub(super) async fn compare_gate(&self, emitter: &Emitter, task: &Task) -> Option<ExecMode> {
+        if task.view.as_deref() != Some("compare") {
+            return None;
+        }
+        let snap = emitter.snapshot();
+        let node = snap.nodes.get(&task.id)?;
+        let (turn_index, turn) = node
+            .turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, turn)| turn.role == Role::Agent)?;
+
+        let extraction = crate::compare::extract(&turn.text);
+        if extraction.is_none()
+            && node
+                .turns
+                .iter()
+                .take(turn_index)
+                .any(|t| t.role == Role::Agent && crate::compare::extract(&t.text).is_some())
+        {
+            // A conversational answer after a block-bearing turn is normal:
+            // the report stays anchored to the newest block, and the operator's
+            // question does not count as a regression.
+            return None;
+        }
+
+        let expected = crate::compare::source_ids(&task.depends_on, &snap);
+        let mut unanchored = Vec::new();
+        let request;
+        let mut mark_state = crate::compare::CompareState::Missing;
+        match extraction {
+            None => {
+                request = crate::compare::FixRequest::NoBlock;
+            }
+            Some(ex) => match crate::compare::parse(ex.block, &expected) {
+                Ok(block) => {
+                    for idea in &block.ideas {
+                        for (source, text) in &idea.quotes {
+                            let output = snap
+                                .nodes
+                                .get(source)
+                                .map(|n| n.output.as_str())
+                                .unwrap_or("");
+                            if crate::compare::anchor(text, output).match_kind
+                                == crate::compare::AnchorMatch::None
+                            {
+                                let found_in = expected
+                                    .iter()
+                                    .filter(|other| *other != source)
+                                    .filter(|other| {
+                                        let other_output = snap
+                                            .nodes
+                                            .get(*other)
+                                            .map(|n| n.output.as_str())
+                                            .unwrap_or("");
+                                        matches!(
+                                            crate::compare::anchor(text, other_output).match_kind,
+                                            crate::compare::AnchorMatch::Exact
+                                                | crate::compare::AnchorMatch::Normalized
+                                        )
+                                    })
+                                    .cloned()
+                                    .collect();
+                                unanchored.push(crate::compare::BadQuote {
+                                    idea: idea.id.clone(),
+                                    title: idea.title.clone(),
+                                    source: source.clone(),
+                                    text: text.clone(),
+                                    found_in,
+                                });
+                            }
+                        }
+                    }
+                    mark_state = if unanchored.is_empty() {
+                        crate::compare::CompareState::Ok
+                    } else {
+                        crate::compare::CompareState::Partial
+                    };
+                    request = if unanchored.is_empty() {
+                        crate::compare::FixRequest::Quotes(Vec::new())
+                    } else {
+                        crate::compare::FixRequest::Quotes(unanchored.clone())
+                    };
+                }
+                Err(errors) => {
+                    mark_state = crate::compare::CompareState::Invalid;
+                    request = crate::compare::FixRequest::Errors(errors);
+                }
+            },
+        }
+
+        let prior_fix = node
+            .compare
+            .as_ref()
+            .map(|mark| mark.fix_rounds)
+            .unwrap_or(0);
+        let resumable_here = resumable(&node.session);
+        let session = node.session.clone();
+        let issue_count = match &request {
+            crate::compare::FixRequest::NoBlock => 1,
+            crate::compare::FixRequest::Errors(errors) => errors.len(),
+            crate::compare::FixRequest::Quotes(quotes) => quotes.len(),
+        };
+        if issue_count == 0 {
+            emitter.mutate(|st| {
+                if let Some(n) = st.nodes.get_mut(&task.id) {
+                    n.compare = Some(crate::state::CompareMark {
+                        fix_rounds: prior_fix,
+                        turn: turn_index,
+                        unanchored: 0,
+                        state: mark_state.as_str().to_string(),
+                    });
+                }
+            });
+            return None;
+        }
+
+        let repair = prior_fix < crate::compare::MAX_COMPARE_FIXES && resumable_here;
+        let fix_rounds = if repair { prior_fix + 1 } else { prior_fix };
+        let fix_text = repair.then(|| crate::compare::fix_instruction(&request));
+        if repair {
+            emitter.append_turn(
+                &task.id,
+                Role::System,
+                format!(
+                    "[zori] compare block needs fixing — {} quotes not found (round {}/{})",
+                    issue_count,
+                    fix_rounds,
+                    crate::compare::MAX_COMPARE_FIXES
+                ),
+            );
+        }
+        emitter.mutate(|st| {
+            if let Some(n) = st.nodes.get_mut(&task.id) {
+                n.compare = Some(crate::state::CompareMark {
+                    fix_rounds,
+                    turn: turn_index,
+                    unanchored: unanchored.len() as u32,
+                    state: mark_state.as_str().to_string(),
+                });
+            }
+        });
         if let Some(text) = fix_text {
             return Some(ExecMode::Resume(session.expect("resumable checked"), text));
         }
