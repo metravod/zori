@@ -1,9 +1,9 @@
 ---
 status: active
 updated: 2026-12-03
-verified: 2026-12-01
+verified: 2026-12-03
 dreamed: 2026-11-25
-by: codex/GPT-6
+by: opencode/glm-5.4
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -12,9 +12,9 @@ Run one task across several CLI coding agents at once so the operator can compar
 Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks in a DAG. Each task selects a CLI, can select a model, and can pass its output to downstream tasks. See the [README](../README.md) and [usage guide](../docs/guide.md).
 
 ## Where it lives
-- [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-11-26
-- [Release v0.4.7](https://github.com/metravod/zori/releases/tag/v0.4.7), four native archives and SHA256SUMS · how: gh release view v0.4.7 --repo metravod/zori · seen 2026-12-02
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
+- [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-03
+- [Release v0.5.2](https://github.com/metravod/zori/releases/tag/v0.5.2), four native archives and SHA256SUMS · how: gh release view v0.5.2 --repo metravod/zori · seen 2026-12-03
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.2 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-03
 
 ## Now
 Huskies and the Compare husky shipped in **v0.5.1** on main (reviewed `feature/husky` head `81591f6`, merged via `release/0.5.1`; a review fixed a rerun compare-report/fix-budget reset bug — see the thread's Review section, where the non-blocking follow-ups also live). A husky is a named preset (harness + model + cwd + skills + out/args/env + `view`) stored as `huskies` in `~/.zori/fleet.json` and expanded into ordinary task fields at load; a personal preset overrides a built-in. The built-in harness-less `compare` husky replaces the UI-only Compare: its agent maps shared/partial/orphan ideas anchored to verbatim quotes, the server anchors them into source outputs (UTF-16 spans) and nudges unanchored quotes through a bounded same-session fix gate, and the analysis window shows the resolved report on desktop and phone. A live `brief → coddy + devin + opencode → compare` run verified the whole path; codex/claude were account-blocked during the check. [Contract](threads/husky-compare.md) · [Fleet huskies](threads/husky-fleet.md)
@@ -29,7 +29,7 @@ Claude Code, pi and Qwen Code are built into main with model selection, streamed
 
 CI gates every push to main and every PR: `cargo fmt --check`, clippy `-D warnings`, `cargo test` and the web unit suites — a regression surfaces before a release tag, not at it. [CI workflow](../.github/workflows/ci.yml)
 
-`zori update` self-updates non-Homebrew installs: latest tag from the GitHub API, archive verified against `SHA256SUMS`, staged `--version` smoke test, atomic rename over the exe; brew-managed exes (resolve into `Cellar/`) are told to `brew upgrade`. `--check` reports only, `--force` reinstalls. Shipped in [v0.4.3](https://github.com/metravod/zori/releases/tag/v0.4.3) — the local install was updated to it by hand (archive verified against SHA256SUMS); future upgrades go through the command itself. The console's version chip (on main · 2026-12-03) offers the same from the browser: a link with ⌃ when a release is out, a click swaps the binary and restarts in place, the page reloads. [Console self-update thread](threads/console-self-update.md)
+`zori update` self-updates non-Homebrew installs: latest tag from the GitHub API, archive verified against `SHA256SUMS`, staged `--version` smoke test, atomic rename over the exe; brew-managed exes (resolve into `Cellar/`) are told to `brew upgrade`. `--check` reports only, `--force` reinstalls. Shipped in [v0.4.3](https://github.com/metravod/zori/releases/tag/v0.4.3) — the local install was updated to it by hand (archive verified against SHA256SUMS); future upgrades go through the command itself. The console's version chip has offered the same from the browser since [v0.5.2](https://github.com/metravod/zori/releases/tag/v0.5.2) (· 2026-12-03): a link with ⌃ when a release is out, a click swaps the binary and restarts in place, the page reloads. [Console self-update thread](threads/console-self-update.md)
 
 The console can stop a run or a single node: `POST /api/runs/:id/stop` bumps a stop-epoch and fires per-node flags; in-flight attempts kill their process group and settle `Stopped` keeping the session handle (steer resumes it), pending nodes settle `Stopped` without spawning. Verified: clippy clean, all tests green, live e2e through `zori ui`. [Stop thread](threads/stop-run-button.md)
 
