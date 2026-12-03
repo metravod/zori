@@ -59,6 +59,10 @@ pub const BUILTIN_CONFIG: &str = include_str!("../skills/zori-config.md");
 /// alongside `zori-config` (see `start_chat`).
 pub const BUILTIN_PLANNER: &str = include_str!("../skills/zori-planner.md");
 
+/// The compare husky's protocol: difference analysis plus one machine-readable
+/// `zori-compare` block whose verbatim quotes the server anchors and highlights.
+pub const BUILTIN_COMPARE: &str = include_str!("../skills/zori-compare.md");
+
 /// Names of the built-in skills, in the order they are listed.
 pub const BUILTINS: &[&str] = &["zori-config", "zori-planner", "zori-compare"];
 
@@ -274,7 +278,7 @@ fn builtin_skill(name: &str) -> Option<Skill> {
         )),
         "zori-compare" => Some(from_markdown(
             "zori-compare".to_string(),
-            include_str!("../skills/zori-compare.md"),
+            BUILTIN_COMPARE,
             SkillSource::BuiltIn,
         )),
         _ => None,
@@ -351,6 +355,7 @@ mod tests {
             view: None,
             id: "t".into(),
             harness: "echo".into(),
+            view: None,
             model: None,
             in_field: "hi".into(),
             out: None,

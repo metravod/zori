@@ -11,6 +11,7 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         watchdog: None,
         id: id.into(),
         harness: "echo".into(),
+        view: None,
         model: None,
         in_field: format!("say {id}"),
         out: None,
@@ -34,6 +35,7 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         watchdog: None,
         id: id.into(),
         harness: "codex".into(),
+        view: None,
         model: None,
         in_field: in_field.into(),
         out: None,
@@ -3004,5 +3006,163 @@ async fn stop_node_settles_node_and_skips_dependents() {
         TaskStatus::Done,
         "untouched sibling runs on"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Write a fake compare harness. It emits a block with one unanchored quote on
+/// the first run; after zori's fix instruction is visible in the reconstructed
+/// transcript it emits either the corrected block or the same bad block again.
+fn compare_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf {
+    let second = if correct_on_fix {
+        r#"{"version":1,"sources":["a","b"],"ideas":[{"id":"i1","kind":"shared","title":"Shared fact","quotes":{"a":"say a","b":"say b"}}]}"#
+    } else {
+        r#"{"version":1,"sources":["a","b"],"ideas":[{"id":"i1","kind":"shared","title":"Shared fact","quotes":{"a":"alpha missing","b":"say b"}}]}"#
+    };
+    let script = format!(
+        r#"#!/bin/sh
+if grep -q 'compare block needs a fix' "$2"; then
+cat <<'REPLY'
+```zori-compare
+{second}
+```
+REPLY
+else
+cat <<'REPLY'
+first analysis
+
+```zori-compare
+{{"version":1,"sources":["a","b"],"ideas":[{{"id":"i1","kind":"shared","title":"Shared fact","quotes":{{"a":"alpha missing","b":"say b"}}}}]}}
+```
+REPLY
+fi
+"#,
+    );
+    let path = dir.join("comparecli.sh");
+    std::fs::write(&path, script).unwrap();
+    path
+}
+
+async fn compare_gate_fixture(
+    dir: &std::path::Path,
+    correct_on_fix: bool,
+) -> (TrackedRun, Emitter) {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = compare_harness_script(dir, correct_on_fix);
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "comparecli".to_string(),
+        crate::config::HarnessOverride {
+            transcript_chat: Some(true),
+            command: Some(vec!["sh".into(), script.display().to_string()]),
+            prompt_via: Some(PromptVia::File),
+            prompt_file_flag: Some("--prompt-file".into()),
+            ..Default::default()
+        },
+    );
+    let mut compare = echo_task("compare", &["a", "b"]);
+    compare.harness = "comparecli".into();
+    compare.in_field = "compare these".into();
+    compare.view = Some("compare".into());
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(0),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "compare-gate".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(10),
+        max_parallel: Some(1),
+        tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+    };
+    supervised_fixture(dir, flow).await
+}
+
+#[tokio::test]
+async fn compare_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("compare-gate-ok"));
+    let (tr, em) = compare_gate_fixture(&dir, true).await;
+    tr.run_all(&em).await;
+    let state = em.snapshot();
+    let node = &state.nodes["compare"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    let mark = node.compare.as_ref().expect("compare mark recorded");
+    assert_eq!(mark.fix_rounds, 1);
+    assert_eq!(mark.unanchored, 0);
+    assert_eq!(mark.state, "ok");
+    assert!(
+        node.turns.iter().any(|t| t.role == Role::System
+            && t.text.contains("compare block needs fixing")
+            && t.text.contains("round 1/2")),
+        "system fix note recorded: {:?}",
+        node.turns
+    );
+    let attempt_dirs: Vec<_> = std::fs::read_dir(dir.join("run/tasks/compare"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('t'))
+        .collect();
+    assert_eq!(attempt_dirs.len(), 1, "one same-session resume attempt");
+    let report = crate::compare::build_report(
+        "sup-1",
+        "compare",
+        &tr.task("compare").unwrap(),
+        &state,
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(report.state, crate::compare::CompareState::Ok);
+    assert_eq!(report.unanchored, 0);
+    assert_eq!(
+        report.analysis, "first analysis",
+        "the block-only fix reply preserves the earlier prose"
+    );
+    assert_eq!(report.ideas.len(), 1);
+    assert!(report.ideas[0]
+        .quotes
+        .iter()
+        .all(|q| q.match_kind == crate::compare::AnchorMatch::Exact));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compare_gate_exhausts_two_fix_rounds_and_still_settles_done() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("compare-gate-exhausted"));
+    let (tr, em) = compare_gate_fixture(&dir, false).await;
+    tr.run_all(&em).await;
+    let state = em.snapshot();
+    let node = &state.nodes["compare"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Done,
+        "a bad block never fails the node"
+    );
+    let mark = node.compare.as_ref().expect("compare mark recorded");
+    assert_eq!(mark.fix_rounds, crate::compare::MAX_COMPARE_FIXES);
+    assert_eq!(mark.unanchored, 1);
+    assert_eq!(mark.state, "partial");
+    let rounds = node
+        .turns
+        .iter()
+        .filter(|t| t.role == Role::System && t.text.contains("compare block needs fixing"))
+        .count();
+    assert_eq!(rounds, 2, "exactly the bounded two fix requests");
+    let report = crate::compare::build_report(
+        "sup-1",
+        "compare",
+        &tr.task("compare").unwrap(),
+        &state,
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(report.state, crate::compare::CompareState::Partial);
+    assert_eq!(report.unanchored, 1);
+    assert_eq!(report.fixes.sent, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

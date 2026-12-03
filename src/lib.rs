@@ -15,6 +15,7 @@
 
 pub mod artifacts;
 pub mod catalog;
+pub mod compare;
 pub mod config;
 pub mod connectors;
 pub mod dag;

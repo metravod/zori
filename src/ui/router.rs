@@ -142,6 +142,7 @@ fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs/:id", get(get_run))
         .route("/api/runs/:id/events", get(events))
         .route("/api/runs/:id/transcript/:node", get(transcript))
+        .route("/api/runs/:id/compare/:node", get(get_compare))
         .route("/api/runs/:id/steer", post(steer))
         .route("/api/runs/:id/answer", post(answer))
         .route("/api/runs/:id/rerun", post(rerun))

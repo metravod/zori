@@ -358,6 +358,6 @@ Every implementer works only on their branch, in their worktree, branched from `
 ## Open
 
 - [ ] A: fleet huskies
-- [ ] B: compare server
+- [x] B: compare server
 - [ ] C: analysis window UI
 - [ ] Integration, smoke, docs

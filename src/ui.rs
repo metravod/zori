@@ -63,6 +63,7 @@ use crate::state::{Emitter, RunState, TaskStatus};
 
 mod catalog;
 mod chat;
+mod compare;
 mod control;
 mod guard;
 mod proposal;
@@ -81,6 +82,7 @@ use chat::ChatRequest;
 #[cfg(test)]
 use chat::{chat_cwd, chat_flow_yaml, resolve_project_dir};
 use chat::{planner_run_context, start_chat};
+use compare::get_compare;
 #[cfg(test)]
 use control::validate_task_edit;
 #[cfg(test)]
