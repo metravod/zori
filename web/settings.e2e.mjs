@@ -90,7 +90,7 @@ try {
   await page.getByRole('button', { name: 'probe · test' }).click();
   await page.getByRole('button', { name: 'Save fleet' }).click();
   await page.getByRole('button', { name: 'Edit fleet' }).waitFor();
-  assert.deepEqual(JSON.parse(await readFile(join(home, '.zori/fleet.json'))), { models: [{ harness: 'probe', model: 'test' }] });
+  assert.deepEqual(JSON.parse(await readFile(join(home, '.zori/fleet.json'))), { models: [{ harness: 'probe', model: 'test' }], huskies: [] });
   assert.equal(await plannerModel.locator('option:checked').innerText(), 'probe · test');
   await page.getByRole('button', { name: 'Edit fleet' }).click();
   await page.getByRole('button', { name: 'probe · test' }).first().click();
