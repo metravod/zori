@@ -701,10 +701,27 @@ impl TrackedRun {
     }
 
     /// Drop the previous session and results for a from-scratch attempt.
+    ///
+    /// The compare mark always goes: its `fix_rounds` is the per-attempt fix
+    /// budget, and carrying an exhausted one into the new attempt would pin
+    /// `prior_fix` at the cap, so the gate would nudge the fresh block not at
+    /// all. (It is `None` on every non-compare node anyway.)
+    ///
+    /// A compare node's `turns` go too: `build_report` and the gate scan them
+    /// from the end, so the prior attempt's block would be served as the fresh
+    /// report. Ordinary nodes keep their transcript — a watchdog auto-retry
+    /// boots through the same path and its earlier notes ("exit 1") must stay.
     fn reset_node(&self, emitter: &Emitter, id: &str) {
+        let is_compare = self
+            .task(id)
+            .is_some_and(|t| t.view.as_deref() == Some("compare"));
         emitter.mutate(|st| {
             let n = st.nodes.get_mut(id).expect("claimed node");
             n.session = None;
+            n.compare = None;
+            if is_compare {
+                n.turns.clear();
+            }
             n.output.clear();
             n.stderr.clear();
             n.exit_code = None;

@@ -3164,3 +3164,64 @@ async fn compare_gate_exhausts_two_fix_rounds_and_still_settles_done() {
     assert_eq!(report.fixes.sent, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rerun_of_a_compare_node_resets_the_fix_budget_and_transcript() {
+    // A from-scratch rerun opens a NEW session, so the compare gate must start
+    // its fix loop over: the prior attempt's transcript and its exhausted
+    // `compare` mark can neither let build_report scan a stale block nor pin
+    // `prior_fix` at the cap (which would give the new attempt's first bad
+    // block no nudge at all).
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("compare-gate-rerun"));
+    let (tr, em) = compare_gate_fixture(&dir, false).await;
+    tr.run_all(&em).await;
+    let before = em.snapshot();
+    let first = &before.nodes["compare"];
+    assert_eq!(
+        first.compare.as_ref().unwrap().fix_rounds,
+        crate::compare::MAX_COMPARE_FIXES
+    );
+    // One initial reply plus two fix resumes, each a fresh agent turn.
+    assert_eq!(
+        first.turns.iter().filter(|t| t.role == Role::Agent).count(),
+        3,
+        "the exhausted first run records three agent turns"
+    );
+
+    tr.rerun(&em, "compare").await.unwrap();
+
+    let state = em.snapshot();
+    let node = &state.nodes["compare"];
+    assert_eq!(node.status, TaskStatus::Done);
+    // The rerun is a fresh attempt that emitted a bad block, so the gate
+    // climbs the budget again from zero — three agent turns re-recorded from
+    // scratch, not the prior transcript with one un-nudged turn appended.
+    assert_eq!(
+        node.turns.iter().filter(|t| t.role == Role::Agent).count(),
+        3,
+        "the rerun re-records its own transcript instead of appending to the stale one"
+    );
+    let mark = node.compare.as_ref().expect("compare mark recorded");
+    assert_eq!(mark.fix_rounds, crate::compare::MAX_COMPARE_FIXES);
+    assert_eq!(mark.state, "partial");
+    let rounds = node
+        .turns
+        .iter()
+        .filter(|t| t.role == Role::System && t.text.contains("compare block needs fixing"))
+        .count();
+    assert_eq!(
+        rounds, 2,
+        "the fresh attempt gets its own bounded two fix requests"
+    );
+    let report = crate::compare::build_report(
+        "sup-1",
+        "compare",
+        &tr.task("compare").unwrap(),
+        &state,
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(report.state, crate::compare::CompareState::Partial);
+    assert_eq!(report.fixes.sent, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
