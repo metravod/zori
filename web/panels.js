@@ -1,6 +1,6 @@
 import { html, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
-import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal,
+import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal, rejectProposal, activePlannerProposal,
   openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, activityOf, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
@@ -283,7 +283,7 @@ function FleetHuskies({ s, tabs }) {
 
 export function Fleet({ s }) {
   const tabs = html`<div class="fleet-tabs" role="group" aria-label="Fleet">
-    ${[['models', 'Models'], ['huskies', 'Huskies']].map(([key, label]) => html`
+    ${[['models', 'Harness'], ['huskies', 'Huskies']].map(([key, label]) => html`
       <button class=${'btn' + (s.fleetTab === key ? ' on' : '')} aria-pressed=${s.fleetTab === key}
         onClick=${() => set({ fleetTab: key })}>${label}</button>`)}
   </div>`;
@@ -302,8 +302,26 @@ export function Artifacts({ s }) {
 }
 
 // ── bottom: Timeline ───────────────────────────────────────────────────────
+export function syncTimelineScroll(lanes, names) {
+  if (!lanes || !names) return false;
+  const transform = `translateY(${-lanes.scrollTop}px)`;
+  if (names.style.transform === transform) return false;
+  names.style.transform = transform;
+  return true;
+}
 export function Timeline({ s }) {
   const t = s.timeline, ns = nodes(s).filter((n) => !n.draft).sort((a, b) => a.x - b.x || a.y - b.y);
+  const namesRef = useRef(), lanesRef = useRef();
+  const syncNames = () => syncTimelineScroll(lanesRef.current, namesRef.current);
+  useEffect(() => { syncNames(); });
+  const wheelNames = (e) => {
+    const lanes = lanesRef.current;
+    if (!lanes) return;
+    e.preventDefault();
+    lanes.scrollLeft += e.deltaX;
+    lanes.scrollTop += e.deltaY;
+    syncNames();
+  };
   const starts = ns.flatMap((n) => [n.queued_at, ...(n.attempts || []).map((a) => a.queued_at ?? a.started_at)]).filter((x) => x != null);
   const t0 = starts.length ? Math.min(...starts) : (s.snap?.created_at || nowSecs());
   const tnow = s.snap?.status === 'running' ? nowSecs() : Math.max(t0 + 10, s.snap?.updated_at || t0);
@@ -314,9 +332,9 @@ export function Timeline({ s }) {
   return html`<${Head} title="Attempts timeline">${opt('attempts', 'Attempts')}${opt('nudges', 'Watchdog')}
       <span class="zm"><button class="ib" onClick=${() => set({ timeline: { ...t, zoom: Math.max(1, t.zoom / 1.5) } })}><${Icon} n="minus" s=${12} /></button>${Math.round(t.zoom * 100)}%<button class="ib" onClick=${() => set({ timeline: { ...t, zoom: t.zoom * 1.5 } })}><${Icon} n="plus" s=${12} /></button></span><//>
     <div class="tl">
-      <div class="tl-names"><div class="tl-hd">Node (${ns.length})</div>${ns.map((n) => html`
-        <div class=${'tl-n' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => select(n.id)}><${Dot} st=${n.status} />${n.id}</div>`)}</div>
-      <div class="tl-scroll"><div class="tl-body" style=${{ width: `${t.zoom * 100}%` }}>
+      <div class="tl-names" onWheel=${wheelNames}><div class="tl-names-inner" ref=${namesRef}><div class="tl-hd">Node (${ns.length})</div>${ns.map((n) => html`
+        <div class=${'tl-n' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => select(n.id)}><${Dot} st=${n.status} />${n.id}</div>`)}</div></div>
+      <div class="tl-scroll" ref=${lanesRef} onScroll=${syncNames}><div class="tl-body" style=${{ width: `${t.zoom * 100}%` }}>
         <div class="tl-hd tl-ticks">${Array.from({ length: Math.floor(win / step) + 1 }, (_, i) => html`<span style=${{ left: pct(i * step) }}>${clock(i * step)}</span>`)}</div>
         ${Array.from({ length: Math.floor(win / step) + 1 }, (_, i) => html`<i class="tl-grid" style=${{ left: pct(i * step) }} />`)}
         ${ns.map((n) => html`<div class=${'tl-lane' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => select(n.id)}>
@@ -510,8 +528,9 @@ export function Planner({ s, onPlaceProposal = applyProposal }) {
     if (!s.chat && !pick?.model) return toast('Pick the planner model first', 'warn');
     plannerSend(v.trim(), pick?.harness, pick?.model); setV('');
   };
-  const p = node?.proposal;
+  const p = node?.proposal, active = activePlannerProposal(s);
   return html`<div class="np"><${Head} title="Planner">
+      ${active && html`<span class="prop-live" title="A planner proposal is ready"><${Icon} n="planner" s=${12} /> proposal</span>`}
       <select class="inp sm" onChange=${(e) => openChat(e.target.value || null)}><option value="">${s.chat ? '+ new chat' : 'new chat'}</option>${chats.map((c) => html`<option value=${c.run_id} selected=${c.run_id === s.chat}>${c.chat_title || c.run_id}</option>`)}</select>
       <button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
     ${!s.chat && html`<div class="pad col">
@@ -528,7 +547,7 @@ export function Planner({ s, onPlaceProposal = applyProposal }) {
       ${p && html`<div class="prop"><div class="prop-h"><${Icon} n="planner" s=${13} /> proposal · ${p.spec?.tasks?.length || 0} nodes · ${p.status}</div>
         ${!p.valid && html`<div class="err">${(p.errors || []).join('; ')}</div>`}
         ${p.valid && p.spec?.tasks?.map((t) => html`<div class="prop-n"><b>${t.id}</b><span class="dim">${t.harness}${t.model ? ' · ' + t.model : ''}</span>${(t.depends_on || []).length ? html`<span class="dim">← ${t.depends_on.join(', ')}</span>` : ''}</div>`)}
-        ${p.valid && p.status === 'proposed' && html`<div class="row-in"><button class="btn pri" onClick=${() => onPlaceProposal(p)}>Place on canvas</button><button class="btn" onClick=${() => runProposal(p)}>Run as new run</button></div>`}
+        ${p.valid && p.status === 'proposed' && html`<div class="row-in"><button class="btn pri" onClick=${() => onPlaceProposal(p)}>Place on canvas</button><button class="btn" onClick=${() => runProposal(p)}>Run as new run</button><button class="btn danger" onClick=${() => rejectProposal(p)}>Reject</button></div>`}
         ${p.run_id && html`<button class="btn" onClick=${() => openRun(p.run_id)}>Open ${p.run_id}</button>`}</div>`}
     </div>
     <div class="steer"><textarea class="inp ta" rows="3" placeholder=${s.chat ? '› reply to the planner…' : 'what to do, in which folder…'} value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
@@ -551,8 +570,6 @@ export function InboxList({ s }) {
       <div class="dim clip">${firstLine(a.node.stderr)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}
     ${a.kind === 'stale' && html`<div class="ib-t"><${Icon} n="clock" s=${14} /> ${a.nodes.map((n) => n.id).join(', ')} ${a.nodes.length > 1 ? 'are' : 'is'} stale</div>
       <div class="row-in"><button class="btn" onClick=${(e) => { e.stopPropagation(); rerunStale(); }}>Rerun stale</button></div>`}
-    ${a.kind === 'proposal' && html`<div class="ib-t"><${Icon} n="planner" s=${14} /> the planner proposes ${a.proposal.spec?.tasks?.length || 0} nodes</div>
-      <div class="row-in"><button class="btn pri" onClick=${(e) => { e.stopPropagation(); applyProposal(a.proposal); }}>Place on canvas</button><button class="btn" onClick=${(e) => { e.stopPropagation(); set({ right: 'planner' }); }}>Open chat</button></div>`}
   </div>`)}</div>`;
 }
 export const Inbox = ({ s }) => html`<div class="np"><${Head} title=${`Attention inbox (${attention().length})`}><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="np-body"><${InboxList} s=${s} /></div></div>`;

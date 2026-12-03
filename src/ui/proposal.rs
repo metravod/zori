@@ -184,6 +184,63 @@ pub(super) async fn run_proposal(
     }
 }
 
+/// Record that the operator put a proposal on the canvas. Placement is a
+/// marker, not a consuming status: Run and Reject stay available, and the hash
+/// guard keeps a stale click from marking a replacement proposal.
+#[derive(serde::Deserialize)]
+pub(super) struct PlaceProposalReq {
+    node: String,
+    hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlaceProposalOutcome {
+    Placed,
+    Missing,
+    Changed,
+}
+
+pub(super) fn place_proposal_transition(
+    emitter: &Emitter,
+    node: &str,
+    hash: &str,
+) -> PlaceProposalOutcome {
+    emitter.mutate(|st| {
+        let Some(n) = st.nodes.get_mut(node) else {
+            return PlaceProposalOutcome::Missing;
+        };
+        let Some(p) = n.proposal.as_mut() else {
+            return PlaceProposalOutcome::Missing;
+        };
+        if p.hash != hash {
+            return PlaceProposalOutcome::Changed;
+        }
+        if p.placed_at.is_none() {
+            p.placed_at = Some(epoch_secs());
+        }
+        PlaceProposalOutcome::Placed
+    })
+}
+
+pub(super) async fn place_proposal(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<PlaceProposalReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let RunHandle { emitter, .. } = lookup(&state, &id)?;
+    match place_proposal_transition(&emitter, &req.node, &req.hash) {
+        PlaceProposalOutcome::Placed => Ok(Json(json!({ "ok": true }))),
+        PlaceProposalOutcome::Missing => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "node has no proposal".into(),
+        )),
+        PlaceProposalOutcome::Changed => Err(ApiError(
+            StatusCode::CONFLICT,
+            "the proposal changed since then — refresh the card and confirm again".into(),
+        )),
+    }
+}
+
 /// Dismiss a proposed graph without running it. The raw stays on the node (the
 /// transcript is the record), only the status flips — a newer block supersedes
 /// it anyway, and a rejected card greys out instead of offering Run.

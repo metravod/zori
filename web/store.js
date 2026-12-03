@@ -87,6 +87,14 @@ export function edges(ns = nodes()) {
   return out;
 }
 export const draftCount = () => Object.keys(S.drafts).length + (S.runId ? 0 : (S.flow?.tasks.length || 0));
+export function openQuestions() {
+  const out = [];
+  for (const n of Object.values(S.snap?.nodes || {})) {
+    for (const q of n.questions || []) if (!q.closed && q.answer == null) out.push({ node: n, q });
+  }
+  return out;
+}
+export const openQuestionCount = () => openQuestions().length;
 export function attention() {
   const out = [];
   for (const n of Object.values(S.snap?.nodes || {})) {
@@ -95,9 +103,11 @@ export function attention() {
   }
   const stale = Object.values(S.snap?.nodes || {}).filter((n) => n.status === 'stale');
   if (stale.length) out.push({ kind: 'stale', nodes: stale });
-  const p = S.chatSnap?.nodes?.chat?.proposal;
-  if (p && p.status === 'proposed') out.push({ kind: 'proposal', proposal: p });
   return out;
+}
+export function activePlannerProposal(s = S) {
+  const p = s.chatSnap?.nodes?.chat?.proposal;
+  return p?.status === 'proposed' && p.placed_at == null ? p : null;
 }
 export const urgent = () => attention().filter((a) => a.kind === 'question' || (a.kind === 'failed' && !a.node.optional)).length;
 
@@ -557,6 +567,21 @@ export function openChat(id) {
   chatEs = new EventSource(`/api/runs/${enc(id)}/events`);
   chatEs.addEventListener('state', (ev) => S.chat === id && set({ chatSnap: JSON.parse(ev.data) }));
 }
+function patchLocalProposal(p, patch) {
+  const chat = S.chatSnap?.nodes?.chat;
+  if (chat?.proposal && (!p?.hash || chat.proposal.hash === p.hash)) {
+    const proposal = { ...chat.proposal, ...patch };
+    set({ chatSnap: { ...S.chatSnap, nodes: { ...S.chatSnap.nodes, chat: { ...chat, proposal } } } });
+  }
+}
+function setLocalProposalStatus(p, status) {
+  patchLocalProposal(p, { status });
+}
+function markProposalPlaced(p) {
+  if (!S.chat || !p?.hash || p.status !== 'proposed') return;
+  patchLocalProposal(p, { placed_at: now() });
+  api(`/api/runs/${enc(S.chat)}/place-proposal`, { node: 'chat', hash: p.hash }).catch(fail);
+}
 // Put a proposal on the canvas as drafts: new nodes only, keeping what is
 // already there (a live run stays as it is, its new nodes wait for Run).
 export function applyProposal(p) {
@@ -585,15 +610,13 @@ export function applyProposal(p) {
     setTimeout(() => import('./canvas.js').then((c) => c.fitView()), 80);
   }
   toast(fresh.length ? `Placed ${fresh.length} node${fresh.length > 1 ? 's' : ''} — Run when ready` : 'Nothing new in the proposal');
+  markProposalPlaced(p);
 }
 export async function rejectProposal(p) {
   if (!S.chat) return;
   try {
     await api(`/api/runs/${enc(S.chat)}/reject-proposal`, { node: 'chat' });
-    const chat = S.chatSnap?.nodes?.chat;
-    if (chat?.proposal && (!p?.hash || chat.proposal.hash === p.hash)) {
-      set({ chatSnap: { ...S.chatSnap, nodes: { ...S.chatSnap.nodes, chat: { ...chat, proposal: { ...chat.proposal, status: 'rejected' } } } } });
-    }
+    setLocalProposalStatus(p, 'rejected');
     toast('Planner proposal rejected');
   } catch (e) { fail(e); }
 }

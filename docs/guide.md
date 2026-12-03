@@ -218,16 +218,18 @@ open, its node statuses and artifact directory, so the same conversation can
 explain why a task failed. When it proposes a
 graph, the proposal card offers **Place on canvas** — new nodes land as drafts
 next to what is already there, also inside a live run — or **Run as new run**.
-Earlier conversations stay in the Planner's selector.
+Placing records the proposal as placed without consuming it, so Run and Reject
+stay available on the card. Earlier conversations stay in the Planner's
+selector.
 
 The server is the single authority on validity: a boot, save or live edit the
 runner would reject comes back as an error. The endpoints are thin, grouped
 as: flow authoring (`/api/flows[/open|/validate|/save|/boot]`,
 `/api/harnesses[/:id/models]`), runs and steering (`/api/runs[/:id/{events,
 transcript/:node,steer,answer,rerun,rerun-stale,patch,flow,run-proposal,
-reject-proposal}]`), planner chat (`POST /api/chats`), and the planner's
-inventories (`/api/catalog`, `/api/skills`, `/api/fleet` — each documented
-under its own heading below). `POST /api/runs/:id/patch` takes
+place-proposal,reject-proposal}]`), planner chat (`POST /api/chats`), and the
+planner's inventories (`/api/catalog`, `/api/skills`, `/api/fleet` — each
+documented under its own heading below). `POST /api/runs/:id/patch` takes
 `{add: [Task], wire: [[from, to]], unwire: [[from, to]], remove: [id],
 pos: {id: {x, y}}}` and applies it atomically.
 

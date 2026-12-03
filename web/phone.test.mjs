@@ -2,7 +2,7 @@
 // Pure phone-shell navigation and summary helpers; browser history wiring is not exercised here.
 import {
   PHONE_TABS, initialPhoneNav, normalizePhoneNav, phonePushNav, phoneTabNav, phonePopNav, phoneTop,
-  inboxSummary, orderedAttention, phoneHostStatus, chatTitle,
+  inboxSummary, orderedAttention, phoneHostStatus,
   flowRows, busGeometry, crumbLabel, runMeta, runStatus,
 } from './phone.js';
 import { S } from './store.js';
@@ -58,9 +58,9 @@ const summaryState = {
 eq('inbox summary counts active runs and open-run nodes', inboxSummary(summaryState), { runs: 2, working: 1, failed: 1 });
 eq('inbox summary tolerates empty state', inboxSummary({ runs: [], snap: null }), { runs: 0, working: 0, failed: 0 });
 {
-  const unordered = [{ kind: 'stale' }, { kind: 'proposal' }, { kind: 'failed' }, { kind: 'question' }];
-  eq('phone inbox uses the mockup card order', orderedAttention(unordered).map((a) => a.kind), ['question', 'failed', 'proposal', 'stale']);
-  eq('attention ordering is immutable', unordered.map((a) => a.kind), ['stale', 'proposal', 'failed', 'question']);
+  const unordered = [{ kind: 'stale' }, { kind: 'failed' }, { kind: 'question' }];
+  eq('phone inbox uses the mockup card order', orderedAttention(unordered).map((a) => a.kind), ['question', 'failed', 'stale']);
+  eq('attention ordering is immutable', unordered.map((a) => a.kind), ['stale', 'failed', 'question']);
 }
 
 eq('live run host dot is green', phoneHostStatus({ runId: 'r', conn: 'live', harnesses: [] }), 'done');
@@ -68,8 +68,6 @@ eq('reconnecting run host dot is amber', phoneHostStatus({ runId: 'r', conn: 're
 eq('idle run host dot is neutral', phoneHostStatus({ runId: 'r', conn: 'idle', harnesses: [] }), 'pending');
 eq('without a run, harnesses prove the server is healthy', phoneHostStatus({ runId: null, harnesses: [{ id: 'echo' }] }), 'done');
 eq('without a run or harnesses, the host dot is red', phoneHostStatus({ runId: null, harnesses: [] }), 'failed');
-eq('planner proposal title comes from the chat run', chatTitle({ chat: 'c2', runs: [{ run_id: 'c2', chat_title: 'add isolation' }] }), 'add isolation');
-eq('planner proposal title falls back', chatTitle({ chat: 'missing', runs: [] }), 'planner chat');
 
 // ── run screen helpers ─────────────────────────────────────────────────────
 {

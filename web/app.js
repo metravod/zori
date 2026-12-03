@@ -1,6 +1,6 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import { Analysis } from './compare.js';
-import { S, set, closeAnalysis, useStore, boot, toggle, attention, urgent, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { S, set, closeAnalysis, useStore, boot, toggle, attention, urgent, openQuestionCount, activePlannerProposal, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
 import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, clock } from './icons.js';
@@ -14,14 +14,15 @@ const TOOLS = {
 };
 const ALL = Object.entries(TOOLS).flatMap(([side, t]) => t.map(([id, title, k]) => ({ side, id, title, k })));
 
-function StripBtn({ side, id, title, k, s, badge }) {
-  return html`<button class=${'sb' + (s[side] === id ? ' on' : '')} title=${`${title}  ⌥${k}`} onClick=${() => toggle(side, id)}>
-    <${Icon} n=${id} s=${17} w=${1.7} />${badge ? html`<b class="badge-n">${badge}</b>` : ''}</button>`;
+function StripBtn({ side, id, title, k, s, badge, dot }) {
+  return html`<button class=${'sb' + (s[side] === id ? ' on' : '')} title=${`${title}  ⌥${k}${dot ? ' · proposal ready' : ''}`} onClick=${() => toggle(side, id)}>
+    <${Icon} n=${id} s=${17} w=${1.7} />${badge ? html`<b class="badge-n">${badge}</b>` : ''}${dot && html`<b class="badge-dot" />`}</button>`;
 }
 function Strip({ s, side }) {
   if (side === 'left') return html`<nav class="strip">${TOOLS.left.map((t) => html`<${StripBtn} side="left" id=${t[0]} title=${t[1]} k=${t[2]} s=${s} />`)}
     <span class="grow" />${TOOLS.bottom.map((t) => html`<${StripBtn} side="bottom" id=${t[0]} title=${t[1]} k=${t[2]} s=${s} />`)}</nav>`;
-  return html`<nav class="strip r">${TOOLS.right.map((t) => html`<${StripBtn} side="right" id=${t[0]} title=${t[1]} k=${t[2]} s=${s} badge=${t[0] === 'inbox' ? attention().length : 0} />`)}</nav>`;
+  return html`<nav class="strip r">${TOOLS.right.map((t) => html`<${StripBtn} side="right" id=${t[0]} title=${t[1]} k=${t[2]} s=${s}
+    badge=${t[0] === 'inbox' ? attention().length : 0} dot=${t[0] === 'planner' && !!activePlannerProposal()} />`)}</nav>`;
 }
 function Resizer({ side }) {
   const down = (e) => {
@@ -74,7 +75,7 @@ function FolderPicker({ cwd, onSave, onClose }) {
 }
 function Top({ s }) {
   const { ns, done, elapsed } = runMeta(s);
-  const u = attention().length, dr = draftCount(), stale = ns.filter((n) => n.status === 'stale').length;
+  const u = attention().length, q = openQuestionCount(), dr = draftCount(), stale = ns.filter((n) => n.status === 'stale').length;
   const cwd = s.settings?.default_cwd;
   const [showPicker, setShowPicker] = useState(false);
   return html`<header class="top">
@@ -89,7 +90,7 @@ function Top({ s }) {
     ${dr > 0 && html`<button class="btn go" onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     ${!s.runId && dr > 0 && html`<button class="btn" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /> Save</button>`}
     ${stale > 0 && html`<button class="btn" onClick=${rerunStale}><${Icon} n="refresh" s=${13} /> Rerun stale (${stale})</button>`}
-    <span class="menu-wrap"><button class=${'btn need' + (urgent() ? ' hot' : '')} onClick=${() => set({ inbox: !s.inbox })}><${Icon} n="user" s=${13} /> ${u} need you <${Icon} n="chevD" s=${11} /></button>
+    <span class="menu-wrap"><button class=${'btn need' + (q ? ' hot' : '')} onClick=${() => set({ inbox: !s.inbox })}><${Icon} n="user" s=${13} /> ${u} need you <${Icon} n="chevD" s=${11} /></button>
       ${s.inbox && html`<div class="dropdown" onPointerLeave=${() => set({ inbox: false })}><div class="dd-h"><${Icon} n="inbox" s=${13} /> Attention inbox (${u})</div><${InboxList} s=${s} /></div>`}</span>
     <button class="btn kbd-btn" onClick=${() => set({ palette: '' })}><kbd>⌘K</kbd> Commands</button>
     ${showPicker && html`<${FolderPicker} cwd=${cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setShowPicker(false)} />`}

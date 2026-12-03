@@ -250,6 +250,11 @@ pub struct FlowProposal {
     /// send-time snapshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<serde_json::Value>,
+    /// Unix seconds when the operator put this proposal on the canvas. For a
+    /// Proposed proposal, `None` means it is still the planner's active one;
+    /// placing it does not consume it, so Run and Reject remain available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_at: Option<u64>,
     /// How many auto-fix continuation turns zori has spent asking the model to
     /// repair an invalid block. Bounded so a looping model can't spin the run.
     pub fix_rounds: u32,

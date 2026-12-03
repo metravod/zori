@@ -3,7 +3,7 @@ status: active
 updated: 2026-12-03
 verified: 2026-12-03
 dreamed: 2026-11-25
-by: opencode/glm-5.4
+by: devin/swe-2.1-high
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -22,6 +22,8 @@ Huskies and the Compare husky shipped in **v0.5.1** on main (reviewed `feature/h
 The [README](../README.md) now pitches the console first: install plus `zori ui`, a graph drawn on the canvas or proposed by the planner, YAML only as an export. Compare and the husky kennel moved from [Planned](../README.md#planned) to shipped wording on `feature/husky`; a phone-sized console is the remaining promise there. Two screenshots are pending from the human (`docs/img/`), and the GitHub repo description still needs applying by hand.
 
 The phone console shell is on `feature/mobile-console`: narrow-mode shell, tab navigation, inbox cards and full-screen Runs/Launch/Planner/Fleet panels; plus the vertical-DAG Run screen (level rows of the canvas cards, connector bus, Stop run, `…` sheet, Compare N), full-screen Compare and the Node screen (Transcript/Output/Brief, Stop node/Rerun/Rerun on another model, sticky steer composer). A real-device pass is next. [Mobile console thread](threads/mobile-console.md)
+
+A focused console polish pass is on `redesign/ui-polish`: timeline lanes scroll vertically with synchronized node names, Fleet's visible Models copy says Harness, Need-you is neutral unless an open ASK makes it amber, and planner proposals are cyan planner indicators backed by a server-side `placed_at` marker rather than attention items. A browser pass is still pending. [UI polish thread](threads/ui-polish.md)
 
 The orchestrator repair for the 2026-12-01 incident shipped in v0.4.7 (the D3/D6 amendments still await operator confirmation): per-node claims and honest `Queued`/`Supervising`/`Waiting` states replaced the serializing `op_lock`, attempt spans open only after a real spawn, graceful shutdown stops being mis-accounted as a failed attempt, interrupted nodes reload as rerunnable `Stale`, and fresh retries keep operator clarifications. [Stale-status thread](threads/stale-status-after-dead-attempt.md) · [clarifications thread](threads/operator-clarifications-on-retry.md)
 
