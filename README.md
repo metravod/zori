@@ -11,7 +11,7 @@ brew install metravod/tap/zori
 zori ui
 ```
 
-That is the whole setup. `zori ui` serves a local console at `http://127.0.0.1:8787`; pick a project folder on first boot and you are on the canvas. Prebuilt macOS and Linux binaries for arm64 and x86_64 are on [GitHub Releases](https://github.com/metravod/zori/releases) — verify the archive against `SHA256SUMS`, drop `zori` on your PATH, and from then on `zori update` upgrades it in place (Homebrew installs use `brew upgrade`).
+That is the whole setup. `zori ui` serves a local console at `http://127.0.0.1:8787`; pick a project folder on first boot and you are on the canvas. Prebuilt macOS and Linux binaries for arm64 and x86_64 are on [GitHub Releases](https://github.com/metravod/zori/releases) — verify the archive against `SHA256SUMS`, drop `zori` on your PATH, and from then on `zori update` upgrades it in place, or the console's version chip does it with one click (Homebrew installs use `brew upgrade`).
 
 You also need the agents themselves: install and sign in to the CLIs you want. Zori drives **Codex**, **Coddy**, **OpenCode**, **Claude Code**, **pi** and **Qwen Code**, each with your own account and models. `zori harnesses` shows which ones it can find.
 

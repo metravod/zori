@@ -5,6 +5,7 @@ import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, clock } from './icons.js';
 import { Phone, initPhoneMode, phoneBack, phoneTop, runMeta } from './phone.js';
+import { Version } from './version.js';
 
 const TOOLS = {
   left: [['runs', 'Runs', 1], ['pipelines', 'Pipelines', 2], ['fleet', 'Fleet · harness × model', 3], ['artifacts', 'Artifacts', 4]],
@@ -78,6 +79,7 @@ function Top({ s }) {
   const [showPicker, setShowPicker] = useState(false);
   return html`<header class="top">
     <div class="logo">ZORI<i /></div>
+    <${Version} s=${s} />
     <div class="run-t"><div class="crumb">${s.runId ? (s.snap?.status || 'loading') + ' run' : 'draft canvas'} ›</div><${Title} s=${s} /></div>
     ${s.runId && html`<div class="run-m"><div class="prog"><i style=${{ width: `${ns.length ? (done / ns.length) * 100 : 0}%` }} /></div><span>${done}/${ns.length} done</span>
       <span class="sep" /><span><${Icon} n="clock" s=${13} /> ${clock(Math.max(0, elapsed))}</span>

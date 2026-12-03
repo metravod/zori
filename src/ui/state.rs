@@ -56,6 +56,9 @@ pub struct AppState {
     /// Review F10: the Host/Origin allow-set derived from the bound address
     /// at startup; see [`boundary_guard`].
     pub(super) allowed_hosts: AllowedHosts,
+    /// The console's own release state and the restart an update asks for;
+    /// see [`super::version`].
+    pub(super) update: super::version::Updater,
 }
 
 impl AppState {

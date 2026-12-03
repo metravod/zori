@@ -484,6 +484,7 @@ async fn corrected_model_rejoins_the_active_level_before_the_join() {
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        update: Default::default(),
     });
     let mut flow = spec(
         r#"
@@ -568,6 +569,7 @@ async fn manual_reruns_overlap_and_live_nodes_use_the_same_slots() {
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        update: Default::default(),
     });
     let mut flow = spec(
         r#"
@@ -712,6 +714,7 @@ tasks:
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        update: Default::default(),
     });
     let id = load_run(state.clone(), &run_dir).await.unwrap();
     let em = lookup(&state, &id).unwrap().emitter;
@@ -782,6 +785,7 @@ tasks:
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        update: Default::default(),
     });
 
     let id = load_run(state.clone(), &run_dir).await.unwrap();
@@ -1078,6 +1082,7 @@ async fn live_patch_adds_wires_and_removes_nodes() {
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        update: Default::default(),
     });
     let mut flow = spec(
         r#"
@@ -1249,6 +1254,7 @@ async fn rerun_fix_persists_to_the_run_owned_flow_file_across_a_restart() {
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        update: Default::default(),
     });
     let mut flow = spec(&format!(
         r#"
@@ -1372,6 +1378,7 @@ tasks:
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        update: Default::default(),
     });
     // A second console pointed at this root cannot recover a live owner's run.
     let root = state.runs_root.clone();

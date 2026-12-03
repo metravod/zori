@@ -16,6 +16,7 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("phone.js", include_str!("../../web/phone.js")),
     ("store.js", include_str!("../../web/store.js")),
     ("styles.css", include_str!("../../web/styles.css")),
+    ("version.js", include_str!("../../web/version.js")),
     (
         "vendor/preact-htm.js",
         include_str!("../../web/vendor/preact-htm.js"),
@@ -46,6 +47,7 @@ pub async fn start(
         flows_root: flows_root.clone(),
         models_cache: Mutex::new(HashMap::new()),
         allowed_hosts: AllowedHosts::for_bind(bind),
+        update: Default::default(),
     });
 
     // Bind and subscribe before any child can start. In particular, a port
@@ -77,24 +79,33 @@ pub async fn start(
         .with_graceful_shutdown(async move { stop.fired().await })
         .into_future();
     tokio::pin!(server);
+    let mut stopped = false;
     let code = tokio::select! {
-        sig = signal => sig,
+        sig = signal => Some(sig),
+        // The console stopped itself: an update asked for a restart.
         result = &mut server => {
-            interrupt_runs(&state);
-            settle_shutdown(&state).await;
-            return Ok(result?);
+            result?;
+            stopped = true;
+            None
         }
     };
     interrupt_runs(&state);
-    // A stalled HTTP connection must not hold the supervisor alive.
-    if tokio::time::timeout(std::time::Duration::from_secs(3), server)
-        .await
-        .is_err()
+    // A stalled HTTP connection must not hold the supervisor alive. A server
+    // that already stopped is not polled again: it is done.
+    if !stopped
+        && tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .is_err()
     {
         eprintln!("warning: timed out draining console connections");
     }
     settle_shutdown(&state).await;
-    std::process::exit(code);
+    // An update that swapped the binary starts the new one here instead of
+    // letting the console end — unless the operator interrupted the drain.
+    if code.is_none() {
+        restart_if_requested(&state);
+    }
+    std::process::exit(code.unwrap_or(0));
 }
 
 async fn load_console_runs(
@@ -138,6 +149,8 @@ fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/", get(index))
         .route("/web/*file", get(web_file))
         .route("/api/settings", get(settings::get).patch(settings::patch))
+        .route("/api/version", get(version_get))
+        .route("/api/update", post(version_post))
         .route("/api/chats", post(start_chat))
         .route("/api/runs", get(list_runs).post(boot))
         .route("/api/runs/:id", get(get_run))

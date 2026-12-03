@@ -14,6 +14,7 @@ export let S = {
   hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
   huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null, fleetTab: 'models',
   settings: null, settingsLoading: false, settingsError: null,
+  version: null, updating: false,
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
   left: 'runs', bottom: null, right: null, size: { left: 268, bottom: 232, right: 420 },
@@ -110,7 +111,9 @@ export async function boot() {
   set({ harnesses, ...fleetState(fleet), settings, hostLoaded: true });
   await refreshRuns();
   refreshPipelines();
+  watchVersion();
   setInterval(refreshRuns, 5000);
+  setInterval(watchVersion, 10 * 60 * 1000);
   const want = new URLSearchParams(location.hash.slice(1)).get('run');
   const runs = S.runs.filter((r) => !r.chat_title);
   if (want) openRun(want);
@@ -133,6 +136,53 @@ export async function refreshRuns() {
 }
 export async function refreshPipelines() {
   try { set({ pipelines: await api('/api/flows') }); } catch (e) { fail(e); }
+}
+
+// ── version & self-update ──────────────────────────────────────────────────
+export async function refreshVersion() {
+  try { set({ version: await api('/api/version') }); }
+  catch (e) { if (!S.version) set({ version: { version: null, phase: 'idle', error: e.message } }); }
+  return S.version;
+}
+// The server checks GitHub in the background: follow it until the answer lands.
+export async function watchVersion(poll = refreshVersion, wait = () => new Promise((r) => setTimeout(r, 1500)), tries = 40) {
+  await poll();
+  for (let i = 0; S.version?.phase === 'checking' && i < tries; i++) { await wait(); await poll(); }
+  return S.version;
+}
+// Install the latest release and restart the console; the page reloads into
+// the new version. The probe goes through the gap: no answer while the port
+// is down, a 503 while the old server drains. Once either was seen, the next
+// HTTP answer is the new binary whatever it says; otherwise only an answer
+// naming another version counts. `idle` on the old version means the job gave up.
+const probe = async () => {
+  try { const r = await fetch('/api/version', { cache: 'no-store' }); return { status: r.status, body: r.ok ? await r.json() : null }; }
+  catch { return { status: 0 }; }
+};
+export async function applyUpdate({ wait = () => new Promise((r) => setTimeout(r, 1000)), tries = 150, get = probe, reload = () => location.reload() } = {}) {
+  const from = S.version?.version, to = S.version?.latest;
+  if (S.updating) return false;
+  set({ updating: true });
+  try {
+    await api('/api/update', {});
+    toast(`Updating zori ${from} → ${String(to || '').replace(/^v/, '')} — the console restarts when done`);
+    let wentDown = false;
+    for (let i = 0; i < tries; i++) {
+      if (i) await wait();
+      const p = await get();
+      if (p.status === 0 || p.status === 503) {
+        wentDown = true;
+        if (S.version?.phase !== 'restarting') set({ version: { ...S.version, phase: 'restarting' } });
+        continue;
+      }
+      if (p.body) set({ version: p.body });
+      if (wentDown || p.body?.version !== from) { reload(); return true; }
+      if (p.body.phase === 'idle') { toast(p.body.error || 'The update did not restart zori', 'error'); return false; }
+    }
+    toast('zori did not come back after the update — start it again and reload', 'error');
+    return false;
+  } catch (e) { fail(e); return false; }
+  finally { set({ updating: false }); }
 }
 export async function loadModels(harness, force) {
   if (S.models[harness] && !force) return;

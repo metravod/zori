@@ -33,6 +33,15 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 4p
 .logo { font: 800 19px/1 var(--mono); letter-spacing: 2px; color: var(--blue); display: flex; align-items: center; gap: 3px; width: 112px; }
 .logo i { width: 9px; height: 17px; background: var(--blue); animation: blink 1.1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
+/* version chip: plain, a link with an up-chevron when a release is out, or the running update */
+.ver { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 6px; border-radius: 5px; color: var(--faint); font-size: 11px; white-space: nowrap; text-decoration: none; }
+.ver.up { color: #9cc6ff; text-decoration: underline; text-decoration-color: rgba(156,198,255,.45); text-underline-offset: 3px; }
+.ver.up:hover { color: var(--blue); background: rgba(31,111,235,.14); text-decoration-color: currentColor; }
+.ver.busy { gap: 6px; color: var(--dim); }
+.ver-spin { width: 9px; height: 9px; border: 1.5px solid var(--faint); border-top-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+.ver-wrap { display: inline-flex; }
+.ver-ask { top: 30px; right: auto; left: 0; width: 340px; padding: 12px; }
+.ver-ask p { color: var(--dim); line-height: 1.5; margin-bottom: 10px; }
 .run-t .crumb { color: var(--faint); font-size: 10.5px; }
 .run-t h1 { font-size: 15px; font-weight: 600; letter-spacing: .2px; white-space: nowrap; }
 .run-m { display: flex; align-items: center; gap: 10px; color: var(--dim); margin-left: 14px; white-space: nowrap; }
@@ -388,6 +397,8 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .phone .phone-top .logo { width: auto; font-size: 18px; }
 .phone .phone-host { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--dim); font-size: 11.5px; }
 .phone .phone-host span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone .ver { min-height: 44px; font-size: 11.5px; }
+.phone .ver-ask { position: fixed; top: 50px; right: 12px; left: 12px; width: auto; }
 .phone .phone-bell { position: relative; width: 44px; height: 44px; flex: none; display: grid; place-items: center; color: var(--text); border-radius: 8px; }
 .phone .phone-bell:active { background: var(--bg-3); }
 .phone .phone-bell b, .phone .tab-ic b { position: absolute; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--red); color: #fff; font-size: 9.5px; line-height: 16px; text-align: center; }

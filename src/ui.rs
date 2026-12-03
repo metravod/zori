@@ -22,6 +22,8 @@
 //!   POST /api/runs/:id/rerun-stale          re-run every Stale node
 //!   POST /api/runs/:id/patch  {add,wire,unwire,remove,pos}  edit a live graph
 //!   GET  /api/runs/:id/flow                 the run's effective flow spec
+//!   GET  /api/version                       {version, latest, available, can_update, phase, …}
+//!   POST /api/update                        install the latest release, then restart (202)
 //!
 //! Flow-builder endpoints (the "Build" tab of the SPA — click a pipeline
 //! together instead of hand-writing YAML; the server is the single authority
@@ -72,6 +74,7 @@ mod runs;
 mod settings;
 mod spec;
 mod state;
+mod version;
 
 use catalog::{
     get_fleet, harness_models, harnesses, list_flows, list_skills, open_flow, planner_catalog,
@@ -110,6 +113,7 @@ pub use spec::{missing_input_warnings, validate_flow_spec, validate_harness_pres
 #[cfg(test)]
 use state::lock_recovering;
 use state::{lookup, runs_guard, ApiError, AppState, ManagedRun, PersisterHandle, RunHandle};
+use version::{restart_if_requested, version_get, version_post};
 
 #[cfg(test)]
 mod ui_tests;

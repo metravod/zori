@@ -6,14 +6,20 @@
 //! target triple, check its digest against `SHA256SUMS`, then atomically
 //! rename the fresh binary over the running exe. Homebrew-managed installs
 //! (the exe resolves into a `Cellar/` dir) are told to `brew upgrade` instead.
+//!
+//! The console offers the same two steps from the browser: [`check`] answers
+//! `GET /api/version` and [`apply`] backs `POST /api/update` (see
+//! `ui::version`).
 
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
 const REPO: &str = "metravod/zori";
+/// The Homebrew tap that ships zori.
+pub const TAP: &str = "metravod/tap";
 const API_LATEST: &str = "https://api.github.com/repos/metravod/zori/releases/latest";
 const DOWNLOAD: &str = "https://github.com/metravod/zori/releases/download";
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
@@ -22,20 +28,17 @@ const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 /// available; `force` reinstalls even when the versions match.
 pub fn run(check: bool, force: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("resolving the running zori binary")?;
+    let running = running()?;
 
-    if brew_managed(&exe) {
+    if running.brew {
         println!(
-            "zori is managed by Homebrew ({})\nrun: brew upgrade {REPO}/zori",
-            exe.display()
+            "zori is managed by Homebrew ({})\nrun: brew upgrade {TAP}/zori",
+            running.exe.display()
         );
         return Ok(());
     }
 
-    let agent = agent();
-    let tag = latest_tag(&agent)?;
+    let tag = latest_tag(&agent())?;
     let latest = semver(&tag).with_context(|| format!("parsing release tag '{tag}'"))?;
     let mine = semver(current).with_context(|| format!("parsing own version '{current}'"))?;
 
@@ -48,9 +51,97 @@ pub fn run(check: bool, force: bool) -> Result<()> {
         return Ok(());
     }
 
+    let installed = apply(&tag, |stage| println!("{stage}"))?;
+    println!("updated {} → {}", installed.exe.display(), installed.tag);
+    Ok(())
+}
+
+/// The running binary and who owns it.
+pub struct Running {
+    pub exe: PathBuf,
+    /// Homebrew owns the exe: only `brew upgrade` may swap it.
+    pub brew: bool,
+}
+
+/// Where this zori runs from, canonicalised so a brew shim's symlink into the
+/// cellar shows.
+pub fn running() -> Result<Running> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .context("resolving the running zori binary")?;
+    Ok(Running {
+        brew: brew_managed(&exe),
+        exe,
+    })
+}
+
+/// What one look at GitHub found.
+#[derive(Debug)]
+pub struct Check {
+    /// The newest published release tag.
+    pub tag: String,
+    /// That release is newer than the running binary.
+    pub newer: bool,
+    pub brew: bool,
+}
+
+/// The console's release check: the latest tag and whether it is newer.
+pub fn check() -> Result<Check> {
+    let running = running()?;
+    let tag = latest_tag(&agent())?;
+    let newer = semver(&tag).with_context(|| format!("parsing release tag '{tag}'"))?
+        > semver(env!("CARGO_PKG_VERSION"))?;
+    Ok(Check {
+        newer,
+        tag,
+        brew: running.brew,
+    })
+}
+
+/// Where an update is, for whoever shows its progress.
+#[derive(Debug)]
+pub enum Stage {
+    Downloading {
+        asset: String,
+    },
+    /// Verified against `SHA256SUMS`: extracting, smoke-testing and renaming
+    /// over the exe.
+    Installing,
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stage::Downloading { asset } => write!(f, "downloading {asset} …"),
+            Stage::Installing => write!(f, "installing …"),
+        }
+    }
+}
+
+/// A swap that worked.
+pub struct Installed {
+    pub tag: String,
+    /// The exe that was replaced, as resolved *before* the rename: on Linux
+    /// `current_exe()` reads `… (deleted)` afterwards, so a restart must use
+    /// this path.
+    pub exe: PathBuf,
+}
+
+/// Download release `tag` for this machine, check it against `SHA256SUMS`
+/// and rename it over the running exe. `progress` hears each stage as it
+/// begins; a Homebrew install is refused.
+pub fn apply(tag: &str, mut progress: impl FnMut(Stage)) -> Result<Installed> {
+    let running = running()?;
+    if running.brew {
+        bail!("zori is managed by Homebrew: run brew upgrade {TAP}/zori");
+    }
+
+    let agent = agent();
     let target = target_triple()?;
     let asset = format!("zori-{tag}-{target}.tar.gz");
-    println!("downloading {asset} …");
+    progress(Stage::Downloading {
+        asset: asset.clone(),
+    });
 
     let sums = fetch(&agent, &format!("{DOWNLOAD}/{tag}/SHA256SUMS"), 1024 * 1024)?;
     let want = checksum_for(
@@ -68,8 +159,13 @@ pub fn run(check: bool, force: bool) -> Result<()> {
         bail!("checksum mismatch for {asset}: got {got}, want {want}");
     }
 
+    progress(Stage::Installing);
     let binary = extract_zori(&archive).context("extracting zori from the archive")?;
-    install(&exe, &binary, &tag)
+    install(&running.exe, &binary, tag)?;
+    Ok(Installed {
+        tag: tag.to_owned(),
+        exe: running.exe,
+    })
 }
 
 /// True when the running exe lives in a Homebrew cellar — the brew shim
@@ -200,9 +296,7 @@ fn install(exe: &Path, binary: &[u8], tag: &str) -> Result<()> {
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
-    result?;
-    println!("updated {} → {tag}", exe.display());
-    Ok(())
+    result
 }
 
 /// Loose semver for our `vX.Y.Z` tags — good enough to tell newer from older.
@@ -259,5 +353,39 @@ mod tests {
         );
         assert!(triple_for("riscv64", "linux").is_err());
         assert!(triple_for("x86_64", "windows").is_err());
+    }
+
+    #[test]
+    fn only_a_cellar_exe_is_brew_managed() {
+        assert!(brew_managed(Path::new(
+            "/opt/homebrew/Cellar/zori/0.5.1/bin/zori"
+        )));
+        assert!(brew_managed(Path::new(
+            "/home/linuxbrew/.linuxbrew/Cellar/zori/0.5.1/bin/zori"
+        )));
+        assert!(!brew_managed(Path::new("/home/dev/.local/bin/zori")));
+        assert!(!brew_managed(Path::new("/usr/local/bin/zori")));
+    }
+
+    #[test]
+    fn the_running_binary_is_resolved_and_not_replaced_in_place() {
+        // The test binary stands in for any zori: an existing file, outside a
+        // cellar, whose parent can take the staged copy.
+        let running = running().unwrap();
+        assert!(running.exe.is_file());
+        assert!(!running.brew);
+        assert!(running.exe.parent().is_some());
+    }
+
+    #[test]
+    fn stages_read_as_progress_lines() {
+        assert_eq!(
+            Stage::Downloading {
+                asset: "zori-v0.5.1-x86_64-unknown-linux-gnu.tar.gz".to_owned()
+            }
+            .to_string(),
+            "downloading zori-v0.5.1-x86_64-unknown-linux-gnu.tar.gz …"
+        );
+        assert_eq!(Stage::Installing.to_string(), "installing …");
     }
 }

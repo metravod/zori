@@ -60,6 +60,16 @@ panel's edge to resize, **⌥1–⌥9** toggle them). The top bar shows the curr
 chats. Click it to change the folder at any time; the setting persists across
 restarts.
 
+Next to the logo the console shows its own version. When GitHub has a newer
+release, the version lights up as a link with an **⌃**: click it and the
+console downloads the release, checks it against `SHA256SUMS`, swaps the
+binary and restarts on it in place — the page reloads when it is back, on the
+same address. Agents still running stop as on a Ctrl-C restart and keep their
+sessions; a confirm step appears first when something is running or drafted on
+the canvas. Homebrew installs link to the release instead (`brew upgrade
+metravod/tap/zori`). `GET /api/version` and `POST /api/update` are the same
+two steps for scripts.
+
 | strip | windows |
 |---|---|
 | left, top | **Runs** (history, `+` = new canvas) · **Pipelines** (saved flows) · **Fleet** (models and huskies) · **Artifacts** |

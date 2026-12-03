@@ -8,6 +8,7 @@ import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './
 import { Card } from './canvas.js';
 import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
+import { Version } from './version.js';
 
 export const PHONE_TABS = ['inbox', 'runs', 'launch', 'planner', 'fleet'];
 const TAB_DEFS = [
@@ -229,6 +230,7 @@ function PhoneTop({ s, count }) {
   return html`<header class="phone-top">
     <div class="logo">ZORI<i /></div>
     <div class="phone-host" title=${host}><i class=${'dot st-' + phoneHostStatus(s)} /> <span>${host}</span></div>
+    <${Version} s=${s} />
     <button class="phone-bell" aria-label=${`${count} items need attention`} onClick=${() => openPhoneTab('inbox')}>
       <${Icon} n="bell" s=${21} w=${1.8} />${count > 0 && html`<b>${count}</b>`}</button>
   </header>`;
