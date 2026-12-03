@@ -8,6 +8,7 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("app.js", include_str!("../../web/app.js")),
     ("canvas.js", include_str!("../../web/canvas.js")),
     ("graph.js", include_str!("../../web/graph.js")),
+    ("husky.js", include_str!("../../web/husky.js")),
     ("icons.js", include_str!("../../web/icons.js")),
     ("md.js", include_str!("../../web/md.js")),
     ("panels.js", include_str!("../../web/panels.js")),

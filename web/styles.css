@@ -519,3 +519,55 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .phone .phone-node-panel .np-h { padding-top: 6px; }
 .phone .phone-node-panel .np-body { overscroll-behavior: contain; }
 .phone .toast { bottom: calc(78px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 28px); text-align: center; }
+
+/* Fleet huskies */
+.fleet-tabs { display: flex; gap: 4px; margin: 8px; padding: 3px; background: var(--bg); border-radius: 8px; }
+.fleet-tabs .btn { flex: 1; justify-content: center; border-color: transparent; }
+.fleet-tabs .btn.on { color: var(--text); border-color: var(--line-2); background: var(--bg-3); }
+.husky-item { margin: 4px 2px 8px; border: 1px solid var(--line); border-radius: 8px; }
+.husky-preset { width: 100%; text-align: left; align-items: flex-start; padding: 9px; }
+.husky-preset > .ic { margin-top: 3px; color: var(--cyan); flex: none; }
+.husky-copy { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+.husky-title { display: flex; gap: 6px; flex-wrap: wrap; align-items: baseline; }
+.husky-title .dim, .husky-detail, .husky-view, .husky-no-harness { font-size: 11px; color: var(--dim); }
+.husky-view { margin-left: 6px; }
+.husky-no-harness { border: 1px dashed var(--line-2); border-radius: 4px; padding: 1px 5px; }
+.husky-edit-actions, .husky-form { padding: 0 9px 9px; }
+.husky-form { display: grid; gap: 8px; }
+.husky-form label { display: grid; gap: 3px; color: var(--dim); font-size: 11px; }
+.husky-form .inp { width: 100%; min-width: 0; }
+.husky-error { color: var(--red); padding: 6px 0; overflow-wrap: anywhere; }
+.husky-brief { display: flex; align-items: center; gap: 6px; }
+.card-sub:has(.card-husky) { display: flex; align-items: center; gap: 5px; }
+.card-pair, .card-husky span { overflow: hidden; text-overflow: ellipsis; }
+.card-husky { flex: 0 1 auto; min-width: 34px; max-width: 45%; padding: 0 4px; font-size: 10px; }
+.card-husky > .ic { flex: none; }
+
+.harness-sheet {
+  width: min(440px, calc(100% - 24px)); max-height: min(76dvh, 640px);
+  padding: 0; color: var(--text); background: var(--bg-1);
+  border: 1px solid var(--line-2); border-radius: 12px;
+  box-shadow: 0 16px 56px rgba(0, 0, 0, .55);
+}
+.harness-sheet::backdrop { background: rgba(3, 6, 10, .6); }
+.harness-sheet form { display: grid; gap: 12px; padding: 18px; }
+.harness-sheet h2, .harness-sheet p { margin: 0; }
+.harness-sheet h2 { font-size: 17px; font-weight: 500; }
+.harness-sheet p { color: var(--dim); }
+.harness-pairs { display: grid; gap: 4px; max-height: 44dvh; overflow: auto; }
+.harness-pair {
+  display: flex; align-items: center; gap: 8px; min-height: 34px;
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; overflow-wrap: anywhere;
+}
+.harness-pair:has(:checked) { border-color: var(--blue); background: var(--bg-2); }
+.harness-pair input { flex: none; accent-color: var(--blue); }
+.harness-actions { display: flex; justify-content: flex-end; gap: 6px; }
+@media (max-width: 768px) {
+  .harness-sheet {
+    inset: auto 0 0; margin: 0; width: 100%; max-width: none;
+    border-radius: 14px 14px 0 0;
+  }
+  .harness-sheet form { padding-bottom: max(18px, env(safe-area-inset-bottom)); }
+  .harness-pair, .harness-actions .btn { min-height: 44px; }
+  .husky-preset { min-height: 44px; cursor: pointer; }
+}

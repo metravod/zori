@@ -103,6 +103,12 @@ states and read the relevant attempt artifacts. Answer in plain text.
 - `echo`/`prompt` are not agents, don't call them into a working graph (they
   are for smoke checks).
 
+Use `husky: <name>` for a named preset from the **Huskies** brief. Task fields
+override its defaults, including its optional `view:`. The built-in
+`husky: compare` sets `view: compare` and needs an explicit `harness` and
+`model` from the Fleet. For compare, wire the nodes to compare into it with
+`depends_on`.
+
 ## Before handing over the graph
 
 - Every `${steps.<id>}` and `${inputs.<name>}` refers to an existing id and a

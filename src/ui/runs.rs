@@ -267,7 +267,11 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     let flow_text = tokio::fs::read_to_string(&snap.flow_path)
         .await
         .with_context(|| format!("flow file missing: {}", snap.flow_path.display()))?;
-    let flow: Flow = serde_yaml::from_str(&flow_text).context("parsing flow")?;
+    let mut flow: Flow = serde_yaml::from_str(&flow_text).context("parsing flow")?;
+    if !flow_text.starts_with(crate::husky::SNAPSHOT_HEADER) {
+        crate::husky::expand(&mut flow).map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+    }
+    validate_harness_presence(&flow)?;
     let plan = plan(&flow)?;
 
     // No scheduler survives a restart. Queued nodes also need a manual

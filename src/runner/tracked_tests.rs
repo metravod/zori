@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 fn echo_task(id: &str, deps: &[&str]) -> Task {
     Task {
+        husky: None,
+        view: None,
         skills: vec![],
         watchdog: None,
         id: id.into(),
@@ -26,6 +28,8 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
 
 fn codex_task(id: &str, in_field: &str) -> Task {
     Task {
+        husky: None,
+        view: None,
         skills: vec![],
         watchdog: None,
         id: id.into(),

@@ -50,6 +50,8 @@ async fn run_fixture(flow: &Flow, root: &Path) -> crate::state::RunState {
 /// A minimal Task shell for unit tests; fields get filled per test.
 fn plain_task(id: &str) -> Task {
     Task {
+        husky: None,
+        view: None,
         skills: vec![],
         watchdog: None,
         id: id.to_string(),
@@ -91,6 +93,8 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![Task {
+            husky: None,
+            view: None,
             skills: vec![],
             watchdog: None,
             id: task_id.to_string(),
@@ -510,6 +514,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
         harnesses,
         tasks: vec![
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "writer".to_string(),
@@ -528,6 +534,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 env: BTreeMap::new(),
             },
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "reader".to_string(),
@@ -621,6 +629,8 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![Task {
+            husky: None,
+            view: None,
             skills: vec![],
             watchdog: None,
             id: "slow".to_string(),
@@ -998,6 +1008,8 @@ async fn happy_path_captures_output_for_downstream() {
         harnesses,
         tasks: vec![
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "a".to_string(),
@@ -1016,6 +1028,8 @@ async fn happy_path_captures_output_for_downstream() {
                 env: BTreeMap::new(),
             },
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "b".to_string(),
@@ -1090,6 +1104,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
         harnesses,
         tasks: vec![
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "a".to_string(),
@@ -1108,6 +1124,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 env: BTreeMap::new(),
             },
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "join".to_string(),
@@ -1218,6 +1236,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
         harnesses,
         tasks: vec![
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "a".to_string(),
@@ -1236,6 +1256,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 env: BTreeMap::new(),
             },
             Task {
+                husky: None,
+                view: None,
                 skills: vec![],
                 watchdog: None,
                 id: "b".to_string(),

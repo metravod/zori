@@ -3,6 +3,7 @@
 // drafts. Drafts become real nodes on "Run": in a run via POST /patch, with no
 // run open (compose mode) via POST /api/flows/boot.
 import { useEffect, useReducer } from './vendor/preact-htm.js';
+import { applyHusky } from './husky.js';
 import { layout, wouldCycle, uniqueId, serverTask, freeSpot, proposedTask } from './graph.js';
 
 const subs = new Set();
@@ -11,6 +12,7 @@ export let S = {
   runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
   drafts: {}, pos: {}, spark: {}, logs: [],
   hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
+  huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null, fleetTab: 'models',
   settings: null, settingsLoading: false, settingsError: null,
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
@@ -105,7 +107,7 @@ export async function boot() {
     api('/api/fleet').catch((e) => (fail(e), { models: [] })),
     api('/api/settings').catch((e) => { set({ settingsError: e.message }); fail(e); return null; }),
   ]);
-  set({ harnesses, fleet: fleet.models || [], settings, hostLoaded: true });
+  set({ harnesses, ...fleetState(fleet), settings, hostLoaded: true });
   await refreshRuns();
   refreshPipelines();
   setInterval(refreshRuns, 5000);
@@ -143,13 +145,34 @@ export async function loadModels(harness, force) {
   }
 }
 
+const fleetState = (fleet) => ({
+  fleet: fleet.models || [],
+  huskies: fleet.huskies || [],
+  builtinHuskies: fleet.builtin_huskies || [],
+});
+
+export function editHuskies() {
+  if (S.fleetBusy || S.huskyDraft) return;
+  set({ huskyDraft: S.huskies, huskyError: null });
+}
+
+export async function saveHuskies() {
+  if (!S.huskyDraft || S.fleetBusy) return;
+  set({ fleetBusy: true, huskyError: null });
+  try {
+    const fleet = await api('/api/fleet', { models: S.fleet, huskies: S.huskyDraft }, 'PUT');
+    set({ ...fleetState(fleet), huskyDraft: null });
+  } catch (e) { set({ huskyError: e.message }); }
+  finally { set({ fleetBusy: false }); }
+}
+
 export async function editFleet() {
-  set({ left: 'fleet' });
+  set({ left: 'fleet', fleetTab: 'models' });
   if (S.fleetDraft || S.fleetBusy || !S.harnesses.length) return;
   set({ fleetBusy: true });
   try {
-    const { models } = await api('/api/fleet');
-    set({ fleet: models, fleetDraft: models });
+    const fleet = await api('/api/fleet');
+    set({ ...fleetState(fleet), fleetDraft: fleet.models });
   } catch (e) { fail(e); }
   finally { set({ fleetBusy: false }); }
 }
@@ -164,8 +187,8 @@ export async function saveFleet() {
   if (!S.fleetDraft || S.fleetBusy) return;
   set({ fleetBusy: true });
   try {
-    const { models } = await api('/api/fleet', { models: S.fleetDraft }, 'PUT');
-    set({ fleet: models, fleetDraft: null });
+    const fleet = await api('/api/fleet', { models: S.fleetDraft }, 'PUT');
+    set({ ...fleetState(fleet), fleetDraft: null });
   } catch (e) { fail(e); }
   finally { set({ fleetBusy: false }); }
 }
@@ -254,15 +277,17 @@ function editTask(id, fn) {
 export function updateDraft(id, patch) { editTask(id, (t) => ({ ...t, ...patch })); }
 const isLocal = (id) => !!S.drafts[id] || !S.runId;
 
-export function addNode({ harness, model, x, y, from, id }) {
+export function addNode({ harness, model, husky, x, y, from, depends_on, id }) {
   remember();
   const all = nodes();
   const short = model ? model.split('/').pop().split(/[-:]/)[0] : '';
-  const nid = id || uniqueId(short ? `${harness}-${short}` : harness, new Set(all.map((n) => n.id)));
+  const base = husky?.name || (short ? `${harness}-${short}` : harness);
+  const nid = id || uniqueId(base, new Set(all.map((n) => n.id)));
   y = freeSpot(all, x, y);
-  const task = { id: nid, harness, model: model || null, in: '', depends_on: from ? [from] : [], x, y, born: Date.now() };
+  const fields = { id: nid, harness, model: model || null, in: '', depends_on: depends_on ?? (from ? [from] : []), x, y, born: Date.now() };
+  const task = husky ? applyHusky(fields, husky) : fields;
   const cwd = S.settings?.default_cwd;
-  if (cwd) task.cwd = cwd;
+  if (cwd && task.cwd == null) task.cwd = cwd;
   if (S.runId) set({ drafts: { ...S.drafts, [nid]: task } });
   else set({ flow: { ...S.flow, tasks: [...S.flow.tasks, { ...task }] }, pos: { ...S.pos, [nid]: { x, y } } });
   set({ sel: [nid], right: 'node' });
@@ -359,7 +384,7 @@ export async function runDrafts(only) {
   const wire = ids.flatMap((id) => (S.drafts[id].feeds || []).map((f) => [id, f]));
   const pos = Object.fromEntries(ids.map((id) => [id, { x: S.drafts[id].x, y: S.drafts[id].y }]));
   const err = await patch({ add, wire });
-  if (err) return toast(err, 'error');
+  if (err) return showLaunchError(err, add);
   const drafts = { ...S.drafts };
   ids.forEach((id) => delete drafts[id]);
   set({ drafts, pos: { ...S.pos, ...pos } });
@@ -375,7 +400,16 @@ async function bootCompose(only) {
     toast(`Started ${run_id}`);
     await refreshRuns();
     openRun(run_id);
-  } catch (e) { fail(e); }
+  } catch (e) { showLaunchError(e.message, tasks); }
+}
+function showLaunchError(error, tasks) {
+  try { error = JSON.parse(error).error ?? error; } catch { /* plain error body */ }
+  const missing = tasks.find((task) => task.husky && error.includes(`task '${task.id}': husky '${task.husky}' has no harness`));
+  if (missing) {
+    focusNode(missing.id);
+    if (S.narrow) import('./phone.js').then(({ openPhoneNode }) => openPhoneNode(missing.id));
+  }
+  toast(error, 'error');
 }
 export async function savePipeline() {
   const tasks = (S.runId ? S.flow.tasks : S.flow.tasks).map((t) => serverTask({ ...t, ...S.pos[t.id] }));
@@ -383,7 +417,7 @@ export async function savePipeline() {
     const r = await api('/api/flows/save', { flow: { ...S.flow, tasks }, name: S.flow.name });
     toast(`Saved ${r.path}`);
     refreshPipelines();
-  } catch (e) { fail(e); }
+  } catch (e) { showLaunchError(e.message, tasks); }
 }
 export async function rerun(id, task) {
   const runId = S.runId;

@@ -60,7 +60,7 @@ pub const BUILTIN_CONFIG: &str = include_str!("../skills/zori-config.md");
 pub const BUILTIN_PLANNER: &str = include_str!("../skills/zori-planner.md");
 
 /// Names of the built-in skills, in the order they are listed.
-pub const BUILTINS: &[&str] = &["zori-config", "zori-planner"];
+pub const BUILTINS: &[&str] = &["zori-config", "zori-planner", "zori-compare"];
 
 /// Where a skill came from — shown so an operator can tell a store file from
 /// a built-in one at a glance.
@@ -272,6 +272,11 @@ fn builtin_skill(name: &str) -> Option<Skill> {
             BUILTIN_PLANNER,
             SkillSource::BuiltIn,
         )),
+        "zori-compare" => Some(from_markdown(
+            "zori-compare".to_string(),
+            include_str!("../skills/zori-compare.md"),
+            SkillSource::BuiltIn,
+        )),
         _ => None,
     }
 }
@@ -342,6 +347,8 @@ mod tests {
 
     fn task_with(skills: &[&str]) -> Task {
         Task {
+            husky: None,
+            view: None,
             id: "t".into(),
             harness: "echo".into(),
             model: None,

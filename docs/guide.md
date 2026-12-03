@@ -62,7 +62,7 @@ restarts.
 
 | strip | windows |
 |---|---|
-| left, top | **Runs** (history, `+` = new canvas) · **Pipelines** (saved flows) · **Fleet** (harness × model) · **Artifacts** |
+| left, top | **Runs** (history, `+` = new canvas) · **Pipelines** (saved flows) · **Fleet** (models and huskies) · **Artifacts** |
 | left, bottom | **Timeline** (attempts per node, watchdog marks) · **Logs** (status changes of this session) |
 | right | **Node** (transcript, brief, output, chat with that agent) · **Planner** (chat with the supermodel) · **Inbox** (questions, failures, stale nodes, proposals) |
 
@@ -370,6 +370,41 @@ rather than being silently dropped. The server validates on save: an entry
 must name an installed agent harness that honours per-run models, so the
 runner never meets a fleet pair it would refuse at boot.
 
+### Huskies
+
+A husky is a named task preset in the **Huskies** tab of **Fleet**. Use
+**Edit fleet** and **New husky** to configure a harness, model, working
+directory, skills and the fields it should supply. Click a husky to add it
+to the canvas, or drag it into position. The node's **Brief** shows its
+preset name. **Detach** clears the reference and keeps the resolved fields.
+
+Personal presets are stored in the `huskies` array of `~/.zori/fleet.json`
+alongside `models`. A personal preset with the same name as a built-in
+replaces the whole preset. **Customize** copies a built-in for editing,
+and **Reset to built-in** removes the personal copy.
+
+In YAML, add `husky: reviewer` to a task. Zori fills any unset fields when
+the flow loads. The task's harness takes precedence, so a preset model is
+only inherited with a matching or unset task harness. Preset skills come
+first and duplicates are removed. Task environment values override preset
+values per key. A nonempty task `args` list replaces the preset list.
+The preset's working directory can be absolute or start with `~/`.
+
+The built-in `compare` husky maps ideas shared by all, some or only one
+of its input nodes. When you add it from the palette, pick a harness and
+model from your saved Fleet. With two or more nodes selected, Compare
+is placed to their right and wired to each. In YAML, set a Fleet harness
+and model and list the source nodes in `depends_on`.
+
+```yaml
+- id: compare
+  husky: compare
+  harness: codex
+  model: gpt-5-codex
+  in: ""
+  depends_on: [claude-review, pi-review]
+```
+
 ## Skills
 
 A *skill* is a markdown file of standing instructions you hand to a node so it
@@ -421,8 +456,8 @@ comes back as a config the builder can render. Send an explicit `skills` list �
 including an empty one — to override that default; the chat's skills toggle in the
 dialog controls it, and it round-trips into the node so reopening the chat keeps them.
 
-Both built-ins ship in the repo's own top-level **`skills/`** directory
-(`skills/zori-config.md`, `skills/zori-planner.md`) and are baked into the binary
+The built-in skills ship in the repo's top-level **`skills/`** directory
+and are baked into the binary
 with `include_str!` (`src/skills.rs`), not read from disk at run time — which is why
 a fresh clone needs no install step to speak flow. To add one, drop a markdown file
 in `skills/` and wire it into `src/skills.rs`: an `include_str!` const, a resolver

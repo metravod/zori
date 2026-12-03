@@ -1,9 +1,10 @@
 import { html, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal,
-  openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
+  openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, siblings, activityOf, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
+import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
 import { Icon, STATUS, liveNode, dur, clock, size, runSecs, nowSecs, firstLine } from './icons.js';
 
 const Head = ({ title, children }) => html`<div class="ph"><span class="ph-t">${title}</span><span class="ph-a">${children}</span></div>`;
@@ -42,6 +43,10 @@ export function Pipelines({ s, onOpenPipeline = openPipeline }) {
 
 // ── left: Fleet (harness × model, draggable onto the canvas) ───────────────
 export function fleetDrag(e, harness, model) {
+  trackFleet(e, { harness, model }, () => addCentered(harness, model),
+    (drop) => addNode({ harness, model, ...drop }));
+}
+function trackFleet(e, label, onTap, onDrop) {
   if (e.button !== 0) return;
   e.preventDefault();
   const sx = e.clientX, sy = e.clientY;
@@ -56,23 +61,27 @@ export function fleetDrag(e, harness, model) {
       wx = Math.round((w.x - 28) / 10) * 10; wy = Math.round((w.y - H / 2) / 10) * 10;
       snap = nearestOut(nodes(), wx, wy + H / 2)?.id || null;
     }
-    set({ drag: { harness, model, cx: ev.clientX, cy: ev.clientY, over, wx, wy, snap } });
+    set({ drag: { ...label, cx: ev.clientX, cy: ev.clientY, over, wx, wy, snap } });
   }, () => {
     const dr = S.drag;
     set({ drag: null });
-    if (!moved) return addCentered(harness, model);
-    if (dr?.over) addNode({ harness, model, x: dr.wx, y: dr.wy, from: dr.snap });
+    if (!moved) return onTap();
+    if (dr?.over) onDrop({ x: dr.wx, y: dr.wy, from: dr.snap });
   });
 }
 export function addCentered(harness, model) {
+  return addNode({ harness, model, ...centeredDrop() });
+}
+function centeredDrop() {
   const from = S.sel.length === 1 ? nodes().find((n) => n.id === S.sel[0]) : null;
   if (!canvasApi.el || canvasApi.el.isConnected === false) {
     const y = freeSpot(nodes(), 0, 0);
-    return addNode({ harness, model, x: 0, y, ...(from ? { from: from.id } : {}) });
+    return { x: 0, y, from: from?.id };
   }
   const r = canvasApi.el.getBoundingClientRect();
   const c = toWorld(r.left + r.width / 2, r.top + r.height / 2);
-  addNode(from ? { harness, model, x: from.x + 300, y: from.y, from: from.id } : { harness, model, x: Math.round(c.x - W / 2), y: Math.round(c.y - H / 2) });
+  return from ? { x: from.x + 300, y: from.y, from: from.id }
+    : { x: Math.round(c.x - W / 2), y: Math.round(c.y - H / 2) };
 }
 function FleetItem({ h, m, star, editing, busy, unavailable }) {
   const pair = html`<span class=${'hz hz-' + h}>${h}</span><span class="fl-m">${m || 'default model'}</span>`;
@@ -108,7 +117,7 @@ function FleetGroup({ h, s, q }) {
       : html`${list?.default && !q && modelRow(list.default)}
           ${(editing ? otherModels : otherModels.slice(0, q ? 40 : 25)).map(modelRow)}`)}`;
 }
-export function Fleet({ s }) {
+function FleetModels({ s, tabs }) {
   const [q, setQ] = useState('');
   const editing = s.fleetDraft !== null;
   const agents = s.harnesses.filter((h) => h.is_agent && (!editing || h.supports_model));
@@ -118,6 +127,7 @@ export function Fleet({ s }) {
     ${editing ? html`<button class="btn" disabled=${s.fleetBusy} onClick=${() => set({ fleetDraft: null })}>Cancel</button>
       <button class="btn pri" disabled=${s.fleetBusy} onClick=${saveFleet}>${s.fleetBusy ? 'Saving…' : 'Save fleet'}</button>`
       : html`<button class="btn" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${editFleet}>${s.fleetBusy ? 'Loading…' : 'Edit fleet'}</button>`}<//>
+    ${tabs}
     <div class="pad"><input class="inp" placeholder="harness or model…" value=${q} onInput=${(e) => setQ(e.target.value)} /></div>
     <div class="list">
       ${starred.length > 0 && html`<div class="grp">Your fleet</div>${starred.map((f) => html`<${FleetItem}
@@ -127,6 +137,157 @@ export function Fleet({ s }) {
       ${!editing && utils.length > 0 && html`<div class="grp">Utility</div>${utils.map((h) => html`<${FleetItem} h=${h.id} m=${null} />`)}`}
     </div>
     <div class="foot-hint">${editing ? 'Select the models to include, then save.' : 'Drag a model onto the canvas to add a node.'}</div>`;
+}
+
+function HuskyForm({ s, initial, otherNames, lockName, onApply, onCancel }) {
+  const [draft, setDraft] = useState(initial);
+  const [args, setArgs] = useState(JSON.stringify(initial.args || []));
+  const [env, setEnv] = useState(JSON.stringify(initial.env || {}, null, 2));
+  const [error, setError] = useState('');
+  const connector = s.harnesses.find((item) => item.id === draft.harness);
+  const models = s.models[draft.harness]?.models || [];
+  useEffect(() => {
+    if (connector?.supports_model) loadModels(connector.id);
+  }, [connector?.id]);
+  const change = (patch) => { setDraft({ ...draft, ...patch }); setError(''); };
+  const apply = (e) => {
+    e.preventDefault();
+    let parsedArgs, parsedEnv;
+    try { parsedArgs = JSON.parse(args); } catch { return setError('Arguments must be a JSON array of strings'); }
+    try { parsedEnv = JSON.parse(env); } catch { return setError('Environment must be a JSON object with string values'); }
+    const husky = { ...draft, args: parsedArgs, env: parsedEnv };
+    const invalid = validateHuskyDraft(husky, s.harnesses, otherNames);
+    if (invalid) return setError(invalid);
+    onApply(husky);
+  };
+  return html`<form class="husky-form" onSubmit=${apply}>
+    <label>Name <input class="inp" required readOnly=${lockName} value=${draft.name} onInput=${(e) => change({ name: e.target.value })} /></label>
+    <label>Description <input class="inp" value=${draft.description || ''} onInput=${(e) => change({ description: e.target.value || null })} /></label>
+    <label>Harness <select class="inp" value=${draft.harness || ''} onChange=${(e) => change({ harness: e.target.value || null, model: null })}>
+      <option value="">None</option>
+      ${s.harnesses.filter((item) => item.is_agent).map((item) => html`<option value=${item.id} key=${item.id}>${item.id}</option>`)}
+    </select></label>
+    ${connector?.supports_model && html`<label>Model <input class="inp" list="husky-models" value=${draft.model || ''} placeholder="Default model"
+      onInput=${(e) => change({ model: e.target.value || null })} />
+      <datalist id="husky-models">${models.map((m) => html`<option value=${m} key=${m} />`)}</datalist></label>`}
+    <label>Working directory <input class="inp" value=${draft.cwd || ''} placeholder="~/project" onInput=${(e) => change({ cwd: e.target.value || null })} /></label>
+    <label>Skills <textarea class="inp ta" rows="2" placeholder="One name per line" defaultValue=${(draft.skills || []).join('\n')}
+      onInput=${(e) => change({ skills: e.target.value.split('\n').map((name) => name.trim()).filter(Boolean) })} /></label>
+    <label>Expected output <textarea class="inp ta" rows="2" value=${draft.out || ''} onInput=${(e) => change({ out: e.target.value || null })} /></label>
+    <label>Arguments (JSON) <textarea class="inp ta" rows="2" value=${args} onInput=${(e) => { setArgs(e.target.value); setError(''); }} /></label>
+    <label>Environment (JSON) <textarea class="inp ta" rows="2" value=${env} onInput=${(e) => { setEnv(e.target.value); setError(''); }} /></label>
+    <label>View <select class="inp" value=${draft.view || ''} onChange=${(e) => change({ view: e.target.value || null })}>
+      <option value="">Default</option><option value="compare">Compare</option>
+    </select></label>
+    ${error && html`<div class="husky-error" role="alert">${error}</div>`}
+    <div class="row-in"><button type="button" class="btn" onClick=${onCancel}>Cancel</button><button class="btn pri" type="submit">Apply</button></div>
+  </form>`;
+}
+
+function chosenDrop(husky, drop) {
+  if (husky.view !== 'compare' || S.sel.length < 2) return drop;
+  const selected = nodes().filter((node) => S.sel.includes(node.id));
+  if (selected.length < 2) return drop;
+  const ys = selected.map((node) => node.y);
+  return {
+    x: Math.max(...selected.map((node) => node.x)) + W + 64,
+    y: Math.round((Math.min(...ys) + Math.max(...ys)) / 2),
+    depends_on: selected.map((node) => node.id),
+  };
+}
+function materializeHusky(husky, drop, pair = {}) {
+  const id = addNode({ ...drop, ...pair, husky });
+  if (S.narrow) import('./phone.js').then(({ openPhoneNode }) => openPhoneNode(id));
+}
+
+function FleetHuskies({ s, tabs }) {
+  const [editor, setEditor] = useState(null);
+  const [pending, setPending] = useState(null);
+  const editing = s.huskyDraft !== null;
+  const personal = s.huskyDraft ?? s.huskies;
+  const huskies = effectiveHuskies(personal, s.builtinHuskies);
+  const begin = (husky) => {
+    const { builtin, overridesBuiltin, ...preset } = husky;
+    setEditor({ original: builtin ? null : preset.name, initial: preset, lockName: !!builtin });
+  };
+  const stage = (husky) => {
+    const next = [...personal];
+    const index = next.findIndex((item) => item.name === editor.original);
+    if (index < 0) next.push(husky);
+    else next[index] = husky;
+    set({ huskyDraft: next, huskyError: null });
+    setEditor(null);
+  };
+  const dropHusky = (husky, location) => {
+    const drop = chosenDrop(husky, location);
+    if (husky.harness) materializeHusky(husky, drop);
+    else setPending({ husky, drop });
+  };
+  const form = editor && html`<${HuskyForm} key=${editor.initial.name} s=${s} initial=${editor.initial}
+    otherNames=${personal.filter((h) => h.name !== editor.original).map((h) => h.name)} lockName=${editor.lockName}
+    onApply=${stage} onCancel=${() => setEditor(null)} />`;
+  return html`
+    <${Head} title="Fleet">
+      ${editing ? html`<button class="btn" disabled=${s.fleetBusy} onClick=${() => { setEditor(null); set({ huskyDraft: null, huskyError: null }); }}>Cancel</button>
+        <button class="btn pri" disabled=${s.fleetBusy || !!editor} onClick=${saveHuskies}>${s.fleetBusy ? 'Saving…' : 'Save fleet'}</button>`
+        : html`<button class="btn" disabled=${s.fleetBusy || !s.hostLoaded} onClick=${editHuskies}>Edit fleet</button>`}<//>
+    ${tabs}
+    <div class="list husky-list">
+      ${s.huskyError && html`<div class="husky-error" role="alert">${s.huskyError}</div>`}
+      ${huskies.map((husky) => {
+        const harness = husky.harness;
+        const pair = harness ? [harness, husky.model].filter(Boolean).join(' · ') : 'no harness';
+        const onTap = () => dropHusky(husky, centeredDrop());
+        const onPointerDown = (e) => {
+          if (!s.narrow && !editing) trackFleet(e, { harness: husky.name, model: pair }, onTap, (drop) => dropHusky(husky, drop));
+        };
+        const onClick = (e) => {
+          if (editing) { if (!husky.builtin) begin(husky); }
+          else if (s.narrow || e.detail === 0) onTap();
+        };
+        return html`<div class="husky-item" key=${husky.name}>
+          <button class=${'fl husky-preset' + (editing ? ' fleet-choice' : '')} disabled=${s.fleetBusy || (editing && husky.builtin)}
+            title=${husky.description || husky.name} onPointerDown=${onPointerDown} onClick=${onClick}>
+            <${Icon} n=${husky.view === 'compare' ? 'compare' : 'fleet'} s=${15} />
+            <span class="husky-copy">
+              <span class="husky-title"><strong>${husky.name}</strong>
+                ${husky.builtin && html`<span class="dim">built-in</span>`}
+                ${husky.overridesBuiltin && html`<span class="dim">overrides built-in</span>`}</span>
+              <span><span class=${harness ? 'hz hz-' + harness : 'husky-no-harness'}>${pair}</span>
+                ${husky.view && html`<span class="husky-view">view ${husky.view}</span>`}</span>
+              ${husky.description && html`<span class="husky-detail">${husky.description}</span>`}
+              ${husky.skills?.length > 0 && html`<span class="husky-detail">Skills · ${husky.skills.join(', ')}</span>`}
+            </span>
+          </button>
+          ${editing && html`<div class="husky-edit-actions">
+            ${husky.builtin ? html`<button class="btn" disabled=${s.fleetBusy} onClick=${() => begin(husky)}>Customize</button>`
+              : html`<button class="btn" disabled=${s.fleetBusy} onClick=${() => {
+                if (editor?.initial.name === husky.name) setEditor(null);
+                set({ huskyDraft: personal.filter((item) => item.name !== husky.name), huskyError: null });
+              }}>${husky.overridesBuiltin ? 'Reset to built-in' : 'Delete'}</button>`}
+          </div>`}
+          ${editor?.initial.name === husky.name && form}
+        </div>`;
+      })}
+      ${editing && html`<div class="pad">
+        <button class="btn" disabled=${s.fleetBusy} onClick=${() => setEditor({ original: null, initial: { name: '' } })}><${Icon} n="plus" s=${13} /> New husky</button>
+        ${editor?.initial.name === '' && form}
+      </div>`}
+    </div>
+    ${!editing && !s.narrow && html`<div class="foot-hint">Drag a husky onto the canvas to add a node.</div>`}
+    ${pending && html`<${HarnessSheet} husky=${pending.husky} fleet=${s.fleet}
+      onCancel=${() => setPending(null)}
+      onOpenModels=${() => { setPending(null); set({ fleetTab: 'models' }); }}
+      onUse=${(pair) => { materializeHusky(pending.husky, pending.drop, pair); setPending(null); }} />`}`;
+}
+
+export function Fleet({ s }) {
+  const tabs = html`<div class="fleet-tabs" role="group" aria-label="Fleet">
+    ${[['models', 'Models'], ['huskies', 'Huskies']].map(([key, label]) => html`
+      <button class=${'btn' + (s.fleetTab === key ? ' on' : '')} aria-pressed=${s.fleetTab === key}
+        onClick=${() => set({ fleetTab: key })}>${label}</button>`)}
+  </div>`;
+  return s.fleetTab === 'huskies' ? html`<${FleetHuskies} s=${s} tabs=${tabs} />` : html`<${FleetModels} s=${s} tabs=${tabs} />`;
 }
 
 // ── left: Artifacts ────────────────────────────────────────────────────────
@@ -228,7 +389,9 @@ function ModelPicker({ harness, model, onPick }) {
   useEffect(() => { if (h?.supports_model) loadModels(harness); }, [harness]);
   const models = s.models[harness]?.models || [];
   return html`<div class="row-in">
-    <select class="inp" onChange=${(e) => onPick(e.target.value, null)}>${s.harnesses.filter((x) => x.is_agent || x.id === harness).map((x) => html`<option selected=${x.id === harness}>${x.id}</option>`)}</select>
+    <select class="inp" onChange=${(e) => onPick(e.target.value, null)}>
+      ${!harness && html`<option value="" disabled selected>Choose a harness</option>`}
+      ${s.harnesses.filter((x) => x.is_agent || x.id === harness).map((x) => html`<option value=${x.id} selected=${x.id === harness}>${x.id}</option>`)}</select>
     ${h?.supports_model && html`<input class="inp" list=${'models-' + harness} value=${model || ''} placeholder="default model" onChange=${(e) => onPick(harness, e.target.value || null)} />
       <datalist id=${'models-' + harness}>${models.map((m) => html`<option value=${m} />`)}</datalist>`}</div>`;
 }
@@ -237,11 +400,16 @@ function Brief({ n }) {
   const t = n.draft ? n.task : { ...n.task, ...(edit || {}) };
   const up = (patch) => (n.draft ? updateDraft(n.id, patch) : setEdit({ ...(edit || {}), ...patch }));
   return html`<div class="brief">
+    ${t.husky && html`<div class="husky-brief"><span class="dim">Husky</span>
+      <span class="chip">${t.husky}</span>
+      <button class="btn" type="button" onClick=${() => up({ husky: null })}>Detach</button>
+    </div>`}
     <label>Harness · model</label>
+    ${t.husky && !t.harness && html`<div class="husky-error">Put a harness on this husky. Pick a harness and model from your Fleet.</div>`}
     <${ModelPicker} harness=${t.harness} model=${t.model} onPick=${(h, m) => up({ harness: h, model: m })} />
     <label>Inputs (wired on the canvas)</label>
     <div class="chain">${n.depends_on.length ? n.depends_on.map((d) => html`<span class="chip">${d}<button onClick=${() => disconnect(d, n.id)} title="unwire">×</button></span>`) : html`<span class="dim">none — pull a wire into this card</span>`}</div>
-    <div class="dim hint">Each input’s result is appended to the prompt under “# <id>”.</div>
+    <div class="dim hint">Each input’s result is appended to the prompt under “${'# <id>'}”.</div>
     <label>Brief</label>
     <textarea class="inp ta" rows="8" value=${t.in || ''} onInput=${(e) => up({ in: e.target.value })} placeholder="What should this agent do?" />
     <label>Expected output (optional)</label>

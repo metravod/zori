@@ -67,6 +67,10 @@ export function activityOf(n) {
 // ports or tool bar; a tap calls `onTap`. Desktop callers leave it off.
 export function Card({ n, sel, single, target, spark, onDown, onPort, flow = false, onTap }) {
   const st = STATUS[n.status] || STATUS.pending;
+  const viewIcon = n.task?.view === 'compare' ? 'compare' : 'fleet';
+  const huskyTag = n.task?.husky
+    ? html`<span class="chip card-husky" title=${n.task.husky}><${Icon} n=${viewIcon} s=${10} /><span>${n.task.husky}</span></span>`
+    : n.task?.view === 'compare' && html`<${Icon} n="compare" s=${12} />`;
   const fresh = n.born && Date.now() - n.born < 1200;
   const failed = n.status === 'failed';
   const ask = (n.questions || []).some((q) => !q.closed && q.answer == null);
@@ -90,8 +94,8 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
       <span class="badge"><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span></div>
     ${flow
-      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${n.optional ? html`<em>optional</em>` : ''}</div>`
-      : html`<div class="card-sub">${n.harness} · ${n.model || 'default model'}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
+      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${huskyTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
+      : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
     <div class="card-metrics">
       <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n))}</span><i />
       <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span>

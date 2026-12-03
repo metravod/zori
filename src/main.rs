@@ -151,8 +151,10 @@ async fn real() -> Result<()> {
                 Some(path) => {
                     let yaml = std::fs::read_to_string(&path)
                         .with_context(|| format!("reading {}", path.display()))?;
-                    let flow: Flow = serde_yaml::from_str(&yaml)
+                    let mut flow: Flow = serde_yaml::from_str(&yaml)
                         .with_context(|| format!("parsing flow {}", path.display()))?;
+                    zori::husky::expand(&mut flow)
+                        .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
                     zori::skills::Resolver::for_flow(&flow)
                 }
                 None => zori::skills::Resolver::standard(),
@@ -188,7 +190,10 @@ async fn real() -> Result<()> {
             if let Some(path) = flow {
                 let yaml = std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?;
-                overrides.extend(serde_yaml::from_str::<Flow>(&yaml)?.harnesses);
+                let mut flow: Flow = serde_yaml::from_str(&yaml)?;
+                zori::husky::expand(&mut flow)
+                    .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+                overrides.extend(flow.harnesses);
             }
             let catalog = zori::catalog::discover(&overrides).await;
             println!("{}", serde_json::to_string_pretty(&catalog)?);
@@ -248,9 +253,11 @@ async fn real() -> Result<()> {
         } => {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading flow {}", path.display()))?;
-            let flow: Flow = serde_yaml::from_str(&text)
+            let mut flow: Flow = serde_yaml::from_str(&text)
                 .with_context(|| format!("parsing flow {}", path.display()))?;
 
+            zori::husky::expand(&mut flow).map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+            zori::ui::validate_harness_presence(&flow)?;
             let plan = runner::plan(&flow)?;
             let interactive = io::stdin().is_terminal();
             if dry_run {
@@ -299,6 +306,14 @@ async fn run_in_terminal(
             )
         })
         .collect::<Vec<_>>();
+    let path = if flow.tasks.iter().any(|task| task.husky.is_some()) {
+        let snapshot = out_dir.join("flow.yml");
+        std::fs::write(&snapshot, zori::husky::snapshot_yaml(&flow)?)
+            .with_context(|| format!("saving {}", snapshot.display()))?;
+        snapshot
+    } else {
+        path
+    };
     let mut state = RunState::new(
         run_id.clone(),
         flow.name.clone(),

@@ -46,7 +46,9 @@ tasks:                        # required, the list of nodes
 
 ```yaml
 - id: review                  # required; unique; referenced by ${steps.review.output}
-  harness: codex              # required; coddy | codex | opencode | claude | pi | qwen | echo | prompt | custom
+  husky: reviewer             # optional named preset from the Fleet
+  view: compare               # optional console analysis view
+  harness: codex              # required after expansion; coddy | codex | opencode | claude | pi | qwen | echo | prompt | custom
   model: gpt-5-codex          # if the harness supports per-run model selection
   in: "${inputs.brief}"       # prompt: text, or a reference ${steps.<id>.output} / ${inputs.<name>}
   out: "What the result should be" # plain-words spec of the result; reaches the agent as a "# Output" section
@@ -62,7 +64,11 @@ tasks:                        # required, the list of nodes
   pos: { x: 120, y: 40 }      # block coordinates on the canvas (UI; the runner ignores them)
 ```
 
-Only `id`, `harness`, `in` are required. Everything else is optional.
+`id` and `in` are required. A task needs a harness after resolving its optional
+`husky: <name>` from the Fleet. A husky can supply `harness`, `model`, `cwd`,
+`skills`, `out`, `args`, `env` and `view`. Task fields win. The built-in
+`husky: compare` sets `view: compare` and needs a `harness` and `model` from
+the Fleet. For compare, wire the nodes to compare into it with `depends_on`.
 
 ## How data flows along the edges
 
