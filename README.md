@@ -31,13 +31,13 @@ No YAML to write, no config file to learn — the fleet, the briefs, the wiring 
 - A watchdog extends a deadline when there is real progress, retries what fails, nudges a stalled reply, and brings an agent's question to your **Inbox** instead of letting the run hang.
 - Open a node to read the transcript or send a follow-up: it resumes that agent's own session. A changed answer marks everything downstream stale, and **Rerun stale** refreshes it.
 - A live run stays editable: add a node and it starts once its inputs are done; wire, unwire or delete anything that is not currently working.
+- **Huskies** are named task presets in the Fleet — harness, model, working directory, skills and fields, one chip you drop on the canvas.
+- The built-in **compare** husky reads the outputs wired into it and opens an analysis window: ideas grouped by who had them, each anchored to a verbatim quote highlighted in the source's output.
 
 Every run keeps its prompts, outputs and attempt metadata under `zori-runs/`.
 
 ## Planned
 
-- **A real Compare.** Siblings already open side by side with their time, turns and attempts, but reading two long answers against each other still means scrolling both. Aligning and diffing them properly is the next step.
-- **A kennel of huskies.** A husky is a whole working setup in one chip — harness, model, working directory and skills — that you drop on the canvas ready to pull. Fleet today pairs only a harness with a model.
 - **A console that fits a phone.** Check on a run, read an answer, unblock a question from wherever you are.
 
 ## Before you point it at real work

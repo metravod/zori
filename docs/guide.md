@@ -98,8 +98,12 @@ After a turn finishes, send a follow-up in the Node panel to resume the same
 Coddy, Codex, OpenCode, Claude Code, pi or Qwen Code session. A changed output
 marks downstream tasks stale; **Rerun stale** refreshes them. A failed node offers **Rerun** on the
 same or another fleet model, and the **Brief** tab reruns it with an edited
-prompt or model. **Compare** puts sibling agents side by side — time, turns,
-output size, attempts, watchdog interventions, exit code, and each output.
+prompt or model. A node made from the built-in **compare** husky reads the
+outputs wired into it and maps which ideas all, some or only one agent had;
+**Open analysis** in its chat (or on its card) shows the grouped ideas, each
+anchored to a verbatim quote highlighted in the source's output, with the old
+time/turns/attempts metrics in the header. Select any text and **Ask** steers
+the compare agent's own session. See [Huskies](#huskies).
 
 The console persists run state on disk and reloads it after a restart; open any
 earlier run from **Runs**. For front-end work, `ZORI_WEB_DIR=web zori ui` serves

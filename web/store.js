@@ -265,13 +265,7 @@ export async function fetchCompare(node) {
   const run = S.runId, request = ++analysisRequest;
   const current = () => request === analysisRequest && S.runId === run && S.analysis?.node === node;
   try {
-    let report;
-    try {
-      report = await api(`/api/runs/${enc(run)}/compare/${enc(node)}`);
-    } catch (err) {
-      if (new URLSearchParams(globalThis.location?.search).get('fixture') !== 'compare') throw err;
-      report = await api('/web/fixtures/compare-report.json');
-    }
+    const report = await api(`/api/runs/${enc(run)}/compare/${enc(node)}`);
     if (current()) set({ analysisData: report, analysisError: null });
   } catch (err) {
     if (current()) set({ analysisError: err.message });
