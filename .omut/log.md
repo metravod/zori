@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-03 · codex/GPT-6 · Implemented the compare node analysis window on desktop and phone and removed sibling Compare. Verified fmt, clippy, 272 Rust tests, 159 web checks and both Chromium fixture walks, including selected quotes sent to the compare session → [contract and handoff](threads/husky-compare.md)
+
 - 2026-12-03 · claude-code/opus-5.5 · Huskies + Compare husky contract on `feature/husky` (no product code): husky schema in `fleet.json` `huskies` with the built-in harness-less `compare`, expansion and override rules, the `zori-compare` block and quote rules, UTF-16 anchoring, a same-session fix gate, `GET /api/runs/:id/compare/:node` with a canonical fixture, the analysis window (desktop and phone), the removal list, and the A/B/C split → [thread](threads/husky-compare.md)
 
 - 2026-12-02 · claude-code/opus-5.5 · v0.5.0 (phone console) published. The 18:59 tag push fired no workflows during GitHub's Actions outage; they ran on recovery: CI on main and the release run green on all four targets, all archives match SHA256SUMS, linux x86_64 reports `zori 0.5.0`. Tap updated by dispatching Update Zori right after the release (now step 4 of the procedure) instead of the daily run → [release](https://github.com/metravod/zori/releases/tag/v0.5.0), [procedure](../docs/releases.md)

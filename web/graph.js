@@ -4,8 +4,6 @@
 export const W = 236, H = 134, STEP_X = 300, STEP_Y = 160;
 
 // Longest-path level of every task; ids in a cycle get the level they reached.
-// Cards sharing this key take the same inputs — the unit Compare groups by.
-export const inputKey = (n) => JSON.stringify([...(n.depends_on || [])].sort());
 export function levels(tasks) {
   const deps = new Map(tasks.map((t) => [t.id, (t.depends_on || []).filter((d) => d !== t.id)]));
   const memo = new Map(), stack = new Set();

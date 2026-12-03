@@ -15,7 +15,7 @@ export let S = {
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
   left: 'runs', bottom: null, right: null, size: { left: 268, bottom: 232, right: 420 },
-  inbox: false, palette: null, compare: null, quick: null, drag: null, toast: null,
+  inbox: false, palette: null, analysis: null, analysisData: null, analysisError: null, quick: null, drag: null, toast: null,
   narrow: false, m: { tab: 'inbox', stacks: { inbox: [], runs: [], launch: [], planner: [], fleet: [] } },
   timeline: { attempts: true, nudges: true, zoom: 1 },
 };
@@ -175,7 +175,7 @@ let es = null;
 function closeStream() { if (es) es.close(); es = null; }
 export async function openRun(id) {
   closeStream();
-  set({ runId: id, snap: null, drafts: {}, sel: [], selEdge: null, compare: null, logs: [], spark: {}, conn: 'connecting' });
+  set({ runId: id, snap: null, drafts: {}, sel: [], selEdge: null, analysis: null, analysisData: null, analysisError: null, logs: [], spark: {}, conn: 'connecting' });
   writeHash(`run=${enc(id)}`);
   try {
     const [snap, flow] = await Promise.all([api(`/api/runs/${enc(id)}`), api(`/api/runs/${enc(id)}/flow`)]);
@@ -213,16 +213,53 @@ async function onSnapshot(id, snap) {
 export function newCanvas() {
   closeStream();
   writeHash('');
-  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, pos: {}, sel: [], compare: null, logs: [], conn: 'idle' });
+  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, pos: {}, sel: [], analysis: null, analysisData: null, analysisError: null, logs: [], conn: 'idle' });
 }
 export async function openPipeline(path) {
   try {
     const { flow } = await api(`/api/flows/open?path=${enc(path)}`);
     closeStream();
     writeHash('');
-    set({ runId: null, snap: null, flow, drafts: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
+    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, flow, drafts: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
     requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
   } catch (e) { fail(e); }
+}
+
+// The report and its UTF-16 offsets belong to the same response. Never mix
+// snapshots of source output into the report, or let an older GET replace it.
+let analysisRequest = 0;
+export function openAnalysis(node) {
+  const n = byId(node);
+  if (!S.runId || n?.task?.view !== 'compare' || n.draft) return;
+  ++analysisRequest;
+  set({ analysis: { node, idea: null, view: 'idea', report: null, chat: false }, analysisData: null, analysisError: null });
+}
+export function closeAnalysis() {
+  ++analysisRequest;
+  set({ analysis: null, analysisData: null, analysisError: null });
+}
+export async function fetchCompare(node) {
+  const run = S.runId, request = ++analysisRequest;
+  const current = () => request === analysisRequest && S.runId === run && S.analysis?.node === node;
+  try {
+    let report;
+    try {
+      report = await api(`/api/runs/${enc(run)}/compare/${enc(node)}`);
+    } catch (err) {
+      if (new URLSearchParams(globalThis.location?.search).get('fixture') !== 'compare') throw err;
+      report = await api('/web/fixtures/compare-report.json');
+    }
+    if (current()) set({ analysisData: report, analysisError: null });
+  } catch (err) {
+    if (current()) set({ analysisError: err.message });
+  }
+}
+
+// Propagate errors to the analysis composer so the question and quote stay
+// editable together if the session rejects the message.
+export async function sendAnalysisMessage(node, text, question) {
+  if (question) await api(`/api/runs/${enc(S.runId)}/answer`, { node, text, question_id: question.id });
+  else await runAction(S.runId, 'steer', { node, text });
 }
 
 // ── panels & selection ─────────────────────────────────────────────────────

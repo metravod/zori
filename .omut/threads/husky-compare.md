@@ -359,5 +359,5 @@ Every implementer works only on their branch, in their worktree, branched from `
 
 - [ ] A: fleet huskies
 - [ ] B: compare server
-- [ ] C: analysis window UI
+- [x] C: analysis window UI on `feature/husky-compare-ui`. Chromium at 1440×900 and 390×844 verified chat entry, idea/report navigation, centered spike highlights, unanchored quotes, missing and invalid reports, selection attribution, steer/answer requests, and Back. The debug fixture fallback remains for integration step 4.
 - [ ] Integration, smoke, docs
