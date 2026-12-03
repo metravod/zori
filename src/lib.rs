@@ -15,10 +15,12 @@
 
 pub mod artifacts;
 pub mod catalog;
+pub mod compare;
 pub mod config;
 pub mod connectors;
 pub mod dag;
 pub mod fleet;
+pub mod husky;
 pub mod models;
 pub mod proposal;
 pub mod runner;

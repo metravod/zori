@@ -15,12 +15,14 @@
 //! { "models": [ { "harness": "coddy", "model": "neuraldeep/kimi-k2.6" } ] }
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::HarnessOverride;
+use crate::husky::Husky;
 
 /// One pick: a model on a harness. The *pair* is the identity — the same
 /// model id on two harnesses (a proxy and a native CLI) is two picks.
@@ -35,53 +37,123 @@ pub fn path() -> PathBuf {
     crate::skills::personal_dir().join("fleet.json")
 }
 
-#[derive(Serialize, Deserialize)]
-struct FileShape {
+#[derive(Serialize, Deserialize, Default)]
+#[serde(bound(deserialize = "H: Deserialize<'de>"))]
+pub struct FileShape<H = Husky> {
     #[serde(default)]
-    models: Vec<FleetEntry>,
+    pub models: Vec<FleetEntry>,
+    #[serde(default)]
+    pub huskies: Vec<H>,
 }
 
-/// The saved fleet, de-duplicated, order preserved. A missing file is an
-/// empty fleet (fresh install); a *malformed* file is also an empty fleet
-/// rather than a dead console — the picker rewrites it on the next Save, and
-/// an unparseable fleet must not take the planner's prompt down with it.
 pub fn load() -> Vec<FleetEntry> {
+    load_all().models
+}
+
+pub fn load_all() -> FileShape {
     load_from(&path())
 }
 
-fn load_from(path: &Path) -> Vec<FleetEntry> {
+fn load_from(path: &Path) -> FileShape {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+        return FileShape::default();
     };
-    match serde_json::from_str::<FileShape>(&text) {
-        Ok(shape) => dedupe(shape.models),
+    let shape = match serde_json::from_str::<FileShape<serde_json::Value>>(&text) {
+        Ok(shape) => shape,
         Err(e) => {
-            // Loud but non-fatal, the same contract as an unreadable skill:
-            // the operator sees why the fleet is empty and one Save fixes it.
             eprintln!(
                 "  [warning] fleet file {} unparseable ({e}); ignoring it",
                 path.display()
             );
-            Vec::new()
+            return FileShape::default();
         }
+    };
+
+    let mut huskies = Vec::new();
+    if !shape.huskies.is_empty() {
+        let personal = crate::connectors::personal_harnesses();
+        let mut seen = HashSet::new();
+        for (index, entry) in shape.huskies.into_iter().enumerate() {
+            let parsed = serde_json::from_value::<Husky>(entry)
+                .map_err(anyhow::Error::from)
+                .and_then(|husky| {
+                    validate_husky(&husky, &personal, &mut seen)?;
+                    Ok(husky)
+                });
+            match parsed {
+                Ok(husky) => huskies.push(husky),
+                Err(e) => eprintln!(
+                    "  [warning] fleet file {} husky #{}: {e:#}; ignoring it",
+                    path.display(),
+                    index + 1
+                ),
+            }
+        }
+    }
+    FileShape {
+        models: dedupe(shape.models),
+        huskies,
     }
 }
 
-/// Validate and persist atomically (tmp + rename, like the run manifest):
-/// a crash mid-write leaves the previous fleet intact.
+/// Model-only callers keep the stored huskies.
 pub fn save(entries: &[FleetEntry]) -> anyhow::Result<()> {
-    let clean = validate(entries)?;
-    let dir = crate::skills::personal_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| anyhow::anyhow!("creating {}: {e}", dir.display()))?;
-    let path = path();
+    save_with_huskies(entries, None).map(|_| ())
+}
+
+/// Validate and persist atomically. Serialize saves within the console so the
+/// keep-on-absent read and replacement use the same version of the fleet.
+pub fn save_with_huskies(
+    entries: &[FleetEntry],
+    huskies: Option<Vec<Husky>>,
+) -> anyhow::Result<FileShape> {
+    save_to(&path(), entries, huskies)
+}
+
+fn save_to(
+    path: &Path,
+    entries: &[FleetEntry],
+    huskies: Option<Vec<Husky>>,
+) -> anyhow::Result<FileShape> {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _write = WRITE.lock().expect("fleet write lock");
+    let personal = crate::connectors::personal_harnesses();
+    let models = validate_with(entries, &personal)?;
+    let huskies = match huskies {
+        Some(huskies) => {
+            let mut seen = HashSet::new();
+            for husky in &huskies {
+                validate_husky(husky, &personal, &mut seen)?;
+            }
+            huskies
+        }
+        None => load_from(path).huskies,
+    };
+    let shape = FileShape { models, huskies };
+    let dir = path.parent().expect("fleet path has a parent");
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("creating {}: {e}", dir.display()))?;
     let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_string_pretty(&FileShape { models: clean })
+    let body = serde_json::to_string_pretty(&shape)
         .map_err(|e| anyhow::anyhow!("serialising the fleet: {e}"))?;
     std::fs::write(&tmp, body.as_bytes())
         .map_err(|e| anyhow::anyhow!("writing {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
+    std::fs::rename(&tmp, path)
         .map_err(|e| anyhow::anyhow!("renaming {} → {}: {e}", tmp.display(), path.display()))?;
+    Ok(shape)
+}
+
+fn validate_husky(
+    husky: &Husky,
+    personal: &BTreeMap<String, HarnessOverride>,
+    seen: &mut HashSet<String>,
+) -> anyhow::Result<()> {
+    crate::husky::validate(husky, personal)
+        .map_err(|e| anyhow::anyhow!("husky '{}': {e:#}", husky.name))?;
+    anyhow::ensure!(
+        seen.insert(husky.name.clone()),
+        "duplicate husky '{}'",
+        husky.name
+    );
     Ok(())
 }
 
@@ -163,29 +235,26 @@ pub fn brief_for(fleet: &[FleetEntry]) -> Option<String> {
     }
     let rows: Vec<String> = by_harness
         .iter()
-        .map(|(h, models)| {
-            let installed = crate::connectors::resolve(h, None)
-                .ok()
-                .and_then(|c| {
-                    c.command
-                        .first()
-                        .map(|cmd| (cmd.clone(), c.env.get("PATH").cloned()))
-                })
-                .map(|(cmd, path)| crate::catalog::executable_found(&cmd, path.as_ref()))
-                .unwrap_or(false);
-            let marker = if installed {
-                ""
-            } else {
-                " — NOT installed on this machine; do not use"
-            };
-            format!("- **{h}**{marker}: {}", models.join(", "))
-        })
+        .map(|(h, models)| format!("- **{h}**{}: {}", installation_marker(h), models.join(", ")))
         .collect();
     Some(format!(
         "# Model fleet (the operator's picks)\n\n\
          The operator chose these models for this machine. Pick `model:` values from this list when a task fits one; a model outside it needs a reason the operator would accept.\n\n{}",
         rows.join("\n")
     ))
+}
+
+pub(crate) fn installation_marker(harness: &str) -> &'static str {
+    let installed = crate::connectors::resolve(harness, None).is_ok_and(|conn| {
+        conn.command
+            .first()
+            .is_some_and(|cmd| crate::catalog::executable_found(cmd, conn.env.get("PATH")))
+    });
+    if installed {
+        ""
+    } else {
+        " — NOT installed on this machine; do not use"
+    }
 }
 
 #[cfg(test)]
@@ -264,37 +333,76 @@ mod tests {
     }
 
     #[test]
-    fn save_and_load_round_trip_atomically() {
+    fn saves_huskies_atomically_and_model_only_saves_keep_them() {
         let dir = tempdir("roundtrip");
         let file = dir.join("fleet.json");
-        std::fs::write(
-            &file,
-            serde_json::to_string_pretty(&FileShape {
-                models: vec![
-                    pick("coddy", "neuraldeep/kimi-k2.6"),
-                    pick("codex", "gpt-6.2-sol"),
-                ],
-            })
-            .unwrap(),
-        )
-        .unwrap();
+        let husky = Husky {
+            name: "review".into(),
+            skills: vec!["local-review".into()],
+            ..Husky::default()
+        };
+        save_to(&file, &[pick("coddy", "kimi")], Some(vec![husky.clone()])).unwrap();
         let loaded = load_from(&file);
-        assert_eq!(loaded.len(), 2);
-        // no tmp file left behind by a hypothetical rewrite
+        assert_eq!(loaded.models, vec![pick("coddy", "kimi")]);
+        assert_eq!(loaded.huskies, vec![husky.clone()]);
+
+        save_to(&file, &[pick("codex", "gpt")], None).unwrap();
+        let loaded = load_from(&file);
+        assert_eq!(loaded.models, vec![pick("codex", "gpt")]);
+        assert_eq!(loaded.huskies, vec![husky]);
         assert!(!dir.join("fleet.json.tmp").exists());
+
+        save_to(&file, &[], Some(vec![])).unwrap();
+        let loaded = load_from(&file);
+        assert!(loaded.models.is_empty());
+        assert!(loaded.huskies.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn missing_file_is_empty_malformed_is_empty_not_a_panic() {
+    fn loads_legacy_fleets_and_discards_invalid_huskies_individually() {
+        let dir = tempdir("legacy");
+        let file = dir.join("fleet.json");
+        std::fs::write(&file, r#"{"models":[{"harness":"codex","model":"gpt"}]}"#).unwrap();
+        let loaded = load_from(&file);
+        assert_eq!(loaded.models, vec![pick("codex", "gpt")]);
+        assert!(loaded.huskies.is_empty());
+        std::fs::write(
+            &file,
+            r#"{"models":[{"harness":"codex","model":"gpt"}],"huskies":[
+            {"name":"compare","description":"personal"},
+            {"name":"compare","description":"duplicate"},
+            {"name":"utility","harness":"echo"},
+            {"name":"wrong-type","skills":"review"},
+            {"name":"relative","cwd":"my-repo"},
+            {"name":"good","cwd":"~/my-repo"}
+        ]}"#,
+        )
+        .unwrap();
+        let loaded = load_from(&file);
+        assert_eq!(loaded.models, vec![pick("codex", "gpt")]);
+        assert_eq!(
+            loaded
+                .huskies
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["compare", "good"]
+        );
+        assert_eq!(loaded.huskies[0].description.as_deref(), Some("personal"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_and_malformed_files_are_empty() {
         let dir = tempdir("malformed");
-        assert!(load_from(&dir.join("absent.json")).is_empty());
         let bad = dir.join("bad.json");
         std::fs::write(&bad, "{ not json").unwrap();
-        assert!(
-            load_from(&bad).is_empty(),
-            "malformed fleet is ignored, not fatal"
-        );
+        for path in [dir.join("absent.json"), bad] {
+            let loaded = load_from(&path);
+            assert!(loaded.models.is_empty());
+            assert!(loaded.huskies.is_empty());
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

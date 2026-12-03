@@ -63,7 +63,14 @@ pub struct Task {
     /// Unique id; referenced as `${steps.<id>.output}` and in `depends_on`.
     pub id: String,
     /// Which CLI agent runs this task: a harness id (built-in or user-defined).
+    #[serde(default)]
     pub harness: String,
+    /// Named Fleet preset. Kept as provenance after its fields are expanded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub husky: Option<String>,
+    /// Console rendering mode. Can also be set without a husky.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     /// Model id passed to the harness. Meaning is harness-specific; some
     /// harnesses cannot set it per run (see `Connector::supports_model_flag`).
     #[serde(skip_serializing_if = "Option::is_none")]

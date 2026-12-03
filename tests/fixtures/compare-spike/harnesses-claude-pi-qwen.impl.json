@@ -1,0 +1,2335 @@
+{
+ "fixture": "harnesses-claude-pi-qwen.impl",
+ "run_id": "harnesses-2dclaude-2dpi-2dqwen-1796127420128",
+ "flow": "harnesses-claude-pi-qwen",
+ "compare_node": "compare (hypothetical — no compare node ran; this spike played it)",
+ "offsets": "quotes[].start/end are UTF-16 code units into sources[].output (JS String.slice); start_byte/end_byte are UTF-8 bytes (Rust &str)",
+ "sources": [
+  {
+   "id": "claude-code",
+   "harness": "codex",
+   "model": "gpt-6.2-sol",
+   "attempt": "r0",
+   "path": "/srv/dev/zori-runs/harnesses-2dclaude-2dpi-2dqwen-1796127420128/tasks/claude-2dcode/r0/out.txt",
+   "output": "Создам отдельный worktree для `harness/claude-code`, сверю флаги установленного Claude Code и прослежу, как opencode сохраняет и возобновляет сессии.\n\nClaude Code 2.1.333 вернул JSONL с `session_id` и итоговым ответом. Установленный CLI также отдаёт список моделей через `initialize` без запроса к модели. Подключу этот список к `zori models` и сохраню настройки разрешений на повторных ходах.\n\nХарнесс подключён к запуску, каталогу и консоли. Проверки Rust уже идут. После них прогоню Haiku через `cargo run` и сверю ID первой попытки и продолжения в манифесте. Omut также отметил, что журнал проекта пора консолидировать. Это можно сделать отдельно.\n\nЖивой прогон прошёл. В терминале Haiku задал `ASK`, после ответа вспомнил контрольный токен, а манифест сохранил один `session_id` для обеих попыток. Отдельный прогон через API консоли подтвердил steering с тем же ID внутри своего запуска. `zori models claude` получил 14 вариантов от CLI.\n\nХарнесс `claude` добавлен. Локальный коммит `ec30127` (`Add the Claude Code harness`) в ветке `harness/claude-code`. Рабочее дерево чистое.\n\n### Реализация\n\n- `claude -p --model <alias-or-id> --output-format stream-json --verbose` получает промпт через stdin. По умолчанию используется `--permission-mode bypassPermissions`. Режим из `task.args` применяется и на первом запуске, и при `--resume <session_id>`. Флаги сверены с `claude --help` версии 2.1.333. [Коннектор](/srv/dev/zori-wt/claude-code/src/connectors.rs)\n- В JSONL ответ берётся из итогового `result.result`, а блоки `assistant.message.content` с типом `text` используются для `ASK` и сохранения частичного ответа. Первый непустой `session_id` из `init`, основного `assistant` или `result` сохраняется как `SessionRef::Claude`. Ошибка или обрыв стрима сохраняет `stdout.log`. [Захват](/srv/dev/zori-wt/claude-code/src/runner/capture.rs), [раннер](/srv/dev/zori-wt/claude-code/src/runner/run.rs), [состояние](/srv/dev/zori-wt/claude-code/src/state.rs)\n- `zori models claude` получил 14 моделей и алиасов через SDK `initialize` без отправки модельного запроса. При подстановке отсутствующего бинарника через `ZORI_CLAUDE_BIN` живой вызов показал `found=no`, а подсказка планировщика — `NOT installed`. [Модели](/srv/dev/zori-wt/claude-code/src/models.rs), [каталог](/srv/dev/zori-wt/claude-code/src/catalog.rs), [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/typescript#sdkcontrolinitializeresponse)\n- Обновлены [руководство](/srv/dev/zori-wt/claude-code/docs/guide.md), [скилл конфигурации](/srv/dev/zori-wt/claude-code/skills/zori-config.md) и [цвет в консоли](/srv/dev/zori-wt/claude-code/web/styles.css).\n\n### Проверки\n\n`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и `cargo test` прошли. Всего 235 библиотечных и 3 CLI-теста. Записанный стрим, ошибки и обрыв стрима покрыты тестами. Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости `tower-http`.\n\n**Живой smoke с Haiku 5.5** из worktree:\n\n```text\nZORI_RUNS_ROOT=target/claude-smoke/terminal-runs cargo run -- run target/claude-smoke/terminal.yml\n[smoke] ASK: Ready to recall?\n[smoke] done ZORI-LANTERN-42\nflow 'smoke-claude-terminal': 1 done, 0 failed, 0 skipped\n```\n\nМанифест обеих попыток содержит `e09c00b5-be57-4486-99c9-09869fcadccc`. При втором вызове Zori передал этот ID в `--resume` и сохранил переопределение `acceptEdits`.\n\nОтдельно `cargo run -- ui target/claude-smoke/ui.yml` с временными каталогами и `POST /api/runs/<id>/steer` дали `CLAUDE_READY` → `ZORI-ORCHARD-73`. Обе попытки консоли сохранили `11b3cfdf-03eb-4b5c-85f0-5d002161b120`.\n\n**Ограничения.** Для продолжения нужна сохранённая сессия Claude Code. Живая проверка охватывает версию 2.1.333, Haiku и API консоли.",
+   "metrics": {
+    "started_at": 1796137826,
+    "finished_at": 1796138431,
+    "secs": 605,
+    "turns": 1,
+    "attempts": 1
+   }
+  },
+  {
+   "id": "pi",
+   "harness": "devin",
+   "model": "claude-opus-5-5-high",
+   "attempt": "r0",
+   "path": "/srv/dev/zori-runs/harnesses-2dclaude-2dpi-2dqwen-1796127420128/tasks/pi/r0/out.txt",
+   "output": "Начинаю: создаю worktree и изучаю эталонный харнесс opencode.\n\nТеперь документация pi.\n\nNow runner code: run.rs around the tracked path, and capture.rs, exec.rs.\n\nDesign decided. Writing the code now, starting with `state.rs` and `connectors.rs`.\n\nNow connectors.rs: builtin, ENV_BIN, ids, model split, track/resume, steerable, parser.\n\nNow models.rs (listing via `pi --list-models`) and catalog.rs.\n\nNow the fixtures (built from pi's docs/json.md + message-types.md shapes).\n\nNow the connector unit tests.\n\nUnit tests pass. Now a tracked end-to-end test with a fake `pi` script, plus pi cases in the stream-verdict table.\n\nThe lost-session resume correctly turns into a fresh retry (new session id), so my lose-case assertions were wrong. Adjusting them to check the recorded attempt instead.\n\nNow docs, skill, styles.\n\nFull gate: fmt, clippy, tests.\n\nAll green (241 lib + 3 CLI). Now a live check of the \"not installed\" path with the built binary.\n\nPlanner brief shows pi as NOT installed. A quick dry-run to see the argv zori would spawn:\n\nNow the omut meta (log, brief \"Now\", thread for the pending live check).\n\nQuick review of the core diff before committing.\n\nNo git identity is configured, so I'm committing with the Devin identity for this one commit (`-c`, git config untouched).\n\nВетка `harness/pi` готова: одним коммитом `30db8ea` (от `main` @ `6bdf815`) добавлен харнесс pi на уровне opencode. Push не делал. На машине pi не установлен, поэтому всё, что касается вызова самого `pi`, проверено только тестами на поддельном `pi` и сверкой с документацией и исходниками pi v1.7.0.\n\n**Гейт:** `cargo fmt --check` чисто, `cargo clippy --all-targets -- -D warnings` завершается с кодом 0, `cargo test` даёт 241 lib + 3 cli, всё зелёное. Есть предупреждение манифеста `unused dependency tower-http`, оно было и до меня. Git-идентичность не настроена, поэтому коммит сделан через `git -c` от имени Devin, `git config` я не трогал. Если нужен другой автор, коммит можно переписать с `--amend --author`.\n\n## Файлы\n- `src/connectors.rs`:\n  - запись `pi` в `builtin()`, `ZORI_PI_BIN` в `ENV_BIN`, `pi` в `builtin_ids` и `steerable`;\n  - разбор модели в `plan()` (`pi_model_args`);\n  - `track_args`, `resume_plan` для `SessionRef::Pi`, парсер `parse_pi_jsonl`, юнит-тесты.\n- `src/state.rs`: новый вариант `SessionRef::Pi { sessions_dir, session_id }`. `src/runner/exec.rs`: он добавлен в `resumable`.\n- `src/runner/run.rs`: создание id сессии при первом запуске, ветка разбора `pi`, сохранение `stdout.log` при сбое. `src/runner/capture.rs`: строки `ASK:` из потока показываются по ходу работы.\n- `src/models.rs`: список моделей из `pi --list-models`, модель по умолчанию из `settings.json` pi. `src/catalog.rs`: описание и источник списка.\n- `docs/guide.md`, `skills/zori-config.md`, `README.md`, `web/styles.css` (цвет `.hz-pi`).\n- `tests/fixtures/pi/basic.jsonl`, `tests/fixtures/pi/tool-turn-retry.jsonl`.\n- `src/runner/tracked_tests.rs`: два случая pi в общей таблице проверки потоков и сквозной тест с поддельным `pi`.\n- `.omut/`: строка в log, абзац в «Now» брифа, тред `threads/pi-harness.md`.\n\n## Флаги и откуда они взяты\nРепозиторий pi переехал в `earendil-works/pi`, пакет `@earendil-works/pi-coding-agent`. Я сверял по `docs/cli.md`, `docs/json.md`, `docs/sessions.md`, `docs/message-types.md` и по исходникам: `cli/args.ts`, `main.ts`, `modes/print-mode.ts`, `cli/list-models.ts`, `core/model-resolver.ts`.\n\n- **`-p`** — один прогон и выход. **`--mode json`** — поток JSONL, при совместном использовании побеждает `-p`.\n- **Промпт идёт через stdin, а не аргументом.** Аргумент, начинающийся с `@`, pi читает как файл, даже после `--`. Кроме того, у одного аргумента в Linux лимит 128 КиБ. Содержимое stdin pi превращает в первое сообщение.\n- **`--provider` / `--model`.** `--provider` без `--model` pi не принимает.\n- **Сессии:** `--session-dir <каталог>` и `--session-id <id>`. Второй флаг «открывает сессию с таким id в текущем каталоге или создаёт её». В доках он описан как флаг для автоматизации.\n- **Модели:** `--list-models`.\n- Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов. Чужие проектные ресурсы из `.pi/` в режимах print/json не загружаются, задача может включить их через `args: [\"-a\"]`.\n\n## Как `model:` превращается в флаги\n- `provider/model` режется по первому `/`: получается `--provider <p> --model <m>`.\n  - Пример: `openrouter/anthropic/claude-haiku-4.5:high` → `--provider openrouter --model anthropic/claude-haiku-4.5:high`.\n  - Почему не передавать целиком в `--model`: pi считает префикс провайдера только подсказкой и может найти модель с таким полным id у другого провайдера. После разреза пара из списка выбирается точно.\n- Значение без `/` (`sonnet`, `sonnet:high`) уходит только в `--model`, дальше модель выбирает сам pi.\n- Пустая половина (`/x`, `p/`) — громкая ошибка.\n- В списке моделей строки таблицы превращаются в те же `provider/model`, так что их можно подставлять прямо в `model:`.\n\n## Формат событий, ответ и id сессии\n- **id сессии:** берётся из первой записи `{\"type\":\"session\",\"id\":…}`. При первом запуске zori сам задаёт id и передаёт `--session-dir <run>/sessions --session-id <id>`, pi повторяет его в заголовке.\n- **Возобновление:**\n  - то же `--session-dir`/`--session-id`, в том же рабочем каталоге;\n  - без `--model`, pi сам восстанавливает модель сессии;\n  - аргументы задачи передаются заново, потому что флаги вроде `--tools` и `--append-system-prompt` действуют только на один процесс.\n- **Ответ:** текстовые блоки из `message_end` с `role: assistant`. Финальный ответ — последнее такое сообщение, ровно так печатает `pi -p`.\n- **Ошибки:** в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока:\n  - `stopReason` `error`/`aborted` (с `errorMessage`) или `length` → ошибка;\n  - `auto_retry_end` с `success:false`;\n  - поток оборвался до `agent_end` → ошибка;\n  - успешный повтор после ошибки её снимает.\n- **Потерянная сессия:** если при возобновлении pi пишет «No project session found with id», значит, он создал новую сессию. Такая попытка считается неудачной, а не продолжением диалога, и watchdog начинает заново.\n\n## Проверено вживую (без pi)\n- `zori harnesses`: `pi … found=no cmd=pi -p prompt=Stdin`.\n- Бриф планировщика: `**pi** — NOT installed on this machine`. Проверял временным тестом, потом удалил.\n- `zori catalog`: `executable_found: false`, `supports_resume: true`.\n- `zori models pi`: понятная ошибка запуска.\n- `--dry-run` показывает правильный argv.\n\n## Проверено только тестами\n- Парсер на двух фикстурах. Они собраны мной из примеров `docs/json.md` и форм из `docs/message-types.md` (где в доках стоит `\"...\":\"...\"`, поля дописаны), это **не запись живого потока**. Плюс отдельные случаи ошибок и мусора в потоке.\n- Разбор модели, `track_args`, `resume_plan`, `ZORI_PI_BIN`, разбор `--list-models` и `settings.json`.\n- Сквозной тест с поддельным `pi`: усечённый первый ответ → подсказка watchdog → возобновление с тем же id, без `--model`, с повтором аргументов задачи, подсказка приходит через stdin; плюс случай потерянной сессии.\n\n## Не проверено вживую\n- Реальный запуск pi с `--provider`/`--model` и настоящий поток `--mode json`.\n- Возобновление, при котором агент помнит первый ход.\n- Точный текст предупреждения о ненайденной сессии и раскладка `--list-models` на установленной версии.\n- Поведение pi с промптом через stdin и `-p`.\n\nВсё это записано как следующий шаг в `.omut/threads/pi-harness.md`.\n\nОбщие списки (`builtin_ids`, `steerable`, `resumable`, список для `stdout.log`, таблицы в доках, `styles.css`) правят и ветки claude/qwen, так что при слиянии там почти наверняка будут конфликты. Их легко разрешить объединением строк.\n",
+   "metrics": {
+    "started_at": 1796138431,
+    "finished_at": 1796139218,
+    "secs": 787,
+    "turns": 1,
+    "attempts": 1
+   }
+  },
+  {
+   "id": "qwen-code",
+   "harness": "coddy",
+   "model": "neuraldeep/qwen3.8-27b",
+   "attempt": "t1796141617",
+   "path": "/srv/dev/zori-runs/harnesses-2dclaude-2dpi-2dqwen-1796127420128/tasks/qwen-2dcode/t1796141617/out.txt",
+   "output": "Принято: не долбить гейт дальше, собрать всё в понятный хендофф-материал для ревьюера. Проверю формат тредов в `.omut/threads/` и дочитаю недостающие места референса, чтобы записка была готова к механическому применению.\n\n\n\n\nОператор просит: не трогать дальше гейт, а оставить ревьюеру готовую записку, чтобы он поправил и прогнал. Штатный канал для этого в проекте — `.omut/threads/` (так требует AGENTS.md). Сначала посмотрю формат существующего треда и точные места вставки, чтобы записка была механически применимой.\n\n\n\n\nПонял — тогда штатный канал проекта для незавершённой работы это тред в `.omut/threads/` (требование AGENTS.md). Именно туда черкану ревьюеру готовый к применению хендофф. Пишу файл (запись файлов гейтом не блокируется, в отличие от `run_command`).\n\n\n\nЗапись файла-треда тоже отклонена гейтом (`write` → `permission denied by user`) — тот же системный отказ, что и с `run_command`. Повторять отклонённую запись не буду (это выглядело бы как обход гейта). Поэтому, как вы и просили — «черкни ревьюеру, он будет разбирать и прогонять», — отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру (или сохраните как `.omut/threads/harness-qwen-code.md`, когда запись снова заработает).\n\n---\n\n## Хендофф ревьюеру: харнесс `qwen` (Qwen Code)\n\n### Статус — честно\n**Ничего не реализовано.** `run_command` стабильно возвращал `permission denied by user` (даже после «Разрешаю» оператора; файла `permissions` в конфиге нет → дефолтный отказ). Поэтому worktree `/srv/dev/zori-wt/qwen-code` НЕ создан (в `/srv/dev/zori-wt` только `claude-code/` и `pi/`), ветки `harness/qwen-code`, файлов и коммитов нет. `write` в репозиторий тоже отклонён. Вживую не проверялось **ничего**: `qwen` не установлен, `--help` недоступен, `cargo` не запускался. Готово только чтение opencode-референса + сверка флагов с официальной документацией.\n\n### Подготовка\n```\ncd /srv/dev/zori && git worktree add /srv/dev/zori-wt/qwen-code -b harness/qwen-code main\n```\nРаботать только в этом worktree. Эталон — харнесс `opencode`.\n\n### Флаги (источник — официальные доки, НЕ `--help`; бинарник не установлен)\nСтраница **Headless Mode**, таблица «Configuration Options»: `https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/`\n\n| Ориентир | Реальный флаг | Статус |\n|---|---|---|\n| `-p` print | `--prompt`, `-p` (промпт — **значение** флага) | доки |\n| `--output-format` | `-o`: `text\\|json\\|stream-json` → **stream-json есть** | доки |\n| `-m` модель | `--model`, `-m` | доки |\n| `--yolo` | `--yolo`, `-y` (песочницу **не** включает) | доки |\n| continue/resume | `--continue`, `--resume [sessionId]` → **resume по id есть** | доки |\n\nСессии — project-scoped JSONL в `~/.qwen/projects/<sanitized-cwd>/chats`; cwd-флага у CLI нет → `cwd_flag: None` (cwd ставит раннер). ⚠️ Перед коммитом сверить раскладку полей stream-json с `qwen --help` установленной версии.\n\n### Resume и steering: **ON** (не отключать)\n`--resume <id>` существует → steering включается, как у opencode.\n- первый прогон: `qwen --model <m> -p \"<prompt>\" --yolo --output-format stream-json`\n- resume: `qwen --resume <id> --output-format stream-json --yolo -p \"<prompt>\"`, **без `--model`** (модель в сессии — зеркало codex/opencode), `bail!` на пустом id.\n- `steerable()`/`resumable()` → true. `--yolo` = аналог opencode `--auto` (раннер без оператора, D15): держать **последним** в `extra_args`, `replaceable_flags = [\"--yolo\",\"-y\",\"--approval-mode\"]`; опционально `env` `QWEN_CODE_SUPPRESS_YOLO_WARNING=1`. `--include-partial-messages` не включать.\n\n### Файлы к правке (уровень opencode, места подтверждены чтением)\n1. `src/connectors.rs`: ветка `builtin(\"qwen\")` (`command: [\"qwen\"]`, `model_flag: Some(\"--model\")`, `cwd_flag: None`, `prompt_via: Arg`, `prompt_arg: Some(\"-p\")`, `supports_model: true`, `extra_args: [\"--yolo\"]`, `replaceable_flags: [\"--yolo\",\"-y\",\"--approval-mode\"]`, `is_agent: true`); `ENV_BIN` `:67` → `(\"qwen\",\"ZORI_QWEN_BIN\")`; `builtin_ids()` `:76` → добавить `\"qwen\"`; `resume_plan` (у `:788`) → ветка `SessionRef::Qwen`; `steerable()` `:923` → добавить `\"qwen\"`; `parse_qwen_stream_jsonl`+`QwenEvent` рядом с `parse_opencode_jsonl` (`:926+`).\n2. `src/state.rs:119` → `Qwen { session_id: String }` (serde `kind`, kebab → `qwen`).\n3. `src/runner/capture.rs:137` → ветка `\"qwen\"` (agent_texts).\n4. `src/runner/run.rs:1595` → финальная ветка `\"qwen\"` (session handle, `is_error` → ошибка).\n5. `src/runner/exec.rs:69` → `SessionRef::Qwen` в `resumable`.\n6. `src/models.rs:92` → `\"qwen\"`. ⚠️ Команды списка моделей у Qwen Code в доках **нет** (в отличие от `opencode models`) → вернуть пустой `ModelList` с пометкой `model_source`, не паниковать.\n7. `src/catalog.rs:103` → описание `\"qwen\"`.\n8. `docs/guide.md:220` → строка таблицы `| qwen | ✅ | \\`qwen -m <id> -p \"<prompt>\" --output-format stream-json --yolo\\` — resume: \\`qwen --resume <id>\\` |` + сноска про `--yolo` (как opencode-абзац `:226`).\n9. `skills/zori-config.md` (`:49`, `:84`) → добавить `qwen`.\n10. `web/styles.css:116` → `.hz-qwen { color: #58c9b9; }` (не конфликтует: coddy #7ee2a8, codex #9cc6ff, opencode #f0b860, devin #c9a8ff).\n\nБинарника нет → qwen должен показываться как «NOT installed», как остальные. **CLI не ставить глобально** (npm -g).\n\n### Парсер + фикстура (из доков)\n```json\n{\"type\":\"system\",\"subtype\":\"session_start\",\"uuid\":\"u1\",\"session_id\":\"sess_abc\",\"model\":\"qwen3-coder-plus\"}\n{\"type\":\"assistant\",\"uuid\":\"u2\",\"session_id\":\"sess_abc\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"PONG\"}]}}\n{\"type\":\"assistant\",\"uuid\":\"u3\",\"session_id\":\"sess_abc\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_result\",\"content\":\"ignore me\"}]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"uuid\":\"u4\",\"session_id\":\"sess_abc\",\"is_error\":false,\"result\":\"PONG\"}\n```\n`parse_qwen_stream_jsonl` → `{ session_id, agent_texts, result_is_error }`: первое непустое `session_id` (первое выигрывает); `agent_texts` — только `assistant`→`message.content[]``type:\"text\"`→`.text`; терминация по `type:\"result\"`.\nТесты парсера: порядок+session_id; мусор (`hello\\n42\\n{broken` → пусто); «первый id выигрывает»; пропуск пустого id; `is_error:true`. Тесты коннектора: `plan` (порядок model→prompt), `resume` (по id, без `-m`, пустой id → `bail`), `track_args` (`--output-format stream-json`), `steerable` true, `apply_env_bin`.\n\n### Координация (важно)\n`claude` (Claude Code) и `pi` идут параллельно. Не трогать чужие харнесс-блоки. Коллизии возможны только в общих списках: `builtin_ids()`/`ENV_BIN`, `enum SessionRef`, таблица `docs/guide.md`, `skills/zori-config.md`, `.hz-*` в `styles.css`.\n\n### Чеклист перед коммитом\n`cargo fmt --check` · `cargo clippy --all-targets -- -D warnings` · `cargo test` · сверка флагов с `qwen --help` (если появится бинарник, иначе помечено «только доки») · в отчёте явно «вживую vs тесты» · коммит только в `harness/qwen-code`, **без push**.\n\n---\n\n### Мой вердикт по этому прогону\n**Не выполнено — заблокировано механизмом разрешений.** Ни worktree, ни ветки, ни файлов, ни коммитов; cargo не гонялся; вживую ничего не проверено. Всё, что было в моих силах без `run_command`/`write` (чтение референса + сверка флагов с доками), собрано в записку выше. Когда гейт откроется, спека применяется за один проход.\n",
+   "metrics": {
+    "started_at": 1796141617,
+    "finished_at": 1796141891,
+    "secs": 274,
+    "turns": 7,
+    "attempts": 3
+   }
+  }
+ ],
+ "prompt": "The sections below are the outputs of the nodes to compare.\nAll three sources got the same brief template (add a harness at parity with opencode: connectors, SessionRef, stream parser, models, catalog, docs, styles, tests; gate fmt/clippy/test; report what was verified live vs by tests). Only the target differs: claude-code → Claude Code harness `claude`, pi → pi harness `pi`, qwen-code → Qwen Code harness `qwen`.\n\n# claude-code\nСоздам отдельный worktree для `harness/claude-code`, сверю флаги установленного Claude Code и прослежу, как opencode сохраняет и возобновляет сессии.\n\nClaude Code 2.1.333 вернул JSONL с `session_id` и итоговым ответом. Установленный CLI также отдаёт список моделей через `initialize` без запроса к модели. Подключу этот список к `zori models` и сохраню настройки разрешений на повторных ходах.\n\nХарнесс подключён к запуску, каталогу и консоли. Проверки Rust уже идут. После них прогоню Haiku через `cargo run` и сверю ID первой попытки и продолжения в манифесте. Omut также отметил, что журнал проекта пора консолидировать. Это можно сделать отдельно.\n\nЖивой прогон прошёл. В терминале Haiku задал `ASK`, после ответа вспомнил контрольный токен, а манифест сохранил один `session_id` для обеих попыток. Отдельный прогон через API консоли подтвердил steering с тем же ID внутри своего запуска. `zori models claude` получил 14 вариантов от CLI.\n\nХарнесс `claude` добавлен. Локальный коммит `ec30127` (`Add the Claude Code harness`) в ветке `harness/claude-code`. Рабочее дерево чистое.\n\n### Реализация\n\n- `claude -p --model <alias-or-id> --output-format stream-json --verbose` получает промпт через stdin. По умолчанию используется `--permission-mode bypassPermissions`. Режим из `task.args` применяется и на первом запуске, и при `--resume <session_id>`. Флаги сверены с `claude --help` версии 2.1.333. [Коннектор](/srv/dev/zori-wt/claude-code/src/connectors.rs)\n- В JSONL ответ берётся из итогового `result.result`, а блоки `assistant.message.content` с типом `text` используются для `ASK` и сохранения частичного ответа. Первый непустой `session_id` из `init`, основного `assistant` или `result` сохраняется как `SessionRef::Claude`. Ошибка или обрыв стрима сохраняет `stdout.log`. [Захват](/srv/dev/zori-wt/claude-code/src/runner/capture.rs), [раннер](/srv/dev/zori-wt/claude-code/src/runner/run.rs), [состояние](/srv/dev/zori-wt/claude-code/src/state.rs)\n- `zori models claude` получил 14 моделей и алиасов через SDK `initialize` без отправки модельного запроса. При подстановке отсутствующего бинарника через `ZORI_CLAUDE_BIN` живой вызов показал `found=no`, а подсказка планировщика — `NOT installed`. [Модели](/srv/dev/zori-wt/claude-code/src/models.rs), [каталог](/srv/dev/zori-wt/claude-code/src/catalog.rs), [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/typescript#sdkcontrolinitializeresponse)\n- Обновлены [руководство](/srv/dev/zori-wt/claude-code/docs/guide.md), [скилл конфигурации](/srv/dev/zori-wt/claude-code/skills/zori-config.md) и [цвет в консоли](/srv/dev/zori-wt/claude-code/web/styles.css).\n\n### Проверки\n\n`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и `cargo test` прошли. Всего 235 библиотечных и 3 CLI-теста. Записанный стрим, ошибки и обрыв стрима покрыты тестами. Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости `tower-http`.\n\n**Живой smoke с Haiku 5.5** из worktree:\n\n```text\nZORI_RUNS_ROOT=target/claude-smoke/terminal-runs cargo run -- run target/claude-smoke/terminal.yml\n[smoke] ASK: Ready to recall?\n[smoke] done ZORI-LANTERN-42\nflow 'smoke-claude-terminal': 1 done, 0 failed, 0 skipped\n```\n\nМанифест обеих попыток содержит `e09c00b5-be57-4486-99c9-09869fcadccc`. При втором вызове Zori передал этот ID в `--resume` и сохранил переопределение `acceptEdits`.\n\nОтдельно `cargo run -- ui target/claude-smoke/ui.yml` с временными каталогами и `POST /api/runs/<id>/steer` дали `CLAUDE_READY` → `ZORI-ORCHARD-73`. Обе попытки консоли сохранили `11b3cfdf-03eb-4b5c-85f0-5d002161b120`.\n\n**Ограничения.** Для продолжения нужна сохранённая сессия Claude Code. Живая проверка охватывает версию 2.1.333, Haiku и API консоли.\n\n# pi\nНачинаю: создаю worktree и изучаю эталонный харнесс opencode.\n\nТеперь документация pi.\n\nNow runner code: run.rs around the tracked path, and capture.rs, exec.rs.\n\nDesign decided. Writing the code now, starting with `state.rs` and `connectors.rs`.\n\nNow connectors.rs: builtin, ENV_BIN, ids, model split, track/resume, steerable, parser.\n\nNow models.rs (listing via `pi --list-models`) and catalog.rs.\n\nNow the fixtures (built from pi's docs/json.md + message-types.md shapes).\n\nNow the connector unit tests.\n\nUnit tests pass. Now a tracked end-to-end test with a fake `pi` script, plus pi cases in the stream-verdict table.\n\nThe lost-session resume correctly turns into a fresh retry (new session id), so my lose-case assertions were wrong. Adjusting them to check the recorded attempt instead.\n\nNow docs, skill, styles.\n\nFull gate: fmt, clippy, tests.\n\nAll green (241 lib + 3 CLI). Now a live check of the \"not installed\" path with the built binary.\n\nPlanner brief shows pi as NOT installed. A quick dry-run to see the argv zori would spawn:\n\nNow the omut meta (log, brief \"Now\", thread for the pending live check).\n\nQuick review of the core diff before committing.\n\nNo git identity is configured, so I'm committing with the Devin identity for this one commit (`-c`, git config untouched).\n\nВетка `harness/pi` готова: одним коммитом `30db8ea` (от `main` @ `6bdf815`) добавлен харнесс pi на уровне opencode. Push не делал. На машине pi не установлен, поэтому всё, что касается вызова самого `pi`, проверено только тестами на поддельном `pi` и сверкой с документацией и исходниками pi v1.7.0.\n\n**Гейт:** `cargo fmt --check` чисто, `cargo clippy --all-targets -- -D warnings` завершается с кодом 0, `cargo test` даёт 241 lib + 3 cli, всё зелёное. Есть предупреждение манифеста `unused dependency tower-http`, оно было и до меня. Git-идентичность не настроена, поэтому коммит сделан через `git -c` от имени Devin, `git config` я не трогал. Если нужен другой автор, коммит можно переписать с `--amend --author`.\n\n## Файлы\n- `src/connectors.rs`:\n  - запись `pi` в `builtin()`, `ZORI_PI_BIN` в `ENV_BIN`, `pi` в `builtin_ids` и `steerable`;\n  - разбор модели в `plan()` (`pi_model_args`);\n  - `track_args`, `resume_plan` для `SessionRef::Pi`, парсер `parse_pi_jsonl`, юнит-тесты.\n- `src/state.rs`: новый вариант `SessionRef::Pi { sessions_dir, session_id }`. `src/runner/exec.rs`: он добавлен в `resumable`.\n- `src/runner/run.rs`: создание id сессии при первом запуске, ветка разбора `pi`, сохранение `stdout.log` при сбое. `src/runner/capture.rs`: строки `ASK:` из потока показываются по ходу работы.\n- `src/models.rs`: список моделей из `pi --list-models`, модель по умолчанию из `settings.json` pi. `src/catalog.rs`: описание и источник списка.\n- `docs/guide.md`, `skills/zori-config.md`, `README.md`, `web/styles.css` (цвет `.hz-pi`).\n- `tests/fixtures/pi/basic.jsonl`, `tests/fixtures/pi/tool-turn-retry.jsonl`.\n- `src/runner/tracked_tests.rs`: два случая pi в общей таблице проверки потоков и сквозной тест с поддельным `pi`.\n- `.omut/`: строка в log, абзац в «Now» брифа, тред `threads/pi-harness.md`.\n\n## Флаги и откуда они взяты\nРепозиторий pi переехал в `earendil-works/pi`, пакет `@earendil-works/pi-coding-agent`. Я сверял по `docs/cli.md`, `docs/json.md`, `docs/sessions.md`, `docs/message-types.md` и по исходникам: `cli/args.ts`, `main.ts`, `modes/print-mode.ts`, `cli/list-models.ts`, `core/model-resolver.ts`.\n\n- **`-p`** — один прогон и выход. **`--mode json`** — поток JSONL, при совместном использовании побеждает `-p`.\n- **Промпт идёт через stdin, а не аргументом.** Аргумент, начинающийся с `@`, pi читает как файл, даже после `--`. Кроме того, у одного аргумента в Linux лимит 128 КиБ. Содержимое stdin pi превращает в первое сообщение.\n- **`--provider` / `--model`.** `--provider` без `--model` pi не принимает.\n- **Сессии:** `--session-dir <каталог>` и `--session-id <id>`. Второй флаг «открывает сессию с таким id в текущем каталоге или создаёт её». В доках он описан как флаг для автоматизации.\n- **Модели:** `--list-models`.\n- Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов. Чужие проектные ресурсы из `.pi/` в режимах print/json не загружаются, задача может включить их через `args: [\"-a\"]`.\n\n## Как `model:` превращается в флаги\n- `provider/model` режется по первому `/`: получается `--provider <p> --model <m>`.\n  - Пример: `openrouter/anthropic/claude-haiku-4.5:high` → `--provider openrouter --model anthropic/claude-haiku-4.5:high`.\n  - Почему не передавать целиком в `--model`: pi считает префикс провайдера только подсказкой и может найти модель с таким полным id у другого провайдера. После разреза пара из списка выбирается точно.\n- Значение без `/` (`sonnet`, `sonnet:high`) уходит только в `--model`, дальше модель выбирает сам pi.\n- Пустая половина (`/x`, `p/`) — громкая ошибка.\n- В списке моделей строки таблицы превращаются в те же `provider/model`, так что их можно подставлять прямо в `model:`.\n\n## Формат событий, ответ и id сессии\n- **id сессии:** берётся из первой записи `{\"type\":\"session\",\"id\":…}`. При первом запуске zori сам задаёт id и передаёт `--session-dir <run>/sessions --session-id <id>`, pi повторяет его в заголовке.\n- **Возобновление:**\n  - то же `--session-dir`/`--session-id`, в том же рабочем каталоге;\n  - без `--model`, pi сам восстанавливает модель сессии;\n  - аргументы задачи передаются заново, потому что флаги вроде `--tools` и `--append-system-prompt` действуют только на один процесс.\n- **Ответ:** текстовые блоки из `message_end` с `role: assistant`. Финальный ответ — последнее такое сообщение, ровно так печатает `pi -p`.\n- **Ошибки:** в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока:\n  - `stopReason` `error`/`aborted` (с `errorMessage`) или `length` → ошибка;\n  - `auto_retry_end` с `success:false`;\n  - поток оборвался до `agent_end` → ошибка;\n  - успешный повтор после ошибки её снимает.\n- **Потерянная сессия:** если при возобновлении pi пишет «No project session found with id», значит, он создал новую сессию. Такая попытка считается неудачной, а не продолжением диалога, и watchdog начинает заново.\n\n## Проверено вживую (без pi)\n- `zori harnesses`: `pi … found=no cmd=pi -p prompt=Stdin`.\n- Бриф планировщика: `**pi** — NOT installed on this machine`. Проверял временным тестом, потом удалил.\n- `zori catalog`: `executable_found: false`, `supports_resume: true`.\n- `zori models pi`: понятная ошибка запуска.\n- `--dry-run` показывает правильный argv.\n\n## Проверено только тестами\n- Парсер на двух фикстурах. Они собраны мной из примеров `docs/json.md` и форм из `docs/message-types.md` (где в доках стоит `\"...\":\"...\"`, поля дописаны), это **не запись живого потока**. Плюс отдельные случаи ошибок и мусора в потоке.\n- Разбор модели, `track_args`, `resume_plan`, `ZORI_PI_BIN`, разбор `--list-models` и `settings.json`.\n- Сквозной тест с поддельным `pi`: усечённый первый ответ → подсказка watchdog → возобновление с тем же id, без `--model`, с повтором аргументов задачи, подсказка приходит через stdin; плюс случай потерянной сессии.\n\n## Не проверено вживую\n- Реальный запуск pi с `--provider`/`--model` и настоящий поток `--mode json`.\n- Возобновление, при котором агент помнит первый ход.\n- Точный текст предупреждения о ненайденной сессии и раскладка `--list-models` на установленной версии.\n- Поведение pi с промптом через stdin и `-p`.\n\nВсё это записано как следующий шаг в `.omut/threads/pi-harness.md`.\n\nОбщие списки (`builtin_ids`, `steerable`, `resumable`, список для `stdout.log`, таблицы в доках, `styles.css`) правят и ветки claude/qwen, так что при слиянии там почти наверняка будут конфликты. Их легко разрешить объединением строк.\n\n\n# qwen-code\nПринято: не долбить гейт дальше, собрать всё в понятный хендофф-материал для ревьюера. Проверю формат тредов в `.omut/threads/` и дочитаю недостающие места референса, чтобы записка была готова к механическому применению.\n\n\n\n\nОператор просит: не трогать дальше гейт, а оставить ревьюеру готовую записку, чтобы он поправил и прогнал. Штатный канал для этого в проекте — `.omut/threads/` (так требует AGENTS.md). Сначала посмотрю формат существующего треда и точные места вставки, чтобы записка была механически применимой.\n\n\n\n\nПонял — тогда штатный канал проекта для незавершённой работы это тред в `.omut/threads/` (требование AGENTS.md). Именно туда черкану ревьюеру готовый к применению хендофф. Пишу файл (запись файлов гейтом не блокируется, в отличие от `run_command`).\n\n\n\nЗапись файла-треда тоже отклонена гейтом (`write` → `permission denied by user`) — тот же системный отказ, что и с `run_command`. Повторять отклонённую запись не буду (это выглядело бы как обход гейта). Поэтому, как вы и просили — «черкни ревьюеру, он будет разбирать и прогонять», — отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру (или сохраните как `.omut/threads/harness-qwen-code.md`, когда запись снова заработает).\n\n---\n\n## Хендофф ревьюеру: харнесс `qwen` (Qwen Code)\n\n### Статус — честно\n**Ничего не реализовано.** `run_command` стабильно возвращал `permission denied by user` (даже после «Разрешаю» оператора; файла `permissions` в конфиге нет → дефолтный отказ). Поэтому worktree `/srv/dev/zori-wt/qwen-code` НЕ создан (в `/srv/dev/zori-wt` только `claude-code/` и `pi/`), ветки `harness/qwen-code`, файлов и коммитов нет. `write` в репозиторий тоже отклонён. Вживую не проверялось **ничего**: `qwen` не установлен, `--help` недоступен, `cargo` не запускался. Готово только чтение opencode-референса + сверка флагов с официальной документацией.\n\n### Подготовка\n```\ncd /srv/dev/zori && git worktree add /srv/dev/zori-wt/qwen-code -b harness/qwen-code main\n```\nРаботать только в этом worktree. Эталон — харнесс `opencode`.\n\n### Флаги (источник — официальные доки, НЕ `--help`; бинарник не установлен)\nСтраница **Headless Mode**, таблица «Configuration Options»: `https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/`\n\n| Ориентир | Реальный флаг | Статус |\n|---|---|---|\n| `-p` print | `--prompt`, `-p` (промпт — **значение** флага) | доки |\n| `--output-format` | `-o`: `text\\|json\\|stream-json` → **stream-json есть** | доки |\n| `-m` модель | `--model`, `-m` | доки |\n| `--yolo` | `--yolo`, `-y` (песочницу **не** включает) | доки |\n| continue/resume | `--continue`, `--resume [sessionId]` → **resume по id есть** | доки |\n\nСессии — project-scoped JSONL в `~/.qwen/projects/<sanitized-cwd>/chats`; cwd-флага у CLI нет → `cwd_flag: None` (cwd ставит раннер). ⚠️ Перед коммитом сверить раскладку полей stream-json с `qwen --help` установленной версии.\n\n### Resume и steering: **ON** (не отключать)\n`--resume <id>` существует → steering включается, как у opencode.\n- первый прогон: `qwen --model <m> -p \"<prompt>\" --yolo --output-format stream-json`\n- resume: `qwen --resume <id> --output-format stream-json --yolo -p \"<prompt>\"`, **без `--model`** (модель в сессии — зеркало codex/opencode), `bail!` на пустом id.\n- `steerable()`/`resumable()` → true. `--yolo` = аналог opencode `--auto` (раннер без оператора, D15): держать **последним** в `extra_args`, `replaceable_flags = [\"--yolo\",\"-y\",\"--approval-mode\"]`; опционально `env` `QWEN_CODE_SUPPRESS_YOLO_WARNING=1`. `--include-partial-messages` не включать.\n\n### Файлы к правке (уровень opencode, места подтверждены чтением)\n1. `src/connectors.rs`: ветка `builtin(\"qwen\")` (`command: [\"qwen\"]`, `model_flag: Some(\"--model\")`, `cwd_flag: None`, `prompt_via: Arg`, `prompt_arg: Some(\"-p\")`, `supports_model: true`, `extra_args: [\"--yolo\"]`, `replaceable_flags: [\"--yolo\",\"-y\",\"--approval-mode\"]`, `is_agent: true`); `ENV_BIN` `:67` → `(\"qwen\",\"ZORI_QWEN_BIN\")`; `builtin_ids()` `:76` → добавить `\"qwen\"`; `resume_plan` (у `:788`) → ветка `SessionRef::Qwen`; `steerable()` `:923` → добавить `\"qwen\"`; `parse_qwen_stream_jsonl`+`QwenEvent` рядом с `parse_opencode_jsonl` (`:926+`).\n2. `src/state.rs:119` → `Qwen { session_id: String }` (serde `kind`, kebab → `qwen`).\n3. `src/runner/capture.rs:137` → ветка `\"qwen\"` (agent_texts).\n4. `src/runner/run.rs:1595` → финальная ветка `\"qwen\"` (session handle, `is_error` → ошибка).\n5. `src/runner/exec.rs:69` → `SessionRef::Qwen` в `resumable`.\n6. `src/models.rs:92` → `\"qwen\"`. ⚠️ Команды списка моделей у Qwen Code в доках **нет** (в отличие от `opencode models`) → вернуть пустой `ModelList` с пометкой `model_source`, не паниковать.\n7. `src/catalog.rs:103` → описание `\"qwen\"`.\n8. `docs/guide.md:220` → строка таблицы `| qwen | ✅ | \\`qwen -m <id> -p \"<prompt>\" --output-format stream-json --yolo\\` — resume: \\`qwen --resume <id>\\` |` + сноска про `--yolo` (как opencode-абзац `:226`).\n9. `skills/zori-config.md` (`:49`, `:84`) → добавить `qwen`.\n10. `web/styles.css:116` → `.hz-qwen { color: #58c9b9; }` (не конфликтует: coddy #7ee2a8, codex #9cc6ff, opencode #f0b860, devin #c9a8ff).\n\nБинарника нет → qwen должен показываться как «NOT installed», как остальные. **CLI не ставить глобально** (npm -g).\n\n### Парсер + фикстура (из доков)\n```json\n{\"type\":\"system\",\"subtype\":\"session_start\",\"uuid\":\"u1\",\"session_id\":\"sess_abc\",\"model\":\"qwen3-coder-plus\"}\n{\"type\":\"assistant\",\"uuid\":\"u2\",\"session_id\":\"sess_abc\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"PONG\"}]}}\n{\"type\":\"assistant\",\"uuid\":\"u3\",\"session_id\":\"sess_abc\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_result\",\"content\":\"ignore me\"}]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"uuid\":\"u4\",\"session_id\":\"sess_abc\",\"is_error\":false,\"result\":\"PONG\"}\n```\n`parse_qwen_stream_jsonl` → `{ session_id, agent_texts, result_is_error }`: первое непустое `session_id` (первое выигрывает); `agent_texts` — только `assistant`→`message.content[]``type:\"text\"`→`.text`; терминация по `type:\"result\"`.\nТесты парсера: порядок+session_id; мусор (`hello\\n42\\n{broken` → пусто); «первый id выигрывает»; пропуск пустого id; `is_error:true`. Тесты коннектора: `plan` (порядок model→prompt), `resume` (по id, без `-m`, пустой id → `bail`), `track_args` (`--output-format stream-json`), `steerable` true, `apply_env_bin`.\n\n### Координация (важно)\n`claude` (Claude Code) и `pi` идут параллельно. Не трогать чужие харнесс-блоки. Коллизии возможны только в общих списках: `builtin_ids()`/`ENV_BIN`, `enum SessionRef`, таблица `docs/guide.md`, `skills/zori-config.md`, `.hz-*` в `styles.css`.\n\n### Чеклист перед коммитом\n`cargo fmt --check` · `cargo clippy --all-targets -- -D warnings` · `cargo test` · сверка флагов с `qwen --help` (если появится бинарник, иначе помечено «только доки») · в отчёте явно «вживую vs тесты» · коммит только в `harness/qwen-code`, **без push**.\n\n---\n\n### Мой вердикт по этому прогону\n**Не выполнено — заблокировано механизмом разрешений.** Ни worktree, ни ветки, ни файлов, ни коммитов; cargo не гонялся; вживую ничего не проверено. Всё, что было в моих силах без `run_command`/`write` (чтение референса + сверка флагов с доками), собрано в записку выше. Когда гейт откроется, спека применяется за один проход.\n\n\n# Skill: compare\n\nSeveral agents answered the same input. Each `# <node>` section above is one\nagent's complete output; the section name is that agent's **source id**. A\n`# ` heading *inside* an agent's output (`# Review verdict`, `# Plan`) is part\nof that output, not another source. Your\njob is to let the operator **see the difference** between the answers. You are\nnot a judge: never say who is right, better or more complete. Describe.\n\n## What to find\n\nAn **idea** is one point a reader could compare across answers: a decision, a\nfinding, a claim, a risk, a verification fact, a proposed next step.\n\n- **shared** — every source addresses the point;\n- **partial** — at least two sources, but not all (impossible with two sources);\n- **orphan** — exactly one source has it.\n\nIf sources address the same point **differently** (stdin vs argument, \"passed\"\nvs \"never ran\"), it is still one idea: give every source's quote and say how\nthey differ in `note`. Contradictions are the most useful ideas — keep them.\n\nBefore you call something an orphan, re-read the other outputs for the same\npoint in other words. Fold boilerplate that the input itself demanded (\"did not\npush\", \"ran the gate\") into at most one idea, unless the sources differ on it.\n\nAim for 8–20 ideas. Fewer, sharper ideas beat a long list.\n\n## Quotes — the part zori checks mechanically\n\nEvery idea carries, for each source that has it, **one quote copied from that\nsource's own section**. zori searches for it in that output and highlights it;\na quote it cannot find is sent back to you to fix.\n\n1. **Copy, never retype.** The quote is a contiguous piece of the source text,\n   character for character: same words, same language, same punctuation, same\n   backticks and `**`. Do not translate, fix typos, expand abbreviations,\n   change quotes or dashes, or \"clean up\" markdown.\n2. **One line, one span.** Never cross a line break, a list item, a table cell\n   or a code-block line. No `...` / `…` to join two pieces — pick the one piece\n   that shows the idea.\n3. **4–25 words.** Long enough to be unique in that output (if the phrase\n   appears twice, e.g. in a progress note and in the final report, extend it\n   or quote the final report), short enough to be one clause.\n4. **The quote shows the idea by itself.** Someone who sees only the highlighted\n   fragment must recognise the idea. Quote the sentence that says it, not a\n   neighbouring one. Start at the subject: no leading \"it\", \"this\", \"that\"\n   whose referent is outside the quote, and not a bare file name or link.\n5. **Only that source.** Never quote the input, another source's section, a\n   `# Skill` section, or your own analysis. Prefer the final report over\n   \"I'll now…\" progress narration.\n6. **Valid JSON string.** Escape `\"` as `\\\"` and `\\` as `\\\\`. Prefer fragments\n   without double quotes when an equally good one exists.\n\n## Answer format\n\nFirst a short human-readable analysis in the language of the sources (a few\nparagraphs: the main differences in approach and outcome, then anything\nsurprising). Then **exactly one** fenced block tagged `zori-compare` with JSON,\nand nothing after it:\n\n```zori-compare\n{\n  \"sources\": [\"<source id>\", \"<source id>\"],\n  \"ideas\": [\n    {\n      \"id\": \"i1\",\n      \"kind\": \"shared\",\n      \"title\": \"<≤ 60 chars, names the point>\",\n      \"note\": \"<optional, ≤ 160 chars: how the sources differ on it>\",\n      \"quotes\": {\n        \"<source id>\": \"<verbatim quote>\",\n        \"<source id>\": \"<verbatim quote>\"\n      }\n    }\n  ]\n}\n```\n\n- `sources` lists every `# <node>` section, in order.\n- `quotes` has one key per source that has the idea; `kind` must match it\n  (all sources → `shared`, one → `orphan`, otherwise `partial`).\n- `id`s are `i1`, `i2`, … in order: shared first, then partial, then orphans\n  grouped by source in `sources` order.\n- Plain JSON: no comments, no trailing commas.\n\n## When zori sends quotes back\n\nIf zori replies that some quotes were not found, answer with the **whole**\n`zori-compare` block again, same ideas and ids, changing only the listed\nquotes: copy a fragment that really is in that source's section (zori shows the\nclosest text it found — use it only if it says the same thing). If the source\ndoes not actually say it, drop that source from the idea (and fix its `kind`)\nrather than inventing a quote. No new analysis is needed in that reply.\n\nLater the operator may select text and ask you about it. Answer in prose; send\na new `zori-compare` block only if your ideas actually change, and then send it\nwhole — the last block you sent is the one zori shows.\n",
+ "reply": "## Где расходятся claude-code, pi и qwen-code\n\nШаблон задачи один, исходы — три разных. **claude-code** (codex) довёл харнесс `claude` до коммита и живого smoke с Haiku. **pi** (devin) закоммитил харнесс `pi`, но pi на машине нет, поэтому всё про сам CLI проверено тестами на поддельном `pi` и по документации. **qwen-code** (coddy) ничего не реализовал: гейт разрешений отклонял команды и запись, и вместо кода он отдал ревьюеру хендофф-записку.\n\nОтсюда главное различие: одни и те же пункты (промпт, сессии, модели, обход разрешений, проверки) у claude-code и pi описаны как сделанное, а у qwen-code — как план. По сути решений тоже есть расхождения: промпт через stdin у claude-code и pi против значения `-p` у qwen-code; список моделей из CLI у claude-code и pi против «команды нет» у qwen-code; фикстура из записанного стрима только у claude-code.\n\npi и qwen-code сходятся в том, что при resume `--model` не передаётся, и оба ждут конфликтов в общих списках при слиянии. Только у pi — разбор `provider/model` и политика «потерянная сессия = неудачная попытка»; только у claude-code — проверка steering через API консоли и перенос режима разрешений на resume.\n\n```zori-compare\n{\n  \"sources\": [\"claude-code\", \"pi\", \"qwen-code\"],\n  \"ideas\": [\n    {\"id\": \"i1\", \"kind\": \"shared\", \"title\": \"Как передаётся промпт\",\n     \"note\": \"claude-code и pi — через stdin; qwen-code — значением флага -p\",\n     \"quotes\": {\n       \"claude-code\": \"`claude -p --model <alias-or-id> --output-format stream-json --verbose` получает промпт через stdin.\",\n       \"pi\": \"**Промпт идёт через stdin, а не аргументом.** Аргумент, начинающийся с `@`, pi читает как файл\",\n       \"qwen-code\": \"`--prompt`, `-p` (промпт — **значение** флага)\"}},\n    {\"id\": \"i2\", \"kind\": \"shared\", \"title\": \"id сессии берётся из стрима, первый выигрывает\",\n     \"quotes\": {\n       \"claude-code\": \"Первый непустой `session_id` из `init`, основного `assistant` или `result` сохраняется как `SessionRef::Claude`.\",\n       \"pi\": \"**id сессии:** берётся из первой записи `{\\\"type\\\":\\\"session\\\",\\\"id\\\":…}`\",\n       \"qwen-code\": \"первое непустое `session_id` (первое выигрывает)\"}},\n    {\"id\": \"i3\", \"kind\": \"shared\", \"title\": \"Механизм возобновления сессии\",\n     \"note\": \"claude-code и qwen-code — --resume <id>; pi — пара --session-dir/--session-id, id задаёт сам zori\",\n     \"quotes\": {\n       \"claude-code\": \"При втором вызове Zori передал этот ID в `--resume` и сохранил переопределение `acceptEdits`.\",\n       \"pi\": \"При первом запуске zori сам задаёт id и передаёт `--session-dir <run>/sessions --session-id <id>`, pi повторяет его в заголовке.\",\n       \"qwen-code\": \"`--resume <id>` существует → steering включается, как у opencode.\"}},\n    {\"id\": \"i4\", \"kind\": \"shared\", \"title\": \"«NOT installed» без бинарника\",\n     \"note\": \"claude-code и pi проверили на отсутствующем бинарнике; у qwen-code это требование к реализации\",\n     \"quotes\": {\n       \"claude-code\": \"живой вызов показал `found=no`, а подсказка планировщика — `NOT installed`\",\n       \"pi\": \"Бриф планировщика: `**pi** — NOT installed on this machine`.\",\n       \"qwen-code\": \"Бинарника нет → qwen должен показываться как «NOT installed», как остальные.\"}},\n    {\"id\": \"i5\", \"kind\": \"shared\", \"title\": \"Обход разрешений\",\n     \"note\": \"claude-code — bypassPermissions по умолчанию; pi — флаг не нужен; qwen-code — --yolo последним аргументом\",\n     \"quotes\": {\n       \"claude-code\": \"По умолчанию используется `--permission-mode bypassPermissions`.\",\n       \"pi\": \"Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов.\",\n       \"qwen-code\": \"`--yolo` = аналог opencode `--auto` (раннер без оператора, D15)\"}},\n    {\"id\": \"i6\", \"kind\": \"shared\", \"title\": \"Откуда берётся список моделей\",\n     \"note\": \"claude-code — SDK initialize; pi — pi --list-models; qwen-code — команды нет, пустой список\",\n     \"quotes\": {\n       \"claude-code\": \"`zori models claude` получил 14 моделей и алиасов через SDK `initialize` без отправки модельного запроса.\",\n       \"pi\": \"`src/models.rs`: список моделей из `pi --list-models`, модель по умолчанию из `settings.json` pi.\",\n       \"qwen-code\": \"Команды списка моделей у Qwen Code в доках **нет** (в отличие от `opencode models`)\"}},\n    {\"id\": \"i7\", \"kind\": \"shared\", \"title\": \"Что проверено вживую\",\n     \"note\": \"claude-code — живой прогон с Haiku; pi — только тесты на поддельном pi; qwen-code — ничего\",\n     \"quotes\": {\n       \"claude-code\": \"Живой прогон прошёл. В терминале Haiku задал `ASK`, после ответа вспомнил контрольный токен\",\n       \"pi\": \"всё, что касается вызова самого `pi`, проверено только тестами на поддельном `pi` и сверкой с документацией и исходниками pi v1.7.0\",\n       \"qwen-code\": \"Вживую не проверялось **ничего**: `qwen` не установлен, `--help` недоступен, `cargo` не запускался.\"}},\n    {\"id\": \"i8\", \"kind\": \"shared\", \"title\": \"Гейт fmt / clippy / test\",\n     \"note\": \"claude-code 235+3 и pi 241+3 зелёные; у qwen-code cargo не запускался\",\n     \"quotes\": {\n       \"claude-code\": \"`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и `cargo test` прошли. Всего 235 библиотечных и 3 CLI-теста.\",\n       \"pi\": \"`cargo test` даёт 241 lib + 3 cli, всё зелёное\",\n       \"qwen-code\": \"Ни worktree, ни ветки, ни файлов, ни коммитов; cargo не гонялся; вживую ничего не проверено.\"}},\n    {\"id\": \"i9\", \"kind\": \"shared\", \"title\": \"Откуда образец стрима для тестов парсера\",\n     \"note\": \"claude-code — записанный стрим; pi и qwen-code — собран по документации\",\n     \"quotes\": {\n       \"claude-code\": \"Записанный стрим, ошибки и обрыв стрима покрыты тестами.\",\n       \"pi\": \"Они собраны мной из примеров `docs/json.md` и форм из `docs/message-types.md`\",\n       \"qwen-code\": \"Парсер + фикстура (из доков)\"}},\n    {\"id\": \"i10\", \"kind\": \"shared\", \"title\": \"Ошибка в потоке — ошибка узла\",\n     \"note\": \"pi отдельно подчёркивает, что код выхода 0 ничего не значит\",\n     \"quotes\": {\n       \"claude-code\": \"Ошибка или обрыв стрима сохраняет `stdout.log`.\",\n       \"pi\": \"в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока\",\n       \"qwen-code\": \"финальная ветка `\\\"qwen\\\"` (session handle, `is_error` → ошибка)\"}},\n    {\"id\": \"i11\", \"kind\": \"partial\", \"title\": \"При resume --model не передаётся\",\n     \"quotes\": {\n       \"pi\": \"без `--model`, pi сам восстанавливает модель сессии;\",\n       \"qwen-code\": \"**без `--model`** (модель в сессии — зеркало codex/opencode)\"}},\n    {\"id\": \"i12\", \"kind\": \"partial\", \"title\": \"Старое предупреждение tower-http\",\n     \"quotes\": {\n       \"claude-code\": \"Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости `tower-http`.\",\n       \"pi\": \"Есть предупреждение манифеста `unused dependency tower-http`, оно было и до меня.\"}},\n    {\"id\": \"i13\", \"kind\": \"partial\", \"title\": \"Конфликты в общих списках при слиянии\",\n     \"quotes\": {\n       \"pi\": \"так что при слиянии там почти наверняка будут конфликты\",\n       \"qwen-code\": \"Коллизии возможны только в общих списках\"}},\n    {\"id\": \"i14\", \"kind\": \"partial\", \"title\": \"ASK из потока виден по ходу работы\",\n     \"quotes\": {\n       \"claude-code\": \"блоки `assistant.message.content` с типом `text` используются для `ASK` и сохранения частичного ответа\",\n       \"pi\": \"`src/runner/capture.rs`: строки `ASK:` из потока показываются по ходу работы.\"}},\n    {\"id\": \"i15\", \"kind\": \"orphan\", \"title\": \"Steering проверен через API консоли\",\n     \"quotes\": {\n       \"claude-code\": \"Отдельный прогон через API консоли подтвердил steering с тем же ID внутри своего запуска.\"}},\n    {\"id\": \"i16\", \"kind\": \"orphan\", \"title\": \"Режим разрешений из task.args переносится на resume\",\n     \"quotes\": {\n       \"claude-code\": \"Режим из `task.args` применяется и на первом запуске, и при `--resume <session_id>`.\"}},\n    {\"id\": \"i17\", \"kind\": \"orphan\", \"title\": \"provider/model режется по первому /\",\n     \"quotes\": {\n       \"pi\": \"`provider/model` режется по первому `/`: получается `--provider <p> --model <m>`.\"}},\n    {\"id\": \"i18\", \"kind\": \"orphan\", \"title\": \"Потерянная сессия — неудачная попытка\",\n     \"quotes\": {\n       \"pi\": \"**Потерянная сессия:** если при возобновлении pi пишет «No project session found with id», значит, он создал новую сессию.\"}},\n    {\"id\": \"i19\", \"kind\": \"orphan\", \"title\": \"Ничего не сделано: гейт разрешений\",\n     \"quotes\": {\n       \"qwen-code\": \"`run_command` стабильно возвращал `permission denied by user` (даже после «Разрешаю» оператора\"}},\n    {\"id\": \"i20\", \"kind\": \"orphan\", \"title\": \"Хендофф-записка вместо кода\",\n     \"quotes\": {\n       \"qwen-code\": \"отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру\"}}\n  ]\n}\n```\n",
+ "report": {
+  "run_id": "harnesses-2dclaude-2dpi-2dqwen-1796127420128",
+  "node": "compare",
+  "status": "ok",
+  "errors": [],
+  "warnings": [],
+  "analysis": "## Где расходятся claude-code, pi и qwen-code\n\nШаблон задачи один, исходы — три разных. **claude-code** (codex) довёл харнесс `claude` до коммита и живого smoke с Haiku. **pi** (devin) закоммитил харнесс `pi`, но pi на машине нет, поэтому всё про сам CLI проверено тестами на поддельном `pi` и по документации. **qwen-code** (coddy) ничего не реализовал: гейт разрешений отклонял команды и запись, и вместо кода он отдал ревьюеру хендофф-записку.\n\nОтсюда главное различие: одни и те же пункты (промпт, сессии, модели, обход разрешений, проверки) у claude-code и pi описаны как сделанное, а у qwen-code — как план. По сути решений тоже есть расхождения: промпт через stdin у claude-code и pi против значения `-p` у qwen-code; список моделей из CLI у claude-code и pi против «команды нет» у qwen-code; фикстура из записанного стрима только у claude-code.\n\npi и qwen-code сходятся в том, что при resume `--model` не передаётся, и оба ждут конфликтов в общих списках при слиянии. Только у pi — разбор `provider/model` и политика «потерянная сессия = неудачная попытка»; только у claude-code — проверка steering через API консоли и перенос режима разрешений на resume.",
+  "sources": [
+   "claude-code",
+   "pi",
+   "qwen-code"
+  ],
+  "ideas": [
+   {
+    "id": "i1",
+    "kind": "shared",
+    "title": "Как передаётся промпт",
+    "note": "claude-code и pi — через stdin; qwen-code — значением флага -p",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "`claude -p --model <alias-or-id> --output-format stream-json --verbose` получает промпт через stdin.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1103,
+      "end": 1203,
+      "start_byte": 1763,
+      "end_byte": 1882,
+      "occurrences": 1,
+      "words": 15,
+      "chars": 100
+     },
+     {
+      "source": "pi",
+      "text": "**Промпт идёт через stdin, а не аргументом.** Аргумент, начинающийся с `@`, pi читает как файл",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3535,
+      "end": 3629,
+      "start_byte": 4391,
+      "end_byte": 4547,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 94
+     },
+     {
+      "source": "qwen-code",
+      "text": "`--prompt`, `-p` (промпт — **значение** флага)",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2305,
+      "end": 2351,
+      "start_byte": 3617,
+      "end_byte": 3684,
+      "occurrences": 1,
+      "words": 5,
+      "chars": 46
+     }
+    ]
+   },
+   {
+    "id": "i2",
+    "kind": "shared",
+    "title": "id сессии берётся из стрима, первый выигрывает",
+    "note": null,
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "Первый непустой `session_id` из `init`, основного `assistant` или `result` сохраняется как `SessionRef::Claude`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1622,
+      "end": 1734,
+      "start_byte": 2468,
+      "end_byte": 2622,
+      "occurrences": 1,
+      "words": 13,
+      "chars": 112
+     },
+     {
+      "source": "pi",
+      "text": "**id сессии:** берётся из первой записи `{\"type\":\"session\",\"id\":…}`",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5021,
+      "end": 5088,
+      "start_byte": 6679,
+      "end_byte": 6775,
+      "occurrences": 1,
+      "words": 9,
+      "chars": 67
+     },
+     {
+      "source": "qwen-code",
+      "text": "первое непустое `session_id` (первое выигрывает)",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5825,
+      "end": 5873,
+      "start_byte": 7819,
+      "end_byte": 7897,
+      "occurrences": 1,
+      "words": 5,
+      "chars": 48
+     }
+    ]
+   },
+   {
+    "id": "i3",
+    "kind": "shared",
+    "title": "Механизм возобновления сессии",
+    "note": "claude-code и qwen-code — --resume <id>; pi — пара --session-dir/--session-id, id задаёт сам zori",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "При втором вызове Zori передал этот ID в `--resume` и сохранил переопределение `acceptEdits`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3258,
+      "end": 3351,
+      "start_byte": 4579,
+      "end_byte": 4723,
+      "occurrences": 1,
+      "words": 13,
+      "chars": 93
+     },
+     {
+      "source": "pi",
+      "text": "При первом запуске zori сам задаёт id и передаёт `--session-dir <run>/sessions --session-id <id>`, pi повторяет его в заголовке.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5090,
+      "end": 5218,
+      "start_byte": 6777,
+      "end_byte": 6961,
+      "occurrences": 1,
+      "words": 21,
+      "chars": 128
+     },
+     {
+      "source": "qwen-code",
+      "text": "`--resume <id>` существует → steering включается, как у opencode.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2916,
+      "end": 2981,
+      "start_byte": 4410,
+      "end_byte": 4501,
+      "occurrences": 1,
+      "words": 8,
+      "chars": 65
+     }
+    ]
+   },
+   {
+    "id": "i4",
+    "kind": "shared",
+    "title": "«NOT installed» без бинарника",
+    "note": "claude-code и pi проверили на отсутствующем бинарнике; у qwen-code это требование к реализации",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "живой вызов показал `found=no`, а подсказка планировщика — `NOT installed`",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2131,
+      "end": 2205,
+      "start_byte": 3166,
+      "end_byte": 3281,
+      "occurrences": 1,
+      "words": 10,
+      "chars": 74
+     },
+     {
+      "source": "pi",
+      "text": "Бриф планировщика: `**pi** — NOT installed on this machine`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 6273,
+      "end": 6333,
+      "start_byte": 8552,
+      "end_byte": 8630,
+      "occurrences": 1,
+      "words": 8,
+      "chars": 60
+     },
+     {
+      "source": "qwen-code",
+      "text": "Бинарника нет → qwen должен показываться как «NOT installed», как остальные.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5098,
+      "end": 5174,
+      "start_byte": 7002,
+      "end_byte": 7127,
+      "occurrences": 1,
+      "words": 10,
+      "chars": 76
+     }
+    ]
+   },
+   {
+    "id": "i5",
+    "kind": "shared",
+    "title": "Обход разрешений",
+    "note": "claude-code — bypassPermissions по умолчанию; pi — флаг не нужен; qwen-code — --yolo последним аргументом",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "По умолчанию используется `--permission-mode bypassPermissions`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1204,
+      "end": 1268,
+      "start_byte": 1883,
+      "end_byte": 1970,
+      "occurrences": 1,
+      "words": 6,
+      "chars": 64
+     },
+     {
+      "source": "pi",
+      "text": "Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4048,
+      "end": 4142,
+      "start_byte": 5177,
+      "end_byte": 5348,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 94
+     },
+     {
+      "source": "qwen-code",
+      "text": "`--yolo` = аналог opencode `--auto` (раннер без оператора, D15)",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3270,
+      "end": 3333,
+      "start_byte": 4837,
+      "end_byte": 4924,
+      "occurrences": 1,
+      "words": 8,
+      "chars": 63
+     }
+    ]
+   },
+   {
+    "id": "i6",
+    "kind": "shared",
+    "title": "Откуда берётся список моделей",
+    "note": "claude-code — SDK initialize; pi — pi --list-models; qwen-code — команды нет, пустой список",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "`zori models claude` получил 14 моделей и алиасов через SDK `initialize` без отправки модельного запроса.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1960,
+      "end": 2065,
+      "start_byte": 2898,
+      "end_byte": 3058,
+      "occurrences": 1,
+      "words": 15,
+      "chars": 105
+     },
+     {
+      "source": "pi",
+      "text": "`src/models.rs`: список моделей из `pi --list-models`, модель по умолчанию из `settings.json` pi.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2597,
+      "end": 2694,
+      "start_byte": 3180,
+      "end_byte": 3311,
+      "occurrences": 1,
+      "words": 16,
+      "chars": 97
+     },
+     {
+      "source": "qwen-code",
+      "text": "Команды списка моделей у Qwen Code в доках **нет** (в отличие от `opencode models`)",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4490,
+      "end": 4573,
+      "start_byte": 6247,
+      "end_byte": 6370,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 83
+     }
+    ]
+   },
+   {
+    "id": "i7",
+    "kind": "shared",
+    "title": "Что проверено вживую",
+    "note": "claude-code — живой прогон с Haiku; pi — только тесты на поддельном pi; qwen-code — ничего",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "Живой прогон прошёл. В терминале Haiku задал `ASK`, после ответа вспомнил контрольный токен",
+      "match": "exact",
+      "score": 1.0,
+      "start": 653,
+      "end": 744,
+      "start_byte": 1065,
+      "end_byte": 1223,
+      "occurrences": 1,
+      "words": 13,
+      "chars": 91
+     },
+     {
+      "source": "pi",
+      "text": "всё, что касается вызова самого `pi`, проверено только тестами на поддельном `pi` и сверкой с документацией и исходниками pi v1.7.0",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1458,
+      "end": 1589,
+      "start_byte": 1595,
+      "end_byte": 1820,
+      "occurrences": 1,
+      "words": 22,
+      "chars": 131
+     },
+     {
+      "source": "qwen-code",
+      "text": "Вживую не проверялось **ничего**: `qwen` не установлен, `--help` недоступен, `cargo` не запускался.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1667,
+      "end": 1766,
+      "start_byte": 2717,
+      "end_byte": 2875,
+      "occurrences": 1,
+      "words": 12,
+      "chars": 99
+     }
+    ]
+   },
+   {
+    "id": "i8",
+    "kind": "shared",
+    "title": "Гейт fmt / clippy / test",
+    "note": "claude-code 235+3 и pi 241+3 зелёные; у qwen-code cargo не запускался",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и `cargo test` прошли. Всего 235 библиотечных и 3 CLI-теста.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2643,
+      "end": 2768,
+      "start_byte": 3790,
+      "end_byte": 3945,
+      "occurrences": 1,
+      "words": 20,
+      "chars": 125
+     },
+     {
+      "source": "pi",
+      "text": "`cargo test` даёт 241 lib + 3 cli, всё зелёное",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1696,
+      "end": 1742,
+      "start_byte": 1953,
+      "end_byte": 2013,
+      "occurrences": 1,
+      "words": 9,
+      "chars": 46
+     },
+     {
+      "source": "qwen-code",
+      "text": "Ни worktree, ни ветки, ни файлов, ни коммитов; cargo не гонялся; вживую ничего не проверено.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 6940,
+      "end": 7032,
+      "start_byte": 9382,
+      "end_byte": 9533,
+      "occurrences": 1,
+      "words": 15,
+      "chars": 92
+     }
+    ]
+   },
+   {
+    "id": "i9",
+    "kind": "shared",
+    "title": "Откуда образец стрима для тестов парсера",
+    "note": "claude-code — записанный стрим; pi и qwen-code — собран по документации",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "Записанный стрим, ошибки и обрыв стрима покрыты тестами.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2769,
+      "end": 2825,
+      "start_byte": 3946,
+      "end_byte": 4049,
+      "occurrences": 1,
+      "words": 8,
+      "chars": 56
+     },
+     {
+      "source": "pi",
+      "text": "Они собраны мной из примеров `docs/json.md` и форм из `docs/message-types.md`",
+      "match": "exact",
+      "score": 1.0,
+      "start": 6589,
+      "end": 6666,
+      "start_byte": 9004,
+      "end_byte": 9112,
+      "occurrences": 1,
+      "words": 15,
+      "chars": 77
+     },
+     {
+      "source": "qwen-code",
+      "text": "Парсер + фикстура (из доков)",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5219,
+      "end": 5247,
+      "start_byte": 7190,
+      "end_byte": 7239,
+      "occurrences": 1,
+      "words": 4,
+      "chars": 28
+     }
+    ]
+   },
+   {
+    "id": "i10",
+    "kind": "shared",
+    "title": "Ошибка в потоке — ошибка узла",
+    "note": "pi отдельно подчёркивает, что код выхода 0 ничего не значит",
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "Ошибка или обрыв стрима сохраняет `stdout.log`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1735,
+      "end": 1782,
+      "start_byte": 2623,
+      "end_byte": 2699,
+      "occurrences": 1,
+      "words": 7,
+      "chars": 47
+     },
+     {
+      "source": "pi",
+      "text": "в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5654,
+      "end": 5757,
+      "start_byte": 7630,
+      "end_byte": 7810,
+      "occurrences": 1,
+      "words": 18,
+      "chars": 103
+     },
+     {
+      "source": "qwen-code",
+      "text": "финальная ветка `\"qwen\"` (session handle, `is_error` → ошибка)",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4326,
+      "end": 4388,
+      "start_byte": 6052,
+      "end_byte": 6136,
+      "occurrences": 1,
+      "words": 7,
+      "chars": 62
+     }
+    ]
+   },
+   {
+    "id": "i11",
+    "kind": "partial",
+    "title": "При resume --model не передаётся",
+    "note": null,
+    "quotes": [
+     {
+      "source": "pi",
+      "text": "без `--model`, pi сам восстанавливает модель сессии;",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5313,
+      "end": 5365,
+      "start_byte": 7094,
+      "end_byte": 7179,
+      "occurrences": 1,
+      "words": 7,
+      "chars": 52
+     },
+     {
+      "source": "qwen-code",
+      "text": "**без `--model`** (модель в сессии — зеркало codex/opencode)",
+      "match": "exact",
+      "score": 1.0,
+      "start": 3148,
+      "end": 3208,
+      "start_byte": 4680,
+      "end_byte": 4765,
+      "occurrences": 1,
+      "words": 8,
+      "chars": 60
+     }
+    ]
+   },
+   {
+    "id": "i12",
+    "kind": "partial",
+    "title": "Старое предупреждение tower-http",
+    "note": null,
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости `tower-http`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2826,
+      "end": 2913,
+      "start_byte": 4050,
+      "end_byte": 4198,
+      "occurrences": 1,
+      "words": 10,
+      "chars": 87
+     },
+     {
+      "source": "pi",
+      "text": "Есть предупреждение манифеста `unused dependency tower-http`, оно было и до меня.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1744,
+      "end": 1825,
+      "start_byte": 2015,
+      "end_byte": 2137,
+      "occurrences": 1,
+      "words": 12,
+      "chars": 81
+     }
+    ]
+   },
+   {
+    "id": "i13",
+    "kind": "partial",
+    "title": "Конфликты в общих списках при слиянии",
+    "note": null,
+    "quotes": [
+     {
+      "source": "pi",
+      "text": "так что при слиянии там почти наверняка будут конфликты",
+      "match": "exact",
+      "score": 1.0,
+      "start": 7633,
+      "end": 7688,
+      "start_byte": 10600,
+      "end_byte": 10702,
+      "occurrences": 1,
+      "words": 9,
+      "chars": 55
+     },
+     {
+      "source": "qwen-code",
+      "text": "Коллизии возможны только в общих списках",
+      "match": "exact",
+      "score": 1.0,
+      "start": 6400,
+      "end": 6440,
+      "start_byte": 8606,
+      "end_byte": 8681,
+      "occurrences": 1,
+      "words": 6,
+      "chars": 40
+     }
+    ]
+   },
+   {
+    "id": "i14",
+    "kind": "partial",
+    "title": "ASK из потока виден по ходу работы",
+    "note": null,
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "блоки `assistant.message.content` с типом `text` используются для `ASK` и сохранения частичного ответа",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1518,
+      "end": 1620,
+      "start_byte": 2311,
+      "end_byte": 2466,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 102
+     },
+     {
+      "source": "pi",
+      "text": "`src/runner/capture.rs`: строки `ASK:` из потока показываются по ходу работы.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 2517,
+      "end": 2594,
+      "start_byte": 3062,
+      "end_byte": 3177,
+      "occurrences": 1,
+      "words": 12,
+      "chars": 77
+     }
+    ]
+   },
+   {
+    "id": "i15",
+    "kind": "orphan",
+    "title": "Steering проверен через API консоли",
+    "note": null,
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "Отдельный прогон через API консоли подтвердил steering с тем же ID внутри своего запуска.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 803,
+      "end": 892,
+      "start_byte": 1318,
+      "end_byte": 1469,
+      "occurrences": 1,
+      "words": 14,
+      "chars": 89
+     }
+    ]
+   },
+   {
+    "id": "i16",
+    "kind": "orphan",
+    "title": "Режим разрешений из task.args переносится на resume",
+    "note": null,
+    "quotes": [
+     {
+      "source": "claude-code",
+      "text": "Режим из `task.args` применяется и на первом запуске, и при `--resume <session_id>`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1269,
+      "end": 1353,
+      "start_byte": 1971,
+      "end_byte": 2093,
+      "occurrences": 1,
+      "words": 13,
+      "chars": 84
+     }
+    ]
+   },
+   {
+    "id": "i17",
+    "kind": "orphan",
+    "title": "provider/model режется по первому /",
+    "note": null,
+    "quotes": [
+     {
+      "source": "pi",
+      "text": "`provider/model` режется по первому `/`: получается `--provider <p> --model <m>`.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 4301,
+      "end": 4382,
+      "start_byte": 5598,
+      "end_byte": 5705,
+      "occurrences": 1,
+      "words": 10,
+      "chars": 81
+     }
+    ]
+   },
+   {
+    "id": "i18",
+    "kind": "orphan",
+    "title": "Потерянная сессия — неудачная попытка",
+    "note": null,
+    "quotes": [
+     {
+      "source": "pi",
+      "text": "**Потерянная сессия:** если при возобновлении pi пишет «No project session found with id», значит, он создал новую сессию.",
+      "match": "exact",
+      "score": 1.0,
+      "start": 5968,
+      "end": 6090,
+      "start_byte": 8092,
+      "end_byte": 8282,
+      "occurrences": 1,
+      "words": 18,
+      "chars": 122
+     }
+    ]
+   },
+   {
+    "id": "i19",
+    "kind": "orphan",
+    "title": "Ничего не сделано: гейт разрешений",
+    "note": null,
+    "quotes": [
+     {
+      "source": "qwen-code",
+      "text": "`run_command` стабильно возвращал `permission denied by user` (даже после «Разрешаю» оператора",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1320,
+      "end": 1414,
+      "start_byte": 2222,
+      "end_byte": 2362,
+      "occurrences": 1,
+      "words": 11,
+      "chars": 94
+     }
+    ]
+   },
+   {
+    "id": "i20",
+    "kind": "orphan",
+    "title": "Хендофф-записка вместо кода",
+    "note": null,
+    "quotes": [
+     {
+      "source": "qwen-code",
+      "text": "отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру",
+      "match": "exact",
+      "score": 1.0,
+      "start": 1061,
+      "end": 1128,
+      "start_byte": 1811,
+      "end_byte": 1934,
+      "occurrences": 1,
+      "words": 10,
+      "chars": 67
+     }
+    ]
+   }
+  ],
+  "stats": {
+   "ideas": 20,
+   "quotes": 44,
+   "anchored": 44,
+   "exact": 44,
+   "rate_exact": 1.0,
+   "rate_exact_or_normalized": 1.0,
+   "rate_anchored": 1.0,
+   "tiers": {
+    "exact": 44
+   },
+   "kinds": {
+    "shared": 10,
+    "partial": 4,
+    "orphan": 6
+   }
+  }
+ },
+ "history": [
+  {
+   "label": "skill v1 (no quote rules), first pass",
+   "reply": "## Сравнение: claude-code, pi, qwen-code\n\nВсе три отчёта отвечают на один шаблон, но по сути это три разных исхода: claude-code (codex) довёл харнесс до живого smoke, pi (devin) реализовал всё, но проверил только тестами — pi на машине нет, а qwen-code (coddy) ничего не реализовал из-за гейта разрешений и отдал вместо кода хендофф-записку.\n\n**Общее.** Все трое равняются на opencode, все берут id сессии из стрима и возобновляют по нему, все трое пишут про `NOT installed`, все трое по-разному решают обход разрешений и откуда брать список моделей.\n\n**Частично.** pi и qwen-code явно пишут, что при resume `--model` не передаётся; claude-code и pi прогнали гейт fmt/clippy/test и упоминают старое предупреждение `tower-http`; pi и qwen-code предупреждают о конфликтах в общих списках.\n\n**Сироты.** claude-code — живой smoke с Haiku и `ASK`. pi — разбор `provider/model` и то, что фикстуры собраны из доков, а не записаны. qwen-code — ничего не реализовано, всё заблокировано гейтом.\n\n```zori-compare\n{\n  \"sources\": [\"claude-code\", \"pi\", \"qwen-code\"],\n  \"ideas\": [\n    {\"kind\": \"shared\", \"title\": \"Эталон — opencode\", \"quotes\": {\n      \"claude-code\": \"Харнесс подключён к запуску, каталогу и консоли.\",\n      \"pi\": \"добавлен харнесс pi на уровне opencode\",\n      \"qwen-code\": \"Эталон — харнесс opencode.\"}},\n    {\"kind\": \"shared\", \"title\": \"Как передаётся промпт\", \"quotes\": {\n      \"claude-code\": \"claude -p --model <alias-or-id> --output-format stream-json --verbose получает промпт через stdin\",\n      \"pi\": \"Промпт идёт через stdin, а не аргументом.\",\n      \"qwen-code\": \"--prompt, -p (промпт — значение флага)\"}},\n    {\"kind\": \"shared\", \"title\": \"Resume по id сессии\", \"quotes\": {\n      \"claude-code\": \"Режим из task.args применяется и на первом запуске, и при --resume <session_id>.\",\n      \"pi\": \"При первом запуске zori сам задаёт id и передаёт --session-dir <run>/sessions --session-id <id>, pi повторяет его в заголовке.\",\n      \"qwen-code\": \"--resume <id> существует → steering включается, как у opencode.\"}},\n    {\"kind\": \"shared\", \"title\": \"NOT installed без бинарника\", \"quotes\": {\n      \"claude-code\": \"живой вызов показал found=no, а подсказка планировщика — NOT installed\",\n      \"pi\": \"Бриф планировщика: **pi** — NOT installed on this machine.\",\n      \"qwen-code\": \"Бинарника нет → qwen должен показываться как «NOT installed», как остальные.\"}},\n    {\"kind\": \"shared\", \"title\": \"Обход разрешений\", \"quotes\": {\n      \"claude-code\": \"По умолчанию используется --permission-mode bypassPermissions.\",\n      \"pi\": \"Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов.\",\n      \"qwen-code\": \"--yolo = аналог opencode --auto (раннер без оператора, D15)\"}},\n    {\"kind\": \"shared\", \"title\": \"Откуда список моделей\", \"quotes\": {\n      \"claude-code\": \"zori models claude получил 14 моделей и алиасов через SDK initialize без отправки модельного запроса.\",\n      \"pi\": \"src/models.rs: список моделей из pi --list-models, модель по умолчанию из settings.json pi.\",\n      \"qwen-code\": \"Команды списка моделей у Qwen Code в доках нет (в отличие от opencode models) → вернуть пустой ModelList с пометкой model_source, не паниковать.\"}},\n    {\"kind\": \"shared\", \"title\": \"Что проверено вживую\", \"quotes\": {\n      \"claude-code\": \"Живой прогон прошёл. В терминале Haiku задал ASK, после ответа вспомнил контрольный токен…\",\n      \"pi\": \"всё, что касается вызова самого pi, проверено только тестами на поддельном pi и сверкой с документацией\",\n      \"qwen-code\": \"Вживую не проверялось ничего: qwen не установлен, --help недоступен, cargo не запускался.\"}},\n    {\"kind\": \"partial\", \"title\": \"Resume без --model\", \"quotes\": {\n      \"pi\": \"без --model, pi сам восстанавливает модель сессии\",\n      \"qwen-code\": \"без --model (модель в сессии — зеркало codex/opencode), bail! на пустом id\"}},\n    {\"kind\": \"partial\", \"title\": \"Гейт fmt/clippy/test пройден\", \"quotes\": {\n      \"claude-code\": \"cargo fmt --check, cargo clippy --all-targets -- -D warnings и cargo test прошли. Всего 235 библиотечных и 3 CLI-теста.\",\n      \"pi\": \"cargo test даёт 241 lib + 3 cli, всё зелёное\"}},\n    {\"kind\": \"partial\", \"title\": \"Старое предупреждение tower-http\", \"quotes\": {\n      \"claude-code\": \"Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости tower-http.\",\n      \"pi\": \"Есть предупреждение манифеста unused dependency tower-http, оно было и до меня.\"}},\n    {\"kind\": \"partial\", \"title\": \"Конфликты в общих списках при слиянии\", \"quotes\": {\n      \"pi\": \"при слиянии там почти наверняка будут конфликты. Их легко разрешить объединением строк.\",\n      \"qwen-code\": \"Коллизии возможны только в общих списках: builtin_ids()/ENV_BIN, enum SessionRef, таблица docs/guide.md, skills/zori-config.md, .hz-* в styles.css.\"}},\n    {\"kind\": \"partial\", \"title\": \"Ошибка определяется по стриму, а не по коду выхода\", \"quotes\": {\n      \"claude-code\": \"Ошибка или обрыв стрима сохраняет stdout.log.\",\n      \"pi\": \"в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока\"}},\n    {\"kind\": \"orphan\", \"title\": \"Живой smoke с Haiku и ASK\", \"quotes\": {\n      \"claude-code\": \"[smoke] ASK: Ready to recall? [smoke] done ZORI-LANTERN-42\"}},\n    {\"kind\": \"orphan\", \"title\": \"provider/model режется по первому /\", \"quotes\": {\n      \"pi\": \"provider/model режется по первому /: получается --provider <p> --model <m>.\"}},\n    {\"kind\": \"orphan\", \"title\": \"Фикстуры собраны из доков, а не записаны\", \"quotes\": {\n      \"pi\": \"Они собраны мной из примеров docs/json.md и форм из docs/message-types.md (где в доках стоит \\\"...\\\":\\\"...\\\", поля дописаны), это не запись живого потока.\"}},\n    {\"kind\": \"orphan\", \"title\": \"Потерянная сессия → новая попытка\", \"quotes\": {\n      \"pi\": \"Такая попытка считается неудачной, а не продолжением диалога, и watchdog начинает заново.\"}},\n    {\"kind\": \"orphan\", \"title\": \"Коммит через git -c без настроенной идентичности\", \"quotes\": {\n      \"pi\": \"Git-идентичность не настроена, поэтому коммит сделан через git -c от имени Devin, git config я не трогал.\"}},\n    {\"kind\": \"orphan\", \"title\": \"Ничего не реализовано: гейт разрешений\", \"quotes\": {\n      \"qwen-code\": \"Ничего не реализовано. run_command стабильно возвращал permission denied by user (даже после «Разрешаю» оператора)\"}},\n    {\"kind\": \"orphan\", \"title\": \"Хендофф вместо кода\", \"quotes\": {\n      \"qwen-code\": \"отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру\"}},\n    {\"kind\": \"orphan\", \"title\": \"Цвет .hz-qwen подобран без конфликтов\", \"quotes\": {\n      \"qwen-code\": \".hz-qwen { color: #58c9b9; } (не конфликтует: coddy #7ee2a8, codex #9cc6ff, opencode #f0b860, devin #c9a8ff)\"}}\n  ]\n}\n```\n",
+   "stats": {
+    "ideas": 20,
+    "quotes": 39,
+    "anchored": 39,
+    "exact": 9,
+    "rate_exact": 0.231,
+    "rate_exact_or_normalized": 1.0,
+    "rate_anchored": 1.0,
+    "tiers": {
+     "exact": 9,
+     "normalized": 30
+    },
+    "kinds": {
+     "shared": 7,
+     "partial": 5,
+     "orphan": 8
+    }
+   },
+   "warnings": [
+    "i1/qwen-code: quote has 3 words (< 4)"
+   ],
+   "report": {
+    "run_id": "harnesses-2dclaude-2dpi-2dqwen-1796127420128",
+    "node": "compare",
+    "status": "ok",
+    "errors": [],
+    "warnings": [
+     "i1/qwen-code: quote has 3 words (< 4)"
+    ],
+    "analysis": "## Сравнение: claude-code, pi, qwen-code\n\nВсе три отчёта отвечают на один шаблон, но по сути это три разных исхода: claude-code (codex) довёл харнесс до живого smoke, pi (devin) реализовал всё, но проверил только тестами — pi на машине нет, а qwen-code (coddy) ничего не реализовал из-за гейта разрешений и отдал вместо кода хендофф-записку.\n\n**Общее.** Все трое равняются на opencode, все берут id сессии из стрима и возобновляют по нему, все трое пишут про `NOT installed`, все трое по-разному решают обход разрешений и откуда брать список моделей.\n\n**Частично.** pi и qwen-code явно пишут, что при resume `--model` не передаётся; claude-code и pi прогнали гейт fmt/clippy/test и упоминают старое предупреждение `tower-http`; pi и qwen-code предупреждают о конфликтах в общих списках.\n\n**Сироты.** claude-code — живой smoke с Haiku и `ASK`. pi — разбор `provider/model` и то, что фикстуры собраны из доков, а не записаны. qwen-code — ничего не реализовано, всё заблокировано гейтом.",
+    "sources": [
+     "claude-code",
+     "pi",
+     "qwen-code"
+    ],
+    "ideas": [
+     {
+      "id": "i1",
+      "kind": "shared",
+      "title": "Эталон — opencode",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Харнесс подключён к запуску, каталогу и консоли.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 395,
+        "end": 443,
+        "start_byte": 621,
+        "end_byte": 709,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 48
+       },
+       {
+        "source": "pi",
+        "text": "добавлен харнесс pi на уровне opencode",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1367,
+        "end": 1405,
+        "start_byte": 1447,
+        "end_byte": 1508,
+        "occurrences": 1,
+        "words": 6,
+        "chars": 38
+       },
+       {
+        "source": "qwen-code",
+        "text": "Эталон — харнесс opencode.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1999,
+        "end": 2026,
+        "start_byte": 3201,
+        "end_byte": 3243,
+        "occurrences": 1,
+        "words": 3,
+        "chars": 26
+       }
+      ]
+     },
+     {
+      "id": "i2",
+      "kind": "shared",
+      "title": "Как передаётся промпт",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "claude -p --model <alias-or-id> --output-format stream-json --verbose получает промпт через stdin",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1103,
+        "end": 1202,
+        "start_byte": 1763,
+        "end_byte": 1881,
+        "occurrences": 1,
+        "words": 15,
+        "chars": 97
+       },
+       {
+        "source": "pi",
+        "text": "Промпт идёт через stdin, а не аргументом.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3537,
+        "end": 3578,
+        "start_byte": 4393,
+        "end_byte": 4462,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 41
+       },
+       {
+        "source": "qwen-code",
+        "text": "--prompt, -p (промпт — значение флага)",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 2305,
+        "end": 2350,
+        "start_byte": 3617,
+        "end_byte": 3683,
+        "occurrences": 1,
+        "words": 5,
+        "chars": 38
+       }
+      ]
+     },
+     {
+      "id": "i3",
+      "kind": "shared",
+      "title": "Resume по id сессии",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Режим из task.args применяется и на первом запуске, и при --resume <session_id>.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1269,
+        "end": 1352,
+        "start_byte": 1971,
+        "end_byte": 2092,
+        "occurrences": 1,
+        "words": 13,
+        "chars": 80
+       },
+       {
+        "source": "pi",
+        "text": "При первом запуске zori сам задаёт id и передаёт --session-dir <run>/sessions --session-id <id>, pi повторяет его в заголовке.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 5090,
+        "end": 5217,
+        "start_byte": 6777,
+        "end_byte": 6960,
+        "occurrences": 1,
+        "words": 21,
+        "chars": 126
+       },
+       {
+        "source": "qwen-code",
+        "text": "--resume <id> существует → steering включается, как у opencode.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 2916,
+        "end": 2980,
+        "start_byte": 4410,
+        "end_byte": 4500,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 63
+       }
+      ]
+     },
+     {
+      "id": "i4",
+      "kind": "shared",
+      "title": "NOT installed без бинарника",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "живой вызов показал found=no, а подсказка планировщика — NOT installed",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 2131,
+        "end": 2205,
+        "start_byte": 3166,
+        "end_byte": 3281,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 70
+       },
+       {
+        "source": "pi",
+        "text": "Бриф планировщика: **pi** — NOT installed on this machine.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 6273,
+        "end": 6332,
+        "start_byte": 8552,
+        "end_byte": 8629,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 58
+       },
+       {
+        "source": "qwen-code",
+        "text": "Бинарника нет → qwen должен показываться как «NOT installed», как остальные.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5098,
+        "end": 5174,
+        "start_byte": 7002,
+        "end_byte": 7127,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 76
+       }
+      ]
+     },
+     {
+      "id": "i5",
+      "kind": "shared",
+      "title": "Обход разрешений",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "По умолчанию используется --permission-mode bypassPermissions.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1204,
+        "end": 1267,
+        "start_byte": 1883,
+        "end_byte": 1969,
+        "occurrences": 1,
+        "words": 6,
+        "chars": 62
+       },
+       {
+        "source": "pi",
+        "text": "Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4048,
+        "end": 4142,
+        "start_byte": 5177,
+        "end_byte": 5348,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 94
+       },
+       {
+        "source": "qwen-code",
+        "text": "--yolo = аналог opencode --auto (раннер без оператора, D15)",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 3270,
+        "end": 3332,
+        "start_byte": 4837,
+        "end_byte": 4923,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 59
+       }
+      ]
+     },
+     {
+      "id": "i6",
+      "kind": "shared",
+      "title": "Откуда список моделей",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "zori models claude получил 14 моделей и алиасов через SDK initialize без отправки модельного запроса.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1960,
+        "end": 2064,
+        "start_byte": 2898,
+        "end_byte": 3057,
+        "occurrences": 1,
+        "words": 15,
+        "chars": 101
+       },
+       {
+        "source": "pi",
+        "text": "src/models.rs: список моделей из pi --list-models, модель по умолчанию из settings.json pi.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 2597,
+        "end": 2693,
+        "start_byte": 3180,
+        "end_byte": 3310,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 91
+       },
+       {
+        "source": "qwen-code",
+        "text": "Команды списка моделей у Qwen Code в доках нет (в отличие от opencode models) → вернуть пустой ModelList с пометкой model_source, не паниковать.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 4490,
+        "end": 4643,
+        "start_byte": 6247,
+        "end_byte": 6476,
+        "occurrences": 1,
+        "words": 22,
+        "chars": 144
+       }
+      ]
+     },
+     {
+      "id": "i7",
+      "kind": "shared",
+      "title": "Что проверено вживую",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Живой прогон прошёл. В терминале Haiku задал ASK, после ответа вспомнил контрольный токен…",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 653,
+        "end": 744,
+        "start_byte": 1065,
+        "end_byte": 1223,
+        "occurrences": 1,
+        "words": 13,
+        "chars": 90
+       },
+       {
+        "source": "pi",
+        "text": "всё, что касается вызова самого pi, проверено только тестами на поддельном pi и сверкой с документацией",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1458,
+        "end": 1565,
+        "start_byte": 1595,
+        "end_byte": 1784,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 103
+       },
+       {
+        "source": "qwen-code",
+        "text": "Вживую не проверялось ничего: qwen не установлен, --help недоступен, cargo не запускался.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1667,
+        "end": 1765,
+        "start_byte": 2717,
+        "end_byte": 2874,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 89
+       }
+      ]
+     },
+     {
+      "id": "i8",
+      "kind": "partial",
+      "title": "Resume без --model",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "без --model, pi сам восстанавливает модель сессии",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 5313,
+        "end": 5364,
+        "start_byte": 7094,
+        "end_byte": 7178,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 49
+       },
+       {
+        "source": "qwen-code",
+        "text": "без --model (модель в сессии — зеркало codex/opencode), bail! на пустом id",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 3148,
+        "end": 3230,
+        "start_byte": 4680,
+        "end_byte": 4795,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 74
+       }
+      ]
+     },
+     {
+      "id": "i9",
+      "kind": "partial",
+      "title": "Гейт fmt/clippy/test пройден",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "cargo fmt --check, cargo clippy --all-targets -- -D warnings и cargo test прошли. Всего 235 библиотечных и 3 CLI-теста.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 2643,
+        "end": 2767,
+        "start_byte": 3790,
+        "end_byte": 3944,
+        "occurrences": 1,
+        "words": 20,
+        "chars": 119
+       },
+       {
+        "source": "pi",
+        "text": "cargo test даёт 241 lib + 3 cli, всё зелёное",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1696,
+        "end": 1742,
+        "start_byte": 1953,
+        "end_byte": 2013,
+        "occurrences": 1,
+        "words": 9,
+        "chars": 44
+       }
+      ]
+     },
+     {
+      "id": "i10",
+      "kind": "partial",
+      "title": "Старое предупреждение tower-http",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости tower-http.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 2826,
+        "end": 2912,
+        "start_byte": 4050,
+        "end_byte": 4197,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 85
+       },
+       {
+        "source": "pi",
+        "text": "Есть предупреждение манифеста unused dependency tower-http, оно было и до меня.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1744,
+        "end": 1824,
+        "start_byte": 2015,
+        "end_byte": 2136,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 79
+       }
+      ]
+     },
+     {
+      "id": "i11",
+      "kind": "partial",
+      "title": "Конфликты в общих списках при слиянии",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "при слиянии там почти наверняка будут конфликты. Их легко разрешить объединением строк.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 7641,
+        "end": 7728,
+        "start_byte": 10614,
+        "end_byte": 10775,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 87
+       },
+       {
+        "source": "qwen-code",
+        "text": "Коллизии возможны только в общих списках: builtin_ids()/ENV_BIN, enum SessionRef, таблица docs/guide.md, skills/zori-config.md, .hz-* в styles.css.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 6400,
+        "end": 6560,
+        "start_byte": 8606,
+        "end_byte": 8809,
+        "occurrences": 1,
+        "words": 22,
+        "chars": 147
+       }
+      ]
+     },
+     {
+      "id": "i12",
+      "kind": "partial",
+      "title": "Ошибка определяется по стриму, а не по коду выхода",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Ошибка или обрыв стрима сохраняет stdout.log.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1735,
+        "end": 1781,
+        "start_byte": 2623,
+        "end_byte": 2698,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 45
+       },
+       {
+        "source": "pi",
+        "text": "в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5654,
+        "end": 5757,
+        "start_byte": 7630,
+        "end_byte": 7810,
+        "occurrences": 1,
+        "words": 18,
+        "chars": 103
+       }
+      ]
+     },
+     {
+      "id": "i13",
+      "kind": "orphan",
+      "title": "Живой smoke с Haiku и ASK",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "[smoke] ASK: Ready to recall? [smoke] done ZORI-LANTERN-42",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 3064,
+        "end": 3122,
+        "start_byte": 4357,
+        "end_byte": 4415,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 58
+       }
+      ]
+     },
+     {
+      "id": "i14",
+      "kind": "orphan",
+      "title": "provider/model режется по первому /",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "provider/model режется по первому /: получается --provider <p> --model <m>.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 4301,
+        "end": 4381,
+        "start_byte": 5598,
+        "end_byte": 5704,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 75
+       }
+      ]
+     },
+     {
+      "id": "i15",
+      "kind": "orphan",
+      "title": "Фикстуры собраны из доков, а не записаны",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "Они собраны мной из примеров docs/json.md и форм из docs/message-types.md (где в доках стоит \"...\":\"...\", поля дописаны), это не запись живого потока.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 6589,
+        "end": 6748,
+        "start_byte": 9004,
+        "end_byte": 9243,
+        "occurrences": 1,
+        "words": 26,
+        "chars": 150
+       }
+      ]
+     },
+     {
+      "id": "i16",
+      "kind": "orphan",
+      "title": "Потерянная сессия → новая попытка",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "Такая попытка считается неудачной, а не продолжением диалога, и watchdog начинает заново.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6091,
+        "end": 6180,
+        "start_byte": 8283,
+        "end_byte": 8439,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 89
+       }
+      ]
+     },
+     {
+      "id": "i17",
+      "kind": "orphan",
+      "title": "Коммит через git -c без настроенной идентичности",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "Git-идентичность не настроена, поэтому коммит сделан через git -c от имени Devin, git config я не трогал.",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1826,
+        "end": 1934,
+        "start_byte": 2138,
+        "end_byte": 2309,
+        "occurrences": 1,
+        "words": 18,
+        "chars": 105
+       }
+      ]
+     },
+     {
+      "id": "i18",
+      "kind": "orphan",
+      "title": "Ничего не реализовано: гейт разрешений",
+      "note": null,
+      "quotes": [
+       {
+        "source": "qwen-code",
+        "text": "Ничего не реализовано. run_command стабильно возвращал permission denied by user (даже после «Разрешаю» оператора)",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 1293,
+        "end": 1414,
+        "start_byte": 2176,
+        "end_byte": 2362,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 114
+       }
+      ]
+     },
+     {
+      "id": "i19",
+      "kind": "orphan",
+      "title": "Хендофф вместо кода",
+      "note": null,
+      "quotes": [
+       {
+        "source": "qwen-code",
+        "text": "отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1061,
+        "end": 1128,
+        "start_byte": 1811,
+        "end_byte": 1934,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 67
+       }
+      ]
+     },
+     {
+      "id": "i20",
+      "kind": "orphan",
+      "title": "Цвет .hz-qwen подобран без конфликтов",
+      "note": null,
+      "quotes": [
+       {
+        "source": "qwen-code",
+        "text": ".hz-qwen { color: #58c9b9; } (не конфликтует: coddy #7ee2a8, codex #9cc6ff, opencode #f0b860, devin #c9a8ff)",
+        "match": "normalized",
+        "score": 1.0,
+        "start": 4985,
+        "end": 5094,
+        "start_byte": 6876,
+        "end_byte": 6998,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 108
+       }
+      ]
+     }
+    ],
+    "stats": {
+     "ideas": 20,
+     "quotes": 39,
+     "anchored": 39,
+     "exact": 9,
+     "rate_exact": 0.231,
+     "rate_exact_or_normalized": 1.0,
+     "rate_anchored": 1.0,
+     "tiers": {
+      "exact": 9,
+      "normalized": 30
+     },
+     "kinds": {
+      "shared": 7,
+      "partial": 5,
+      "orphan": 8
+     }
+    }
+   }
+  },
+  {
+   "label": "skill v2, first pass",
+   "reply": "## Где расходятся claude-code, pi и qwen-code\n\nШаблон задачи один, исходы — три разных. **claude-code** (codex) довёл харнесс `claude` до коммита и живого smoke с Haiku. **pi** (devin) закоммитил харнесс `pi`, но pi на машине нет, поэтому всё про сам CLI проверено тестами на поддельном `pi` и по документации. **qwen-code** (coddy) ничего не реализовал: гейт разрешений отклонял команды и запись, и вместо кода он отдал ревьюеру хендофф-записку.\n\nОтсюда главное различие: одни и те же пункты (промпт, сессии, модели, обход разрешений, проверки) у claude-code и pi описаны как сделанное, а у qwen-code — как план. По сути решений тоже есть расхождения: промпт через stdin у claude-code и pi против значения `-p` у qwen-code; список моделей из CLI у claude-code и pi против «команды нет» у qwen-code; фикстура из записанного стрима только у claude-code.\n\npi и qwen-code сходятся в том, что при resume `--model` не передаётся, и оба ждут конфликтов в общих списках при слиянии. Только у pi — разбор `provider/model` и политика «потерянная сессия = неудачная попытка»; только у claude-code — проверка steering через API консоли и перенос режима разрешений на resume.\n\n```zori-compare\n{\n  \"sources\": [\"claude-code\", \"pi\", \"qwen-code\"],\n  \"ideas\": [\n    {\"id\": \"i1\", \"kind\": \"shared\", \"title\": \"Как передаётся промпт\",\n     \"note\": \"claude-code и pi — через stdin; qwen-code — значением флага -p\",\n     \"quotes\": {\n       \"claude-code\": \"`claude -p --model <alias-or-id> --output-format stream-json --verbose` получает промпт через stdin.\",\n       \"pi\": \"**Промпт идёт через stdin, а не аргументом.** Аргумент, начинающийся с `@`, pi читает как файл\",\n       \"qwen-code\": \"`--prompt`, `-p` (промпт — **значение** флага)\"}},\n    {\"id\": \"i2\", \"kind\": \"shared\", \"title\": \"id сессии берётся из стрима, первый выигрывает\",\n     \"quotes\": {\n       \"claude-code\": \"Первый непустой `session_id` из `init`, основного `assistant` или `result` сохраняется как `SessionRef::Claude`.\",\n       \"pi\": \"**id сессии:** берётся из первой записи `{\\\"type\\\":\\\"session\\\",\\\"id\\\":…}`\",\n       \"qwen-code\": \"первое непустое `session_id` (первое выигрывает)\"}},\n    {\"id\": \"i3\", \"kind\": \"shared\", \"title\": \"Механизм возобновления сессии\",\n     \"note\": \"claude-code и qwen-code — --resume <id>; pi — пара --session-dir/--session-id, id задаёт сам zori\",\n     \"quotes\": {\n       \"claude-code\": \"При втором вызове Zori передал этот ID в `--resume` и сохранил переопределение `acceptEdits`.\",\n       \"pi\": \"При первом запуске zori сам задаёт id и передаёт `--session-dir <run>/sessions --session-id <id>`, pi повторяет его в заголовке.\",\n       \"qwen-code\": \"`--resume <id>` существует → steering включается, как у opencode.\"}},\n    {\"id\": \"i4\", \"kind\": \"shared\", \"title\": \"«NOT installed» без бинарника\",\n     \"note\": \"claude-code и pi проверили на отсутствующем бинарнике; у qwen-code это требование к реализации\",\n     \"quotes\": {\n       \"claude-code\": \"живой вызов показал `found=no`, а подсказка планировщика — `NOT installed`\",\n       \"pi\": \"Бриф планировщика: `**pi** — NOT installed on this machine`.\",\n       \"qwen-code\": \"Бинарника нет → qwen должен показываться как «NOT installed», как остальные.\"}},\n    {\"id\": \"i5\", \"kind\": \"shared\", \"title\": \"Обход разрешений\",\n     \"note\": \"claude-code — bypassPermissions по умолчанию; pi — флаг не нужен; qwen-code — --yolo последним аргументом\",\n     \"quotes\": {\n       \"claude-code\": \"По умолчанию используется `--permission-mode bypassPermissions`.\",\n       \"pi\": \"Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов.\",\n       \"qwen-code\": \"`--yolo` = аналог opencode `--auto` (раннер без оператора, D15)\"}},\n    {\"id\": \"i6\", \"kind\": \"shared\", \"title\": \"Откуда берётся список моделей\",\n     \"note\": \"claude-code — SDK initialize; pi — pi --list-models; qwen-code — команды нет, пустой список\",\n     \"quotes\": {\n       \"claude-code\": \"`zori models claude` получил 14 моделей и алиасов через SDK `initialize` без отправки модельного запроса.\",\n       \"pi\": \"`src/models.rs`: список моделей из `pi --list-models`, модель по умолчанию из `settings.json` pi.\",\n       \"qwen-code\": \"Команды списка моделей у Qwen Code в доках **нет** (в отличие от `opencode models`)\"}},\n    {\"id\": \"i7\", \"kind\": \"shared\", \"title\": \"Что проверено вживую\",\n     \"note\": \"claude-code — живой прогон с Haiku; pi — только тесты на поддельном pi; qwen-code — ничего\",\n     \"quotes\": {\n       \"claude-code\": \"Живой прогон прошёл. В терминале Haiku задал `ASK`, после ответа вспомнил контрольный токен\",\n       \"pi\": \"всё, что касается вызова самого `pi`, проверено только тестами на поддельном `pi` и сверкой с документацией и исходниками pi v1.7.0\",\n       \"qwen-code\": \"Вживую не проверялось **ничего**: `qwen` не установлен, `--help` недоступен, `cargo` не запускался.\"}},\n    {\"id\": \"i8\", \"kind\": \"shared\", \"title\": \"Гейт fmt / clippy / test\",\n     \"note\": \"claude-code 235+3 и pi 241+3 зелёные; у qwen-code cargo не запускался\",\n     \"quotes\": {\n       \"claude-code\": \"`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и `cargo test` прошли. Всего 235 библиотечных и 3 CLI-теста.\",\n       \"pi\": \"`cargo test` даёт 241 lib + 3 cli, всё зелёное\",\n       \"qwen-code\": \"Ни worktree, ни ветки, ни файлов, ни коммитов; cargo не гонялся; вживую ничего не проверено.\"}},\n    {\"id\": \"i9\", \"kind\": \"shared\", \"title\": \"Откуда образец стрима для тестов парсера\",\n     \"note\": \"claude-code — записанный стрим; pi и qwen-code — собран по документации\",\n     \"quotes\": {\n       \"claude-code\": \"Записанный стрим, ошибки и обрыв стрима покрыты тестами.\",\n       \"pi\": \"Они собраны мной из примеров `docs/json.md` и форм из `docs/message-types.md`\",\n       \"qwen-code\": \"Парсер + фикстура (из доков)\"}},\n    {\"id\": \"i10\", \"kind\": \"shared\", \"title\": \"Ошибка в потоке — ошибка узла\",\n     \"note\": \"pi отдельно подчёркивает, что код выхода 0 ничего не значит\",\n     \"quotes\": {\n       \"claude-code\": \"Ошибка или обрыв стрима сохраняет `stdout.log`.\",\n       \"pi\": \"в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока\",\n       \"qwen-code\": \"финальная ветка `\\\"qwen\\\"` (session handle, `is_error` → ошибка)\"}},\n    {\"id\": \"i11\", \"kind\": \"partial\", \"title\": \"При resume --model не передаётся\",\n     \"quotes\": {\n       \"pi\": \"без `--model`, pi сам восстанавливает модель сессии;\",\n       \"qwen-code\": \"**без `--model`** (модель в сессии — зеркало codex/opencode)\"}},\n    {\"id\": \"i12\", \"kind\": \"partial\", \"title\": \"Старое предупреждение tower-http\",\n     \"quotes\": {\n       \"claude-code\": \"Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости `tower-http`.\",\n       \"pi\": \"Есть предупреждение манифеста `unused dependency tower-http`, оно было и до меня.\"}},\n    {\"id\": \"i13\", \"kind\": \"partial\", \"title\": \"Конфликты в общих списках при слиянии\",\n     \"quotes\": {\n       \"pi\": \"так что при слиянии там почти наверняка будут конфликты\",\n       \"qwen-code\": \"Коллизии возможны только в общих списках\"}},\n    {\"id\": \"i14\", \"kind\": \"partial\", \"title\": \"ASK из потока виден по ходу работы\",\n     \"quotes\": {\n       \"claude-code\": \"блоки `assistant.message.content` с типом `text` используются для `ASK` и сохранения частичного ответа\",\n       \"pi\": \"`src/runner/capture.rs`: строки `ASK:` из потока показываются по ходу работы.\"}},\n    {\"id\": \"i15\", \"kind\": \"orphan\", \"title\": \"Steering проверен через API консоли\",\n     \"quotes\": {\n       \"claude-code\": \"Отдельный прогон через API консоли подтвердил steering с тем же ID внутри своего запуска.\"}},\n    {\"id\": \"i16\", \"kind\": \"orphan\", \"title\": \"Режим разрешений из task.args переносится на resume\",\n     \"quotes\": {\n       \"claude-code\": \"Режим из `task.args` применяется и на первом запуске, и при `--resume <session_id>`.\"}},\n    {\"id\": \"i17\", \"kind\": \"orphan\", \"title\": \"provider/model режется по первому /\",\n     \"quotes\": {\n       \"pi\": \"`provider/model` режется по первому `/`: получается `--provider <p> --model <m>`.\"}},\n    {\"id\": \"i18\", \"kind\": \"orphan\", \"title\": \"Потерянная сессия — неудачная попытка\",\n     \"quotes\": {\n       \"pi\": \"Такая попытка считается неудачной, а не продолжением диалога, и watchdog начинает заново.\"}},\n    {\"id\": \"i19\", \"kind\": \"orphan\", \"title\": \"Ничего не сделано: гейт разрешений\",\n     \"quotes\": {\n       \"qwen-code\": \"`run_command` стабильно возвращал `permission denied by user` (даже после «Разрешаю» оператора\"}},\n    {\"id\": \"i20\", \"kind\": \"orphan\", \"title\": \"Хендофф-записка вместо кода\",\n     \"quotes\": {\n       \"qwen-code\": \"отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру\"}}\n  ]\n}\n```\n",
+   "stats": {
+    "ideas": 20,
+    "quotes": 44,
+    "anchored": 44,
+    "exact": 44,
+    "rate_exact": 1.0,
+    "rate_exact_or_normalized": 1.0,
+    "rate_anchored": 1.0,
+    "tiers": {
+     "exact": 44
+    },
+    "kinds": {
+     "shared": 10,
+     "partial": 4,
+     "orphan": 6
+    }
+   },
+   "warnings": [],
+   "report": {
+    "run_id": "harnesses-2dclaude-2dpi-2dqwen-1796127420128",
+    "node": "compare",
+    "status": "ok",
+    "errors": [],
+    "warnings": [],
+    "analysis": "## Где расходятся claude-code, pi и qwen-code\n\nШаблон задачи один, исходы — три разных. **claude-code** (codex) довёл харнесс `claude` до коммита и живого smoke с Haiku. **pi** (devin) закоммитил харнесс `pi`, но pi на машине нет, поэтому всё про сам CLI проверено тестами на поддельном `pi` и по документации. **qwen-code** (coddy) ничего не реализовал: гейт разрешений отклонял команды и запись, и вместо кода он отдал ревьюеру хендофф-записку.\n\nОтсюда главное различие: одни и те же пункты (промпт, сессии, модели, обход разрешений, проверки) у claude-code и pi описаны как сделанное, а у qwen-code — как план. По сути решений тоже есть расхождения: промпт через stdin у claude-code и pi против значения `-p` у qwen-code; список моделей из CLI у claude-code и pi против «команды нет» у qwen-code; фикстура из записанного стрима только у claude-code.\n\npi и qwen-code сходятся в том, что при resume `--model` не передаётся, и оба ждут конфликтов в общих списках при слиянии. Только у pi — разбор `provider/model` и политика «потерянная сессия = неудачная попытка»; только у claude-code — проверка steering через API консоли и перенос режима разрешений на resume.",
+    "sources": [
+     "claude-code",
+     "pi",
+     "qwen-code"
+    ],
+    "ideas": [
+     {
+      "id": "i1",
+      "kind": "shared",
+      "title": "Как передаётся промпт",
+      "note": "claude-code и pi — через stdin; qwen-code — значением флага -p",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "`claude -p --model <alias-or-id> --output-format stream-json --verbose` получает промпт через stdin.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1103,
+        "end": 1203,
+        "start_byte": 1763,
+        "end_byte": 1882,
+        "occurrences": 1,
+        "words": 15,
+        "chars": 100
+       },
+       {
+        "source": "pi",
+        "text": "**Промпт идёт через stdin, а не аргументом.** Аргумент, начинающийся с `@`, pi читает как файл",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3535,
+        "end": 3629,
+        "start_byte": 4391,
+        "end_byte": 4547,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 94
+       },
+       {
+        "source": "qwen-code",
+        "text": "`--prompt`, `-p` (промпт — **значение** флага)",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2305,
+        "end": 2351,
+        "start_byte": 3617,
+        "end_byte": 3684,
+        "occurrences": 1,
+        "words": 5,
+        "chars": 46
+       }
+      ]
+     },
+     {
+      "id": "i2",
+      "kind": "shared",
+      "title": "id сессии берётся из стрима, первый выигрывает",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Первый непустой `session_id` из `init`, основного `assistant` или `result` сохраняется как `SessionRef::Claude`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1622,
+        "end": 1734,
+        "start_byte": 2468,
+        "end_byte": 2622,
+        "occurrences": 1,
+        "words": 13,
+        "chars": 112
+       },
+       {
+        "source": "pi",
+        "text": "**id сессии:** берётся из первой записи `{\"type\":\"session\",\"id\":…}`",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5021,
+        "end": 5088,
+        "start_byte": 6679,
+        "end_byte": 6775,
+        "occurrences": 1,
+        "words": 9,
+        "chars": 67
+       },
+       {
+        "source": "qwen-code",
+        "text": "первое непустое `session_id` (первое выигрывает)",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5825,
+        "end": 5873,
+        "start_byte": 7819,
+        "end_byte": 7897,
+        "occurrences": 1,
+        "words": 5,
+        "chars": 48
+       }
+      ]
+     },
+     {
+      "id": "i3",
+      "kind": "shared",
+      "title": "Механизм возобновления сессии",
+      "note": "claude-code и qwen-code — --resume <id>; pi — пара --session-dir/--session-id, id задаёт сам zori",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "При втором вызове Zori передал этот ID в `--resume` и сохранил переопределение `acceptEdits`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3258,
+        "end": 3351,
+        "start_byte": 4579,
+        "end_byte": 4723,
+        "occurrences": 1,
+        "words": 13,
+        "chars": 93
+       },
+       {
+        "source": "pi",
+        "text": "При первом запуске zori сам задаёт id и передаёт `--session-dir <run>/sessions --session-id <id>`, pi повторяет его в заголовке.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5090,
+        "end": 5218,
+        "start_byte": 6777,
+        "end_byte": 6961,
+        "occurrences": 1,
+        "words": 21,
+        "chars": 128
+       },
+       {
+        "source": "qwen-code",
+        "text": "`--resume <id>` существует → steering включается, как у opencode.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2916,
+        "end": 2981,
+        "start_byte": 4410,
+        "end_byte": 4501,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 65
+       }
+      ]
+     },
+     {
+      "id": "i4",
+      "kind": "shared",
+      "title": "«NOT installed» без бинарника",
+      "note": "claude-code и pi проверили на отсутствующем бинарнике; у qwen-code это требование к реализации",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "живой вызов показал `found=no`, а подсказка планировщика — `NOT installed`",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2131,
+        "end": 2205,
+        "start_byte": 3166,
+        "end_byte": 3281,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 74
+       },
+       {
+        "source": "pi",
+        "text": "Бриф планировщика: `**pi** — NOT installed on this machine`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6273,
+        "end": 6333,
+        "start_byte": 8552,
+        "end_byte": 8630,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 60
+       },
+       {
+        "source": "qwen-code",
+        "text": "Бинарника нет → qwen должен показываться как «NOT installed», как остальные.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5098,
+        "end": 5174,
+        "start_byte": 7002,
+        "end_byte": 7127,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 76
+       }
+      ]
+     },
+     {
+      "id": "i5",
+      "kind": "shared",
+      "title": "Обход разрешений",
+      "note": "claude-code — bypassPermissions по умолчанию; pi — флаг не нужен; qwen-code — --yolo последним аргументом",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "По умолчанию используется `--permission-mode bypassPermissions`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1204,
+        "end": 1268,
+        "start_byte": 1883,
+        "end_byte": 1970,
+        "occurrences": 1,
+        "words": 6,
+        "chars": 64
+       },
+       {
+        "source": "pi",
+        "text": "Отдельного флага для обхода разрешений не нужно: в pi нет запросов на разрешение инструментов.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4048,
+        "end": 4142,
+        "start_byte": 5177,
+        "end_byte": 5348,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 94
+       },
+       {
+        "source": "qwen-code",
+        "text": "`--yolo` = аналог opencode `--auto` (раннер без оператора, D15)",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3270,
+        "end": 3333,
+        "start_byte": 4837,
+        "end_byte": 4924,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 63
+       }
+      ]
+     },
+     {
+      "id": "i6",
+      "kind": "shared",
+      "title": "Откуда берётся список моделей",
+      "note": "claude-code — SDK initialize; pi — pi --list-models; qwen-code — команды нет, пустой список",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "`zori models claude` получил 14 моделей и алиасов через SDK `initialize` без отправки модельного запроса.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1960,
+        "end": 2065,
+        "start_byte": 2898,
+        "end_byte": 3058,
+        "occurrences": 1,
+        "words": 15,
+        "chars": 105
+       },
+       {
+        "source": "pi",
+        "text": "`src/models.rs`: список моделей из `pi --list-models`, модель по умолчанию из `settings.json` pi.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2597,
+        "end": 2694,
+        "start_byte": 3180,
+        "end_byte": 3311,
+        "occurrences": 1,
+        "words": 16,
+        "chars": 97
+       },
+       {
+        "source": "qwen-code",
+        "text": "Команды списка моделей у Qwen Code в доках **нет** (в отличие от `opencode models`)",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4490,
+        "end": 4573,
+        "start_byte": 6247,
+        "end_byte": 6370,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 83
+       }
+      ]
+     },
+     {
+      "id": "i7",
+      "kind": "shared",
+      "title": "Что проверено вживую",
+      "note": "claude-code — живой прогон с Haiku; pi — только тесты на поддельном pi; qwen-code — ничего",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Живой прогон прошёл. В терминале Haiku задал `ASK`, после ответа вспомнил контрольный токен",
+        "match": "exact",
+        "score": 1.0,
+        "start": 653,
+        "end": 744,
+        "start_byte": 1065,
+        "end_byte": 1223,
+        "occurrences": 1,
+        "words": 13,
+        "chars": 91
+       },
+       {
+        "source": "pi",
+        "text": "всё, что касается вызова самого `pi`, проверено только тестами на поддельном `pi` и сверкой с документацией и исходниками pi v1.7.0",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1458,
+        "end": 1589,
+        "start_byte": 1595,
+        "end_byte": 1820,
+        "occurrences": 1,
+        "words": 22,
+        "chars": 131
+       },
+       {
+        "source": "qwen-code",
+        "text": "Вживую не проверялось **ничего**: `qwen` не установлен, `--help` недоступен, `cargo` не запускался.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1667,
+        "end": 1766,
+        "start_byte": 2717,
+        "end_byte": 2875,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 99
+       }
+      ]
+     },
+     {
+      "id": "i8",
+      "kind": "shared",
+      "title": "Гейт fmt / clippy / test",
+      "note": "claude-code 235+3 и pi 241+3 зелёные; у qwen-code cargo не запускался",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и `cargo test` прошли. Всего 235 библиотечных и 3 CLI-теста.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2643,
+        "end": 2768,
+        "start_byte": 3790,
+        "end_byte": 3945,
+        "occurrences": 1,
+        "words": 20,
+        "chars": 125
+       },
+       {
+        "source": "pi",
+        "text": "`cargo test` даёт 241 lib + 3 cli, всё зелёное",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1696,
+        "end": 1742,
+        "start_byte": 1953,
+        "end_byte": 2013,
+        "occurrences": 1,
+        "words": 9,
+        "chars": 46
+       },
+       {
+        "source": "qwen-code",
+        "text": "Ни worktree, ни ветки, ни файлов, ни коммитов; cargo не гонялся; вживую ничего не проверено.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6940,
+        "end": 7032,
+        "start_byte": 9382,
+        "end_byte": 9533,
+        "occurrences": 1,
+        "words": 15,
+        "chars": 92
+       }
+      ]
+     },
+     {
+      "id": "i9",
+      "kind": "shared",
+      "title": "Откуда образец стрима для тестов парсера",
+      "note": "claude-code — записанный стрим; pi и qwen-code — собран по документации",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Записанный стрим, ошибки и обрыв стрима покрыты тестами.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2769,
+        "end": 2825,
+        "start_byte": 3946,
+        "end_byte": 4049,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 56
+       },
+       {
+        "source": "pi",
+        "text": "Они собраны мной из примеров `docs/json.md` и форм из `docs/message-types.md`",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6589,
+        "end": 6666,
+        "start_byte": 9004,
+        "end_byte": 9112,
+        "occurrences": 1,
+        "words": 15,
+        "chars": 77
+       },
+       {
+        "source": "qwen-code",
+        "text": "Парсер + фикстура (из доков)",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5219,
+        "end": 5247,
+        "start_byte": 7190,
+        "end_byte": 7239,
+        "occurrences": 1,
+        "words": 4,
+        "chars": 28
+       }
+      ]
+     },
+     {
+      "id": "i10",
+      "kind": "shared",
+      "title": "Ошибка в потоке — ошибка узла",
+      "note": "pi отдельно подчёркивает, что код выхода 0 ничего не значит",
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Ошибка или обрыв стрима сохраняет `stdout.log`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1735,
+        "end": 1782,
+        "start_byte": 2623,
+        "end_byte": 2699,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 47
+       },
+       {
+        "source": "pi",
+        "text": "в режиме json pi выходит с кодом 0, даже когда модель вернула ошибку, поэтому вердикт берётся из потока",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5654,
+        "end": 5757,
+        "start_byte": 7630,
+        "end_byte": 7810,
+        "occurrences": 1,
+        "words": 18,
+        "chars": 103
+       },
+       {
+        "source": "qwen-code",
+        "text": "финальная ветка `\"qwen\"` (session handle, `is_error` → ошибка)",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4326,
+        "end": 4388,
+        "start_byte": 6052,
+        "end_byte": 6136,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 62
+       }
+      ]
+     },
+     {
+      "id": "i11",
+      "kind": "partial",
+      "title": "При resume --model не передаётся",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "без `--model`, pi сам восстанавливает модель сессии;",
+        "match": "exact",
+        "score": 1.0,
+        "start": 5313,
+        "end": 5365,
+        "start_byte": 7094,
+        "end_byte": 7179,
+        "occurrences": 1,
+        "words": 7,
+        "chars": 52
+       },
+       {
+        "source": "qwen-code",
+        "text": "**без `--model`** (модель в сессии — зеркало codex/opencode)",
+        "match": "exact",
+        "score": 1.0,
+        "start": 3148,
+        "end": 3208,
+        "start_byte": 4680,
+        "end_byte": 4765,
+        "occurrences": 1,
+        "words": 8,
+        "chars": 60
+       }
+      ]
+     },
+     {
+      "id": "i12",
+      "kind": "partial",
+      "title": "Старое предупреждение tower-http",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Cargo по-прежнему предупреждает о существующей неиспользуемой зависимости `tower-http`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2826,
+        "end": 2913,
+        "start_byte": 4050,
+        "end_byte": 4198,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 87
+       },
+       {
+        "source": "pi",
+        "text": "Есть предупреждение манифеста `unused dependency tower-http`, оно было и до меня.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1744,
+        "end": 1825,
+        "start_byte": 2015,
+        "end_byte": 2137,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 81
+       }
+      ]
+     },
+     {
+      "id": "i13",
+      "kind": "partial",
+      "title": "Конфликты в общих списках при слиянии",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "так что при слиянии там почти наверняка будут конфликты",
+        "match": "exact",
+        "score": 1.0,
+        "start": 7633,
+        "end": 7688,
+        "start_byte": 10600,
+        "end_byte": 10702,
+        "occurrences": 1,
+        "words": 9,
+        "chars": 55
+       },
+       {
+        "source": "qwen-code",
+        "text": "Коллизии возможны только в общих списках",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6400,
+        "end": 6440,
+        "start_byte": 8606,
+        "end_byte": 8681,
+        "occurrences": 1,
+        "words": 6,
+        "chars": 40
+       }
+      ]
+     },
+     {
+      "id": "i14",
+      "kind": "partial",
+      "title": "ASK из потока виден по ходу работы",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "блоки `assistant.message.content` с типом `text` используются для `ASK` и сохранения частичного ответа",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1518,
+        "end": 1620,
+        "start_byte": 2311,
+        "end_byte": 2466,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 102
+       },
+       {
+        "source": "pi",
+        "text": "`src/runner/capture.rs`: строки `ASK:` из потока показываются по ходу работы.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 2517,
+        "end": 2594,
+        "start_byte": 3062,
+        "end_byte": 3177,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 77
+       }
+      ]
+     },
+     {
+      "id": "i15",
+      "kind": "orphan",
+      "title": "Steering проверен через API консоли",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Отдельный прогон через API консоли подтвердил steering с тем же ID внутри своего запуска.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 803,
+        "end": 892,
+        "start_byte": 1318,
+        "end_byte": 1469,
+        "occurrences": 1,
+        "words": 14,
+        "chars": 89
+       }
+      ]
+     },
+     {
+      "id": "i16",
+      "kind": "orphan",
+      "title": "Режим разрешений из task.args переносится на resume",
+      "note": null,
+      "quotes": [
+       {
+        "source": "claude-code",
+        "text": "Режим из `task.args` применяется и на первом запуске, и при `--resume <session_id>`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1269,
+        "end": 1353,
+        "start_byte": 1971,
+        "end_byte": 2093,
+        "occurrences": 1,
+        "words": 13,
+        "chars": 84
+       }
+      ]
+     },
+     {
+      "id": "i17",
+      "kind": "orphan",
+      "title": "provider/model режется по первому /",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "`provider/model` режется по первому `/`: получается `--provider <p> --model <m>`.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 4301,
+        "end": 4382,
+        "start_byte": 5598,
+        "end_byte": 5705,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 81
+       }
+      ]
+     },
+     {
+      "id": "i18",
+      "kind": "orphan",
+      "title": "Потерянная сессия — неудачная попытка",
+      "note": null,
+      "quotes": [
+       {
+        "source": "pi",
+        "text": "Такая попытка считается неудачной, а не продолжением диалога, и watchdog начинает заново.",
+        "match": "exact",
+        "score": 1.0,
+        "start": 6091,
+        "end": 6180,
+        "start_byte": 8283,
+        "end_byte": 8439,
+        "occurrences": 1,
+        "words": 12,
+        "chars": 89
+       }
+      ]
+     },
+     {
+      "id": "i19",
+      "kind": "orphan",
+      "title": "Ничего не сделано: гейт разрешений",
+      "note": null,
+      "quotes": [
+       {
+        "source": "qwen-code",
+        "text": "`run_command` стабильно возвращал `permission denied by user` (даже после «Разрешаю» оператора",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1320,
+        "end": 1414,
+        "start_byte": 2222,
+        "end_byte": 2362,
+        "occurrences": 1,
+        "words": 11,
+        "chars": 94
+       }
+      ]
+     },
+     {
+      "id": "i20",
+      "kind": "orphan",
+      "title": "Хендофф-записка вместо кода",
+      "note": null,
+      "quotes": [
+       {
+        "source": "qwen-code",
+        "text": "отдаю хендофф-записку прямо здесь, в тексте: скопируйте её ревьюеру",
+        "match": "exact",
+        "score": 1.0,
+        "start": 1061,
+        "end": 1128,
+        "start_byte": 1811,
+        "end_byte": 1934,
+        "occurrences": 1,
+        "words": 10,
+        "chars": 67
+       }
+      ]
+     }
+    ],
+    "stats": {
+     "ideas": 20,
+     "quotes": 44,
+     "anchored": 44,
+     "exact": 44,
+     "rate_exact": 1.0,
+     "rate_exact_or_normalized": 1.0,
+     "rate_anchored": 1.0,
+     "tiers": {
+      "exact": 44
+     },
+     "kinds": {
+      "shared": 10,
+      "partial": 4,
+      "orphan": 6
+     }
+    }
+   }
+  }
+ ]
+}

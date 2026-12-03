@@ -1,10 +1,10 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
-import MD from './md.js';
-import { S, set, useStore, boot, toggle, attention, urgent, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
-import { Canvas, fitView, siblings, zoomBy, W, H } from './canvas.js';
+import { Analysis } from './compare.js';
+import { S, set, closeAnalysis, useStore, boot, toggle, attention, urgent, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
-import { Icon, STATUS, dur, clock, size, runSecs, nowSecs } from './icons.js';
-import { Phone, initPhoneMode, runMeta } from './phone.js';
+import { Icon, clock } from './icons.js';
+import { Phone, initPhoneMode, phoneBack, phoneTop, runMeta } from './phone.js';
 
 const TOOLS = {
   left: [['runs', 'Runs', 1], ['pipelines', 'Pipelines', 2], ['fleet', 'Fleet · harness × model', 3], ['artifacts', 'Artifacts', 4]],
@@ -87,7 +87,6 @@ function Top({ s }) {
     ${dr > 0 && html`<button class="btn go" onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     ${!s.runId && dr > 0 && html`<button class="btn" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /> Save</button>`}
     ${stale > 0 && html`<button class="btn" onClick=${rerunStale}><${Icon} n="refresh" s=${13} /> Rerun stale (${stale})</button>`}
-    ${s.runId && html`<button class="btn" onClick=${() => set({ compare: s.sel.length > 1 ? s.sel : siblings(s.sel[0] || ns[0]?.id) })}><${Icon} n="compare" s=${13} /> Compare</button>`}
     <span class="menu-wrap"><button class=${'btn need' + (urgent() ? ' hot' : '')} onClick=${() => set({ inbox: !s.inbox })}><${Icon} n="user" s=${13} /> ${u} need you <${Icon} n="chevD" s=${11} /></button>
       ${s.inbox && html`<div class="dropdown" onPointerLeave=${() => set({ inbox: false })}><div class="dd-h"><${Icon} n="inbox" s=${13} /> Attention inbox (${u})</div><${InboxList} s=${s} /></div>`}</span>
     <button class="btn kbd-btn" onClick=${() => set({ palette: '' })}><kbd>⌘K</kbd> Commands</button>
@@ -98,7 +97,7 @@ function Top({ s }) {
 function StatusBar({ s }) {
   return html`<footer class="status"><span><i class=${'dot ' + (s.harnesses.length ? 'st-done' : 'st-failed')} /> zori ui · ${location.host}</span>
     ${s.snap?.out_dir && html`<span title="run directory">${s.snap.out_dir}</span>`}
-    <span class="grow" />${s.sel.length > 1 && html`<span>${s.sel.length} selected · Compare</span>`}
+    <span class="grow" />
     <span>${Math.round(s.view.k * 100)}%</span><span>⌘Z undo · ⌫ delete · F fit · ⌥1–9 panels</span></footer>`;
 }
 
@@ -143,7 +142,6 @@ function Palette({ s }) {
     { label: 'New canvas', icon: 'plus', run: newCanvas },
     { label: 'Save canvas as pipeline', icon: 'artifacts', run: savePipeline },
     { label: 'Rerun stale', icon: 'refresh', run: rerunStale },
-    { label: 'Compare selection', icon: 'compare', run: () => set({ compare: s.sel.length > 1 ? s.sel : siblings(s.sel[0]) }) },
     { label: 'Fit graph to view', icon: 'fit', hint: 'F', run: fitView },
     { label: 'Undo', icon: 'undo', hint: '⌘Z', run: undoLast },
     ...ALL.map((t) => ({ label: `Toggle ${t.title}`, icon: t.id, hint: `⌥${t.k}`, run: () => toggle(t.side, t.id) })),
@@ -161,27 +159,7 @@ function QuickAdd({ q }) {
     onClose=${() => set({ quick: null })} /></div>`;
 }
 
-function Compare({ s, onOpen = focusNode, keepOpen = false }) {
-  const all = nodes(s), ids = s.compare.filter((id) => all.some((n) => n.id === id)), get = (id) => all.find((n) => n.id === id);
-  const rows = [['time', (n) => dur(runSecs(n))], ['turns', (n) => (n.turns || []).length], ['output', (n) => size(n.output?.length || 0)],
-    ['attempts', (n) => (n.attempts || []).length], ['watchdog', (n) => (n.nudges || []).length], ['exit', (n) => n.exit_code ?? '—']];
-  const done = ids.map(get).filter((n) => n.status === 'done');
-  const best = done.length > 1 ? Math.min(...done.map(runSecs)) : null;
-  return html`<div class="compare"><div class="cmp-h"><${Icon} n="compare" s=${15} /><b>Compare</b><span class="dim">${ids.length} agents side by side</span><span class="grow" />
-      <select class="inp sm" onChange=${(e) => e.target.value && set({ compare: [...ids, e.target.value] })}><option value="">+ add node</option>${all.filter((n) => !ids.includes(n.id) && !n.draft).map((n) => html`<option>${n.id}</option>`)}</select>
-      <button class="ib" onClick=${() => set({ compare: null })}><${Icon} n="x" /></button></div>
-    <div class="cmp-cols" style=${{ gridTemplateColumns: `repeat(${Math.max(1, ids.length)}, minmax(0, 1fr))` }}>${ids.map((id) => {
-      const n = get(id);
-      return html`<div class=${'cmp-col st-' + n.status}><div class="cmp-t"><b>${id}</b><span class=${'pill st-' + n.status}>${STATUS[n.status]?.label}</span>
-          <button class="ib" onClick=${() => set({ compare: ids.filter((x) => x !== id) })}><${Icon} n="x" s=${12} /></button></div>
-        <div class="dim">${n.harness} · ${n.model || 'default model'}</div>
-        <table>${rows.map(([k, f]) => html`<tr><td>${k}</td><td class=${k === 'time' && best != null && n.status === 'done' && runSecs(n) === best ? 'win' : ''}>${f(n)}</td></tr>`)}</table>
-        <div class="cmp-r md" dangerouslySetInnerHTML=${{ __html: MD.render(n.output || n.stderr || '') }} />
-        <button class="btn" onClick=${() => { if (!keepOpen) set({ compare: null }); onOpen(id); }}><${Icon} n="node" s=${12} /> Open</button></div>`;
-    })}</div></div>`;
-}
-
-const PHONE_PARTS = { Title, FolderPicker, Compare };
+const PHONE_PARTS = { Title, FolderPicker, Analysis };
 function App() {
   const s = useStore();
   const [bootPickerOpen, setBootPickerOpen] = useState(false);
@@ -195,12 +173,13 @@ function App() {
       <${Strip} s=${s} side="left" />
       ${s.left && html`<${Panel} s=${s} side="left" />`}
       <div class="center">
-        <div class="stage"><${Canvas} s=${s} />${s.compare && html`<${Compare} s=${s} />`}</div>
+        <div class="stage"><${Canvas} s=${s} /></div>
         ${s.bottom && html`<${Panel} s=${s} side="bottom" />`}
       </div>
       ${s.right && html`<${Panel} s=${s} side="right" />`}
       <${Strip} s=${s} side="right" />
     </div>
+    ${s.analysis && html`<${Analysis} key=${s.analysis.node} s=${s} />`}
     <${StatusBar} s=${s} />
     <${DragGhost} d=${s.drag} k=${s.view.k} />
     ${s.palette != null && html`<${Palette} s=${s} />`}
@@ -211,9 +190,13 @@ function App() {
 }
 
 addEventListener('keydown', (e) => {
+  if (S.analysis && (!S.narrow || phoneTop(S.m)?.v === 'analysis')) {
+    if (e.key === 'Escape') { e.preventDefault(); S.narrow ? phoneBack() : closeAnalysis(); }
+    return;
+  }
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); return set({ palette: S.palette == null ? '' : null }); }
-  if (e.key === 'Escape') return set({ palette: null, quick: null, inbox: false, compare: null, ...(typing ? {} : { sel: [], selEdge: null }) });
+  if (e.key === 'Escape') return set({ palette: null, quick: null, inbox: false, ...(typing ? {} : { sel: [], selEdge: null }) });
   if (e.altKey && /^Digit[1-9]$/.test(e.code)) { const t = ALL.find((x) => x.k === +e.code.slice(5)); e.preventDefault(); return toggle(t.side, t.id); }
   if (typing) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return undoLast(); }

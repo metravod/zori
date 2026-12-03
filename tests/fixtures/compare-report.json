@@ -1,0 +1,143 @@
+{
+  "run": "20261203-101500-cache-review",
+  "node": "compare",
+  "status": "done",
+  "state": "partial",
+  "error": null,
+  "turn": 3,
+  "analysis": "All three agents agree the catalog fetch is the hot path and want it cached. Only two of them noticed the lock is held across the subprocess call. Codex alone proposes moving discovery off the request path entirely; Claude alone flags the missing test.\n\nThe real difference is scope: Claude stays inside the function, Codex redesigns the flow, pi sits between.",
+  "sources": [
+    {
+      "id": "claude-opus",
+      "harness": "claude",
+      "model": "opus",
+      "status": "done",
+      "output": "## Review\n\nThe catalog is fetched on every request. Cache the catalog result for 60 seconds keyed by harness id.\n\nThe mutex is held while the subprocess runs, so a slow CLI blocks every other request.\n\nThere is no test for the refresh=1 path.\n",
+      "metrics": {
+        "secs": 212,
+        "turns": 2,
+        "attempts": 1
+      }
+    },
+    {
+      "id": "codex-gpt",
+      "harness": "codex",
+      "model": "gpt-6.2-sol",
+      "status": "done",
+      "output": "Findings:\n- Every request re-runs model discovery; add a TTL cache (60s) per harness.\n- Lock scope: `models_cache.lock()` spans the spawn — drop the guard before spawning.\n- Better: run discovery in a background task at startup and serve the last result.\n",
+      "metrics": {
+        "secs": 344,
+        "turns": 3,
+        "attempts": 2
+      }
+    },
+    {
+      "id": "pi-kimi",
+      "harness": "pi",
+      "model": "neuraldeep/kimi-k2.6",
+      "status": "done",
+      "output": "I would memoize the model list per harness with a short expiry, maybe a minute.\nNothing else stands out.\n",
+      "metrics": {
+        "secs": 98,
+        "turns": 1,
+        "attempts": 1
+      }
+    }
+  ],
+  "ideas": [
+    {
+      "id": "i1",
+      "kind": "shared",
+      "title": "Cache the model catalog per harness (~60s)",
+      "summary": "Everyone wants a short-lived per-harness cache.",
+      "quotes": [
+        {
+          "source": "claude-opus",
+          "text": "Cache the catalog result for 60 seconds keyed by harness id.",
+          "match": "exact",
+          "score": 1.0,
+          "start": 52,
+          "end": 112
+        },
+        {
+          "source": "codex-gpt",
+          "text": "Every request re-runs model discovery; add a TTL cache (60s) per harness.",
+          "match": "exact",
+          "score": 1.0,
+          "start": 12,
+          "end": 85
+        },
+        {
+          "source": "pi-kimi",
+          "text": "I would memoize the model list per harness with a short expiry, maybe a minute.",
+          "match": "exact",
+          "score": 1.0,
+          "start": 0,
+          "end": 79
+        }
+      ]
+    },
+    {
+      "id": "i2",
+      "kind": "partial",
+      "title": "The lock is held across the subprocess",
+      "summary": null,
+      "quotes": [
+        {
+          "source": "claude-opus",
+          "text": "The mutex is held while the subprocess runs, so a slow CLI blocks every other request.",
+          "match": "exact",
+          "score": 1.0,
+          "start": 114,
+          "end": 200
+        },
+        {
+          "source": "codex-gpt",
+          "text": "Lock scope: models_cache.lock() spans the spawn — drop the guard before spawning.",
+          "match": "normalized",
+          "score": 1.0,
+          "start": 88,
+          "end": 171
+        }
+      ]
+    },
+    {
+      "id": "i3",
+      "kind": "orphan",
+      "title": "Move discovery off the request path",
+      "summary": "Background discovery at startup.",
+      "quotes": [
+        {
+          "source": "codex-gpt",
+          "text": "Better: run discovery in a background task at startup and serve the last result.",
+          "match": "exact",
+          "score": 1.0,
+          "start": 174,
+          "end": 254
+        }
+      ]
+    },
+    {
+      "id": "i4",
+      "kind": "orphan",
+      "title": "No test covers refresh=1",
+      "summary": null,
+      "quotes": [
+        {
+          "source": "claude-opus",
+          "text": "There is no test for the ?refresh=1 path.",
+          "match": "none",
+          "score": 0.0,
+          "start": null,
+          "end": null
+        }
+      ]
+    }
+  ],
+  "unanchored": 1,
+  "fixes": {
+    "sent": 2,
+    "max": 2
+  },
+  "generated_at": 1796292000
+}

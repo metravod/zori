@@ -1,9 +1,9 @@
 ---
 status: active
-updated: 2026-12-02
+updated: 2026-12-03
 verified: 2026-12-01
 dreamed: 2026-11-25
-by: claude/Opus 5
+by: codex/GPT-6
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -17,7 +17,9 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.4.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-01
 
 ## Now
-The [README](../README.md) now pitches the console first: install plus `zori ui`, a graph drawn on the canvas or proposed by the planner, YAML only as an export. Its [Planned](../README.md#planned) section is now where Compare, the husky kennel (harness + model + cwd + skills as one chip) and a phone-sized console are promised. Two screenshots are pending from the human (`docs/img/`), and the GitHub repo description still needs applying by hand.
+Huskies and the Compare husky are integrated and live-verified on `feature/husky` (head `63a3274`, after a review that fixed a rerun compare-report/fix-budget reset bug; see the thread's Review section). A husky is a named preset (harness + model + cwd + skills + out/args/env + `view`) stored as `huskies` in `~/.zori/fleet.json` and expanded into ordinary task fields at load; a personal preset overrides a built-in. The built-in harness-less `compare` husky replaces the UI-only Compare: its agent maps shared/partial/orphan ideas anchored to verbatim quotes, the server anchors them into source outputs (UTF-16 spans) and nudges unanchored quotes through a bounded same-session fix gate, and the analysis window shows the resolved report on desktop and phone. A live `brief → coddy + devin + opencode → compare` run verified the whole path; codex/claude were account-blocked during the check. [Contract](threads/husky-compare.md) · [Fleet huskies](threads/husky-fleet.md)
+
+The [README](../README.md) now pitches the console first: install plus `zori ui`, a graph drawn on the canvas or proposed by the planner, YAML only as an export. Compare and the husky kennel moved from [Planned](../README.md#planned) to shipped wording on `feature/husky`; a phone-sized console is the remaining promise there. Two screenshots are pending from the human (`docs/img/`), and the GitHub repo description still needs applying by hand.
 
 The phone console shell is on `feature/mobile-console`: narrow-mode shell, tab navigation, inbox cards and full-screen Runs/Launch/Planner/Fleet panels; plus the vertical-DAG Run screen (level rows of the canvas cards, connector bus, Stop run, `…` sheet, Compare N), full-screen Compare and the Node screen (Transcript/Output/Brief, Stop node/Rerun/Rerun on another model, sticky steer composer). A real-device pass is next. [Mobile console thread](threads/mobile-console.md)
 

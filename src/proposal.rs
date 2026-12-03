@@ -225,7 +225,7 @@ fn is_close(t: &str, marker: char, open: usize) -> bool {
 pub fn validate(yaml: &str) -> Proposal {
     let raw = yaml.trim().to_string();
     let hash = content_hash(&raw);
-    let flow: Flow = match serde_yaml::from_str(yaml) {
+    let mut flow: Flow = match serde_yaml::from_str(yaml) {
         Ok(f) => f,
         Err(e) => {
             return Proposal {
@@ -239,7 +239,7 @@ pub fn validate(yaml: &str) -> Proposal {
             };
         }
     };
-    match crate::ui::validate_flow_spec(&flow) {
+    match crate::husky::expand(&mut flow).and_then(|()| crate::ui::validate_flow_spec(&flow)) {
         Ok(plan) => Proposal {
             raw,
             hash,

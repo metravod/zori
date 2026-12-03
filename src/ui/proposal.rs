@@ -124,12 +124,14 @@ pub(super) async fn run_proposal(
             // Boot the exact YAML the operator approved — re-parsed here. A
             // proposed graph that reads `${inputs.k}` nothing supplies would
             // die at that node, so refuse the launch and say which input.
-            let flow: Flow = serde_yaml::from_str(&prop.raw).map_err(|e| {
+            let mut flow: Flow = serde_yaml::from_str(&prop.raw).map_err(|e| {
                 ApiError(
                     StatusCode::BAD_REQUEST,
                     format!("flow YAML failed to parse: {e}"),
                 )
             })?;
+            expand_spec(&mut flow)?;
+            validate_spec(&flow).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
             let given: Vec<String> = req.inputs.keys().cloned().collect();
             let missing = missing_inputs(&flow, &given);
             if !missing.is_empty() {

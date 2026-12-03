@@ -27,6 +27,22 @@ pub(super) struct BootSpecReq {
     focus: Option<String>,
 }
 
+pub(super) fn missing_task_harness(task: &Task) -> Option<String> {
+    task.harness.trim().is_empty().then(|| match &task.husky {
+        Some(name) => format!(
+            "task '{}': husky '{name}' has no harness — put a harness on it (pick a harness + model from your Fleet)",
+            task.id
+        ),
+        None => format!("task '{}': needs a harness", task.id),
+    })
+}
+
+pub fn validate_harness_presence(flow: &Flow) -> anyhow::Result<()> {
+    let errors: Vec<_> = flow.tasks.iter().filter_map(missing_task_harness).collect();
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
+}
+
 /// Validate a spec the way the runner will, returning its execution levels on
 /// success. Shared by /validate, /save and /boot so all three agree.
 pub(super) fn validate_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, String> {
@@ -59,6 +75,10 @@ pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<
                 "task '{}': prompt (in) is empty (and no dependencies feed it)",
                 t.id
             ));
+        }
+        if let Some(error) = missing_task_harness(t) {
+            errors.push(error);
+            continue;
         }
         match connectors::resolve(&t.harness, flow.harnesses.get(&t.harness)) {
             Ok(conn) => {
@@ -428,6 +448,13 @@ pub(super) async fn boot_spec(
 /// Turn a browser spec into a `Flow` with our error shape, so a malformed
 /// field comes back as a readable 400 rather than axum's JSON rejection.
 pub(super) fn parse_spec(value: serde_json::Value) -> Result<Flow, ApiError> {
-    serde_json::from_value(value)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid flow spec: {e}")))
+    let mut flow = serde_json::from_value(value)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid flow spec: {e}")))?;
+    expand_spec(&mut flow)?;
+    Ok(flow)
+}
+
+pub(super) fn expand_spec(flow: &mut Flow) -> Result<(), ApiError> {
+    crate::husky::expand(flow)
+        .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))
 }

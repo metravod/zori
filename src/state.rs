@@ -278,6 +278,18 @@ pub struct AttemptSpan {
     pub waiting_ended_at: Option<u64>,
 }
 
+/// The compare gate's durable summary: how many repair rounds were sent,
+/// which transcript turn carried the newest block, and how the latest server
+/// resolution came out. The full report is recomputed by the compare endpoint;
+/// this mark only lets a snapshot consumer know whether one exists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompareMark {
+    pub fix_rounds: u32,
+    pub turn: usize,
+    pub unanchored: u32,
+    pub state: String,
+}
+
 /// One DAG node: its identity, status, session handle, transcript and result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskNode {
@@ -319,6 +331,9 @@ pub struct TaskNode {
     /// Run click is the only thing that boots it. `None` = nothing proposed.
     #[serde(default)]
     pub proposal: Option<FlowProposal>,
+    /// Present after the compare gate has evaluated a `view: compare` node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<CompareMark>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptSpan>,
     /// Unix seconds of each watchdog intervention (nudge, retry, extension).
@@ -355,6 +370,7 @@ impl TaskNode {
             ask: None,
             questions: Vec::new(),
             proposal: None,
+            compare: None,
             attempts: Vec::new(),
             nudges: Vec::new(),
         }

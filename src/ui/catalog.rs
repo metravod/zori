@@ -70,28 +70,44 @@ pub(super) async fn harnesses() -> Json<Vec<HarnessInfo>> {
     Json(out)
 }
 
-/// The operator's saved model fleet (`~/.zori/fleet.json`) — what the Fleet
-/// picker edits and the planner's brief prefers. GET never fails: no file
-/// yet is just an empty fleet.
+/// The saved models, personal huskies and compiled-in presets.
 pub(super) async fn get_fleet() -> Json<serde_json::Value> {
-    Json(json!({ "models": crate::fleet::load() }))
+    Json(fleet_json(crate::fleet::load_all()))
+}
+
+fn fleet_json(fleet: crate::fleet::FileShape) -> serde_json::Value {
+    let builtin_huskies = crate::husky::builtins().map(|husky| {
+        let mut value = json!(husky);
+        value["builtin"] = json!(true);
+        value
+    });
+    json!({
+        "models": fleet.models,
+        "huskies": fleet.huskies,
+        "builtin_huskies": builtin_huskies,
+    })
 }
 
 #[derive(Deserialize)]
 pub(super) struct FleetReq {
     models: Vec<crate::fleet::FleetEntry>,
+    #[serde(default, deserialize_with = "huskies_array")]
+    huskies: Option<Vec<crate::husky::Husky>>,
 }
 
-/// Save the fleet. Validation is the server's — a pair the runner would
-/// refuse at boot (unknown harness, a non-agent, a harness without per-run
-/// models) must not get saved — so the picker's answer is either the cleaned
-/// list back or a plain error the dialog shows as-is.
+fn huskies_array<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<crate::husky::Husky>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
 pub(super) async fn put_fleet(
-    Json(req): Json<FleetReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::fleet::save(&req.models)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(json!({ "models": crate::fleet::load() })))
+    req: Result<Json<FleetReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let Json(req) = req.map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?;
+    let fleet = crate::fleet::save_with_huskies(&req.models, req.huskies)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(fleet_json(fleet)))
 }
 
 #[derive(Deserialize)]
@@ -207,8 +223,9 @@ pub(super) async fn open_flow(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let text = std::fs::read_to_string(&q.path)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("reading {}: {e}", q.path)))?;
-    let flow: Flow = serde_yaml::from_str(&text)
+    let mut flow: Flow = serde_yaml::from_str(&text)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("parsing flow: {e}")))?;
+    expand_spec(&mut flow)?;
     let value = serde_json::to_value(&flow)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "yaml": text, "flow": value })))

@@ -88,6 +88,9 @@ pub(super) fn validate_task_edit(
     // Resolve against the run's own harness table: a custom harness defined
     // in the flow is a legal fix (e.g. pointing a task at a working command),
     // and the model-support rule is the same one boot enforces.
+    if let Some(error) = missing_task_harness(incoming) {
+        return Err(error);
+    }
     let conn = crate::connectors::resolve(&incoming.harness, flow.harnesses.get(&incoming.harness))
         .map_err(|e| format!("task '{node}': {e:#}"))?;
     if incoming.model.is_some() && !conn.supports_model {
@@ -233,10 +236,12 @@ pub(super) async fn rerun(
     let incoming: Option<crate::config::Task> = match &req.task {
         None => None,
         Some(tval) => {
-            let incoming: crate::config::Task =
+            let mut incoming: crate::config::Task =
                 serde_json::from_value(tval.clone()).map_err(|e| {
                     ApiError(StatusCode::BAD_REQUEST, format!("invalid task spec: {e}"))
                 })?;
+            crate::husky::expand_tasks(std::slice::from_mut(&mut incoming))
+                .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
             let existing = m.tracked.task(&req.node).ok_or_else(|| {
                 ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node))
             })?;
@@ -284,12 +289,17 @@ pub(super) async fn rerun(
         };
         let ours = within(&state.flows_root) || snap.out_dir.as_deref().is_some_and(within);
         if ours {
-            let persisted = spec_to_yaml(&m.tracked.effective_flow())
-                .map_err(|e| format!("serializing flow: {}", e.1))
-                .and_then(|yaml| {
-                    std::fs::write(&snap.flow_path, yaml)
-                        .map_err(|e| format!("writing {}: {e}", snap.flow_path.display()))
-                });
+            let flow = m.tracked.effective_flow();
+            let persisted = if snap.out_dir.as_deref().is_some_and(within) {
+                run_flow_yaml(&flow)
+            } else {
+                spec_to_yaml(&flow)
+            }
+            .map_err(|e| format!("serializing flow: {}", e.1))
+            .and_then(|yaml| {
+                std::fs::write(&snap.flow_path, yaml)
+                    .map_err(|e| format!("writing {}: {e}", snap.flow_path.display()))
+            });
             if let Err(e) = persisted {
                 eprintln!("warning: rerun '{id}' could not persist the flow fix: {e}");
             }
@@ -367,7 +377,7 @@ pub(super) async fn stop(
 pub(super) async fn patch_graph(
     State(state): State<std::sync::Arc<AppState>>,
     AxPath(id): AxPath<String>,
-    Json(patch): Json<crate::runner::GraphPatch>,
+    Json(mut patch): Json<crate::runner::GraphPatch>,
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
     if m.emitter.snapshot().is_chat {
@@ -375,6 +385,11 @@ pub(super) async fn patch_graph(
             StatusCode::BAD_REQUEST,
             "a planner chat has no editable graph".into(),
         ));
+    }
+    crate::husky::expand_tasks(&mut patch.add)
+        .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
+    if let Some(error) = patch.add.iter().find_map(missing_task_harness) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, error));
     }
     let epoch = m.tracked.epoch();
     let added = m
@@ -399,12 +414,26 @@ pub(super) async fn run_flow(
     Ok(Json(lookup(&state, &id)?.tracked.effective_flow()))
 }
 
+fn run_flow_yaml(flow: &Flow) -> Result<String, ApiError> {
+    if flow.tasks.iter().all(|task| task.husky.is_none()) {
+        return spec_to_yaml(flow);
+    }
+    let mut flow = flow.clone();
+    merge_ref_deps(&mut flow);
+    crate::husky::snapshot_yaml(&flow).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialising flow: {e}"),
+        )
+    })
+}
+
 fn persist_run_flow(m: &RunHandle) {
     let Some(dir) = m.emitter.snapshot().out_dir else {
         return;
     };
     let path = dir.join("flow.yml");
-    let written = spec_to_yaml(&m.tracked.effective_flow())
+    let written = run_flow_yaml(&m.tracked.effective_flow())
         .map_err(|e| e.1)
         .and_then(|yaml| {
             std::fs::write(&path, yaml).map_err(|e| format!("writing {}: {e}", path.display()))
@@ -444,7 +473,9 @@ pub(super) async fn boot_flow(
         !state.shutdown.is_fired(),
         "console is shutting down; not booting a new run"
     );
-    let flow: Flow = serde_yaml::from_str(flow_text).context("parsing flow YAML")?;
+    let mut flow: Flow = serde_yaml::from_str(flow_text).context("parsing flow YAML")?;
+    crate::husky::expand(&mut flow).map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+    validate_harness_presence(&flow)?;
     let full_plan = plan(&flow)?;
 
     // A focused run (the canvas ▶ button's first launch) executes only one
@@ -533,6 +564,13 @@ pub(super) async fn boot_flow(
         .collect();
     let is_chat = flow_path.is_none();
     let flow_path = match flow_path {
+        Some(_) if flow.tasks.iter().any(|task| task.husky.is_some()) => {
+            let path = run_dir.join("flow.yml");
+            tokio::fs::write(&path, crate::husky::snapshot_yaml(&flow)?)
+                .await
+                .context("saving the expanded flow")?;
+            path
+        }
         Some(path) => path,
         None => {
             let path = run_dir.join("chat.yml");

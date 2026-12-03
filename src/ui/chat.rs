@@ -135,6 +135,10 @@ pub(super) async fn start_chat(
         out.push_str("\n\n");
         out.push_str(&brief);
     }
+    if let Some(brief) = crate::husky::brief() {
+        out.push_str("\n\n");
+        out.push_str(&brief);
+    }
     // With a project folder, tell the planner where it IS: the process cwd is
     // already there (see `chat_flow_yaml`), and one factual line keeps the
     // model from `cd`-ing around or inventing absolute paths.
