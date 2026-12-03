@@ -2,7 +2,7 @@
 // navigation stacks. Pure navigation/derivation helpers stay exported for the
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal,
+import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus,
   openRun, openAnalysis, closeAnalysis, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
@@ -235,10 +235,13 @@ function PhoneTop({ s, count }) {
   </header>`;
 }
 function PhoneTabs({ s, nav, count }) {
-  return html`<nav class="phone-tabs" aria-label="Console sections">${TAB_DEFS.map(([id, label, icon]) => html`
+  return html`<nav class="phone-tabs" aria-label="Console sections">${TAB_DEFS.map(([id, label, icon]) => {
+    const proposal = id === 'planner' ? activePlannerProposal() : null;
+    return html`
     <button class=${nav.tab === id ? 'on' : ''} aria-current=${nav.tab === id ? 'page' : undefined} onClick=${() => openPhoneTab(id)}>
-      <span class="tab-ic"><${Icon} n=${icon} s=${21} w=${1.7} />${id === 'inbox' && count > 0 && html`<b>${count}</b>`}${id === 'planner' && activePlannerProposal() && html`<b class="prop-dot" title="Planner proposal ready" />`}</span>
-      <span>${label}</span></button>`)}
+      <span class="tab-ic"><${Icon} n=${icon} s=${21} w=${1.7} />${id === 'inbox' && count > 0 && html`<b>${count}</b>`}${proposal && html`<b class="prop-dot" title=${'Planner proposal ' + proposalStatus(proposal)} />`}</span>
+      <span>${label}</span></button>`;
+  })}
   </nav>`;
 }
 function BackCrumb({ s, nav }) {

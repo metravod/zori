@@ -1,4 +1,4 @@
-import { S, set, attention, openQuestionCount, activePlannerProposal, applyProposal } from './store.js';
+import { S, set, attention, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal } from './store.js';
 import { syncTimelineScroll } from './panels.js';
 
 let failed = 0, passed = 0;
@@ -31,6 +31,8 @@ set({ chatSnap: { nodes: { chat: { proposal: { hash: 'h1', status: 'launched', v
 eq('a launched proposal is not active', activePlannerProposal(), null);
 set({ chatSnap: { nodes: { chat: { proposal: { hash: 'h1', status: 'rejected', valid: true, spec: { tasks: [] } } } } } });
 eq('a rejected proposal is not active', activePlannerProposal(), null);
+eq('a valid proposal is announced as ready', proposalStatus({ valid: true }), 'ready');
+eq('an invalid proposal is announced as needing a fix', proposalStatus({ valid: false }), 'needs a fix');
 
 reset();
 set({ snap: { nodes: { failed: { id: 'failed', status: 'failed', optional: false, questions: [] } } } });

@@ -1,6 +1,6 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import { Analysis } from './compare.js';
-import { S, set, closeAnalysis, useStore, boot, toggle, attention, urgent, openQuestionCount, activePlannerProposal, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { S, set, closeAnalysis, useStore, boot, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
 import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, clock } from './icons.js';
@@ -15,14 +15,14 @@ const TOOLS = {
 const ALL = Object.entries(TOOLS).flatMap(([side, t]) => t.map(([id, title, k]) => ({ side, id, title, k })));
 
 function StripBtn({ side, id, title, k, s, badge, dot }) {
-  return html`<button class=${'sb' + (s[side] === id ? ' on' : '')} title=${`${title}  ⌥${k}${dot ? ' · proposal ready' : ''}`} onClick=${() => toggle(side, id)}>
+  return html`<button class=${'sb' + (s[side] === id ? ' on' : '')} title=${`${title}  ⌥${k}${dot ? ` · proposal ${proposalStatus(dot)}` : ''}`} onClick=${() => toggle(side, id)}>
     <${Icon} n=${id} s=${17} w=${1.7} />${badge ? html`<b class="badge-n">${badge}</b>` : ''}${dot && html`<b class="badge-dot" />`}</button>`;
 }
 function Strip({ s, side }) {
   if (side === 'left') return html`<nav class="strip">${TOOLS.left.map((t) => html`<${StripBtn} side="left" id=${t[0]} title=${t[1]} k=${t[2]} s=${s} />`)}
     <span class="grow" />${TOOLS.bottom.map((t) => html`<${StripBtn} side="bottom" id=${t[0]} title=${t[1]} k=${t[2]} s=${s} />`)}</nav>`;
   return html`<nav class="strip r">${TOOLS.right.map((t) => html`<${StripBtn} side="right" id=${t[0]} title=${t[1]} k=${t[2]} s=${s}
-    badge=${t[0] === 'inbox' ? attention().length : 0} dot=${t[0] === 'planner' && !!activePlannerProposal()} />`)}</nav>`;
+    badge=${t[0] === 'inbox' ? attention().length : 0} dot=${t[0] === 'planner' ? activePlannerProposal() : null} />`)}</nav>`;
 }
 function Resizer({ side }) {
   const down = (e) => {

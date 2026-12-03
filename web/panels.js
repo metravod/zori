@@ -1,6 +1,6 @@
 import { html, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
-import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal, rejectProposal, activePlannerProposal,
+import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
   openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, activityOf, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
@@ -530,7 +530,7 @@ export function Planner({ s, onPlaceProposal = applyProposal }) {
   };
   const p = node?.proposal, active = activePlannerProposal(s);
   return html`<div class="np"><${Head} title="Planner">
-      ${active && html`<span class="prop-live" title="A planner proposal is ready"><${Icon} n="planner" s=${12} /> proposal</span>`}
+      ${active && html`<span class="prop-live" title=${'Planner proposal ' + proposalStatus(active)}><${Icon} n="planner" s=${12} /> proposal</span>`}
       <select class="inp sm" onChange=${(e) => openChat(e.target.value || null)}><option value="">${s.chat ? '+ new chat' : 'new chat'}</option>${chats.map((c) => html`<option value=${c.run_id} selected=${c.run_id === s.chat}>${c.chat_title || c.run_id}</option>`)}</select>
       <button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
     ${!s.chat && html`<div class="pad col">
@@ -544,7 +544,7 @@ export function Planner({ s, onPlaceProposal = applyProposal }) {
       ${!s.chat && html`<div class="empty">Describe the job. The planner proposes a graph; you place it on the canvas, edit it, run it.</div>`}
       ${(node?.turns || []).map((t) => t.role === 'system' ? null : html`<div class=${'bub ' + (t.role === 'human' ? 'me' : 'ai md')} dangerouslySetInnerHTML=${t.role === 'human' ? undefined : mdHtml(t.text.replace(/```zori-flow[\s\S]*?```/g, '_(graph proposal below)_'))}>${t.role === 'human' ? t.text : null}</div>`)}
       ${['queued', 'running', 'supervising'].includes(node?.status) && html`<div class="bub ai typing"><i /><i /><i /></div>`}
-      ${p && html`<div class="prop"><div class="prop-h"><${Icon} n="planner" s=${13} /> proposal · ${p.spec?.tasks?.length || 0} nodes · ${p.status}</div>
+      ${p && html`<div class="prop"><div class="prop-h"><${Icon} n="planner" s=${13} /> proposal · ${p.spec?.tasks?.length || 0} nodes · ${p.status === 'proposed' && p.placed_at != null ? 'placed' : p.status}</div>
         ${!p.valid && html`<div class="err">${(p.errors || []).join('; ')}</div>`}
         ${p.valid && p.spec?.tasks?.map((t) => html`<div class="prop-n"><b>${t.id}</b><span class="dim">${t.harness}${t.model ? ' · ' + t.model : ''}</span>${(t.depends_on || []).length ? html`<span class="dim">← ${t.depends_on.join(', ')}</span>` : ''}</div>`)}
         ${p.valid && p.status === 'proposed' && html`<div class="row-in"><button class="btn pri" onClick=${() => onPlaceProposal(p)}>Place on canvas</button><button class="btn" onClick=${() => runProposal(p)}>Run as new run</button><button class="btn danger" onClick=${() => rejectProposal(p)}>Reject</button></div>`}

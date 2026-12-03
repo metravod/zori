@@ -109,6 +109,7 @@ export function activePlannerProposal(s = S) {
   const p = s.chatSnap?.nodes?.chat?.proposal;
   return p?.status === 'proposed' && p.placed_at == null ? p : null;
 }
+export const proposalStatus = (p) => (p.valid ? 'ready' : 'needs a fix');
 export const urgent = () => attention().filter((a) => a.kind === 'question' || (a.kind === 'failed' && !a.node.optional)).length;
 
 // ── bootstrapping ──────────────────────────────────────────────────────────
