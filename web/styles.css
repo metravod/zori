@@ -271,6 +271,8 @@ select.inp { padding: 0 4px; }
 .tl-names { width: 150px; flex: none; border-right: 1px solid var(--line); overflow: hidden; }
 .tl-names-inner { will-change: transform; }
 .tl-hd { height: 26px; line-height: 26px; padding: 0 12px; color: var(--dim); border-bottom: 1px solid var(--line); position: relative; }
+.tl-names > .tl-hd { z-index: 3; background: var(--bg-1); }
+.tl-ticks { position: sticky; top: 0; z-index: 3; background: var(--bg-1); }
 .tl-n { height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 12px; cursor: pointer; }
 .tl-n.sel, .tl-lane.sel { background: rgba(59,140,255,.09); }
 .tl-scroll { flex: 1; min-width: 0; overflow: auto; }
@@ -286,8 +288,8 @@ select.inp { padding: 0 4px; }
 .bar.st-waiting { background: color-mix(in srgb, var(--amber) 22%, transparent); border-color: var(--amber); }
 .nudge { position: absolute; top: 7px; width: 7px; height: 16px; border-left: 2px solid var(--blue); border-right: 2px solid var(--blue); margin-left: -3px; }
 .tl-cost { position: absolute; top: 7px; color: var(--dim); font-size: 10.5px; }
-.tl-now { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--blue); z-index: 2; }
-.tl-now b { position: absolute; top: 4px; left: 4px; font-size: 10px; color: #9cc6ff; font-weight: 500; }
+.tl-now { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--blue); z-index: 4; }
+.tl-now b { display: block; width: max-content; position: sticky; top: 4px; margin-left: 4px; font-size: 10px; color: #9cc6ff; font-weight: 500; }
 
 .logs { flex: 1; overflow: auto; padding: 6px 12px; font-size: 11.5px; }
 .lg { white-space: pre-wrap; } .lg span { color: var(--faint); margin-right: 10px; }

@@ -332,7 +332,7 @@ export function Timeline({ s }) {
   return html`<${Head} title="Attempts timeline">${opt('attempts', 'Attempts')}${opt('nudges', 'Watchdog')}
       <span class="zm"><button class="ib" onClick=${() => set({ timeline: { ...t, zoom: Math.max(1, t.zoom / 1.5) } })}><${Icon} n="minus" s=${12} /></button>${Math.round(t.zoom * 100)}%<button class="ib" onClick=${() => set({ timeline: { ...t, zoom: t.zoom * 1.5 } })}><${Icon} n="plus" s=${12} /></button></span><//>
     <div class="tl">
-      <div class="tl-names" onWheel=${wheelNames}><div class="tl-names-inner" ref=${namesRef}><div class="tl-hd">Node (${ns.length})</div>${ns.map((n) => html`
+      <div class="tl-names" onWheel=${wheelNames}><div class="tl-hd">Node (${ns.length})</div><div class="tl-names-inner" ref=${namesRef}>${ns.map((n) => html`
         <div class=${'tl-n' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => select(n.id)}><${Dot} st=${n.status} />${n.id}</div>`)}</div></div>
       <div class="tl-scroll" ref=${lanesRef} onScroll=${syncNames}><div class="tl-body" style=${{ width: `${t.zoom * 100}%` }}>
         <div class="tl-hd tl-ticks">${Array.from({ length: Math.floor(win / step) + 1 }, (_, i) => html`<span style=${{ left: pct(i * step) }}>${clock(i * step)}</span>`)}</div>
