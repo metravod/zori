@@ -536,6 +536,13 @@ export function plannerTranscript(turns = [], proposal) {
   return { entries, cardTurn };
 }
 
+// One line for the attention surfaces; invalid drafts must not read as runnable.
+export function proposalSummary(p) {
+  const n = (p.preview ?? p.spec?.tasks ?? []).length;
+  const nodes = `${n} ${n === 1 ? 'node' : 'nodes'}`;
+  return p.valid ? `proposes ${nodes}` : `proposed ${nodes} that failed validation`;
+}
+
 function PlannerTurn({ turn, model }) {
   const human = turn.role === 'human';
   return html`<article class=${'planner-turn bub ' + (human ? 'me' : 'ai')}>
@@ -688,8 +695,8 @@ export function InboxList({ s }) {
       <div class="dim clip">${firstLine(a.node.stderr)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}
     ${a.kind === 'stale' && html`<div class="ib-t"><${Icon} n="clock" s=${14} /> ${a.nodes.map((n) => n.id).join(', ')} ${a.nodes.length > 1 ? 'are' : 'is'} stale</div>
       <div class="row-in"><button class="btn" onClick=${(e) => { e.stopPropagation(); rerunStale(); }}>Rerun stale</button></div>`}
-    ${a.kind === 'proposal' && html`<div class="ib-t"><${Icon} n="planner" s=${14} /> the planner proposes ${a.proposal.spec?.tasks?.length || 0} nodes</div>
-      <div class="row-in"><button class="btn pri" onClick=${(e) => { e.stopPropagation(); applyProposal(a.proposal); }}>Place on canvas</button><button class="btn" onClick=${(e) => { e.stopPropagation(); set({ right: 'planner' }); }}>Open chat</button></div>`}
+    ${a.kind === 'proposal' && html`<div class="ib-t"><${Icon} n="planner" s=${14} /> the planner ${proposalSummary(a.proposal)}</div>
+      <div class="row-in">${a.proposal.valid && html`<button class="btn pri" onClick=${(e) => { e.stopPropagation(); applyProposal(a.proposal); }}>Place on canvas</button>`}<button class="btn" onClick=${(e) => { e.stopPropagation(); set({ right: 'planner' }); }}>Open chat</button></div>`}
   </div>`)}</div>`;
 }
 export const Inbox = ({ s }) => html`<div class="np"><${Head} title=${`Attention inbox (${attention().length})`}><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="np-body"><${InboxList} s=${s} /></div></div>`;

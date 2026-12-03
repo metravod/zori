@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { plannerTranscript } from './panels.js';
+import { plannerTranscript, proposalSummary } from './panels.js';
 import { S, set, applyProposal, repairProposal, runProposal } from './store.js';
 
 const agent = (text) => ({ role: 'agent', text });
@@ -86,4 +86,10 @@ test('placing preserves manual edits and launching sends the reviewed hash and p
   assert.equal(request.flow.tasks[1].cwd, '/project');
   assert.equal(opened, 'new-run');
   assert.deepEqual(S.flow.tasks[0], original);
+});
+
+test('attention summaries count invalid drafts from the preview and say they failed', () => {
+  assert.equal(proposalSummary({ valid: true, spec: { tasks: [{ id: 'a' }, { id: 'b' }] } }), 'proposes 2 nodes');
+  assert.equal(proposalSummary({ valid: false, preview: [{ id: 'a' }] }), 'proposed 1 node that failed validation');
+  assert.equal(proposalSummary({ valid: false }), 'proposed 0 nodes that failed validation');
 });
