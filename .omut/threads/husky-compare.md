@@ -1,5 +1,6 @@
 ---
 status: open
+approved: 2026-12-03 by the operator, no changes
 updated: 2026-12-03
 by: claude-code/opus-5.5
 branch: feature/husky
