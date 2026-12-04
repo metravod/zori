@@ -424,7 +424,9 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
   useEffect(() => { n && setTab(n.draft ? 'Brief' : 'Transcript'); }, [id, !!n?.draft]);
   const bodyRef = useRef();
   // The transcript follows its end; the other tabs open at their top.
-  const [away, tail] = useFollowTail(bodyRef, [id, tab, `${n?.turns?.length}:${n?.status}:${n?.stderr?.length}`]);
+  const progress = n?.status === 'running' ? n.progress : null;
+  const signature = [n?.turns?.length, n?.status, n?.stderr?.length, progress?.bytes, progress?.activity].join(':');
+  const [away, tail] = useFollowTail(bodyRef, [id, tab, signature]);
   if (!n) return html`<${Head} title="Node"><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="empty big">Select a card on the canvas.</div>`;
   const ids = nodes(s).map((x) => x.id), i = ids.indexOf(id);
   const st = STATUS[n.status] || STATUS.pending;

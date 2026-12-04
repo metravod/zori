@@ -312,15 +312,15 @@ select.inp { padding: 0 4px; }
 .turn.role-agent { border-left-color: var(--line-2); }
 .turn.role-planner { border-left-color: var(--cyan); }
 .turn.folded { cursor: pointer; }
-.turn-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 18px; margin-bottom: 3px; }
+.turn-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 20px; margin-bottom: 3px; }
 .turn-role { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .role-glyph { flex: none; width: 11px; text-align: center; font-weight: 700; }
 .role-human .role-glyph { color: var(--blue); } .role-agent .role-glyph, .role-system .role-glyph { color: var(--faint); } .role-planner .role-glyph { color: var(--cyan); }
 .role-name { color: var(--text); font-weight: 600; }
 .turn-tag { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--faint); font-size: 10px; }
-.turn-right { flex: none; display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--faint); white-space: nowrap; }
-.turn-actions { display: none; align-items: center; gap: 4px; }
-.turn:hover .turn-actions, .turn:focus-within .turn-actions { display: inline-flex; }
+.turn-right { position: relative; flex: none; display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--faint); white-space: nowrap; }
+.turn-actions { position: absolute; right: 0; display: inline-flex; align-items: center; gap: 4px; opacity: 0; pointer-events: none; }
+.turn:hover .turn-actions, .turn:focus-within .turn-actions { position: static; opacity: 1; pointer-events: auto; }
 .turn:not(.role-system):hover .turn-ts, .turn:not(.role-system):focus-within .turn-ts { display: none; }
 .turn-act { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border: 1px solid var(--line-2); border-radius: 5px; background: var(--bg-2); color: var(--dim); font-size: 10.5px; white-space: nowrap; }
 .turn-act:hover { color: var(--text); border-color: #3d4856; background: var(--bg-3); }
@@ -360,7 +360,7 @@ select.inp { padding: 0 4px; }
 .li { color: var(--text); margin: 2px 0 2px 4px; } .li b { color: #fff; } .li code { color: #9cc6ff; }
 .report .btn { margin-top: 10px; }
 /* the node's open question, pinned above the composer */
-.ask-pin { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 10px 10px; border-top: 1px solid var(--amber); border-left: 3px solid var(--amber); background: rgba(227,162,26,.06); }
+.ask-pin { flex: none; max-height: 35%; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 10px 10px; border-top: 1px solid var(--amber); border-left: 3px solid var(--amber); background: rgba(227,162,26,.06); }
 .ask-h { display: flex; align-items: center; gap: 8px; font-size: 11px; }
 .ask-label { display: inline-flex; align-items: center; gap: 5px; color: var(--amber); font-weight: 700; letter-spacing: .5px; }
 .ask-pin .ask-q { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -570,11 +570,12 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .phone .send-round { flex: none; width: 48px; height: 44px; padding: 0; justify-content: center; border-radius: 10px; }
 .phone .phone-node-panel .np-h { padding-top: 6px; }
 .phone .phone-node-panel .np-body { overscroll-behavior: contain; }
-/* transcript tap targets stay near 44px on the phone */
+/* Reserve the action height so revealing a toolbar cannot move the scroll target. */
+.phone .np-phone .turn-head { min-height: 44px; }
 .phone .np-phone .sys-row { min-height: 44px; }
 .phone .np-phone .turn-fold { min-height: 44px; }
-.phone .np-phone .turn-act { height: 36px; padding: 0 10px; }
-.phone .np-phone .np-jump { height: 38px; padding: 0 14px; border-radius: 19px; font-size: 11.5px; }
+.phone .np-phone .turn-act { min-width: 44px; justify-content: center; height: 44px; padding: 0 10px; }
+.phone .np-phone .np-jump { height: 44px; padding: 0 14px; border-radius: 19px; font-size: 11.5px; }
 .phone .toast { bottom: calc(78px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 28px); text-align: center; }
 
 /* ── husky (A) ── */

@@ -114,29 +114,27 @@ export function composerState(n, q, canSteer, phone = false) {
 // `[away, { onScroll, jump }]`; `away` is true while unread content waits.
 export function useFollowTail(ref, [id, tab, sig]) {
   const [away, setAway] = useState(false);
-  const stick = useRef(true), seen = useRef(sig);
-  const anchor = () => {
-    stick.current = true; setAway(false);
-    const el = ref.current;
-    if (el) el.scrollTop = tab === 'Transcript' ? el.scrollHeight : 0;
-  };
-  useLayoutEffect(anchor, [id, tab]);
+  const seen = useRef(null);
+  const previous = seen.current;
+  const reset = !previous || previous.id !== id || previous.tab !== tab;
+  // Measure the old transcript before Preact commits the new rows. A snapshot
+  // can arrive after a scroll but before the browser dispatches its event.
+  const follow = !reset && previous.sig !== sig && tab === 'Transcript' && ref.current && atBottom(ref.current);
   useLayoutEffect(() => {
-    const el = ref.current, fresh = seen.current !== sig;
-    seen.current = sig;
-    if (!el || tab !== 'Transcript' || !fresh) return;
-    if (stick.current) el.scrollTop = el.scrollHeight; else setAway(true);
+    seen.current = { id, tab, sig };
+    const el = ref.current;
+    if (!el) return;
+    if (reset || follow) {
+      el.scrollTop = tab === 'Transcript' ? el.scrollHeight : 0;
+      setAway(false);
+    } else if (tab === 'Transcript') setAway(true);
   }, [id, tab, sig]);
   const onScroll = () => {
-    const el = ref.current;
-    if (!el || tab !== 'Transcript') return;
-    stick.current = atBottom(el);
-    if (stick.current) setAway(false);
+    if (tab === 'Transcript' && ref.current && atBottom(ref.current)) setAway(false);
   };
   const jump = () => {
-    const el = ref.current;
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    stick.current = true; setAway(false);
+    ref.current?.scrollTo({ top: ref.current.scrollHeight, behavior: 'smooth' });
+    setAway(false);
   };
   return [away && tab === 'Transcript', { onScroll, jump }];
 }
