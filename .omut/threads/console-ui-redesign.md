@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-04
-by: coddy/qwen3.8-flash-next-ru
+by: codex/GPT-6
 ---
 ## Migration update, 2026-11-26
 
@@ -116,3 +116,16 @@ planner-chat and attention pieces are out of this branch's scope.
 **Open:** fold threshold (900 chars) and stderr budget (4000 chars / 8
 lines) are judgement calls; hover actions rely on `:hover`/`:focus-within`,
 so on touch they appear after the first tap on the turn.
+
+## Node transcript cross-family review, 2026-12-04
+
+**Request changes.** The header, tabs, full-width rows and cards fit the existing console on desktop and phone. The inspector still uses the shared model picker, markdown renderer and session eligibility rule.
+
+- **High — typed ASK can reach another node.** Type a reply on one waiting node, click Next to another waiting node, then submit. The isolated server accepted the first node's draft as the second node's answer. A rejected typed answer also clears the field. The composer now owns all free-text replies. Bind the draft and request to the displayed run, node and question, and clear the submitted text on success.
+- **Medium — desktop retry menu clipping.** Expand stderr, scroll to the failure actions and open the alternate-model menu. Its options extend below the transcript viewport. The footer retry worked against the server, although its menu also extended beyond the right edge of a 1440px window. Test the actual options at both ends of the scroll area.
+- **Medium — clipboard feedback and content.** On a folded markdown turn both copy and md wrote the full raw markdown. Expanded copy wrote rendered text and the reference button wrote the expected node and turn number. With the Clipboard API unavailable, the toolbar still announced success. Distinguish the actions in both fold states and report the write result.
+- **Low — transcript labels.** Human turns match answers by text equality, so a later steer repeating an answer gets the answer tag. On a resumed run the size metric prefers the previous output over the current stream even though the tooltip describes live bytes.
+
+Review fix `f2b5c4d` bounds long pinned questions, restores keyboard access to turn actions, sizes phone targets to 44px and tracks live activity. The follow-tail hook samples the old scroll position before rendering. A regression forces the new snapshot to arrive before the scroll event, which previously pulled the reader back to the bottom. The new opt-in browser test also covers the jump, pinned follow, keyboard and a 70-line ASK.
+
+Verification used a disposable console and scripted harness. The existing 38 browser checks, the new Chromium regression, all eight web suites, Rust formatting and 305 library plus 5 CLI tests passed. The Brief model change and alternate-model retry persisted, and the Output tab matched the server reply. Physical safe-area and software-keyboard behavior remain unverified.

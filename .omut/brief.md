@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-12-03
+updated: 2026-12-04
 verified: 2026-12-03
 dreamed: 2026-11-25
 by: opencode/glm-5.4
@@ -21,7 +21,7 @@ Huskies and the Compare husky shipped in **v0.5.1** on main (reviewed `feature/h
 
 The [README](../README.md) now pitches the console first: install plus `zori ui`, a graph drawn on the canvas or proposed by the planner, YAML only as an export. Compare and the husky kennel moved from [Planned](../README.md#planned) to shipped wording on `feature/husky`; a phone-sized console is the remaining promise there. Two screenshots are pending from the human (`docs/img/`), and the GitHub repo description still needs applying by hand.
 
-In flight: the node-transcript piece of the console chat redesign sits committed on `redesign/node-transcript` (worktree `zori-wt/redesign-node-transcript`, head `9b07f3b`, not pushed) — full-width role-gutter turns, folding long turns and watchdog lines, promoted final report, failure card, pinned ASK with chips, follow-tail scroll with a jump pill, and the compact phone node screen; see the [redesign thread](threads/console-ui-redesign.md) for the verification list and open nits.
+The node transcript on `redesign/node-transcript` has review fixes in `f2b5c4d`. Cross-family review requests changes to typed ASK routing, retry menu placement and clipboard behavior before merge. [Review and verification](threads/console-ui-redesign.md#node-transcript-cross-family-review-2026-12-04)
 
 The phone console shell is on `feature/mobile-console`: narrow-mode shell, tab navigation, inbox cards and full-screen Runs/Launch/Planner/Fleet panels; plus the vertical-DAG Run screen (level rows of the canvas cards, connector bus, Stop run, `…` sheet, Compare N), full-screen Compare and the Node screen (Transcript/Output/Brief, Stop node/Rerun/Rerun on another model, sticky steer composer). A real-device pass is next. [Mobile console thread](threads/mobile-console.md)
 
