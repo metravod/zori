@@ -19,6 +19,7 @@ export let S = {
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
   left: 'runs', bottom: null, right: null, size: { left: 268, bottom: 232, right: 420 },
   inbox: false, palette: null, analysis: null, analysisData: null, analysisError: null, quick: null, drag: null, toast: null,
+  derby: null, derbyData: null, derbyError: null, derbyPatches: {},
   narrow: false, m: { tab: 'inbox', stacks: { inbox: [], runs: [], launch: [], planner: [], fleet: [] } },
   timeline: { attempts: true, nudges: true, zoom: 1 },
 };
@@ -259,7 +260,7 @@ let es = null;
 function closeStream() { if (es) es.close(); es = null; }
 export async function openRun(id) {
   closeStream();
-  set({ runId: id, snap: null, drafts: {}, sel: [], selEdge: null, analysis: null, analysisData: null, analysisError: null, logs: [], spark: {}, conn: 'connecting' });
+  set({ runId: id, snap: null, drafts: {}, sel: [], selEdge: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], spark: {}, conn: 'connecting' });
   writeHash(`run=${enc(id)}`);
   try {
     const [snap, flow] = await Promise.all([api(`/api/runs/${enc(id)}`), api(`/api/runs/${enc(id)}/flow`)]);
@@ -297,14 +298,14 @@ async function onSnapshot(id, snap) {
 export function newCanvas() {
   closeStream();
   writeHash('');
-  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, pos: {}, sel: [], analysis: null, analysisData: null, analysisError: null, logs: [], conn: 'idle' });
+  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, pos: {}, sel: [], analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], conn: 'idle' });
 }
 export async function openPipeline(path) {
   try {
     const { flow } = await api(`/api/flows/open?path=${enc(path)}`);
     closeStream();
     writeHash('');
-    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, flow, drafts: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
+    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
     requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
   } catch (e) { fail(e); }
 }
@@ -325,12 +326,86 @@ export function closeAnalysis() {
 export async function fetchCompare(node) {
   const run = S.runId, request = ++analysisRequest;
   const current = () => request === analysisRequest && S.runId === run && S.analysis?.node === node;
+  const derby = byId(node)?.task?.view === 'derby';
   try {
-    const report = await api(`/api/runs/${enc(run)}/compare/${enc(node)}`);
+    let report;
+    try {
+      report = await api(derby ? `/api/runs/${enc(run)}/derby/${enc(node)}?as=compare` : `/api/runs/${enc(run)}/compare/${enc(node)}`);
+    } catch (err) {
+      if (!derby || !wantsFixture('derby')) throw err;
+      report = await derbyCompareFixture();
+    }
     if (current()) set({ analysisData: report, analysisError: null });
   } catch (err) {
     if (current()) set({ analysisError: err.message });
   }
+}
+
+// ── derby ──────────────────────────────────────────────────────────────────
+let derbyRequest = 0;
+const wantsFixture = (name) => new URLSearchParams(globalThis.location?.search).get('fixture') === name;
+async function derbyCompareFixture() {
+  const { synthesizeCompare } = await import('./derby.js');
+  return synthesizeCompare(await api('/web/fixtures/derby-report.json'));
+}
+export function openDerby(node) {
+  const n = byId(node);
+  if (!S.runId || n?.task?.view !== 'derby' || n.draft) return;
+  ++derbyRequest;
+  patchRequests.clear();
+  set({ derby: { node, tab: 'overview', arm: null, file: null, cell: null, report: null, apply: null, jump: null }, derbyData: null, derbyError: null, derbyPatches: {} });
+}
+export function closeDerby() {
+  ++derbyRequest;
+  patchRequests.clear();
+  set({ derby: null, derbyData: null, derbyError: null, derbyPatches: {} });
+}
+export async function fetchDerby(node) {
+  const run = S.runId, request = ++derbyRequest;
+  const current = () => request === derbyRequest && S.runId === run && S.derby?.node === node;
+  try {
+    let report;
+    try {
+      report = await api(`/api/runs/${enc(run)}/derby/${enc(node)}`);
+    } catch (err) {
+      if (!wantsFixture('derby')) throw err;
+      report = await api('/web/fixtures/derby-report.json');
+    }
+    if (current()) {
+      patchRequests.clear();
+      set({ derbyData: report, derbyError: null, derbyPatches: {} });
+    }
+  } catch (err) {
+    if (current()) set({ derbyError: err.message });
+  }
+}
+const patchRequests = new Map();
+export function fetchPatch(node, arm) {
+  const run = S.runId;
+  const url = `/api/runs/${enc(run)}/derby/${enc(node)}?part=patch&arm=${enc(arm)}`;
+  if (S.derby?.node !== node) return;
+  const cached = S.derbyPatches[arm];
+  if (cached?.text != null) return Promise.resolve(cached);
+  if (patchRequests.has(url)) return patchRequests.get(url);
+  const request = fetch(url).then(async (response) => {
+    const text = await response.text();
+    if (!response.ok) throw new Error(text || response.statusText);
+    return { text };
+  }).catch((error) => ({ error: error.message })).then((patch) => {
+    if (patchRequests.get(url) === request) {
+      patchRequests.delete(url);
+      if (S.runId === run && S.derby?.node === node) set({ derbyPatches: { ...S.derbyPatches, [arm]: patch } });
+    }
+    return patch;
+  });
+  patchRequests.set(url, request);
+  set({ derbyPatches: { ...S.derbyPatches, [arm]: { loading: true } } });
+  return request;
+}
+export function openDerbyCompare(node) {
+  if (!S.derby || S.derby.node !== node) return;
+  ++analysisRequest;
+  set({ analysis: { node, idea: null, view: 'idea', report: null, chat: false }, analysisData: null, analysisError: null });
 }
 
 // Propagate errors to the analysis composer so the question and quote stay

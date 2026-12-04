@@ -2,7 +2,7 @@
 // drag cards, pull a wire from a card's ● output onto another card, drop a
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
+import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine } from './icons.js';
 import { W, H } from './graph.js';
 
@@ -67,10 +67,10 @@ export function activityOf(n) {
 // ports or tool bar; a tap calls `onTap`. Desktop callers leave it off.
 export function Card({ n, sel, single, target, spark, onDown, onPort, flow = false, onTap }) {
   const st = STATUS[n.status] || STATUS.pending;
-  const viewIcon = n.task?.view === 'compare' ? 'compare' : 'fleet';
+  const view = n.task?.view, viewIcon = view === 'compare' || view === 'derby' ? view : 'fleet';
   const huskyTag = n.task?.husky
     ? html`<span class="chip card-husky" title=${n.task.husky}><${Icon} n=${viewIcon} s=${10} /><span>${n.task.husky}</span></span>`
-    : n.task?.view === 'compare' && html`<${Icon} n="compare" s=${12} />`;
+    : viewIcon !== 'fleet' && html`<${Icon} n=${viewIcon} s=${12} />`;
   const fresh = n.born && Date.now() - n.born < 1200;
   const failed = n.status === 'failed';
   const ask = (n.questions || []).some((q) => !q.closed && q.answer == null);
@@ -89,6 +89,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
       <button title="Chat with this agent" onClick=${() => focusNode(n.id)}><${Icon} n="steer" s=${12} /></button>
       <button title="Duplicate (try another model)" onClick=${() => duplicate(n.id)}><${Icon} n="dup" s=${12} /></button>
       ${n.task?.view === 'compare' && html`<button disabled=${n.draft} title="Open analysis" aria-label="Open analysis" onClick=${() => openAnalysis(n.id)}><${Icon} n="compare" s=${12} /></button>`}
+      ${view === 'derby' && html`<button disabled=${n.draft} title="Open derby" aria-label="Open derby" onClick=${() => openDerby(n.id)}><${Icon} n="derby" s=${12} /></button>`}
       <button title="Delete (⌫)" onClick=${removeSelected}><${Icon} n="trash" s=${12} /></button>
     </div>`}
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
