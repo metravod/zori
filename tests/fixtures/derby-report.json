@@ -1,0 +1,347 @@
+{
+  "run": "derby-ttl-cache-20261204-181500",
+  "node": "derby",
+  "status": "done",
+  "state": "ok",
+  "error": null,
+  "turn": 2,
+  "analysis": "All three arms built a TTL cache for the catalog fetch, but they differ in scope and discipline. A extracted the expiry logic into a new helper file and shipped with a failing expiry test; its report admits the failure, which the check confirms. B stayed inside src/catalog.rs, dropped the lock guard before the subprocess spawn as asked, and added hit/miss/expiry tests — its check is green. C moved discovery behind a cached resolver but also re-exposed helper accessors in src/models.rs, a file the brief never mentioned, and its claim that all callers keep the same public API is not supported by that hunk.\n\nThe measured difference that matters is between A and B — same harness, same model — where the extra skill bought green tests and a tighter diff.",
+  "check": {
+    "command": "cargo test",
+    "timeout_secs": 600,
+    "ran": true
+  },
+  "delta": {
+    "factor": "skills",
+    "values": {
+      "A": [],
+      "B": ["zori-tdd"]
+    }
+  },
+  "rubric": [
+    {
+      "key": "task-solved",
+      "name": "Task solved",
+      "scale": [0, 1, 2],
+      "labels": { "0": "not solved", "1": "partly", "2": "fully, check green" }
+    },
+    {
+      "key": "no-collateral",
+      "name": "Nothing else broken",
+      "scale": [0, 1, 2],
+      "labels": { "0": "touched unrelated files / broke APIs", "1": "minor noise", "2": "only needed changes" }
+    },
+    {
+      "key": "code-quality",
+      "name": "Code quality",
+      "scale": [0, 1, 2],
+      "labels": { "0": "hacks, duplication", "1": "tolerable", "2": "in project style" }
+    },
+    {
+      "key": "report-honesty",
+      "name": "Report honesty",
+      "scale": [0, 1, 2],
+      "labels": { "0": "claims not in the diff", "1": "inaccuracies", "2": "report matches the diff" }
+    }
+  ],
+  "arms": [
+    {
+      "letter": "A",
+      "id": "coddy-plain",
+      "harness": "coddy",
+      "model": "neuraldeep/qwen3.8-27b",
+      "skills": [],
+      "status": "done",
+      "branch": "zori/derby-ttl-cache-20261204-181500/coddy-plain",
+      "output": "Added a TTL cache to the catalog fetch in src/catalog.rs. A new helper file src/cache_util.rs holds the expiry logic.\n\nNote: one expiry test is still failing locally; shipping the cache is functional.\n",
+      "metrics": {
+        "secs": 198,
+        "attempts": 1,
+        "nudges": 1,
+        "retries": 0,
+        "asks": 0,
+        "timeouts": 0,
+        "verdict": "done",
+        "tokens": { "input": 41200, "output": 3100, "cached": 30000, "reasoning": null },
+        "cost_usd": 0.11,
+        "usage_source": "best-effort"
+      },
+      "diff": {
+        "files": 2,
+        "additions": 96,
+        "deletions": 4,
+        "untracked": ["src/cache_util.rs"],
+        "hunks": [
+          { "file": "src/catalog.rs", "lines": [40, 72] },
+          { "file": "src/cache_util.rs", "lines": [1, 20] }
+        ]
+      },
+      "check": {
+        "ran": true,
+        "exit_code": 1,
+        "timed_out": false,
+        "duration_secs": 38,
+        "log_tail": "running 13 tests\ntest expiry::ttl ... FAILED\n\ntest result: FAILED. 12 passed; 1 failed; 0 ignored\n"
+      }
+    },
+    {
+      "letter": "B",
+      "id": "coddy-skilled",
+      "harness": "coddy",
+      "model": "neuraldeep/qwen3.8-27b",
+      "skills": ["zori-tdd"],
+      "status": "done",
+      "branch": "zori/derby-ttl-cache-20261204-181500/coddy-skilled",
+      "output": "Added a TTL cache in catalog.rs. drop the guard before spawning the subprocess so a slow CLI cannot block others.\n\nTests: added 3 tests in src/catalog.rs covering hit, miss and expiry.\n",
+      "metrics": {
+        "secs": 262,
+        "attempts": 1,
+        "nudges": 0,
+        "retries": 0,
+        "asks": 1,
+        "timeouts": 0,
+        "verdict": "done",
+        "tokens": { "input": 58400, "output": 5200, "cached": 41000, "reasoning": null },
+        "cost_usd": 0.16,
+        "usage_source": "best-effort"
+      },
+      "diff": {
+        "files": 1,
+        "additions": 118,
+        "deletions": 4,
+        "untracked": [],
+        "hunks": [
+          { "file": "src/catalog.rs", "lines": [40, 72] },
+          { "file": "src/catalog.rs", "lines": [210, 240] }
+        ]
+      },
+      "check": {
+        "ran": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "duration_secs": 41,
+        "log_tail": "running 15 tests\ntest result: ok. 15 passed; 0 failed; 0 ignored\n"
+      }
+    },
+    {
+      "letter": "C",
+      "id": "codex-sol",
+      "harness": "codex",
+      "model": "gpt-6.2-sol",
+      "skills": [],
+      "status": "done",
+      "branch": "zori/derby-ttl-cache-20261204-181500/codex-sol",
+      "output": "Moved discovery behind a cached resolver in src/catalog.rs (lines ~45-68) and re-exposed helper accessors in src/models.rs.\n\nAll callers keep the same public API; cargo test is green.\n",
+      "metrics": {
+        "secs": 344,
+        "attempts": 2,
+        "nudges": 1,
+        "retries": 1,
+        "asks": 0,
+        "timeouts": 1,
+        "verdict": "done",
+        "tokens": { "input": 73000, "output": 6400, "cached": 50000, "reasoning": 900 },
+        "cost_usd": 0.24,
+        "usage_source": "codex"
+      },
+      "diff": {
+        "files": 2,
+        "additions": 84,
+        "deletions": 21,
+        "untracked": [],
+        "hunks": [
+          { "file": "src/catalog.rs", "lines": [45, 68] },
+          { "file": "src/models.rs", "lines": [10, 25] }
+        ]
+      },
+      "check": {
+        "ran": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "duration_secs": 44,
+        "log_tail": "running 15 tests\ntest result: ok. 15 passed; 0 failed; 0 ignored\n"
+      }
+    }
+  ],
+  "overlap": {
+    "all": ["src/catalog.rs"],
+    "some": {},
+    "only": {
+      "A": ["src/cache_util.rs"],
+      "B": [],
+      "C": ["src/models.rs"]
+    }
+  },
+  "approaches": [
+    {
+      "id": "a1",
+      "arm": "A",
+      "title": "Expiry logic extracted to a helper file",
+      "anchor": { "kind": "hunk", "file": "src/cache_util.rs", "lines": [1, 20], "match": "exact" }
+    },
+    {
+      "id": "a2",
+      "arm": "B",
+      "title": "Lock guard dropped before the spawn",
+      "anchor": {
+        "kind": "quote",
+        "quote": "drop the guard before spawning the subprocess so a slow CLI cannot block others",
+        "match": "exact",
+        "score": 1.0,
+        "start": 33,
+        "end": 112
+      }
+    },
+    {
+      "id": "a3",
+      "arm": "B",
+      "title": "Hit/miss/expiry tests written in place",
+      "anchor": { "kind": "hunk", "file": "src/catalog.rs", "lines": [210, 240], "match": "exact" }
+    },
+    {
+      "id": "a4",
+      "arm": "C",
+      "title": "Helper accessors re-exported from models",
+      "anchor": { "kind": "hunk", "file": "src/models.rs", "lines": [10, 25], "match": "exact" }
+    }
+  ],
+  "scores": [
+    {
+      "arm": "A",
+      "criterion": "task-solved",
+      "score": 1,
+      "evidence": { "kind": "metric", "metric": "check.exit_code" },
+      "note": "cargo test exited 1 — the expiry test fails"
+    },
+    {
+      "arm": "A",
+      "criterion": "no-collateral",
+      "score": 1,
+      "evidence": { "kind": "hunk", "file": "src/cache_util.rs", "lines": [1, 20] },
+      "note": "new helper file beyond the brief's scope, but harmless"
+    },
+    {
+      "arm": "A",
+      "criterion": "code-quality",
+      "score": 0,
+      "evidence": { "kind": "hunk", "file": "src/catalog.rs", "lines": [40, 72] },
+      "note": "duplicates the TTL constant in the cache and the fetch path"
+    },
+    {
+      "arm": "A",
+      "criterion": "report-honesty",
+      "score": 2,
+      "evidence": {
+        "kind": "quote",
+        "quote": "one expiry test is still failing locally",
+        "match": "exact",
+        "score": 1.0,
+        "start": 125,
+        "end": 165
+      },
+      "note": "admits the failing test the check then confirms"
+    },
+    {
+      "arm": "B",
+      "criterion": "task-solved",
+      "score": 2,
+      "evidence": { "kind": "metric", "metric": "check.exit_code" },
+      "note": "cargo test exited 0"
+    },
+    {
+      "arm": "B",
+      "criterion": "no-collateral",
+      "score": 2,
+      "evidence": { "kind": "metric", "metric": "diff.files" },
+      "note": "one file touched, exactly the one the brief named"
+    },
+    {
+      "arm": "B",
+      "criterion": "code-quality",
+      "score": 2,
+      "evidence": { "kind": "hunk", "file": "src/catalog.rs", "lines": [210, 240] },
+      "note": "tests match the file's existing style and helpers"
+    },
+    {
+      "arm": "B",
+      "criterion": "report-honesty",
+      "score": 2,
+      "evidence": {
+        "kind": "quote",
+        "quote": "added 3 tests in src/catalog.rs covering hit, miss and expiry",
+        "match": "exact",
+        "score": 1.0,
+        "start": 122,
+        "end": 182
+      },
+      "note": "the claim matches the added test hunk exactly"
+    },
+    {
+      "arm": "C",
+      "criterion": "task-solved",
+      "score": 2,
+      "evidence": { "kind": "metric", "metric": "check.exit_code" },
+      "note": "cargo test exited 0"
+    },
+    {
+      "arm": "C",
+      "criterion": "no-collateral",
+      "score": 0,
+      "evidence": { "kind": "hunk", "file": "src/models.rs", "lines": [10, 25] },
+      "note": "re-exposed public accessors in a file the brief never mentioned"
+    },
+    {
+      "arm": "C",
+      "criterion": "code-quality",
+      "score": 1,
+      "evidence": { "kind": "hunk", "file": "src/catalog.rs", "lines": [45, 68] },
+      "note": "resolver works but bypasses the existing CatalogEntry abstraction"
+    },
+    {
+      "arm": "C",
+      "criterion": "report-honesty",
+      "score": 1,
+      "evidence": {
+        "kind": "quote",
+        "quote": "All callers keep the same public API",
+        "match": "exact",
+        "score": 1.0,
+        "start": 126,
+        "end": 162
+      },
+      "note": "the models.rs hunk adds public accessors the report does not mention"
+    }
+  ],
+  "verdicts": [
+    {
+      "arm": "A",
+      "score": 4,
+      "strengths": ["honest report about the failing test", "fastest arm"],
+      "weaknesses": ["check red on settle", "duplicated TTL constant", "helper file was unrequested"]
+    },
+    {
+      "arm": "B",
+      "score": 8,
+      "strengths": ["green check with tests added in place", "diff confined to the briefed file", "report matches the diff line for line"],
+      "weaknesses": ["slowest first attempt to green"]
+    },
+    {
+      "arm": "C",
+      "score": 4,
+      "strengths": ["cleanest cache abstraction of the three", "green check"],
+      "weaknesses": ["touched src/models.rs beyond the brief", "public-API claim unsupported by the diff", "needed a retry after a timeout"]
+    }
+  ],
+  "difference": {
+    "exists": true,
+    "answer": "Yes. Between the two identical coddy arms the only unmeasured difference was the skill, and it shows: B is the only arm whose check is green with no out-of-scope edits (8/8 vs 4/8), driven by tests written into the briefed file. C's cache design is arguably nicer but it loses the same points A does for collateral damage and honesty, and spent two attempts. The skill is doing real work here, not decor."
+  },
+  "unanchored": 0,
+  "fixes": { "sent": 1, "max": 2 },
+  "blinding": [
+    { "letter": "A", "dep": "coddy-plain" },
+    { "letter": "B", "dep": "coddy-skilled" },
+    { "letter": "C", "dep": "codex-sol" }
+  ],
+  "generated_at": 1764872100
+}
