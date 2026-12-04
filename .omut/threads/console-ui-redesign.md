@@ -129,3 +129,46 @@ so on touch they appear after the first tap on the turn.
 Review fix `f2b5c4d` bounds long pinned questions, restores keyboard access to turn actions, sizes phone targets to 44px and tracks live activity. The follow-tail hook samples the old scroll position before rendering. A regression forces the new snapshot to arrive before the scroll event, which previously pulled the reader back to the bottom. The new opt-in browser test also covers the jump, pinned follow, keyboard and a 70-line ASK.
 
 Verification used a disposable console and scripted harness. The existing 38 browser checks, the new Chromium regression, all eight web suites, Rust formatting and 305 library plus 5 CLI tests passed. The Brief model change and alternate-model retry persisted, and the Output tab matched the server reply. Physical safe-area and software-keyboard behavior remain unverified.
+
+## Integration on feature/chat-redesign, 2026-12-04 (devin/swe-2-high)
+
+Merged `redesign/node-transcript` (`426cb9b`), `redesign/planner-chat`
+(`d48b7b9`) and `redesign/ui-polish` (`f2b3c6c`) into
+`feature/chat-redesign` (worktree `zori-wt/chat-redesign-integration`),
+based on main `825cdc6`. Not pushed, not merged to main.
+
+Conflicts: `web/panels.js`, `web/phone.js`, `web/styles.css` (plus one
+add-add in `styles.css` on the planner merge). Resolutions kept the
+redesigned planner and transcript, took the polish branch's removal of
+proposals from generic attention (inbox cards deleted on both
+surfaces), and grafted its additions onto the new card: the `prop-live`
+header mark (tooltip now "Planner proposes N nodes — ready/needs a
+fix"), a `Placed` pill state, and a Reject action on proposed cards.
+
+Integration fixes in `775ac84`:
+- Node composer drafts are keyed by run/node/question (`nodeDrafts`),
+  closing the review's high-severity blocker: a draft no longer
+  follows the selection, and the field clears only after the send
+  succeeds. `steer`/`answer` return success.
+- The failure-card rerun menu opens upward; the composer footer menu
+  is right-aligned so it cannot clip past the panel edge.
+- Turn "copy" returns the shown text in both fold states; the toast
+  reports real clipboard success or failure.
+- `FlowProposal` test literal gained `preview`/`turn`; store tests
+  cover steer→answer routing and the success contract (30 cases).
+
+Verification: `cargo fmt --check`, `cargo clippy --locked --all-targets
+-- -D warnings`, `cargo test --locked` (307 lib + 5 CLI; the
+devin-activity test needs `CHISEL_PURE_ACP_STDERR` unset — an ambient
+session value, pre-existing), all 10 `web/*.test.mjs` suites, and an
+83-check headless-Chromium pass at 1440×900 and 390×844 against the
+merged build (script adapted from the ui-polish review run, kept in
+`.omut/local/e2e/`). Draft binding, transcript turns, pinned ASK,
+proposal marks and lifecycle, timeline sticky headers and need-you
+colour all checked with zero console errors.
+
+Open from the reviews, unchanged: turn-tag classification by text
+equality, the live-bytes tooltip vs previous output size, no merge of
+`FlowProposal.base` (placement is add-only, so operator edits win —
+product call), duplicated repair wording client/server, the two fence
+parsers, real-device and real-agent flows.
