@@ -27,21 +27,37 @@ pub struct Husky {
     pub view: Option<String>,
 }
 
-pub fn builtins() -> [Husky; 1] {
-    [Husky {
-        name: "compare".into(),
-        description: Some(
-            "Reads the outputs wired into it and maps which ideas all, some, or only one agent had"
-                .into(),
-        ),
-        skills: vec!["zori-compare".into()],
-        out: Some(
-            "A short human-readable analysis, then exactly one ```zori-compare block as the zori-compare skill specifies."
-                .into(),
-        ),
-        view: Some("compare".into()),
-        ..Husky::default()
-    }]
+pub fn builtins() -> [Husky; 2] {
+    [
+        Husky {
+            name: "compare".into(),
+            description: Some(
+                "Reads the outputs wired into it and maps which ideas all, some, or only one agent had"
+                    .into(),
+            ),
+            skills: vec!["zori-compare".into()],
+            out: Some(
+                "A short human-readable analysis, then exactly one ```zori-compare block as the zori-compare skill specifies."
+                    .into(),
+            ),
+            view: Some("compare".into()),
+            ..Husky::default()
+        },
+        Husky {
+            name: "derby".into(),
+            description: Some(
+                "Blind-judges the wired arms that did the same work: checks, diffs, metrics, rubric scores with evidence"
+                    .into(),
+            ),
+            skills: vec!["zori-derby".into()],
+            out: Some(
+                "A short human-readable analysis, then exactly one ```zori-derby block as the zori-derby skill specifies."
+                    .into(),
+            ),
+            view: Some("derby".into()),
+            ..Husky::default()
+        },
+    ]
 }
 
 pub(crate) fn validate(
@@ -72,8 +88,11 @@ pub(crate) fn validate(
         "cwd must be absolute or start with ~/"
     );
     ensure!(
-        husky.view.as_deref().is_none_or(|view| view == "compare"),
-        "view must be 'compare' or null"
+        husky
+            .view
+            .as_deref()
+            .is_none_or(|view| view == "compare" || view == "derby"),
+        "view must be 'compare', 'derby' or null"
     );
     if let Some(harness) = &husky.harness {
         let conn = crate::connectors::resolve_with(harness, None, personal)
@@ -324,7 +343,7 @@ mod tests {
         let mut unknown = flow("  - {id: c, husky: unknown, in: read}");
         assert_eq!(
             expand_with(&mut unknown, &table).unwrap_err(),
-            ["task 'c': unknown husky 'unknown' (known: compare, reviewer)"]
+            ["task 'c': unknown husky 'unknown' (known: compare, derby, reviewer)"]
         );
     }
 

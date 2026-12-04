@@ -298,6 +298,35 @@ pub struct AttemptSpan {
     pub waiting_ended_at: Option<u64>,
 }
 
+/// Token usage reported by a harness's own event stream. `None` fields are
+/// honest absence, never a zero the harness did not report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cached: Option<u64>,
+    pub reasoning: Option<u64>,
+}
+
+/// Machine-collected execution facts for one node. The server fills these
+/// from spans, watchdog interventions and connector events; agent prose can
+/// claim numbers, but nothing in a comparison trusts that prose.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskMetrics {
+    pub secs: u64,
+    pub attempts: u32,
+    pub nudges: u32,
+    pub retries: u32,
+    pub asks: u32,
+    pub timeouts: u32,
+    pub verdict: Option<String>,
+    pub tokens: Option<TokenUsage>,
+    pub cost_usd: Option<f64>,
+    pub usage_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_fallback: Option<String>,
+}
+
 /// The compare gate's durable summary: how many repair rounds were sent,
 /// which transcript turn carried the newest block, and how the latest server
 /// resolution came out. The full report is recomputed by the compare endpoint;
@@ -308,6 +337,27 @@ pub struct CompareMark {
     pub turn: usize,
     pub unanchored: u32,
     pub state: String,
+}
+
+/// One blinded derby arm: the letter the judge saw and the real dependency it
+/// meant. Stored server-side and revealed only in the resolved report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DerbyBlinding {
+    pub letter: String,
+    pub dep: String,
+}
+
+/// The derby gate's durable per-attempt summary. Its shape mirrors the compare
+/// mark, plus the blind arm assignment that must survive reloads and repair
+/// rounds byte-for-byte.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DerbyMark {
+    pub fix_rounds: u32,
+    pub turn: usize,
+    pub unanchored: u32,
+    pub state: String,
+    #[serde(default)]
+    pub blinding: Vec<DerbyBlinding>,
 }
 
 /// One DAG node: its identity, status, session handle, transcript and result.
@@ -354,6 +404,13 @@ pub struct TaskNode {
     /// Present after the compare gate has evaluated a `view: compare` node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<CompareMark>,
+    /// Present after the derby gate has evaluated a `view: derby` node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derby: Option<DerbyMark>,
+    /// Server-collected execution facts for comparisons. `None` on runs made
+    /// before metrics existed; readers may derive the coarse legacy subset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<TaskMetrics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptSpan>,
     /// Unix seconds of each watchdog intervention (nudge, retry, extension).
@@ -391,6 +448,8 @@ impl TaskNode {
             questions: Vec::new(),
             proposal: None,
             compare: None,
+            derby: None,
+            metrics: None,
             attempts: Vec::new(),
             nudges: Vec::new(),
         }

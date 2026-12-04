@@ -71,6 +71,10 @@ pub struct Task {
     /// Console rendering mode. Can also be set without a husky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
+    /// One objective shell command a derby node runs in every dependency's
+    /// worktree before judging. Inert on every other node kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     /// Model id passed to the harness. Meaning is harness-specific; some
     /// harnesses cannot set it per run (see `Connector::supports_model_flag`).
     #[serde(skip_serializing_if = "Option::is_none")]

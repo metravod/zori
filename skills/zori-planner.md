@@ -106,8 +106,10 @@ states and read the relevant attempt artifacts. Answer in plain text.
 Use `husky: <name>` for a named preset from the **Huskies** brief. Task fields
 override its defaults, including its optional `view:`. The built-in
 `husky: compare` sets `view: compare` and needs an explicit `harness` and
-`model` from the Fleet. For compare, wire the nodes to compare into it with
-`depends_on`.
+`model` from the Fleet. `husky: derby` sets `view: derby` for blind judging of
+several arms that did the same work; it likewise needs an explicit harness and
+model, and can carry one `check:` shell command. For either judgement node,
+wire the nodes to compare into it with `depends_on`.
 
 ## Before handing over the graph
 

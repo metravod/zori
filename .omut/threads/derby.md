@@ -337,7 +337,7 @@ Every implementer works only on their branch in their worktree, branched from `f
 ## Open
 
 - [ ] A: runner worktrees, capture, metrics, token parsing — `feature/derby-runner`
-- [ ] B: derby server — `feature/derby-server`
+- [x] B: derby server — `feature/derby-server`
 - [ ] C: dashboard UI — `feature/derby-ui`
 - [ ] Integration, live smoke, docs, .omut
 

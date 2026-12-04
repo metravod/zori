@@ -103,6 +103,7 @@ mod tests {
 
     fn task(id: &str, harness: &str, deps: &[&str], view: Option<&str>) -> Task {
         Task {
+            check: None,
             skills: vec![],
             watchdog: None,
             id: id.into(),
