@@ -12,6 +12,10 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("husky.js", include_str!("../../web/husky.js")),
     ("icons.js", include_str!("../../web/icons.js")),
     ("md.js", include_str!("../../web/md.js")),
+    (
+        "node-transcript.js",
+        include_str!("../../web/node-transcript.js"),
+    ),
     ("panels.js", include_str!("../../web/panels.js")),
     ("phone.js", include_str!("../../web/phone.js")),
     ("store.js", include_str!("../../web/store.js")),
