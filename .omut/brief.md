@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-04
-verified: 2026-12-03
+verified: 2026-12-04
 dreamed: 2026-11-25
 by: opencode/glm-5.4
 ---
@@ -13,11 +13,11 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-03
-- [Release v0.5.2](https://github.com/metravod/zori/releases/tag/v0.5.2), four native archives and SHA256SUMS · how: gh release view v0.5.2 --repo metravod/zori · seen 2026-12-03
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.2 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-03
+- [Release v0.5.3](https://github.com/metravod/zori/releases/tag/v0.5.3), four native archives and SHA256SUMS · how: gh release view v0.5.3 --repo metravod/zori · seen 2026-12-04
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.3 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-04
 
 ## Now
-The chat redesign is integrated on `feature/chat-redesign` (worktree `zori-wt/chat-redesign-integration`, based on main `825cdc6`, not pushed): node transcript, planner chat and UI polish merged with the cross-family review blockers fixed — composer drafts bound to run/node/question, retry menus inside the viewport, honest clipboard feedback. Full gate green: fmt, clippy, 307+5 Rust tests, 10 web suites, an 83-check headless-Chromium pass at desktop and phone sizes. [Integration record](threads/console-ui-redesign.md#integration-on-featurechat-redesign-2026-12-04-devinswe-2-high)
+The chat redesign shipped in **v0.5.3** on main (`release/0.5.3` merged at `7e074a5`, tag `v0.5.3`): node transcript, planner chat and UI polish integrated on `feature/chat-redesign` with the cross-family review blockers fixed — composer drafts bound to run/node/question, retry menus inside the viewport, honest clipboard feedback. Full gate green at merge: fmt, clippy, 307+5 Rust tests, 10 web suites, an 83-check headless-Chromium pass at desktop and phone sizes. Release run green on all four targets, tap updated, linux x86_64 binary reports `zori 0.5.3`. [Integration record](threads/console-ui-redesign.md#integration-on-featurechat-redesign-2026-12-04-devinswe-2-high)
 
 Huskies and the Compare husky shipped in **v0.5.1** on main (reviewed `feature/husky` head `81591f6`, merged via `release/0.5.1`; a review fixed a rerun compare-report/fix-budget reset bug — see the thread's Review section, where the non-blocking follow-ups also live). A husky is a named preset (harness + model + cwd + skills + out/args/env + `view`) stored as `huskies` in `~/.zori/fleet.json` and expanded into ordinary task fields at load; a personal preset overrides a built-in. The built-in harness-less `compare` husky replaces the UI-only Compare: its agent maps shared/partial/orphan ideas anchored to verbatim quotes, the server anchors them into source outputs (UTF-16 spans) and nudges unanchored quotes through a bounded same-session fix gate, and the analysis window shows the resolved report on desktop and phone. A live `brief → coddy + devin + opencode → compare` run verified the whole path; codex/claude were account-blocked during the check. [Contract](threads/husky-compare.md) · [Fleet huskies](threads/husky-fleet.md)
 
