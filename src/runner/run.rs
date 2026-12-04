@@ -1201,6 +1201,10 @@ impl TrackedRun {
         // would otherwise stall every other run's event handling), and an
         // oversized block surfaces as an invalid proposal, not silence.
         let proposal = crate::proposal::from_reply_async(node.output.clone()).await?;
+        let turn = node
+            .turns
+            .iter()
+            .rposition(|t| t.role == Role::Agent && t.text == node.output);
         let prior_fix = node.proposal.as_ref().map(|p| p.fix_rounds).unwrap_or(0);
         let resumable_here = resumable(&node.session);
         let session = node.session.clone();
@@ -1229,7 +1233,10 @@ impl TrackedRun {
                         warnings: proposal.warnings,
                         levels: proposal.levels,
                         spec: proposal.spec,
+                        preview: proposal.preview,
+                        turn,
                         base,
+                        placed_at: None,
                         fix_rounds: prior_fix,
                         status: ProposalStatus::Proposed,
                         run_id: None,
@@ -1268,7 +1275,10 @@ impl TrackedRun {
                     warnings: Vec::new(),
                     levels: Vec::new(),
                     spec: None,
+                    preview: proposal.preview,
+                    turn,
                     base: None,
+                    placed_at: None,
                     fix_rounds: if repair { prior_fix + 1 } else { prior_fix },
                     status: ProposalStatus::Proposed,
                     run_id: None,

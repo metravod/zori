@@ -211,13 +211,22 @@ pub enum ProposalStatus {
     Rejected,
 }
 
+/// The node details shown on a proposal card, even if the draft fails validation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposalNode {
+    pub id: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub depends_on: Vec<String>,
+}
+
 /// One proposed flow, extracted from a chat node's latest agent reply and
 /// validated by zori. Lives on the chat node so the console renders it as a
 /// card bound to the transcript (a proposal is *part of the dialogue*, not a
 /// loose file), and so a re-render is a pure function of the snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowProposal {
-    /// The exact YAML the model wrote inside the fence (what the card shows).
+    /// The exact YAML the model wrote inside the fence.
     pub raw: String,
     /// FNV-1a hash of `raw` (trimmed). The launch endpoint re-checks it so a
     /// proposal validated a moment ago can't be swapped under the Run click.
@@ -235,10 +244,16 @@ pub struct FlowProposal {
     pub levels: Vec<Vec<String>>,
     /// The parsed graph as JSON when `valid` — the same shape `/api/flows/open`
     /// returns, so the console can put the proposal straight onto the canvas
-    /// without re-parsing the YAML. `None` on an invalid proposal (there is no
-    /// graph to show) and for proposals stored by older builds.
+    /// without re-parsing the YAML. `None` on invalid proposals and proposals
+    /// stored by older builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<serde_json::Value>,
+    /// Read-only node details, including dependencies implied by output references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Vec<ProposalNode>>,
+    /// Index of the agent turn that produced the proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<usize>,
     /// The graph this proposal merges against on the canvas: the agent's last
     /// accepted graph (the previous valid proposal's `spec`), or — for a first
     /// proposal — the board the operator shipped with the turn. The console's
@@ -250,6 +265,11 @@ pub struct FlowProposal {
     /// send-time snapshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<serde_json::Value>,
+    /// Unix seconds when the operator put this proposal on the canvas. For a
+    /// Proposed proposal, `None` means it is still the planner's active one;
+    /// placing it does not consume it, so Run and Reject remain available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_at: Option<u64>,
     /// How many auto-fix continuation turns zori has spent asking the model to
     /// repair an invalid block. Bounded so a looping model can't spin the run.
     pub fix_rounds: u32,

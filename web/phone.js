@@ -2,8 +2,8 @@
 // navigation stacks. Pure navigation/derivation helpers stay exported for the
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, select, nodes, attention, answer, rerun, rerunStale, rejectProposal, applyProposal,
-  openRun, openAnalysis, closeAnalysis, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings } from './store.js';
+import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus,
+  openRun, openAnalysis, closeAnalysis, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
 import { levels } from './graph.js';
@@ -64,7 +64,7 @@ export function inboxSummary(s) {
   };
 }
 export function orderedAttention(items) {
-  const order = { question: 0, failed: 1, proposal: 2, stale: 3 };
+  const order = { question: 0, failed: 1, stale: 2 };
   return [...items].sort((a, b) => (order[a.kind] ?? 9) - (order[b.kind] ?? 9));
 }
 export function phoneHostStatus(s) {
@@ -117,7 +117,6 @@ export function crumbLabel(stack, tab, run) {
   if (prev.v === 'analysis') return 'Analysis';
   return 'Node';
 }
-export const chatTitle = (s) => (s.runs || []).find((r) => r.run_id === s.chat)?.chat_title || 'planner chat';
 
 // ── browser navigation ─────────────────────────────────────────────────────
 const browser = () => typeof window !== 'undefined' && typeof history !== 'undefined';
@@ -236,10 +235,13 @@ function PhoneTop({ s, count }) {
   </header>`;
 }
 function PhoneTabs({ s, nav, count }) {
-  return html`<nav class="phone-tabs" aria-label="Console sections">${TAB_DEFS.map(([id, label, icon]) => html`
+  return html`<nav class="phone-tabs" aria-label="Console sections">${TAB_DEFS.map(([id, label, icon]) => {
+    const proposal = id === 'planner' ? activePlannerProposal() : null;
+    return html`
     <button class=${nav.tab === id ? 'on' : ''} aria-current=${nav.tab === id ? 'page' : undefined} onClick=${() => openPhoneTab(id)}>
-      <span class="tab-ic"><${Icon} n=${icon} s=${21} w=${1.7} />${id === 'inbox' && count > 0 && html`<b>${count}</b>`}</span>
-      <span>${label}</span></button>`)}
+      <span class="tab-ic"><${Icon} n=${icon} s=${21} w=${1.7} />${id === 'inbox' && count > 0 && html`<b>${count}</b>`}${proposal && html`<b class="prop-dot" title=${'Planner proposal ' + proposalStatus(proposal)} />`}</span>
+      <span>${label}</span></button>`;
+  })}
   </nav>`;
 }
 function BackCrumb({ s, nav }) {
@@ -278,17 +280,6 @@ function FailedCard({ a, s }) {
     </div>
   </article>`;
 }
-function ProposalCard({ a, s }) {
-  const p = a.proposal;
-  return html`<article class="pib-card k-proposal">
-    <div class="pib-title"><i class="dot st-draft" /><b>Planner proposal</b><span>${chatTitle(s)}</span></div>
-    <div class="pib-text">Planner proposes ${p.spec?.tasks?.length || 0} nodes for “${chatTitle(s)}”</div>
-    <div class="pib-actions">
-      <button class="btn pri" onClick=${() => openPhoneTab('planner')}>Review</button>
-      <button class="btn danger" onClick=${() => rejectProposal(p)}>Reject</button>
-    </div>
-  </article>`;
-}
 function StaleCard({ a }) {
   const ns = a.nodes, harnesses = [...new Set(ns.map((n) => n.harness))];
   return html`<article class="pib-card k-stale" onClick=${() => ns[0] && openPhoneNode(ns[0].id)}>
@@ -305,7 +296,6 @@ function PhoneInbox({ s }) {
     <div class="pib-list">${items.map((a) => {
       if (a.kind === 'question') return html`<${QuestionCard} key=${'q' + a.node.id + a.q.id} a=${a} s=${s} />`;
       if (a.kind === 'failed') return html`<${FailedCard} key=${'f' + a.node.id} a=${a} s=${s} />`;
-      if (a.kind === 'proposal') return html`<${ProposalCard} key="proposal" a=${a} s=${s} />`;
       return html`<${StaleCard} key="stale" a=${a} />`;
     })}
     ${!items.length && html`<div class="empty big"><${Icon} n="check" s=${20} /><br />Nothing needs you.</div>`}</div>
@@ -374,7 +364,8 @@ function PhoneScreen({ s, nav, parts }) {
   if (nav.tab === 'inbox') return html`<${PhoneInbox} s=${s} />`;
   if (nav.tab === 'runs') return html`<div class="phone-panel"><${Runs} s=${s} onOpenRun=${openPhoneRun} onNewCanvas=${openPhoneDraft} /></div>`;
   if (nav.tab === 'launch') return html`<div class="phone-panel"><${Pipelines} s=${s} onOpenPipeline=${openPhonePipeline} /></div>`;
-  if (nav.tab === 'planner') return html`<div class="phone-panel"><${Planner} s=${s} onPlaceProposal=${(p) => { applyProposal(p); showPhoneGraph(); }} /></div>`;
+  if (nav.tab === 'planner') return html`<div class="phone-panel"><${Planner} s=${s} onPlaceProposal=${(p) => { applyProposal(p); showPhoneGraph(); }}
+    onOpenRun=${openPhoneRun} onEditFleet=${() => { openPhoneTab('fleet'); editFleet(); }} /></div>`;
   return html`<div class="phone-panel"><${Fleet} s=${s} /></div>`;
 }
 

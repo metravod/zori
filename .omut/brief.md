@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-12-03
+updated: 2026-12-04
 verified: 2026-12-03
 dreamed: 2026-11-25
 by: opencode/glm-5.4
@@ -17,6 +17,8 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.2 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-03
 
 ## Now
+The chat redesign is integrated on `feature/chat-redesign` (worktree `zori-wt/chat-redesign-integration`, based on main `825cdc6`, not pushed): node transcript, planner chat and UI polish merged with the cross-family review blockers fixed — composer drafts bound to run/node/question, retry menus inside the viewport, honest clipboard feedback. Full gate green: fmt, clippy, 307+5 Rust tests, 10 web suites, an 83-check headless-Chromium pass at desktop and phone sizes. [Integration record](threads/console-ui-redesign.md#integration-on-featurechat-redesign-2026-12-04-devinswe-2-high)
+
 Huskies and the Compare husky shipped in **v0.5.1** on main (reviewed `feature/husky` head `81591f6`, merged via `release/0.5.1`; a review fixed a rerun compare-report/fix-budget reset bug — see the thread's Review section, where the non-blocking follow-ups also live). A husky is a named preset (harness + model + cwd + skills + out/args/env + `view`) stored as `huskies` in `~/.zori/fleet.json` and expanded into ordinary task fields at load; a personal preset overrides a built-in. The built-in harness-less `compare` husky replaces the UI-only Compare: its agent maps shared/partial/orphan ideas anchored to verbatim quotes, the server anchors them into source outputs (UTF-16 spans) and nudges unanchored quotes through a bounded same-session fix gate, and the analysis window shows the resolved report on desktop and phone. A live `brief → coddy + devin + opencode → compare` run verified the whole path; codex/claude were account-blocked during the check. [Contract](threads/husky-compare.md) · [Fleet huskies](threads/husky-fleet.md)
 
 The [README](../README.md) pitches the console first: install plus `zori ui`, a graph drawn on the canvas or proposed by the planner, YAML only as an export. Compare and the phone console have their own sections; the Planned section is gone, because both of its promises have shipped. Since 2026-12-03 its header is centered (lowercase `zori▌`, tagline, release/CI/platform/license badges, section links) with the console screenshot (`docs/img/console.png`) on top and the sled-dog art (`docs/img/sled.jpg`) just above License. The planner screenshot is still a commented placeholder, and the GitHub repo description still needs applying by hand.

@@ -27,7 +27,7 @@
 
 use serde::Serialize;
 
-use crate::config::Flow;
+use crate::{config::Flow, state::ProposalNode};
 
 /// The fence language tag that marks a proposal. A model writes
 /// ` ```zori-flow ` and the YAML inside it; anything else — plain ` ```yaml `,
@@ -67,7 +67,7 @@ pub fn fix_instruction(errors: &[String]) -> String {
 /// matches what the operator clicked.
 #[derive(Debug, Clone, Serialize)]
 pub struct Proposal {
-    /// The exact YAML inside the fence (trimmed). What the card shows.
+    /// The exact YAML inside the fence (trimmed).
     pub raw: String,
     /// [`content_hash`] of `raw` — the swap guard the launch endpoint re-checks.
     pub hash: String,
@@ -84,10 +84,12 @@ pub struct Proposal {
     /// The parsed graph serialised back to JSON when `valid` — the same shape
     /// `/api/flows/open` hands the builder, so a confirmed proposal can go
     /// straight onto the canvas (positions included when the model supplied
-    /// any) without the browser parsing YAML. `None` when invalid: there is
-    /// no graph to show, only the reason.
+    /// any) without the browser parsing YAML. `None` when invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<serde_json::Value>,
+    /// Read-only node details for parseable drafts, including invalid ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Vec<ProposalNode>>,
 }
 
 /// Review M12: the fenced block is model output — untrusted and unbounded. A
@@ -236,10 +238,27 @@ pub fn validate(yaml: &str) -> Proposal {
                 warnings: Vec::new(),
                 levels: Vec::new(),
                 spec: None,
+                preview: None,
             };
         }
     };
-    match crate::husky::expand(&mut flow).and_then(|()| crate::ui::validate_flow_spec(&flow)) {
+    let verdict =
+        crate::husky::expand(&mut flow).and_then(|()| crate::ui::validate_flow_spec(&flow));
+    let mut preview = flow.clone();
+    crate::ui::merge_ref_deps(&mut preview);
+    let preview = Some(
+        preview
+            .tasks
+            .into_iter()
+            .map(|task| ProposalNode {
+                id: task.id,
+                harness: task.harness,
+                model: task.model,
+                depends_on: task.depends_on,
+            })
+            .collect(),
+    );
+    match verdict {
         Ok(plan) => Proposal {
             raw,
             hash,
@@ -249,10 +268,10 @@ pub fn validate(yaml: &str) -> Proposal {
             levels: plan.levels,
             // The canvas mirror travels with the verdict: the same JSON shape
             // open_flow hands the builder, so the console can lay the graph
-            // out without a YAML parser. A serialisation failure here would
-            // only cost the canvas (the card still shows the YAML), so it
-            // degrades to None rather than failing an otherwise good graph.
+            // out without a YAML parser. The card can still show its node
+            // summary if serialising the full spec fails.
             spec: serde_json::to_value(&flow).ok(),
+            preview,
         },
         Err(errors) => Proposal {
             raw,
@@ -262,6 +281,7 @@ pub fn validate(yaml: &str) -> Proposal {
             warnings: Vec::new(),
             levels: Vec::new(),
             spec: None,
+            preview,
         },
     }
 }
@@ -286,6 +306,7 @@ pub fn from_reply(reply: &str) -> Option<Proposal> {
             warnings: Vec::new(),
             levels: Vec::new(),
             spec: None,
+            preview: None,
         }),
     }
 }
@@ -441,6 +462,24 @@ mod tests {
     }
 
     #[test]
+    fn preview_includes_reference_dependencies_without_changing_the_spec() {
+        let p = validate(
+            r#"name: preview
+tasks:
+  - id: a
+    harness: echo
+    in: hello
+  - id: b
+    harness: echo
+    in: "${steps.a.output}"
+"#,
+        );
+        assert!(p.valid, "{:?}", p.errors);
+        assert_eq!(p.preview.unwrap()[1].depends_on, ["a"]);
+        assert!(p.spec.unwrap()["tasks"][1].get("depends_on").is_none());
+    }
+
+    #[test]
     fn validate_rejects_a_cycle() {
         let p = validate(
             "name: ok\ntasks:\n\
@@ -468,6 +507,7 @@ mod tests {
         let p = validate("name: ok\n  : : [ [ bad");
         assert!(!p.valid);
         assert!(!p.errors.is_empty());
+        assert!(p.preview.is_none());
     }
 
     #[test]

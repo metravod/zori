@@ -72,9 +72,9 @@ two steps for scripts.
 
 | strip | windows |
 |---|---|
-| left, top | **Runs** (history, `+` = new canvas) · **Pipelines** (saved flows) · **Fleet** (models and huskies) · **Artifacts** |
+| left, top | **Runs** (history, `+` = new canvas) · **Pipelines** (saved flows) · **Fleet** (**Harness** and **Huskies** tabs) · **Artifacts** |
 | left, bottom | **Timeline** (attempts per node, watchdog marks) · **Logs** (status changes of this session) |
-| right | **Node** (transcript, brief, output, chat with that agent) · **Planner** (chat with the supermodel) · **Inbox** (questions, failures, stale nodes, proposals) |
+| right | **Node** (transcript, brief, output, chat with that agent) · **Planner** (chat with the supermodel) · **Inbox** (questions, failures, stale nodes) |
 
 Each card is one task: its status colours the whole border, and it shows the
 time spent, transcript turns, output size, watchdog interventions and the
@@ -216,8 +216,12 @@ Open **Planner** (⌥8), pick the planner model from your fleet, then describe
 the job (**⌘↵** sends). The planner receives the canvas and, when a run is
 open, its node statuses and artifact directory, so the same conversation can
 explain why a task failed. When it proposes a
-graph, the proposal card offers **Place on canvas** — new nodes land as drafts
+graph, the Planner's strip button and header carry a cyan proposal mark —
+a proposal is neither a question nor an Inbox item and never lights **Need
+you**. The proposal card offers **Place on canvas** — new nodes land as drafts
 next to what is already there, also inside a live run — or **Run as new run**.
+Placing clears the mark and records the proposal as placed without consuming
+it: the card stays in the conversation with Run and Reject still available.
 Earlier conversations stay in the Planner's selector.
 
 The server is the single authority on validity: a boot, save or live edit the
@@ -225,9 +229,9 @@ runner would reject comes back as an error. The endpoints are thin, grouped
 as: flow authoring (`/api/flows[/open|/validate|/save|/boot]`,
 `/api/harnesses[/:id/models]`), runs and steering (`/api/runs[/:id/{events,
 transcript/:node,steer,answer,rerun,rerun-stale,patch,flow,run-proposal,
-reject-proposal}]`), planner chat (`POST /api/chats`), and the planner's
-inventories (`/api/catalog`, `/api/skills`, `/api/fleet` — each documented
-under its own heading below). `POST /api/runs/:id/patch` takes
+place-proposal,reject-proposal}]`), planner chat (`POST /api/chats`), and the
+planner's inventories (`/api/catalog`, `/api/skills`, `/api/fleet` — each
+documented under its own heading below). `POST /api/runs/:id/patch` takes
 `{add: [Task], wire: [[from, to]], unwire: [[from, to]], remove: [id],
 pos: {id: {x, y}}}` and applies it atomically.
 
