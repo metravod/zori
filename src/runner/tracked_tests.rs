@@ -2522,6 +2522,7 @@ async fn gate_stops_repairing_once_the_budget_is_spent() {
             preview: None,
             turn: None,
             base: None,
+            placed_at: None,
             fix_rounds: crate::proposal::MAX_FIX_ROUNDS,
             status: ProposalStatus::Proposed,
             run_id: None,

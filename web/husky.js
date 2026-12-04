@@ -86,7 +86,7 @@ export function HarnessSheet({ husky, fleet, onUse, onCancel, onOpenModels }) {
       <div class="harness-actions">
         <button type="button" class="btn" onClick=${onCancel}>Cancel</button>
         ${pair ? html`<button class="btn pri" type="submit">Use</button>`
-          : html`<button class="btn pri" type="button" onClick=${onOpenModels}>Open Models</button>`}
+          : html`<button class="btn pri" type="button" onClick=${onOpenModels}>Open Harness</button>`}
       </div>
     </form>
   </dialog>`;

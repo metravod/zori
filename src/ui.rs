@@ -97,7 +97,7 @@ use control::{
 #[cfg(test)]
 use guard::normalize_host;
 use guard::{boundary_guard, AllowedHosts};
-use proposal::{reject_proposal, run_proposal};
+use proposal::{place_proposal, reject_proposal, run_proposal};
 pub use router::start;
 use runs::{boot, events, get_run, list_runs, load_existing_runs, spawn_persister, transcript};
 #[cfg(test)]

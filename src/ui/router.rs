@@ -169,6 +169,7 @@ fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs/:id/patch", post(patch_graph))
         .route("/api/runs/:id/flow", get(run_flow))
         .route("/api/runs/:id/run-proposal", post(run_proposal))
+        .route("/api/runs/:id/place-proposal", post(place_proposal))
         .route("/api/runs/:id/reject-proposal", post(reject_proposal))
         .route("/api/catalog", get(planner_catalog))
         .route("/api/skills", get(list_skills))

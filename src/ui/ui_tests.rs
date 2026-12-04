@@ -450,6 +450,65 @@ fn gate_emitter(statuses: [TaskStatus; 3]) -> Emitter {
     Emitter::new(st)
 }
 
+#[test]
+fn place_proposal_transition_is_hash_guarded_and_independent_of_status() {
+    let em = gate_emitter([TaskStatus::Done, TaskStatus::Done, TaskStatus::Done]);
+    em.mutate(|st| {
+        st.nodes.get_mut("a").unwrap().proposal = Some(crate::state::FlowProposal {
+            raw: "name: x".into(),
+            hash: "h1".into(),
+            valid: true,
+            errors: vec![],
+            warnings: vec![],
+            levels: vec![],
+            spec: None,
+            base: None,
+            placed_at: None,
+            fix_rounds: 0,
+            status: crate::state::ProposalStatus::Proposed,
+            run_id: None,
+            ts: 0,
+        });
+    });
+    assert_eq!(
+        proposal::place_proposal_transition(&em, "a", "other"),
+        proposal::PlaceProposalOutcome::Changed
+    );
+    assert_eq!(
+        em.snapshot().nodes["a"].proposal.as_ref().unwrap().status,
+        crate::state::ProposalStatus::Proposed
+    );
+    assert_eq!(
+        proposal::place_proposal_transition(&em, "a", "h1"),
+        proposal::PlaceProposalOutcome::Placed
+    );
+    let placed = em.snapshot().nodes["a"].proposal.as_ref().unwrap().clone();
+    assert_eq!(placed.status, crate::state::ProposalStatus::Proposed);
+    assert!(placed.placed_at.is_some());
+    assert_eq!(
+        proposal::place_proposal_transition(&em, "a", "h1"),
+        proposal::PlaceProposalOutcome::Placed,
+        "marking the same proposal placed twice is harmless"
+    );
+    em.mutate(|st| {
+        let p = st.nodes.get_mut("a").unwrap().proposal.as_mut().unwrap();
+        p.status = crate::state::ProposalStatus::Launched;
+        p.placed_at = None;
+    });
+    assert_eq!(
+        proposal::place_proposal_transition(&em, "a", "h1"),
+        proposal::PlaceProposalOutcome::Placed,
+        "a racing Run click may close the card before the placement marker arrives"
+    );
+    let placed = em.snapshot().nodes["a"].proposal.as_ref().unwrap().clone();
+    assert_eq!(placed.status, crate::state::ProposalStatus::Launched);
+    assert!(placed.placed_at.is_some());
+    assert_eq!(
+        proposal::place_proposal_transition(&em, "missing", "h1"),
+        proposal::PlaceProposalOutcome::Missing
+    );
+}
+
 /// The disk snapshot is written asynchronously after the live status changes.
 async fn wait_for_persisted_snapshot(emitter: &Emitter) {
     let snapshot = emitter.snapshot();
