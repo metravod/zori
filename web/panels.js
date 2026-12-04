@@ -1,6 +1,6 @@
-import { html, useState, useEffect, useRef } from './vendor/preact-htm.js';
+import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
-import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal,
+import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal,
   openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
@@ -479,43 +479,187 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
 }
 
 // ── right: Planner (chat with the supermodel) ──────────────────────────────
-export function Planner({ s, onPlaceProposal = applyProposal }) {
+function plannerReply(text, legacyRaw) {
+  const lines = text.split(/\r?\n/);
+  const visible = [];
+  let fence = null, hasFlow = false, matches = false, incomplete = false;
+  for (const [i, line] of lines.entries()) {
+    const marker = line.trim().match(/^(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (!fence.proposal) visible.push(line);
+      if (marker && !marker[2] && marker[1][0] === fence.marker[0] && marker[1].length >= fence.marker.length) {
+        if (fence.proposal) {
+          hasFlow = true;
+          matches = legacyRaw !== undefined && lines.slice(fence.start, i).join('\n').trim() === legacyRaw;
+          incomplete = false;
+        }
+        fence = null;
+      }
+    } else if (marker) {
+      const proposal = marker[2].trim().split(/\s+/, 1)[0].toLowerCase() === 'zori-flow';
+      fence = { marker: marker[1], proposal, start: i + 1 };
+      if (proposal) incomplete = true;
+      visible.push(proposal ? '' : line);
+    } else {
+      visible.push(line);
+    }
+  }
+  return { text: visible.join('\n').trim(), hasFlow, matches, incomplete };
+}
+
+export function plannerTranscript(turns = [], proposal) {
+  // Old snapshots lack the source index. Match their stored YAML to the
+  // transcript, leaving the card at the end if the source is unavailable.
+  const legacyRaw = proposal?.turn == null ? proposal?.raw : undefined;
+  const entries = turns.flatMap((t, i) => {
+    if (t.role === 'system') return [];
+    return [{ ...t, ...(t.role === 'agent' ? plannerReply(t.text, legacyRaw) : {}), i }];
+  });
+  const cardTurn = proposal?.turn ?? entries.findLast((e) => e.matches)?.i ?? -1;
+  return { entries, cardTurn };
+}
+
+// One line for the attention surfaces; invalid drafts must not read as runnable.
+export function proposalSummary(p) {
+  const n = (p.preview ?? p.spec?.tasks ?? []).length;
+  const nodes = `${n} ${n === 1 ? 'node' : 'nodes'}`;
+  return p.valid ? `proposes ${nodes}` : `proposed ${nodes} that failed validation`;
+}
+
+function PlannerTurn({ turn, model }) {
+  const human = turn.role === 'human';
+  return html`<article class=${'planner-turn bub ' + (human ? 'me' : 'ai')}>
+    <div class="planner-role row-in">
+      <${Icon} n=${human ? 'user' : 'planner'} s=${13} /> <b>${human ? 'You' : 'Planner'}</b>
+      ${!human && model && html`<span class="dim hint">${model}</span>`}
+    </div>
+    ${turn.text && (human ? html`<div>${turn.text}</div>` : html`<div dangerouslySetInnerHTML=${mdHtml(turn.text)} />`)}
+  </article>`;
+}
+
+function PlannerProposal({ p, onPlace, onRun, onOpenRun, onRepair, canRepair }) {
+  const tasks = p.preview ?? p.spec?.tasks;
+  const proposed = p.status === 'proposed';
+  const canApply = p.valid && !!p.spec?.tasks;
+  const labels = { proposed: p.valid ? 'Valid DAG' : 'Invalid', launched: p.run_id ? 'Launched' : 'Launching…', rejected: 'Rejected' };
+  const errors = p.errors?.length ? p.errors : ['The graph did not pass validation.'];
+  return html`<article class=${'prop' + (p.valid ? '' : ' invalid')} aria-label="Flow proposal">
+    <div class="prop-h row-in">
+      <span class="row-in"><${Icon} n="planner" s=${13} /> <strong>Proposal</strong></span>
+      ${tasks && html`<span class="dim">${tasks.length} ${tasks.length === 1 ? 'node' : 'nodes'}</span>`}
+      <span class=${'pill ' + (!p.valid ? 'st-failed' : proposed ? 'st-done' : 'st-pending')}>${labels[p.status] || p.status}</span>
+    </div>
+    ${tasks?.length > 0 && html`<ul class="prop-nodes" aria-label="Proposed nodes">
+      ${tasks.map((t) => html`<li class="prop-n">
+        <b>${t.id || 'Unnamed node'}</b>
+        <span class="dim">${t.harness || 'No harness'}${t.model ? ' · ' + t.model : ''}</span>
+        <span class="dim prop-deps">${t.depends_on?.length ? '← ' + t.depends_on.join(', ') : 'root'}</span>
+      </li>`)}
+    </ul>`}
+    ${!p.valid && html`<div class="prop-errors">
+      <strong>Validation errors</strong>
+      <ul>${errors.map((error) => html`<li>${error}</li>`)}</ul>
+    </div>`}
+    ${p.warnings?.length > 0 && html`<ul class="prop-warnings" aria-label="Proposal warnings">${p.warnings.map((warning) => html`<li>${warning}</li>`)}</ul>`}
+    ${proposed && html`<div class="row-in prop-actions">
+      <button class="btn pri" disabled=${!canApply} onClick=${() => onPlace(p)}>Place on canvas</button>
+      <button class="btn" disabled=${!canApply} onClick=${() => onRun(p)}>Run as new run</button>
+      ${!p.valid && html`<button class="btn stop" disabled=${!canRepair} onClick=${() => onRepair(p)}>Ask planner to fix</button>`}
+    </div>`}
+    ${p.run_id && html`<div class="prop-actions"><button class="btn" onClick=${() => onOpenRun(p.run_id)}>Open run</button></div>`}
+  </article>`;
+}
+
+const plannerProgress = {
+  pending: 'Planner is queued…',
+  queued: 'Planner is queued…',
+  running: 'Planner is working…',
+  supervising: 'Planner is checking its reply…',
+};
+
+export function Planner({ s, onPlaceProposal = applyProposal, onOpenRun = openRun, onEditFleet = editFleet }) {
   const [v, setV] = useState('');
+  const [sending, setSending] = useState(false);
   const chats = s.runs.filter((r) => r.chat_title);
   const agents = s.harnesses.filter((h) => h.is_agent && h.supports_model && h.supports_resume);
-  const picks = s.fleet.filter((f) => agents.some((a) => a.id === f.harness));
+  const picks = s.fleet.filter((f) => f.model && agents.some((a) => a.id === f.harness));
   const pick = picks.find((f) => f.harness === s.plannerPick?.harness && f.model === s.plannerPick?.model) || picks[0];
   const ref = useRef();
   const node = s.chatSnap?.nodes?.chat;
-  useEffect(() => { ref.current && (ref.current.scrollTop = ref.current.scrollHeight); }, [node?.turns?.length, node?.status]);
-  const send = () => {
-    if (!v.trim()) return;
-    if (!s.chat && !pick?.model) return toast('Pick the planner model first', 'warn');
-    plannerSend(v.trim(), pick?.harness, pick?.model); setV('');
-  };
   const p = node?.proposal;
-  return html`<div class="np"><${Head} title="Planner">
-      <select class="inp sm" onChange=${(e) => openChat(e.target.value || null)}><option value="">${s.chat ? '+ new chat' : 'new chat'}</option>${chats.map((c) => html`<option value=${c.run_id} selected=${c.run_id === s.chat}>${c.chat_title || c.run_id}</option>`)}</select>
-      <button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
-    ${!s.chat && html`<div class="pad col">
-      <div class="row-in planner-model-head"><label class="lbl" for="planner-model">Planner model</label>
-        <button class="btn" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${editFleet}>Configure fleet</button></div>
-      <select id="planner-model" class="inp" disabled=${!picks.length} onChange=${(e) => { set({ plannerPick: picks[Number(e.target.value)] }); }}>
-        ${picks.map((f, i) => html`<option value=${i} selected=${pick === f}>${f.harness} · ${f.model}</option>`)}
-        ${!picks.length && html`<option>Add a model from a resumable agent</option>`}
-      </select></div>`}
-    <div class="np-body chat" ref=${ref}>
-      ${!s.chat && html`<div class="empty">Describe the job. The planner proposes a graph; you place it on the canvas, edit it, run it.</div>`}
-      ${(node?.turns || []).map((t) => t.role === 'system' ? null : html`<div class=${'bub ' + (t.role === 'human' ? 'me' : 'ai md')} dangerouslySetInnerHTML=${t.role === 'human' ? undefined : mdHtml(t.text.replace(/```zori-flow[\s\S]*?```/g, '_(graph proposal below)_'))}>${t.role === 'human' ? t.text : null}</div>`)}
-      ${['queued', 'running', 'supervising'].includes(node?.status) && html`<div class="bub ai typing"><i /><i /><i /></div>`}
-      ${p && html`<div class="prop"><div class="prop-h"><${Icon} n="planner" s=${13} /> proposal · ${p.spec?.tasks?.length || 0} nodes · ${p.status}</div>
-        ${!p.valid && html`<div class="err">${(p.errors || []).join('; ')}</div>`}
-        ${p.valid && p.spec?.tasks?.map((t) => html`<div class="prop-n"><b>${t.id}</b><span class="dim">${t.harness}${t.model ? ' · ' + t.model : ''}</span>${(t.depends_on || []).length ? html`<span class="dim">← ${t.depends_on.join(', ')}</span>` : ''}</div>`)}
-        ${p.valid && p.status === 'proposed' && html`<div class="row-in"><button class="btn pri" onClick=${() => onPlaceProposal(p)}>Place on canvas</button><button class="btn" onClick=${() => runProposal(p)}>Run as new run</button></div>`}
-        ${p.run_id && html`<button class="btn" onClick=${() => openRun(p.run_id)}>Open ${p.run_id}</button>`}</div>`}
+  const chatTitle = node?.turns?.find((t) => t.role === 'human')?.text.trim().replace(/\s+/g, ' ').slice(0, 48) || s.chat;
+  const { entries, cardTurn } = useMemo(() => plannerTranscript(node?.turns, p), [node?.turns, p]);
+  const progress = plannerProgress[node?.status];
+  const busy = sending || !!progress || (!!s.chat && !node);
+  const canSend = !busy && (s.chat || pick) && !!v.trim();
+  const canRepair = !busy && (node?.status === 'waiting' || (!!node?.session && ['done', 'stopped'].includes(node.status)));
+  useEffect(() => {
+    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+  }, [s.chat, node?.turns?.length, node?.status, p?.hash, p?.turn, p?.status, p?.run_id]);
+
+  const send = async () => {
+    if (!canSend) return;
+    setSending(true);
+    if (await plannerSend(v.trim(), pick?.harness, pick?.model)) setV((current) => current === v ? '' : current);
+    setSending(false);
+  };
+  const repair = async (proposal) => {
+    if (!canRepair) return;
+    setSending(true);
+    await repairProposal(proposal);
+    setSending(false);
+  };
+  const card = p && html`<${PlannerProposal} p=${p} onPlace=${onPlaceProposal} onRun=${(proposal) => runProposal(proposal, onOpenRun)}
+    onOpenRun=${onOpenRun} onRepair=${repair} canRepair=${canRepair} />`;
+  return html`<div class="np planner-panel">
+    <${Head} title="Planner">
+      <button class="ib ph-x" aria-label="Close planner" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
+    <div class="planner-controls pad col">
+      <div class="row-in">
+        <select class="inp" aria-label="Planner chat" value=${s.chat ?? ''} disabled=${sending} onChange=${(e) => openChat(e.target.value || null)}>
+          <option value="">New chat</option>
+          ${s.chat && !chats.some((c) => c.run_id === s.chat) && html`<option value=${s.chat}>${chatTitle}</option>`}
+          ${chats.map((c) => html`<option value=${c.run_id}>${c.chat_title}</option>`)}
+        </select>
+        <button class="btn" disabled=${sending} onClick=${() => openChat(null)}><${Icon} n="plus" s=${13} /> New chat</button>
+      </div>
+      ${s.chat
+        ? node && html`<div class="row-in planner-model"><span class="lbl">Planner model</span><span>${node.harness} · ${node.model || 'default model'}</span></div>`
+        : html`<div class="row-in planner-model">
+          <label class="lbl" for="planner-model">Planner model</label>
+          <select id="planner-model" class="inp" value=${pick ? picks.indexOf(pick) : ''} disabled=${sending || !picks.length}
+            onChange=${(e) => set({ plannerPick: picks[Number(e.target.value)] })}>
+            ${picks.map((f, i) => html`<option value=${i}>${f.harness} · ${f.model}</option>`)}
+            ${!picks.length && html`<option value="">No planner models</option>`}
+          </select>
+        </div>
+        <div><button class="btn" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${onEditFleet}>Configure fleet</button></div>`}
     </div>
-    <div class="steer"><textarea class="inp ta" rows="3" placeholder=${s.chat ? '› reply to the planner…' : 'what to do, in which folder…'} value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
-      <div class="row-in"><button class="btn pri" disabled=${!s.chat && !pick} onClick=${send}>Send <kbd>⌘↵</kbd></button><span class="dim">${s.chat ? (node?.status || '') : pick ? `${pick.harness} · ${pick.model}` : ''}</span></div></div></div>`;
+    <div class="np-body planner-log" ref=${ref}>
+      ${!s.chat && html`<div class="empty">Describe a task or ask about the current run.</div>`}
+      ${s.chat && !node && html`<div class="empty" role="status">Loading chat…</div>`}
+      ${entries.map((turn) => html`<div class="planner-entry" key=${turn.i}>
+        <${PlannerTurn} turn=${turn} model=${node.model} />
+        ${turn.i === cardTurn ? card : (turn.hasFlow || turn.incomplete) && html`<div class="prop prop-note row-in">
+          <${Icon} n="planner" s=${13} /> ${turn.incomplete ? 'Incomplete proposal' : turn.i < cardTurn ? 'Earlier proposal' : 'Proposal details unavailable'}
+        </div>`}
+      </div>`)}
+      ${!entries.some((turn) => turn.i === cardTurn) && card}
+      ${(progress || sending) && html`<div class="live-line planner-live" role="status">
+        <i class="spin" aria-hidden="true" /> <span>${progress || 'Sending…'}</span>
+        ${progress && node?.progress?.activity_events > 0 && html`<span class="dim">· ${node.progress.activity_events} events</span>`}
+      </div>`}
+    </div>
+    <div class="steer planner-compose">
+      <textarea class="inp ta" rows="2" aria-label="Message to planner"
+        placeholder=${s.chat ? '› reply to the planner…' : 'describe a task or adjust the graph…'} value=${v} onInput=${(e) => setV(e.target.value)}
+        onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } }} />
+      <div class="row-in">
+        <button class="btn pri" disabled=${!canSend} onClick=${send}>Send <kbd>⌘↵</kbd></button>
+        ${node && !progress && html`<span class="dim">${STATUS[node.status]?.label || node.status}</span>`}
+      </div>
+    </div>
+  </div>`;
 }
 
 // ── right / dropdown: Attention inbox ──────────────────────────────────────
@@ -534,8 +678,8 @@ export function InboxList({ s }) {
       <div class="dim clip">${firstLine(a.node.stderr)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}
     ${a.kind === 'stale' && html`<div class="ib-t"><${Icon} n="clock" s=${14} /> ${a.nodes.map((n) => n.id).join(', ')} ${a.nodes.length > 1 ? 'are' : 'is'} stale</div>
       <div class="row-in"><button class="btn" onClick=${(e) => { e.stopPropagation(); rerunStale(); }}>Rerun stale</button></div>`}
-    ${a.kind === 'proposal' && html`<div class="ib-t"><${Icon} n="planner" s=${14} /> the planner proposes ${a.proposal.spec?.tasks?.length || 0} nodes</div>
-      <div class="row-in"><button class="btn pri" onClick=${(e) => { e.stopPropagation(); applyProposal(a.proposal); }}>Place on canvas</button><button class="btn" onClick=${(e) => { e.stopPropagation(); set({ right: 'planner' }); }}>Open chat</button></div>`}
+    ${a.kind === 'proposal' && html`<div class="ib-t"><${Icon} n="planner" s=${14} /> the planner ${proposalSummary(a.proposal)}</div>
+      <div class="row-in">${a.proposal.valid && html`<button class="btn pri" onClick=${(e) => { e.stopPropagation(); applyProposal(a.proposal); }}>Place on canvas</button>`}<button class="btn" onClick=${(e) => { e.stopPropagation(); set({ right: 'planner' }); }}>Open chat</button></div>`}
   </div>`)}</div>`;
 }
 export const Inbox = ({ s }) => html`<div class="np"><${Head} title=${`Attention inbox (${attention().length})`}><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="np-body"><${InboxList} s=${s} /></div></div>`;

@@ -2365,6 +2365,11 @@ fn set_chat_reply(em: &Emitter, output: &str) {
     em.mutate(|st| {
         let n = st.nodes.get_mut("chat").expect("chat node");
         n.output = output.to_string();
+        n.turns.push(crate::state::Turn {
+            role: Role::Agent,
+            text: output.to_string(),
+            ts: now_secs(),
+        });
         n.session = Some(SessionRef::Echo);
     });
 }
@@ -2431,6 +2436,7 @@ async fn gate_later_proposal_base_is_the_prior_accepted_graph() {
         .proposal
         .clone()
         .expect("second proposal");
+    assert_eq!(second.turn, Some(1));
     assert_eq!(
         second.base.as_ref(),
         first.spec.as_ref(),
@@ -2480,6 +2486,13 @@ async fn gate_asks_to_repair_an_invalid_proposal_once() {
     let p = s.nodes["chat"].proposal.clone().unwrap();
     assert!(!p.valid);
     assert_eq!(p.fix_rounds, 1, "the first repair is counted");
+    assert_eq!(
+        p.turn,
+        Some(0),
+        "the card belongs to the agent, not the repair note"
+    );
+    assert!(p.spec.is_none());
+    assert_eq!(p.preview.as_ref().unwrap()[0].harness, "nosuch-harness");
     assert!(!p.errors.is_empty(), "the failures are reported");
     assert!(
         s.nodes["chat"]
@@ -2506,6 +2519,8 @@ async fn gate_stops_repairing_once_the_budget_is_spent() {
             warnings: vec![],
             levels: vec![],
             spec: None,
+            preview: None,
+            turn: None,
             base: None,
             fix_rounds: crate::proposal::MAX_FIX_ROUNDS,
             status: ProposalStatus::Proposed,

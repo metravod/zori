@@ -238,7 +238,7 @@ pub(super) fn missing_inputs_error(missing: &[String]) -> String {
 /// always match data flow even if the operator forgot to tick the box. A
 /// self-reference is left in place — it becomes a cycle the plan rejects with
 /// a clear message, rather than being silently dropped.
-pub(super) fn merge_ref_deps(flow: &mut Flow) {
+pub(crate) fn merge_ref_deps(flow: &mut Flow) {
     for t in &mut flow.tasks {
         let mut refs: Vec<String> = step_refs(&t.in_field);
         if let Some(o) = &t.out {

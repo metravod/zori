@@ -548,7 +548,19 @@ export async function plannerSend(text, harness, model) {
       const action = chat?.status === 'waiting' ? 'answer' : 'steer';
       await api(`/api/runs/${enc(S.chat)}/${action}`, { node: 'chat', text, graph: canvasGraph(), attached_run: S.runId || undefined });
     }
-  } catch (e) { fail(e); }
+    return true;
+  } catch (e) { fail(e); return false; }
+}
+export function repairProposal(p) {
+  const current = S.chatSnap?.nodes?.chat?.proposal;
+  if (!S.chat || !current || current.hash !== p.hash || current.valid || current.status !== 'proposed') return false;
+  const errors = current.errors?.length ? current.errors : ['The graph did not pass validation.'];
+  return plannerSend([
+    'Please fix the validation errors below and return the full corrected graph in one zori-flow block.',
+    'Preserve operator edits from the current canvas. Leave saving and running to the operator.',
+    '',
+    ...errors.map((error) => '- ' + error),
+  ].join('\n'));
 }
 export function openChat(id) {
   if (chatEs) chatEs.close();
@@ -597,11 +609,11 @@ export async function rejectProposal(p) {
     toast('Planner proposal rejected');
   } catch (e) { fail(e); }
 }
-export async function runProposal(p) {
+export async function runProposal(p, onOpenRun = openRun) {
   try {
     const r = await api(`/api/runs/${enc(S.chat)}/run-proposal`, { node: 'chat', hash: p.hash, flow: { ...p.spec, tasks: p.spec.tasks.map((t) => serverTask(proposedTask(t, S.settings?.default_cwd, null))) } });
     toast(`Started ${r.run_id}`);
     await refreshRuns();
-    openRun(r.run_id);
+    onOpenRun(r.run_id);
   } catch (e) { fail(e); }
 }

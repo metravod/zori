@@ -3,8 +3,8 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, rejectProposal, applyProposal,
-  openRun, openAnalysis, closeAnalysis, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings } from './store.js';
-import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
+  openRun, openAnalysis, closeAnalysis, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet } from './store.js';
+import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply, proposalSummary } from './panels.js';
 import { Card } from './canvas.js';
 import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
@@ -282,7 +282,7 @@ function ProposalCard({ a, s }) {
   const p = a.proposal;
   return html`<article class="pib-card k-proposal">
     <div class="pib-title"><i class="dot st-draft" /><b>Planner proposal</b><span>${chatTitle(s)}</span></div>
-    <div class="pib-text">Planner proposes ${p.spec?.tasks?.length || 0} nodes for “${chatTitle(s)}”</div>
+    <div class="pib-text">Planner ${proposalSummary(p)} for “${chatTitle(s)}”</div>
     <div class="pib-actions">
       <button class="btn pri" onClick=${() => openPhoneTab('planner')}>Review</button>
       <button class="btn danger" onClick=${() => rejectProposal(p)}>Reject</button>
@@ -374,7 +374,8 @@ function PhoneScreen({ s, nav, parts }) {
   if (nav.tab === 'inbox') return html`<${PhoneInbox} s=${s} />`;
   if (nav.tab === 'runs') return html`<div class="phone-panel"><${Runs} s=${s} onOpenRun=${openPhoneRun} onNewCanvas=${openPhoneDraft} /></div>`;
   if (nav.tab === 'launch') return html`<div class="phone-panel"><${Pipelines} s=${s} onOpenPipeline=${openPhonePipeline} /></div>`;
-  if (nav.tab === 'planner') return html`<div class="phone-panel"><${Planner} s=${s} onPlaceProposal=${(p) => { applyProposal(p); showPhoneGraph(); }} /></div>`;
+  if (nav.tab === 'planner') return html`<div class="phone-panel"><${Planner} s=${s} onPlaceProposal=${(p) => { applyProposal(p); showPhoneGraph(); }}
+    onOpenRun=${openPhoneRun} onEditFleet=${() => { openPhoneTab('fleet'); editFleet(); }} /></div>`;
   return html`<div class="phone-panel"><${Fleet} s=${s} /></div>`;
 }
 
