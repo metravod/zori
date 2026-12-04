@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-11-26
+updated: 2026-12-04
 by: coddy/qwen3.8-flash-next-ru
 ---
 ## Migration update, 2026-11-26
@@ -80,3 +80,39 @@ while composing a flow (and "Run" boots a new run), or D12 is amended. Waits
 for the human.
 **Next step:** owner reviews the prototype; then port it to `web/` against
 `/api/runs/:id` + SSE, adding the EXTRA fields in `data.js` to `TaskNode`.
+
+## 2026-12-04: node transcript lands the mockup's chat (devin/swe-2-high, branch `redesign/node-transcript`)
+
+The node's conversation — item 5's "structured transcript" — implemented in
+`web/` against the real API, interpreted through the existing zori design
+system (no new colors, no framework, ES modules + Preact as before). The
+transcript moved out of `panels.js` into `web/node-transcript.js`:
+full-width turn blocks with a role gutter and colored left edge (human /
+agent / planner, system dim) instead of bubbles; `#NN · HH:MM:SS` heads with
+hover actions (copy, copy markdown, copy `id#NN`, fold); agent turns over
+900 chars fold to a one-line preview with a size/lines chip; watchdog/zori
+notes are compact expandable lines; the last agent turn of a done node is a
+promoted final-report card; failures get a card with exit code, folding
+stderr excerpt and the rerun menu inside. Live activity line while running
+(including before the first turn), and a `↓ new output` jump pill when
+content lands while scrolled up. The open question pins as an amber ASK
+card above the composer with answer chips; the composer has answer
+(amber), steer and disabled-with-hint modes. Node header gained the
+colored harness·model pair and status pill; metrics row shows elapsed /
+turns / size and attempts with the retry budget on the tooltip. Phone gets
+the compact variant (seconds dropped, ~44px tap targets, one-line
+composer). `canSteer`, retry, ASK, final-report detection and
+session-resume steering are unchanged.
+
+**Verified:** `web/node-transcript.test.mjs` 46 cases (all pure
+derivations); the other seven web suites pass; `cargo fmt`/`check` clean;
+Playwright e2e (`.omut/local/e2e/node_transcript_e2e.py` + a fake `probe`
+harness) passes 38/38 checks on desktop 1440 and a 390×844 phone context —
+header, tabs, fold/expand, report and failure cards, ASK chips, answer
+mode, live line, disabled composer, jump pill and phone touch targets,
+screenshots under `.omut/local/shots-nt/`.
+**Not verified:** a human clicking it; the mockup's timeline/Gantt,
+planner-chat and attention pieces are out of this branch's scope.
+**Open:** fold threshold (900 chars) and stderr budget (4000 chars / 8
+lines) are judgement calls; hover actions rely on `:hover`/`:focus-within`,
+so on touch they appear after the first tap on the turn.
