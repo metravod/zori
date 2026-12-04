@@ -2,10 +2,13 @@ import { html, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, applyProposal, runProposal,
   openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
-import { canvasApi, toWorld, overCanvas, track, activityOf, H, W } from './canvas.js';
+import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
 import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
-import { Icon, STATUS, liveNode, dur, clock, size, runSecs, nowSecs, firstLine } from './icons.js';
+import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, firstLine } from './icons.js';
+import { Transcript, Report, AskCard, useFollowTail, nodeMetrics, attemptNote, composerState } from './node-transcript.js';
+
+export { Transcript };
 
 const Head = ({ title, children }) => html`<div class="ph"><span class="ph-t">${title}</span><span class="ph-a">${children}</span></div>`;
 const Dot = ({ st }) => html`<i class=${'dot st-' + st} />`;
@@ -352,38 +355,8 @@ export function Logs({ s }) {
 }
 
 // ── right: Node (inspector + chat with the node's agent) ───────────────────
-function Collapse({ head, children, open: o = false, cls = '' }) {
-  const [open, setOpen] = useState(o);
-  return html`<div class=${'tx ' + cls + (open ? ' open' : '')}><div class="tx-h" onClick=${() => setOpen(!open)}><${Icon} n=${open ? 'chevD' : 'chevR'} s=${12} />${head}</div>${open && html`<div class="tx-b">${children}</div>`}</div>`;
-}
-function Report({ text, title = 'FINAL REPORT' }) {
-  return html`<div class="report"><div class="report-h"><${Icon} n="artifacts" s=${14} /> ${title}
-      <button class="ib sm" title="Copy" onClick=${() => { navigator.clipboard?.writeText(text); toast('Copied'); }}><${Icon} n="dup" s=${12} /></button></div>
-    <div class="report-b md" dangerouslySetInnerHTML=${mdHtml(text)} /></div>`;
-}
-export function Transcript({ n }) {
-  const turns = n.turns || [];
-  if (n.draft) return html`<div class="empty">Not run yet — write the brief, then ▶ Run.</div>`;
-  if (!turns.length && n.status !== 'failed') return html`<div class="empty">${activityOf(n)}</div>`;
-  const last = turns.map((t) => t.role).lastIndexOf('agent');
-  return html`${turns.map((t, i) => {
-    if (t.role === 'human') return html`<div class="bub me">${t.text}</div>`;
-    if (t.role === 'system') return html`<${Collapse} cls="sys" head=${html`<b class="k-reason">watchdog</b> <span class="dim">${firstLine(t.text).replace('[watchdog] ', '').slice(0, 80)}</span>`}><pre>${t.text}</pre><//>`;
-    if (i === last && n.status === 'done') return html`<${Report} text=${t.text} />`;
-    return t.text.length > 900
-      ? html`<${Collapse} head=${html`<b class="k-tool">agent</b> <span class="dim">${firstLine(t.text).slice(0, 70)}</span>`}><div class="md" dangerouslySetInnerHTML=${mdHtml(t.text)} /><//>`
-      : html`<div class="bub ai md" dangerouslySetInnerHTML=${mdHtml(t.text)} />`;
-  })}
-  ${n.status === 'failed' && n.stderr && html`<div class="tx err"><b>${n.exit_code != null ? `exit ${n.exit_code}` : 'failed'}</b><pre>${n.stderr.slice(0, 4000)}</pre></div>`}
-  ${n.status === 'running' && html`<div class="live-line"><i class="spin" /> ${n.progress?.activity || 'working…'}</div>`}`;
-}
-function AskBox({ n, q }) {
-  const [v, setV] = useState('');
-  return html`<div class="askbox"><div class="ask-q"><${Icon} n="user" s=${13} /> <b>${n.id} asks</b> ${q.text}</div>
-    ${q.options?.length > 0 && html`<div class="opts">${q.options.map((o) => html`<button class="chip btn-chip" onClick=${() => answer(n.id, o, q.id)}>${o}</button>`)}</div>`}
-    <div class="row-in"><input class="inp" placeholder="reply…" value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && v.trim() && answer(n.id, v.trim(), q.id)} />
-    <button class="ib" onClick=${() => v.trim() && answer(n.id, v.trim(), q.id)}><${Icon} n="send" /></button></div></div>`;
-}
+// The transcript itself (turn blocks, report and failure cards, the pinned
+// question) lives in node-transcript.js.
 function ModelPicker({ harness, model, onPick }) {
   const s = S, h = s.harnesses.find((x) => x.id === harness);
   useEffect(() => { if (h?.supports_model) loadModels(harness); }, [harness]);
@@ -423,13 +396,14 @@ function Brief({ n }) {
           ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`}</div>
   </div>`;
 }
-// `split` (phone): a plain Rerun button next to a menu of other fleet models.
+// `split`: a plain Rerun button next to a menu of other fleet models — the
+// phone composer and the transcript's failure card. `up` opens that menu above.
 export function RerunMenu({ n, up = true, current = true, label = 'Rerun', split = false }) {
   const [menu, setMenu] = useState(false);
   const alts = S.fleet.filter((f) => !(f.harness === n.harness && f.model === n.model)).slice(0, 8);
   if (split) return html`<button class="btn" onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Rerun</button>
     <span class="menu-wrap"><button class="btn" aria-expanded=${menu} onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}>Rerun on another model</button>
-    ${menu && html`<div class="menu-scrim" onClick=${(e) => { e.stopPropagation(); setMenu(false); }} /><div class="menu up">
+    ${menu && html`<div class="menu-scrim" onClick=${(e) => { e.stopPropagation(); setMenu(false); }} /><div class=${'menu' + (up ? ' up' : '')}>
       ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>on ${f.harness} · ${f.model}</button>`)}
       ${!alts.length && html`<div class="dim pad">add models to your fleet to retry on them</div>`}</div>`}</span>`;
   return html`<span class="menu-wrap"><button class="btn" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}><${Icon} n="refresh" s=${12} /> ${label} <${Icon} n="chevD" s=${11} /></button>
@@ -441,15 +415,18 @@ export function RerunMenu({ n, up = true, current = true, label = 'Rerun', split
 export function canSteerNode(n, question) {
   return !!question || (!!n.session && ['done', 'failed', 'stale', 'stopped'].includes(n.status));
 }
-// `phone`: full-screen node screen — no prev/next/✕, harness pill header,
-// Transcript/Output/Brief order, node actions above a one-line composer.
+// `phone`: full-screen node screen — no prev/next/✕, Transcript/Output/Brief
+// order, node actions above a one-line composer.
 export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
   const id = s.sel[0], n = nodes(s).find((x) => x.id === id);
   const [tab, setTab] = useState('Transcript');
   const [msg, setMsg] = useState('');
   useEffect(() => { n && setTab(n.draft ? 'Brief' : 'Transcript'); }, [id, !!n?.draft]);
   const bodyRef = useRef();
-  useEffect(() => { if (tab === 'Transcript' && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight; }, [id, tab, n?.turns?.length]);
+  // The transcript follows its end; the other tabs open at their top.
+  const progress = n?.status === 'running' ? n.progress : null;
+  const signature = [n?.turns?.length, n?.status, n?.stderr?.length, progress?.bytes, progress?.activity].join(':');
+  const [away, tail] = useFollowTail(bodyRef, [id, tab, signature]);
   if (!n) return html`<${Head} title="Node"><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="empty big">Select a card on the canvas.</div>`;
   const ids = nodes(s).map((x) => x.id), i = ids.indexOf(id);
   const st = STATUS[n.status] || STATUS.pending;
@@ -457,42 +434,48 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
   const send = () => { if (msg.trim()) { steer(id, msg.trim()); setMsg(''); } };
   const live = liveNode(n.status);
   const canSteer = canSteerNode(n, q);
-  return html`<div class=${'np' + (phone ? ' np-phone' : '')}>
-    <div class="np-h"><b>${n.id}</b>${!phone && html`<span class="ph-a">
-      <button class="ib" onClick=${() => select(ids[(i - 1 + ids.length) % ids.length])}><${Icon} n="chevL" /></button>
-      <button class="ib" onClick=${() => select(ids[(i + 1) % ids.length])}><${Icon} n="chevR" /></button>
-      <button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button></span>`}</div>
-    ${phone
-      ? html`<div class="np-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span> · ${n.model || 'default model'} · <span class=${'st-' + n.status} style=${{ color: 'var(--c)' }}><${Dot} st=${n.status} /> ${st.label}</span></div>`
-      : html`<div class="np-sub">${n.harness} · ${n.model || 'default model'}</div>`}
-    <div class="np-m">${!phone && html`<span class=${'pill st-' + n.status}><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span>`}
-      <span><${Icon} n="clock" s=${13} /> ${dur(runSecs(n))}</span><span><${Icon} n="logs" s=${13} /> ${(n.turns || []).length} turns</span>
-      <span><${Icon} n="artifacts" s=${13} /> ${size(n.output?.length || 0)}</span>${(n.attempts || []).length > 1 && html`<span>${n.attempts.length} attempts</span>`}</div>
+  const compose = composerState(n, q, canSteer, phone);
+  const m = nodeMetrics(n), note = attemptNote(n, s.flow);
+  return html`<div class=${'np st-' + n.status + (phone ? ' np-phone' : '')}>
+    <div class="np-h">
+      <div class="np-id"><b title=${n.id}>${n.id}</b>${n.harness && html`<span class="np-pair"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="dim">${n.model || 'default model'}</span></span>`}</div>
+      <span class=${'pill st-' + n.status}><${Dot} st=${n.status} /> ${st.label}</span>
+      ${!phone && html`<span class="ph-a">
+        <button class="ib" title="Previous node" onClick=${() => select(ids[(i - 1 + ids.length) % ids.length])}><${Icon} n="chevL" /></button>
+        <button class="ib" title="Next node" onClick=${() => select(ids[(i + 1) % ids.length])}><${Icon} n="chevR" /></button>
+        <button class="ib ph-x" title="Close" onClick=${() => set({ right: null })}><${Icon} n="x" /></button></span>`}
+    </div>
+    <div class="np-m">
+      <span title="Time spent across attempts"><${Icon} n="clock" s=${13} /> ${m.elapsed}</span>
+      <span title="Transcript turns"><${Icon} n="logs" s=${13} /> ${m.turns} turns</span>
+      <span title=${live ? 'Output size · streamed so far' : 'Output size'}><${Icon} n="artifacts" s=${13} /> ${m.size}</span>
+      ${note && html`<span title=${note.title}>${note.text}</span>`}</div>
     <div class="tabs">${(phone ? ['Transcript', 'Output', 'Brief'] : ['Transcript', 'Brief', 'Output']).map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
-    <div class="np-body" ref=${bodyRef}>
-      ${tab === 'Transcript' && html`${q && html`<${AskBox} n=${n} q=${q} />`}<${Transcript} n=${n} />`}
-      ${tab === 'Brief' && html`<${Brief} key=${n.id + ":" + n.draft} n=${n} />`}
-      ${tab === 'Output' && (n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
+    <div class="np-scroll">
+      <div class=${'np-body' + (tab === 'Transcript' ? ' np-log' : '')} ref=${bodyRef} onScroll=${tail.onScroll}>
+        ${tab === 'Transcript' && html`<${Transcript} n=${n} compact=${phone} failActions=${phone ? null : html`<${RerunMenu} n=${n} split up=${false} />`} />`}
+        ${tab === 'Brief' && html`<${Brief} key=${n.id + ":" + n.draft} n=${n} />`}
+        ${tab === 'Output' && (n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
+      </div>
+      ${away && html`<button class="np-jump" onClick=${tail.jump}>↓ new output</button>`}
     </div>
-    ${n.draft ? html`<div class="steer"><div class="row-in"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim">or ▶ Run all new nodes in the top bar</span></div></div>`
-      : phone ? html`<div class="steer steer-phone">
-        <div class="row-in np-acts">
+    ${q && html`<${AskCard} n=${n} q=${q} />`}
+    ${n.draft ? html`<div class="steer np-steer"><div class="row-in np-bar"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim np-hint">or ▶ Run all new nodes in the top bar</span></div></div>`
+      : html`<div class=${'steer np-steer ' + compose.mode + (phone ? ' steer-phone' : '')}>
+        ${phone && html`<div class="row-in np-acts">
           ${live && html`<button class="btn stop" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop node</button>`}
-          <${RerunMenu} n=${n} split /></div>
+          <${RerunMenu} n=${n} split /></div>`}
         <div class="row-in np-compose">
-          <textarea class="inp ta" rows="1" aria-label=${q ? `Answer ${n.id}` : `Steer ${n.id}`} disabled=${!canSteer}
-            placeholder=${q ? '› answer' : canSteer ? 'Steer this agent…' : n.status === 'running' ? 'working — steer once it settles' : 'nothing to steer yet'}
+          <textarea class="inp ta" rows=${phone ? '1' : '2'} aria-label=${compose.aria} disabled=${!canSteer} placeholder=${compose.placeholder}
             value=${msg} onInput=${(e) => setMsg(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
-          <button class="btn pri send-round" aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim()} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button></div>
-      </div>`
-      : html`<div class="steer">
-      <textarea class="inp ta" rows="2" disabled=${!canSteer} placeholder=${q ? `› answer ${n.id}…` : canSteer ? '› steer the agent (continues its session)…' : n.status === 'running' ? 'working — steer once it settles' : 'nothing to steer yet'}
-        value=${msg} onInput=${(e) => setMsg(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
-      <div class="row-in"><button class="btn pri" disabled=${!canSteer} onClick=${send}>${q ? 'Answer' : 'Send & steer'} <kbd>⌘↵</kbd></button>
-        ${live && html`<button class="btn stop" title="Stop this node — kills its agent, keeps the session" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop</button>`}
-        <${RerunMenu} n=${n} /></div>
-    </div>`}</div>`;
+          ${phone && html`<button class="btn pri send-round" aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim()} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>`}
+        </div>
+        ${phone ? null : html`<div class="row-in np-bar"><span class="dim np-hint">${compose.hint}</span><span class="grow" />
+          ${live && html`<button class="btn stop" title="Stop this node — kills its agent, keeps the session" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop</button>`}
+          <${RerunMenu} n=${n} />
+          <button class="btn pri" disabled=${!canSteer} onClick=${send}>${compose.label} <kbd>⌘↵</kbd></button></div>`}
+      </div>`}</div>`;
 }
 
 // ── right: Planner (chat with the supermodel) ──────────────────────────────

@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-11-26
-by: coddy/qwen3.8-flash-next-ru
+updated: 2026-12-04
+by: codex/GPT-6
 ---
 ## Migration update, 2026-11-26
 
@@ -80,3 +80,52 @@ while composing a flow (and "Run" boots a new run), or D12 is amended. Waits
 for the human.
 **Next step:** owner reviews the prototype; then port it to `web/` against
 `/api/runs/:id` + SSE, adding the EXTRA fields in `data.js` to `TaskNode`.
+
+## 2026-12-04: node transcript lands the mockup's chat (devin/swe-2-high, branch `redesign/node-transcript`)
+
+The node's conversation — item 5's "structured transcript" — implemented in
+`web/` against the real API, interpreted through the existing zori design
+system (no new colors, no framework, ES modules + Preact as before). The
+transcript moved out of `panels.js` into `web/node-transcript.js`:
+full-width turn blocks with a role gutter and colored left edge (human /
+agent / planner, system dim) instead of bubbles; `#NN · HH:MM:SS` heads with
+hover actions (copy, copy markdown, copy `id#NN`, fold); agent turns over
+900 chars fold to a one-line preview with a size/lines chip; watchdog/zori
+notes are compact expandable lines; the last agent turn of a done node is a
+promoted final-report card; failures get a card with exit code, folding
+stderr excerpt and the rerun menu inside. Live activity line while running
+(including before the first turn), and a `↓ new output` jump pill when
+content lands while scrolled up. The open question pins as an amber ASK
+card above the composer with answer chips; the composer has answer
+(amber), steer and disabled-with-hint modes. Node header gained the
+colored harness·model pair and status pill; metrics row shows elapsed /
+turns / size and attempts with the retry budget on the tooltip. Phone gets
+the compact variant (seconds dropped, ~44px tap targets, one-line
+composer). `canSteer`, retry, ASK, final-report detection and
+session-resume steering are unchanged.
+
+**Verified:** `web/node-transcript.test.mjs` 46 cases (all pure
+derivations); the other seven web suites pass; `cargo fmt`/`check` clean;
+Playwright e2e (`.omut/local/e2e/node_transcript_e2e.py` + a fake `probe`
+harness) passes 38/38 checks on desktop 1440 and a 390×844 phone context —
+header, tabs, fold/expand, report and failure cards, ASK chips, answer
+mode, live line, disabled composer, jump pill and phone touch targets,
+screenshots under `.omut/local/shots-nt/`.
+**Not verified:** a human clicking it; the mockup's timeline/Gantt,
+planner-chat and attention pieces are out of this branch's scope.
+**Open:** fold threshold (900 chars) and stderr budget (4000 chars / 8
+lines) are judgement calls; hover actions rely on `:hover`/`:focus-within`,
+so on touch they appear after the first tap on the turn.
+
+## Node transcript cross-family review, 2026-12-04
+
+**Request changes.** The header, tabs, full-width rows and cards fit the existing console on desktop and phone. The inspector still uses the shared model picker, markdown renderer and session eligibility rule.
+
+- **High — typed ASK can reach another node.** Type a reply on one waiting node, click Next to another waiting node, then submit. The isolated server accepted the first node's draft as the second node's answer. A rejected typed answer also clears the field. The composer now owns all free-text replies. Bind the draft and request to the displayed run, node and question, and clear the submitted text on success.
+- **Medium — desktop retry menu clipping.** Expand stderr, scroll to the failure actions and open the alternate-model menu. Its options extend below the transcript viewport. The footer retry worked against the server, although its menu also extended beyond the right edge of a 1440px window. Test the actual options at both ends of the scroll area.
+- **Medium — clipboard feedback and content.** On a folded markdown turn both copy and md wrote the full raw markdown. Expanded copy wrote rendered text and the reference button wrote the expected node and turn number. With the Clipboard API unavailable, the toolbar still announced success. Distinguish the actions in both fold states and report the write result.
+- **Low — transcript labels.** Human turns match answers by text equality, so a later steer repeating an answer gets the answer tag. On a resumed run the size metric prefers the previous output over the current stream even though the tooltip describes live bytes.
+
+Review fix `f2b5c4d` bounds long pinned questions, restores keyboard access to turn actions, sizes phone targets to 44px and tracks live activity. The follow-tail hook samples the old scroll position before rendering. A regression forces the new snapshot to arrive before the scroll event, which previously pulled the reader back to the bottom. The new opt-in browser test also covers the jump, pinned follow, keyboard and a 70-line ASK.
+
+Verification used a disposable console and scripted harness. The existing 38 browser checks, the new Chromium regression, all eight web suites, Rust formatting and 305 library plus 5 CLI tests passed. The Brief model change and alternate-model retry persisted, and the Output tab matched the server reply. Physical safe-area and software-keyboard behavior remain unverified.
