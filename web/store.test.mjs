@@ -1,4 +1,4 @@
-import { S, set, attention, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal } from './store.js';
+import { S, set, attention, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer } from './store.js';
 import { syncTimelineScroll } from './panels.js';
 
 let failed = 0, passed = 0;
@@ -73,6 +73,36 @@ try {
 } finally {
   globalThis.fetch = originalFetch;
   globalThis.setTimeout = originalTimeout;
+}
+
+reset();
+set({
+  runId: 'run-1',
+  snap: { nodes: {
+    ask: { id: 'ask', status: 'waiting', questions: [{ id: 7, text: 'continue?', answer: null, closed: false }] },
+    done: { id: 'done', status: 'done', session: {}, questions: [] },
+  } },
+});
+{
+  const originalFetch = globalThis.fetch;
+  let seenPath, seenBody;
+  globalThis.fetch = async (path, opts) => {
+    seenPath = path;
+    seenBody = JSON.parse(opts.body);
+    return new Response(JSON.stringify({ ok: true }));
+  };
+  try {
+    eq('steering a waiting node answers its open question', await steer('ask', 'go'), true);
+    eq('the answer goes to the answer endpoint', seenPath, '/api/runs/run-1/answer');
+    eq('the answer names the displayed node and question', seenBody, { node: 'ask', text: 'go', question_id: 7 });
+    eq('steering a settled node uses the steer action', await steer('done', 'more'), true);
+    eq('the steer goes to the steer endpoint', seenPath, '/api/runs/run-1/steer');
+    eq('the steer names the displayed node', seenBody.node, 'done');
+    globalThis.fetch = async () => new Response('nope', { status: 500 });
+    eq('a rejected send reports failure so the draft survives', await steer('done', 'more'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }

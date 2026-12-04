@@ -433,12 +433,17 @@ export function RerunMenu({ n, up = true, current = true, label = 'Rerun', split
 export function canSteerNode(n, question) {
   return !!question || (!!n.session && ['done', 'failed', 'stale', 'stopped'].includes(n.status));
 }
+// Unsent composer text stays with the run/node/question it was typed on, so
+// switching selection cannot carry a draft onto another node.
+const nodeDrafts = new Map();
+export const nodeDraftKey = (runId, id, qid) => `${runId || ''}:${id}:${qid ?? ''}`;
 // `phone`: full-screen node screen — no prev/next/✕, Transcript/Output/Brief
 // order, node actions above a one-line composer.
 export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
   const id = s.sel[0], n = nodes(s).find((x) => x.id === id);
   const [tab, setTab] = useState('Transcript');
   const [msg, setMsg] = useState('');
+  const draftKey = useRef(null);
   useEffect(() => { n && setTab(n.draft ? 'Brief' : 'Transcript'); }, [id, !!n?.draft]);
   const bodyRef = useRef();
   // The transcript follows its end; the other tabs open at their top.
@@ -449,7 +454,16 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
   const ids = nodes(s).map((x) => x.id), i = ids.indexOf(id);
   const st = STATUS[n.status] || STATUS.pending;
   const q = (n.questions || []).find((x) => !x.closed && x.answer == null);
-  const send = () => { if (msg.trim()) { steer(id, msg.trim()); setMsg(''); } };
+  const key = nodeDraftKey(s.runId, id, q?.id);
+  if (draftKey.current !== key) {
+    draftKey.current = key;
+    setMsg(nodeDrafts.get(key) || '');
+  }
+  const setDraft = (v) => { nodeDrafts.set(key, v); setMsg(v); };
+  const send = async () => {
+    const text = msg.trim();
+    if (text && await steer(id, text)) { nodeDrafts.delete(key); setMsg(''); }
+  };
   const live = liveNode(n.status);
   const canSteer = canSteerNode(n, q);
   const compose = composerState(n, q, canSteer, phone);
@@ -472,7 +486,7 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
     <div class="np-scroll">
       <div class=${'np-body' + (tab === 'Transcript' ? ' np-log' : '')} ref=${bodyRef} onScroll=${tail.onScroll}>
-        ${tab === 'Transcript' && html`<${Transcript} n=${n} compact=${phone} failActions=${phone ? null : html`<${RerunMenu} n=${n} split up=${false} />`} />`}
+        ${tab === 'Transcript' && html`<${Transcript} n=${n} compact=${phone} failActions=${phone ? null : html`<${RerunMenu} n=${n} split />`} />`}
         ${tab === 'Brief' && html`<${Brief} key=${n.id + ":" + n.draft} n=${n} />`}
         ${tab === 'Output' && (n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
       </div>
@@ -486,7 +500,7 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
           <${RerunMenu} n=${n} split /></div>`}
         <div class="row-in np-compose">
           <textarea class="inp ta" rows=${phone ? '1' : '2'} aria-label=${compose.aria} disabled=${!canSteer} placeholder=${compose.placeholder}
-            value=${msg} onInput=${(e) => setMsg(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
+            value=${msg} onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
           ${phone && html`<button class="btn pri send-round" aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim()} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>`}
         </div>
         ${phone ? null : html`<div class="row-in np-bar"><span class="dim np-hint">${compose.hint}</span><span class="grow" />

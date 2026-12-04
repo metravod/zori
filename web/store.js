@@ -533,13 +533,13 @@ export async function stopRun(node) {
   } catch (e) { fail(e); }
 }
 export async function answer(id, text, qid) {
-  try { await api(`/api/runs/${enc(S.runId)}/answer`, { node: id, text, question_id: qid }); toast(`Answer sent to ${id}`); } catch (e) { fail(e); }
+  try { await api(`/api/runs/${enc(S.runId)}/answer`, { node: id, text, question_id: qid }); toast(`Answer sent to ${id}`); return true; } catch (e) { fail(e); return false; }
 }
 export async function steer(id, text) {
   const n = S.snap?.nodes?.[id];
   const open = n?.questions?.find((q) => !q.closed && q.answer == null);
   if (open) return answer(id, text, open.id);
-  try { await runAction(S.runId, 'steer', { node: id, text }); } catch (e) { fail(e); }
+  try { await runAction(S.runId, 'steer', { node: id, text }); return true; } catch (e) { fail(e); return false; }
 }
 export async function retryOn(id, harness, model) {
   const task = { ...S.flow.tasks.find((t) => t.id === id), harness, model };

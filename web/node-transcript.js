@@ -149,7 +149,13 @@ function md(text) {
   }
   return out;
 }
-const copy = (text, done = 'Copied') => { navigator.clipboard?.writeText(text); toast(done); };
+const copy = async (text, done = 'Copied') => {
+  try {
+    if (!navigator.clipboard) throw new Error('clipboard unavailable');
+    await navigator.clipboard.writeText(text);
+    toast(done);
+  } catch (e) { toast('Copy failed — clipboard is unavailable', 'warn'); }
+};
 const fmt = (k) => k.toLocaleString('en-US');
 
 // One turn: role gutter, number and time, hover actions (copy as shown, copy
@@ -161,6 +167,15 @@ function TurnBlock({ row, n, compact = false }) {
   const folded = row.fold && !open, ref = `${n.id}#${row.num}`;
   const plain = !row.md, empty = !row.text.trim();
   const toggle = (e) => { e.stopPropagation(); setOpen(!open); };
+  // "copy" is the text as shown: rendered for markdown turns, verbatim for
+  // plain turns, in either fold state. The body is unmounted while folded.
+  const shownText = () => {
+    if (plain) return row.text;
+    if (!folded && body.current) return body.current.innerText;
+    const div = document.createElement('div');
+    div.innerHTML = md(row.text);
+    return div.innerText;
+  };
   return html`<div class=${'turn role-' + row.role + (folded ? ' folded' : '')} id=${row.k == null ? undefined : `turn-${n.id}-${row.k}`}
       onClick=${folded ? () => setOpen(true) : undefined}>
     <div class="turn-head">
@@ -170,7 +185,7 @@ function TurnBlock({ row, n, compact = false }) {
       <div class="turn-right">
         <span class="turn-ts">${[row.num && `#${row.num}`, stamp(row.ts, compact)].filter(Boolean).join(' · ')}</span>
         <span class="turn-actions">
-          <button type="button" class="turn-act" title="Copy the text as shown" onClick=${(e) => { e.stopPropagation(); copy(folded || plain ? row.text : body.current?.innerText ?? row.text); }}>copy</button>
+          <button type="button" class="turn-act" title="Copy the text as shown" onClick=${(e) => { e.stopPropagation(); copy(shownText()); }}>copy</button>
           ${row.md && html`<button type="button" class="turn-act" title="Copy the markdown source" onClick=${(e) => { e.stopPropagation(); copy(row.text, 'Markdown copied'); }}>md</button>`}
           ${row.num && html`<button type="button" class="turn-act" title=${`Copy the turn reference ${ref}`} onClick=${(e) => { e.stopPropagation(); copy(ref, `${ref} copied`); }}>#${row.num}</button>`}
           ${row.fold && html`<button type="button" class="turn-act" title=${open ? 'Fold to a preview' : 'Show the whole turn'} onClick=${toggle}>${open ? 'fold' : 'expand'}</button>`}

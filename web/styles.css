@@ -357,6 +357,7 @@ select.inp { padding: 0 4px; }
 .fail-fold { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 10px; border-top: 1px solid var(--line); color: var(--dim); font-size: 10.5px; }
 .fail-a { position: relative; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border-top: 1px solid var(--line); border-radius: 0 0 6px 6px; background: var(--bg-2); }
 .fail-a .menu { left: auto; right: 0; }
+.np-steer .menu { left: auto; right: 0; }
 .spin { width: 9px; height: 9px; border: 1.5px solid var(--amber); border-top-color: transparent; border-radius: 50%; display: inline-block; margin-left: 6px; animation: spin .8s linear infinite; }
 .report { border: 1.5px solid var(--blue-d); border-radius: 9px; background: rgba(31,111,235,.06); padding: 10px 12px; }
 .report-h { color: #9cc6ff; font-weight: 700; display: flex; gap: 6px; align-items: center; margin-bottom: 6px; letter-spacing: .5px; }

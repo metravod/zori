@@ -462,6 +462,8 @@ fn place_proposal_transition_is_hash_guarded_and_independent_of_status() {
             warnings: vec![],
             levels: vec![],
             spec: None,
+            preview: None,
+            turn: None,
             base: None,
             placed_at: None,
             fix_rounds: 0,
