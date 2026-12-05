@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-05
-verified: 2026-12-04
+verified: 2026-12-05
 dreamed: 2026-11-25
 by: codex/GPT-6
 ---
@@ -13,11 +13,11 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-03
-- [Release v0.5.3](https://github.com/metravod/zori/releases/tag/v0.5.3), four native archives and SHA256SUMS · how: gh release view v0.5.3 --repo metravod/zori · seen 2026-12-04
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.3 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-04
+- [Release v0.5.4](https://github.com/metravod/zori/releases/tag/v0.5.4), four native archives and SHA256SUMS · how: gh release view v0.5.4 --repo metravod/zori · seen 2026-12-05
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.4 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-05
 
 ## Now
-The worktree runner and Derby dashboard are integrated on `feature/derby`. A live three-arm Codex/Coddy run passed all checks and resolved every judge anchor on desktop and phone. The exact Devin comparison awaits a provider quota reset. [Integration record](threads/derby.md#integration-verification-on-2026-12-05)
+The worktree runner and Derby dashboard shipped in **v0.5.4** on main (reviewed `feature/derby` head `8f20bbf`, merged via `release/0.5.4` at `e7bde33`, bump `358c2f1`, tag `v0.5.4`): worktree-by-default arms on a pinned base commit with patch chaining, worktree-internal check execution, deterministic blind dossier with verbatim-quote evidence anchors, a bounded two-round same-session fix gate, and the six-tab Derby dashboard on desktop and phone (no bundler). Full gate green at merge and at the tag: fmt, clippy `-D warnings`, 336 lib + 5 CLI tests, 11 web suites. Release run green on all four native targets, tap updated, published linux x86_64 archive verified against SHA256SUMS and its binary reports `zori 0.5.4`. A live three-arm Codex/Coddy run passed all checks and resolved all 15 judge anchors on desktop and phone; the exact Devin comparison awaits a provider quota reset, and the gitignored-work capture gap is accepted risk (D16). [Integration record](threads/derby.md#integration-verification-on-2026-12-05)
 
 The chat redesign shipped in **v0.5.3** on main (`release/0.5.3` merged at `7e074a5`, tag `v0.5.3`): node transcript, planner chat and UI polish integrated on `feature/chat-redesign` with the cross-family review blockers fixed — composer drafts bound to run/node/question, retry menus inside the viewport, honest clipboard feedback. Full gate green at merge: fmt, clippy, 307+5 Rust tests, 10 web suites, an 83-check headless-Chromium pass at desktop and phone sizes. Release run green on all four targets, tap updated, linux x86_64 binary reports `zori 0.5.3`. [Integration record](threads/console-ui-redesign.md#integration-on-featurechat-redesign-2026-12-04-devinswe-2-high)
 
