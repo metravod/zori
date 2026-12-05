@@ -1,0 +1,18 @@
+{
+  "wall_s": 40,
+  "attempts": 1,
+  "nudges": 1,
+  "retries": 0,
+  "ask_count": 1,
+  "timeouts": 0,
+  "verdict": "done",
+  "tokens_in": 2920,
+  "tokens_out": 318,
+  "cost_usd": 0.013,
+  "attempt_spans_s": [
+    [
+      0,
+      40
+    ]
+  ]
+}

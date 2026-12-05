@@ -27,6 +27,8 @@ use crate::watchdog::activity::{
 use crate::watchdog::{Attempt, Settings, Verdict};
 
 mod capture;
+mod derby_check;
+pub(crate) use derby_check::run_check_command;
 mod env;
 mod exec;
 mod graph;
@@ -70,7 +72,8 @@ pub(crate) use run::claim_node;
 pub use run::TrackedRun;
 pub(crate) use run::{rerunnable, NodeAction};
 pub(crate) use util::StopFlag;
-use util::{new_coddy_session_id, now_secs, StopSet};
+pub(crate) use util::StopSet;
+use util::{new_coddy_session_id, now_secs};
 
 #[cfg(all(test, unix))]
 mod tests;

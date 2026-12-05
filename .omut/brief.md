@@ -3,7 +3,7 @@ status: active
 updated: 2026-12-05
 verified: 2026-12-04
 dreamed: 2026-11-25
-by: opencode/glm-5.4
+by: codex/GPT-6
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -17,7 +17,7 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.3 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-04
 
 ## Now
-The Derby runner, judge server and dashboard are integrated on `feature/derby`. [Contract](threads/derby.md)
+The worktree runner and Derby dashboard are integrated on `feature/derby`. A live three-arm Codex/Coddy run passed all checks and resolved every judge anchor on desktop and phone. The exact Devin comparison awaits a provider quota reset. [Integration record](threads/derby.md#integration-verification-on-2026-12-05)
 
 The chat redesign shipped in **v0.5.3** on main (`release/0.5.3` merged at `7e074a5`, tag `v0.5.3`): node transcript, planner chat and UI polish integrated on `feature/chat-redesign` with the cross-family review blockers fixed — composer drafts bound to run/node/question, retry menus inside the viewport, honest clipboard feedback. Full gate green at merge: fmt, clippy, 307+5 Rust tests, 10 web suites, an 83-check headless-Chromium pass at desktop and phone sizes. Release run green on all four targets, tap updated, linux x86_64 binary reports `zori 0.5.3`. [Integration record](threads/console-ui-redesign.md#integration-on-featurechat-redesign-2026-12-04-devinswe-2-high)
 
@@ -69,4 +69,4 @@ Release history and the checks behind each feature are in the [log](log.md).
 - Redo F4 (history comments) and the remaining review work on main. [Follow-ups](threads/one-engine-followups.md)
 - Add a switch for agents' permission mode (D15) at the personal, flow, and task levels. Map it to each CLI's own flag.
 - Validate the planner proposal and rerun interactions in a browser with installed agents.
-- Implement the agreed worktree design for parallel edits. See the [thread](threads/worktree-isolation.md).
+- Repeat the Devin comparison after quota resets and independently review the integrated [Derby branch](threads/derby.md#review).

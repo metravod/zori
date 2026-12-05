@@ -40,7 +40,7 @@ const exact = (n) => n.toLocaleString('en-US');
 
 export const patchUrl = (run, node, arm) => `/api/runs/${enc(run)}/derby/${enc(node)}?part=patch&arm=${enc(arm)}`;
 export const armColor = (report, letter) => ARM_COLORS[Math.max(0, (report?.arms || []).findIndex((a) => a.letter === letter)) % ARM_COLORS.length];
-export const armFiles = (arm) => [...new Set([...(arm.diff?.hunks || []).map((h) => h.file), ...(arm.diff?.untracked || [])])];
+export const armFiles = (arm) => [...new Set([...(arm.diff?.paths || []), ...(arm.diff?.hunks || []).map((h) => h.file), ...(arm.diff?.untracked || [])])];
 export const fmtSecs = (s) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`);
 export const fmtInt = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${+(n / 1e3).toFixed(1)}k` : exact(n));
 export const maxScore = (rubric) => (rubric || []).reduce((sum, r) => sum + Math.max(...(r.scale || [0])), 0);
@@ -278,7 +278,7 @@ export function synthesizeCompare(report) {
     run: report.run, node: report.node, status: report.status, state: report.state || 'missing', error: report.error ?? null,
     turn: report.turn ?? null, analysis: report.analysis || '',
     sources: arms.map((arm) => ({ id: arm.letter, harness: arm.harness, model: arm.model, status: arm.status, output: arm.output || '',
-      metrics: { secs: arm.metrics?.secs ?? 0, turns: arm.metrics?.attempts ?? 0, attempts: arm.metrics?.attempts ?? 0 } })),
+      metrics: { secs: arm.metrics?.secs ?? 0, turns: arm.turns ?? arm.metrics?.attempts ?? 0, attempts: arm.metrics?.attempts ?? 0 } })),
     ideas, unanchored: report.unanchored ?? 0, fixes: report.fixes ?? { sent: 0, max: 0 }, generated_at: report.generated_at ?? null,
   };
 }

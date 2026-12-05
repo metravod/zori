@@ -507,6 +507,7 @@ fn already_captured(task_dir: &Path, patch: &[u8]) -> Result<bool> {
 
 #[derive(Serialize, Debug)]
 struct DiffStat {
+    paths: Vec<String>,
     files: usize,
     additions: u64,
     deletions: u64,
@@ -516,16 +517,17 @@ struct DiffStat {
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
 struct Hunk {
+    base_lines: [u64; 2],
     file: String,
     lines: [u64; 2],
 }
 
 impl DiffStat {
     fn from_git(numstat: &[u8], patch: &[u8], untracked: Vec<String>) -> Self {
-        let (mut files, mut additions, mut deletions) = (0, 0, 0);
+        let mut paths = Vec::new();
+        let (mut additions, mut deletions) = (0, 0);
         for line in numstat.split(|&b| b == 0).filter(|line| !line.is_empty()) {
             let mut fields = line.splitn(3, |&b| b == b'\t');
-            files += 1;
             let mut count = || {
                 fields
                     .next()
@@ -535,9 +537,13 @@ impl DiffStat {
             };
             additions += count();
             deletions += count();
+            if let Some(path) = fields.next() {
+                paths.push(String::from_utf8_lossy(path).into_owned());
+            }
         }
         Self {
-            files,
+            files: paths.len(),
+            paths,
             additions,
             deletions,
             untracked,
@@ -562,9 +568,12 @@ fn patch_hunks(patch: &[u8]) -> Vec<Hunk> {
                 headers = false;
             }
         } else if line.starts_with(b"@@ ") {
-            if let (Some(file), Some(lines)) = (&file, hunk_lines(line)) {
+            if let (Some(file), Some(base_lines), Some(lines)) =
+                (&file, hunk_lines(line, 1, '-'), hunk_lines(line, 2, '+'))
+            {
                 hunks.push(Hunk {
                     file: file.clone(),
+                    base_lines,
                     lines,
                 });
             }
@@ -573,11 +582,11 @@ fn patch_hunks(patch: &[u8]) -> Vec<Hunk> {
     hunks
 }
 
-fn hunk_lines(line: &[u8]) -> Option<[u64; 2]> {
-    let range = line.split(|byte| *byte == b' ').nth(2)?;
+fn hunk_lines(line: &[u8], field: usize, prefix: char) -> Option<[u64; 2]> {
+    let range = line.split(|byte| *byte == b' ').nth(field)?;
     let mut range = std::str::from_utf8(range)
         .ok()?
-        .strip_prefix('+')?
+        .strip_prefix(prefix)?
         .split(',');
     let start = range.next()?.parse::<u64>().ok()?;
     let count = range.next().map_or(Some(1), |n| n.parse::<u64>().ok())?;
@@ -738,10 +747,12 @@ diff --git a/deleted b/deleted\n\
                 Hunk {
                     file: "a\tb".into(),
                     lines: [2, 5],
+                    base_lines: [2, 3],
                 },
                 Hunk {
                     file: "deleted".into(),
                     lines: [0, 0],
+                    base_lines: [1, 2],
                 },
             ]
         );

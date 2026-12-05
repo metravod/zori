@@ -180,7 +180,7 @@ function HuskyForm({ s, initial, otherNames, lockName, onApply, onCancel }) {
     <label>Arguments (JSON) <textarea class="inp ta" rows="2" value=${args} onInput=${(e) => { setArgs(e.target.value); setError(''); }} /></label>
     <label>Environment (JSON) <textarea class="inp ta" rows="2" value=${env} onInput=${(e) => { setEnv(e.target.value); setError(''); }} /></label>
     <label>View <select class="inp" value=${draft.view || ''} onChange=${(e) => change({ view: e.target.value || null })}>
-      <option value="">Default</option><option value="compare">Compare</option>
+      <option value="">Default</option><option value="compare">Compare</option><option value="derby">Derby</option>
     </select></label>
     ${error && html`<div class="husky-error" role="alert">${error}</div>`}
     <div class="row-in"><button type="button" class="btn" onClick=${onCancel}>Cancel</button><button class="btn pri" type="submit">Apply</button></div>
@@ -188,7 +188,7 @@ function HuskyForm({ s, initial, otherNames, lockName, onApply, onCancel }) {
 }
 
 function chosenDrop(husky, drop) {
-  if (husky.view !== 'compare' || S.sel.length < 2) return drop;
+  if (!['compare', 'derby'].includes(husky.view) || S.sel.length < 2) return drop;
   const selected = nodes().filter((node) => S.sel.includes(node.id));
   if (selected.length < 2) return drop;
   const ys = selected.map((node) => node.y);
@@ -251,7 +251,7 @@ function FleetHuskies({ s, tabs }) {
         return html`<div class="husky-item" key=${husky.name}>
           <button class=${'fl husky-preset' + (editing ? ' fleet-choice' : '')} disabled=${s.fleetBusy || (editing && husky.builtin)}
             title=${husky.description || husky.name} onPointerDown=${onPointerDown} onClick=${onClick}>
-            <${Icon} n=${husky.view === 'compare' ? 'compare' : 'fleet'} s=${15} />
+            <${Icon} n=${['compare', 'derby'].includes(husky.view) ? husky.view : 'fleet'} s=${15} />
             <span class="husky-copy">
               <span class="husky-title"><strong>${husky.name}</strong>
                 ${husky.builtin && html`<span class="dim">built-in</span>`}

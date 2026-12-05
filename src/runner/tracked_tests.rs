@@ -3285,14 +3285,14 @@ fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf 
             scores.push(serde_json::json!({
                 "arm": assignment.letter,
                 "criterion": criterion.key,
-                "score": 2,
+                "score": if criterion.key == "task-solved" { 1 } else { 2 },
                 "evidence": {"kind":"metric","metric":"check.exit_code"},
                 "note": "fixture"
             }));
         }
         verdicts.push(serde_json::json!({
             "arm": assignment.letter,
-            "score": 8,
+            "score": 7,
             "strengths": ["fixture strength"],
             "weaknesses": ["fixture limitation"]
         }));
@@ -3307,7 +3307,8 @@ fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf 
         "difference": {"exists": false, "answer": "No difference in this fixture."}
     }))
     .unwrap();
-    std::fs::write(dir.join("valid-derby.json"), valid).unwrap();
+    let mut first: serde_json::Value = serde_json::from_str(&valid).unwrap();
+    first["approaches"][0]["anchor"]["quote"] = "this passage does not exist".into();
     let path = dir.join("derbycli.sh");
     std::fs::write(
         &path,
@@ -3318,7 +3319,7 @@ cat <<'REPLY'
 corrected analysis
 
 ```zori-derby
-{}
+{valid}
 ```
 REPLY
 else
@@ -3326,12 +3327,11 @@ cat <<'REPLY'
 first derby analysis
 
 ```zori-derby
-{{"version":1}}
+{first}
 ```
 REPLY
 fi
-"#,
-            std::fs::read_to_string(dir.join("valid-derby.json")).unwrap()
+"#
         ),
     )
     .unwrap();

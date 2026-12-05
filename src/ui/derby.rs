@@ -2,56 +2,6 @@ use super::*;
 use axum::response::Response;
 use std::collections::BTreeMap;
 
-/// The on-disk cache envelope. As with compare, the cache is an optimisation
-/// only: turn plus the digest of every arm's output/result/check artifacts
-/// must match before it is served.
-#[derive(Debug, Serialize, Deserialize)]
-struct DerbyCache {
-    turn: Option<usize>,
-    arms_sha256: String,
-    report: crate::derby::Report,
-}
-
-fn latest_block_turn(node: &crate::state::TaskNode) -> Option<usize> {
-    node.turns
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, turn)| {
-            turn.role == crate::state::Role::Agent && crate::derby::extract(&turn.text).is_some()
-        })
-        .map(|(index, _)| index)
-}
-
-fn artifact_text(run_root: &Path, dep: &str, name: &str) -> String {
-    std::fs::read_to_string(
-        run_root
-            .join("tasks")
-            .join(crate::artifacts::sanitize_component(dep))
-            .join(name),
-    )
-    .unwrap_or_default()
-}
-
-fn arms_digest(run_root: &Path, deps: &[String], snap: &RunState) -> String {
-    let mut keyed = String::new();
-    for dep in deps {
-        let output = snap.nodes.get(dep).map(|n| n.output.as_str()).unwrap_or("");
-        keyed.push_str(dep);
-        keyed.push('\0');
-        keyed.push_str(&crate::artifacts::sha256_hex(output.as_bytes()));
-        keyed.push('\0');
-        for name in ["result.json", "check.json"] {
-            keyed.push_str(&crate::artifacts::sha256_hex(
-                artifact_text(run_root, dep, name).as_bytes(),
-            ));
-            keyed.push('\0');
-        }
-        keyed.push('\n');
-    }
-    crate::artifacts::sha256_hex(keyed.as_bytes())
-}
-
 fn arm_tasks(tracked: &TrackedRun, task: &Task) -> BTreeMap<String, Task> {
     task.depends_on
         .iter()
@@ -59,7 +9,7 @@ fn arm_tasks(tracked: &TrackedRun, task: &Task) -> BTreeMap<String, Task> {
         .collect()
 }
 
-fn text_response(text: String) -> Response {
+fn text_response(text: Vec<u8>) -> Response {
     (
         [(
             axum::http::header::CONTENT_TYPE,
@@ -124,66 +74,34 @@ pub(super) async fn get_derby(
                 ))
             }
         };
-        let text = tokio::fs::read_to_string(dir.join(file))
+        let dir = if part == "check" {
+            crate::derby::check_dir(&run_root, &node, &dep)
+        } else {
+            dir
+        };
+        let text = tokio::fs::read(dir.join(file))
             .await
             .map_err(|_| ApiError(StatusCode::NOT_FOUND, missing.to_string()))?;
         return Ok(text_response(text));
     }
 
-    let turn = latest_block_turn(task_node);
-    let digest = arms_digest(&run_root, &task.depends_on, &snap);
-    let dir = m.tracked.art.dirs.task_dir(&node);
-    let path = dir.join("derby.json");
-    let mut report = None;
-    if let Ok(text) = tokio::fs::read_to_string(&path).await {
-        if let Ok(cache) = serde_json::from_str::<DerbyCache>(&text) {
-            if cache.turn == turn && cache.arms_sha256 == digest {
-                report = Some(cache.report);
-            }
-        }
-    }
-    let report = match report {
-        Some(report) => report,
-        None => {
-            let tasks = arm_tasks(&m.tracked, &task);
-            let built = crate::derby::build_report(
-                &id,
-                &node,
-                &task,
-                &m.tracked.flow,
-                &snap,
-                &run_root,
-                &tasks,
-                epoch_secs(),
-            )
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))?;
-            let cache = DerbyCache {
-                turn,
-                arms_sha256: digest,
-                report: built.clone(),
-            };
-            if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
-                let _ = tokio::fs::create_dir_all(&dir).await;
-                let tmp = dir.join("derby.json.tmp");
-                if tokio::fs::write(&tmp, bytes).await.is_ok() {
-                    let _ = tokio::fs::rename(&tmp, &path).await;
-                }
-            }
-            built
-        }
-    };
+    let tasks = arm_tasks(&m.tracked, &task);
+    let report = crate::derby::build_report(
+        &id,
+        &node,
+        &task,
+        &m.tracked.flow,
+        &snap,
+        &run_root,
+        &tasks,
+        epoch_secs(),
+    )
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))?;
 
     if query.get("as").map(String::as_str) == Some("compare") {
         return Ok(Json(crate::derby::synthesize_compare(&report)).into_response());
     }
     Ok(Json(report).into_response())
-}
-
-fn epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -210,7 +128,7 @@ mod tests {
             timeout_secs: None,
             optional: false,
             pos: None,
-            workspace: None,
+            workspace: Some(crate::config::Workspace::Task),
             chat: None,
         }
     }
@@ -251,21 +169,10 @@ mod tests {
         let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)
             .await
             .unwrap();
+        state.drivers.closed().await;
+        let writer = runs_guard(&state.runs)[&run].persister.clone();
+        assert!(writer.flush().await);
         (state, run, dir)
-    }
-
-    async fn settle(state: &std::sync::Arc<AppState>, run: &str) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let snap = lookup(state, run).unwrap().emitter.snapshot();
-                if snap.nodes["derby"].status == TaskStatus::Done {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
     }
 
     #[tokio::test]
@@ -286,7 +193,6 @@ mod tests {
     #[tokio::test]
     async fn derby_endpoint_reports_missing_but_fills_unblinded_arms_and_cache() {
         let (state, run, dir) = fixture(Some("derby")).await;
-        settle(&state, &run).await;
         let response = get_derby(
             State(state.clone()),
             AxPath((run.clone(), "derby".into())),
@@ -300,6 +206,8 @@ mod tests {
         let report: crate::derby::Report = serde_json::from_slice(&body).unwrap();
         assert_eq!(report.state, crate::compare::CompareState::Missing);
         assert_eq!(report.arms.len(), 2);
+        assert!(report.arms.iter().all(|a| a.diff.files.is_none()));
+        assert!(!report.check.ran);
         assert!(report.arms.iter().any(|a| a.id == "a"));
         assert!(report.arms.iter().any(|a| a.id == "b"));
         assert!(report
@@ -321,7 +229,6 @@ mod tests {
     #[tokio::test]
     async fn derby_endpoint_synthesizes_compare_shape() {
         let (state, run, dir) = fixture(Some("derby")).await;
-        settle(&state, &run).await;
         let query = HashMap::from([("as".to_string(), "compare".to_string())]);
         let response = get_derby(State(state), AxPath((run, "derby".into())), Query(query))
             .await
@@ -339,7 +246,6 @@ mod tests {
     #[tokio::test]
     async fn derby_artifact_part_is_plain_text_or_404() {
         let (state, run, dir) = fixture(Some("derby")).await;
-        settle(&state, &run).await;
         let query = HashMap::from([
             ("part".to_string(), "patch".to_string()),
             ("arm".to_string(), "A".to_string()),

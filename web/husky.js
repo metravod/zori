@@ -30,7 +30,7 @@ export function validateHuskyDraft(husky, harnesses, otherNames = []) {
   if (otherNames.includes(name)) return `Duplicate husky '${name}'`;
   if (description != null && (typeof description !== 'string' || /[\r\n]/.test(description))) return 'Description must be one line';
   if (cwd != null && (typeof cwd !== 'string' || !/^(\/|~\/|[a-z]:[\\/]|\\\\)/i.test(cwd))) return 'Working directory must be absolute or start with ~/';
-  if (view != null && view !== 'compare') return 'View must be compare or empty';
+  if (view != null && !['compare', 'derby'].includes(view)) return 'View must be compare, derby or empty';
   if (out != null && typeof out !== 'string') return 'Expected output must be text';
   if (harness != null) {
     const connector = harnesses.find((item) => item.id === harness);

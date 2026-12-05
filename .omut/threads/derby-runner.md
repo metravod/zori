@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 updated: 2026-12-05
 by: codex/GPT-6
 branch: feature/derby-runner
@@ -14,6 +14,6 @@ Each Git attempt has `changes.patch` and `diffstat.json`. The task directory hol
 
 Verification passed: rustfmt, Clippy with `-D warnings`, 319 library tests, five CLI tests and ten web suites.
 
-## Next step
+## Integration
 
-Integrate A, B and C in the order in the [Derby contract](derby.md). Keep A's workspace and metrics execution boundaries and resolve B's derby pre-step and gate around them. Verify the artifact handoff, blind judging, checks, downloads and dashboard together in the integration smoke.
+The runner, judge and dashboard were merged and verified together. The remaining provider-dependent smoke and independent review are tracked in the [Derby integration record](derby.md#integration-verification-on-2026-12-05).

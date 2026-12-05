@@ -1,0 +1,15 @@
+{
+  "command": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-v"
+  ],
+  "timeout_s": 10,
+  "exit_code": 1,
+  "timed_out": false,
+  "elapsed_ms": 72,
+  "log_tail": "test_casefold_and_first_spelling (test_contract.ExportContract) ... FAIL\ntest_generator_and_order (test_contract.ExportContract) ... ok\ntest_ignores_empty_labels (test_contract.ExportContract) ... ok\ntest_empty_export (test_labels.LabelTests) ... ok\ntest_preserves_order (test_labels.LabelTests) ... ok\ntest_trim_and_deduplicate (test_labels.LabelTests) ... ok\n\n======================================================================\nFAIL: test_casefold_and_first_spelling (test_contract.ExportContract)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"test_contract.py\", line 14, in test_casefold_and_first_spelling\n    self.assertEqual(export_labels([\" Straße \", \"STRASSE\", \"B\"]), \"Straße, B\")\nAssertionError: 'Straße, STRASSE, B' != 'Straße, B'\n- Straße, STRASSE, B\n+ Straße, B\n\n\n----------------------------------------------------------------------\nRan 6 tests in 0.001s\n\nFAILED (failures=1)"
+}

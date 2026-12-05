@@ -1444,6 +1444,10 @@ printf '\000\377binary' > binary
         let stat: serde_json::Value =
             serde_json::from_slice(&std::fs::read(task_dir.join("result.json")).unwrap()).unwrap();
         assert_eq!(stat["files"], 2);
+        assert_eq!(
+            stat["paths"],
+            serde_json::json!(["sub/binary", "sub/result.txt"])
+        );
         assert_eq!(stat["additions"], 1);
         assert_eq!(stat["deletions"], 0);
         assert_eq!(
@@ -1452,7 +1456,7 @@ printf '\000\377binary' > binary
         );
         assert_eq!(
             stat["hunks"],
-            serde_json::json!([{"file":"sub/result.txt","lines":[1,1]}])
+            serde_json::json!([{"file":"sub/result.txt","lines":[1,1],"base_lines":[0,0]}])
         );
         let patch = std::fs::read_to_string(task_dir.join("result.patch")).unwrap();
         assert!(patch.contains("GIT binary patch") && patch.contains(&format!("+{report}")));

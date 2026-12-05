@@ -1,13 +1,11 @@
 ---
-status: active
-updated: 2026-11-20
+status: done
+updated: 2026-12-05
 by: codex/GPT-6
 ---
 # Per-task Git worktrees
 
 **Goal:** Let parallel agents edit separate checkouts and deliver their changes to a join.
-**Where we got:** D8 specifies one worktree per task, kept across attempts. Select a base ref (default HEAD), commit each attempt's changes, record its patch in the manifest and apply dependency patches in declared order. Report conflicts to the joiner.
-**Verified:** Today's workspace modes are task and flow in [config](../../src/config.rs).
-**Not verified:** Worktree creation, patch transfer, cleanup and failure recovery.
-**Open:** Retention must account for the Git metadata and branches associated with each run.
-**Next step:** Implement the third workspace mode and exercise parallel conflicting edits in a disposable repository.
+**Implemented on `feature/derby`:** Git tasks start in separate retained worktrees at the run's pinned base. Ordinary dependencies pass patches in declared order. Attempts keep their own patches, and accepted work is available on a named branch. Explicit in-place and scratch modes keep their original cwd rules.
+
+**Verified:** Real-Git tests cover pinning across a mid-run commit, required and optional patch conflicts, untracked and binary edits, retry resets, and retained branch contents. A three-arm live run checked the same base, distinct worktrees, and patch and branch recovery through the console. [Derby integration record](derby.md#integration-verification-on-2026-12-05)

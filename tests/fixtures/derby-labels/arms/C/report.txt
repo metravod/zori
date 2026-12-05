@@ -1,0 +1,2 @@
+Trimmed labels and removed case-insensitive duplicates.
+Unicode case folding is fully covered and the export suite passes.

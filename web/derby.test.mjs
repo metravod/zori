@@ -354,7 +354,7 @@ const derbyState = () => set({
 });
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 
-test('derby GET uses the active run and node, guards races and falls back to the fixture only on request', async (t) => {
+test('derby GET uses the active run and node, guards races and reports server errors', async (t) => {
   derbyState();
   openDerby('text');
   openDerby('plain');
@@ -374,15 +374,6 @@ test('derby GET uses the active run and node, guards races and falls back to the
   await fetchDerby('judge');
   assert.equal(S.derbyError, 'unknown run');
   assert.equal(fetch.mock.calls.length, 3);
-  globalThis.location = { search: '?fixture=derby' };
-  try {
-    fetch.mock.mockImplementation(async (url) => (url === '/web/fixtures/derby-report.json' ? json(fixture) : new Response('not a derby node', { status: 400 })));
-    await fetchDerby('judge');
-    assert.deepEqual([fetch.mock.calls[3].arguments[0], fetch.mock.calls[4].arguments[0], S.derbyError, S.derbyData], ['/api/runs/r%2F1/derby/judge', '/web/fixtures/derby-report.json', null, fixture]);
-    fetch.mock.mockImplementation(async () => new Response('gone', { status: 404 }));
-    await fetchDerby('judge');
-    assert.equal(S.derbyError, 'gone');
-  } finally { delete globalThis.location; }
   closeDerby();
   assert.deepEqual([S.derby, S.derbyData, S.derbyError], [null, null, null]);
 });
@@ -437,14 +428,6 @@ test('the text compare opens the untouched analysis window over the derby source
   set({ analysis: { node: 'text', idea: null, view: 'idea', report: null, chat: false } });
   await fetchCompare('text');
   assert.equal(fetch.mock.calls[1].arguments[0], '/api/runs/r%2F1/compare/text');
-  globalThis.location = { search: '?fixture=derby' };
-  try {
-    set({ analysis: { node: 'judge', idea: null, view: 'idea', report: null, chat: false } });
-    let call = 0;
-    fetch.mock.mockImplementation(async (url) => (url.includes('?as=compare') ? new Response('not merged yet', { status: 404 }) : (call++, json(fixture))));
-    await fetchCompare('judge');
-    assert.deepEqual([call, S.analysisData.sources.map((s) => s.id), S.analysisError], [1, ['A', 'B', 'C'], null]);
-  } finally { delete globalThis.location; }
 });
 
 test('phone navigation accepts the derby view, labels its crumb and keeps it under the text compare', () => {

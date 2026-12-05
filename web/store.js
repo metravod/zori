@@ -328,13 +328,7 @@ export async function fetchCompare(node) {
   const current = () => request === analysisRequest && S.runId === run && S.analysis?.node === node;
   const derby = byId(node)?.task?.view === 'derby';
   try {
-    let report;
-    try {
-      report = await api(derby ? `/api/runs/${enc(run)}/derby/${enc(node)}?as=compare` : `/api/runs/${enc(run)}/compare/${enc(node)}`);
-    } catch (err) {
-      if (!derby || !wantsFixture('derby')) throw err;
-      report = await derbyCompareFixture();
-    }
+    const report = await api(derby ? `/api/runs/${enc(run)}/derby/${enc(node)}?as=compare` : `/api/runs/${enc(run)}/compare/${enc(node)}`);
     if (current()) set({ analysisData: report, analysisError: null });
   } catch (err) {
     if (current()) set({ analysisError: err.message });
@@ -343,11 +337,6 @@ export async function fetchCompare(node) {
 
 // ── derby ──────────────────────────────────────────────────────────────────
 let derbyRequest = 0;
-const wantsFixture = (name) => new URLSearchParams(globalThis.location?.search).get('fixture') === name;
-async function derbyCompareFixture() {
-  const { synthesizeCompare } = await import('./derby.js');
-  return synthesizeCompare(await api('/web/fixtures/derby-report.json'));
-}
 export function openDerby(node) {
   const n = byId(node);
   if (!S.runId || n?.task?.view !== 'derby' || n.draft) return;
@@ -364,13 +353,7 @@ export async function fetchDerby(node) {
   const run = S.runId, request = ++derbyRequest;
   const current = () => request === derbyRequest && S.runId === run && S.derby?.node === node;
   try {
-    let report;
-    try {
-      report = await api(`/api/runs/${enc(run)}/derby/${enc(node)}`);
-    } catch (err) {
-      if (!wantsFixture('derby')) throw err;
-      report = await api('/web/fixtures/derby-report.json');
-    }
+    const report = await api(`/api/runs/${enc(run)}/derby/${enc(node)}`);
     if (current()) {
       patchRequests.clear();
       set({ derbyData: report, derbyError: null, derbyPatches: {} });

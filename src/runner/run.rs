@@ -895,6 +895,24 @@ impl TrackedRun {
                 detail
             })
         };
+        if status == TaskStatus::Done {
+            if let Some(task) = self
+                .task(&claim.id)
+                .filter(|t| t.view.as_deref() == Some("derby"))
+            {
+                let snap = emitter.snapshot();
+                crate::derby::build_report(
+                    &snap.run_id,
+                    &task.id,
+                    &task,
+                    &self.flow,
+                    &snap,
+                    self.art.dirs.root(),
+                    &self.derby_arm_tasks(&task),
+                    now_secs(),
+                );
+            }
+        }
         emitter.emit(RunEvent::Finished(&claim.id, status, &detail));
     }
 
@@ -1542,12 +1560,7 @@ impl TrackedRun {
                     &blind,
                     now_secs(),
                 );
-                let overlap = crate::derby::overlap(
-                    &arms
-                        .iter()
-                        .map(|a| (a.letter.as_str(), a.diff.hunks.as_slice()))
-                        .collect::<Vec<_>>(),
-                );
+                let overlap = crate::derby::overlap(&arms);
                 crate::derby::Dossier {
                     arms,
                     patches,
@@ -1561,7 +1574,6 @@ impl TrackedRun {
                     },
                 }
             });
-        let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
 
         let mut unanchored = Vec::new();
         let request;
@@ -1570,9 +1582,9 @@ impl TrackedRun {
             None => {
                 request = crate::derby::FixRequest::NoBlock;
             }
-            Some(ex) => match crate::derby::parse(ex.block, &letters, &dossier.rubric) {
+            Some(ex) => match crate::derby::parse_dossier_block(ex.block, &dossier) {
                 Ok(block) => {
-                    let (_, _, bad) = crate::derby::resolve(&block, &dossier);
+                    let (_, _, bad) = crate::derby::resolve(&block, &dossier, &run_root);
                     mark_state = if bad.is_empty() {
                         crate::compare::CompareState::Ok
                     } else {
@@ -1983,6 +1995,7 @@ impl TrackedRun {
                 let arm_tasks = self.derby_arm_tasks(task);
                 Some(
                     crate::derby::prepare_dossier(
+                        stop,
                         self.art.dirs.root(),
                         &snap.run_id,
                         &task.id,
@@ -1992,7 +2005,7 @@ impl TrackedRun {
                         &arm_tasks,
                         now_secs(),
                     )
-                    .await,
+                    .await?,
                 )
             } else {
                 None
@@ -2001,9 +2014,10 @@ impl TrackedRun {
             // The dossier is frozen for the whole attempt: repair resumes in
             // later t* attempt directories must judge the same evidence rather
             // than re-running checks or re-reading a moving arm artifact.
-            if let Ok(bytes) = serde_json::to_vec_pretty(dossier) {
-                let _ = tokio::fs::write(task_dir.join("derby-dossier.json"), bytes).await;
-            }
+            artifacts::write_atomic(
+                &task_dir.join("derby-dossier.json"),
+                &serde_json::to_vec_pretty(dossier)?,
+            )?;
         }
 
         // The scripted harnesses — `echo` (test probe) and `prompt` (the

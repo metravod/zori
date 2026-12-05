@@ -5,10 +5,9 @@
 //! anchoring, report construction and the same-session repair wording. The
 //! runner owns process supervision; the UI module owns HTTP concerns.
 
+use crate::runner::{run_check_command, StopSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -235,7 +234,7 @@ pub fn effective_rubric(operator_in: &str) -> Vec<RubricCriterion> {
         if line.is_empty() {
             continue;
         }
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
         if let Some(rest) = lower
             .strip_prefix("drop ")
             .or_else(|| lower.strip_prefix("remove "))
@@ -311,6 +310,8 @@ pub fn effective_rubric(operator_in: &str) -> Vec<RubricCriterion> {
 /// One hunk in the artifact hunk index. Lines are inclusive post-image lines.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hunk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_lines: Option<[u32; 2]>,
     pub file: String,
     pub lines: [u32; 2],
 }
@@ -318,9 +319,11 @@ pub struct Hunk {
 /// The final diff stat artifact copied by the runner as `result.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DiffStat {
-    pub files: u64,
-    pub additions: u64,
-    pub deletions: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    pub files: Option<u64>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
     #[serde(default)]
     pub untracked: Vec<String>,
     #[serde(default)]
@@ -364,6 +367,8 @@ pub struct ReportArm {
     pub status: TaskStatus,
     pub branch: Option<String>,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<usize>,
     pub metrics: TaskMetrics,
     pub diff: DiffStat,
     pub check: CheckResult,
@@ -372,36 +377,72 @@ pub struct ReportArm {
 /// File overlap over the blind letters.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Overlap {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hunks: BTreeMap<String, Vec<HunkCoverage>>,
     pub all: Vec<String>,
     pub some: BTreeMap<String, Vec<String>>,
     pub only: BTreeMap<String, Vec<String>>,
 }
 
-/// Compute file overlap from each arm's hunk index. Pure by design: no git.
-pub fn overlap(arms: &[(&str, &[Hunk])]) -> Overlap {
-    let letters: Vec<_> = arms
-        .iter()
-        .map(|(letter, _)| (*letter).to_string())
-        .collect();
-    let mut membership: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (letter, hunks) in arms {
-        let files: BTreeSet<_> = hunks.iter().map(|h| h.file.as_str()).collect();
+/// An inclusive base-side hunk span (including unified-diff context), and the
+/// arms covering it. A pure insertion uses its base insertion point.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HunkCoverage {
+    pub base_lines: [u32; 2],
+    pub arms: Vec<String>,
+}
+
+pub fn overlap(arms: &[ReportArm]) -> Overlap {
+    let mut membership = BTreeMap::<String, Vec<String>>::new();
+    let mut events = BTreeMap::<&str, BTreeMap<u64, Vec<(&str, i32)>>>::new();
+    let mut out = Overlap::default();
+    for arm in arms {
+        out.only.insert(arm.letter.clone(), Vec::new());
+        let files: BTreeSet<_> = arm
+            .diff
+            .paths
+            .iter()
+            .chain(&arm.diff.untracked)
+            .chain(arm.diff.hunks.iter().map(|h| &h.file))
+            .collect();
         for file in files {
             membership
-                .entry(file.to_string())
+                .entry(file.clone())
                 .or_default()
-                .push((*letter).to_string());
+                .push(arm.letter.clone());
+        }
+        for hunk in &arm.diff.hunks {
+            if let Some([start, end]) = hunk.base_lines {
+                let file = events.entry(&hunk.file).or_default();
+                file.entry(u64::from(start))
+                    .or_default()
+                    .push((&arm.letter, 1));
+                file.entry(u64::from(end) + 1)
+                    .or_default()
+                    .push((&arm.letter, -1));
+            }
         }
     }
-    let mut out = Overlap {
-        only: letters
-            .iter()
-            .map(|letter| (letter.clone(), Vec::new()))
-            .collect(),
-        ..Overlap::default()
-    };
+    for (file, boundaries) in events {
+        let mut active = BTreeMap::<&str, i32>::new();
+        let mut start = 0;
+        let spans = out.hunks.entry(file.to_owned()).or_default();
+        for (at, changes) in boundaries {
+            if !active.is_empty() {
+                spans.push(HunkCoverage {
+                    base_lines: [start as u32, (at - 1) as u32],
+                    arms: active.keys().map(|s| s.to_string()).collect(),
+                });
+            }
+            for (arm, delta) in changes {
+                *active.entry(arm).or_default() += delta;
+            }
+            active.retain(|_, count| *count > 0);
+            start = at;
+        }
+    }
     for (file, members) in membership {
-        if members.len() == letters.len() && letters.len() > 1 {
+        if members.len() == arms.len() && arms.len() > 1 {
             out.all.push(file);
         } else if members.len() == 1 {
             if let Some(letter) = members.first() {
@@ -1281,7 +1322,7 @@ fn mark_resolved(anchor: &mut EvidenceAnchor, resolved: bool) {
     anchor.score = Some(if resolved { 1.0 } else { 0.0 });
 }
 
-fn resolve_anchor(anchor: &mut EvidenceAnchor, arm: &ReportArm) -> bool {
+fn resolve_anchor(anchor: &mut EvidenceAnchor, arm: &ReportArm, run_root: &Path) -> bool {
     match anchor.kind {
         AnchorKind::Hunk => {
             let ok = hunk_intersects(anchor, &arm.diff);
@@ -1295,7 +1336,14 @@ fn resolve_anchor(anchor: &mut EvidenceAnchor, arm: &ReportArm) -> bool {
         }
         AnchorKind::Quote => {
             let quote = anchor.quote.as_deref().unwrap_or("");
-            let a = compare::anchor(quote, &arm.output);
+            let mut literal = quote.to_owned();
+            for (name, alias) in aliases(arm, run_root) {
+                literal = literal.replace(&alias, &name);
+            }
+            let a = compare::anchor(&literal, &arm.output);
+            if a.match_kind != AnchorMatch::None && literal != quote {
+                anchor.quote = Some(literal);
+            }
             anchor.match_kind = Some(a.match_kind);
             anchor.score = Some(a.score);
             anchor.start = a.start;
@@ -1320,13 +1368,17 @@ fn describe_anchor(anchor: &EvidenceAnchor) -> String {
 
 /// Resolve every anchor in a schema-valid block against the frozen dossier.
 /// Returned approaches/scores are clones carrying match tier and quote spans.
-pub fn resolve(block: &Block, dossier: &Dossier) -> (Vec<Approach>, Vec<Score>, Vec<BadAnchor>) {
+pub fn resolve(
+    block: &Block,
+    dossier: &Dossier,
+    run_root: &Path,
+) -> (Vec<Approach>, Vec<Score>, Vec<BadAnchor>) {
     let mut bad = Vec::new();
     let arm = |letter: &str| dossier.arms.iter().find(|a| a.letter == letter);
     let mut approaches = block.approaches.clone();
     for approach in &mut approaches {
-        let ok =
-            arm(&approach.arm).is_some_and(|facts| resolve_anchor(&mut approach.anchor, facts));
+        let ok = arm(&approach.arm)
+            .is_some_and(|facts| resolve_anchor(&mut approach.anchor, facts, run_root));
         if !ok {
             bad.push(BadAnchor {
                 item: format!("approach `{}` \"{}\"", approach.id, approach.title),
@@ -1338,7 +1390,8 @@ pub fn resolve(block: &Block, dossier: &Dossier) -> (Vec<Approach>, Vec<Score>, 
     }
     let mut scores = block.scores.clone();
     for score in &mut scores {
-        let ok = arm(&score.arm).is_some_and(|facts| resolve_anchor(&mut score.evidence, facts));
+        let ok = arm(&score.arm)
+            .is_some_and(|facts| resolve_anchor(&mut score.evidence, facts, run_root));
         if !ok {
             bad.push(BadAnchor {
                 item: format!("score for `{}` / `{}`", score.arm, score.criterion),
@@ -1506,7 +1559,11 @@ pub fn hunk_index_from_patch(patch: &str) -> Vec<Hunk> {
         }
         let mut parts = line.split_whitespace();
         let _open = parts.next();
-        let _old = parts.next();
+        let base_lines = parts
+            .next()
+            .and_then(|s| s.strip_prefix('-'))
+            .and_then(parse_range)
+            .map(|(first, n)| [first, first.saturating_add(n.saturating_sub(1))]);
         let Some(new) = parts.next().and_then(|s| s.strip_prefix('+')) else {
             continue;
         };
@@ -1518,6 +1575,7 @@ pub fn hunk_index_from_patch(patch: &str) -> Vec<Hunk> {
         }
         if let Some(file) = &file {
             out.push(Hunk {
+                base_lines,
                 file: file.clone(),
                 lines: [start, start + count - 1],
             });
@@ -1535,26 +1593,24 @@ fn read_diff(run_root: &Path, dep: &str, patch: &str) -> DiffStat {
             return diff;
         }
     }
-    let hunks = hunk_index_from_patch(patch);
-    let files = hunks
-        .iter()
-        .map(|h| h.file.clone())
-        .collect::<BTreeSet<_>>()
-        .len() as u64;
+    // Older or incomplete captures may still have anchorable patch text.
+    // Without numstat, a missing measurement must not become a measured zero.
     DiffStat {
-        files,
-        additions: 0,
-        deletions: 0,
-        untracked: Vec::new(),
-        hunks,
+        hunks: hunk_index_from_patch(patch),
+        ..Default::default()
     }
 }
 
-fn read_check(run_root: &Path, dep: &str) -> CheckResult {
-    let path = run_root
+pub(crate) fn check_dir(run_root: &Path, judge: &str, dep: &str) -> PathBuf {
+    run_root
         .join("tasks")
+        .join(crate::artifacts::sanitize_component(judge))
+        .join("checks")
         .join(crate::artifacts::sanitize_component(dep))
-        .join("check.json");
+}
+
+fn read_check(run_root: &Path, judge: &str, dep: &str) -> CheckResult {
+    let path = check_dir(run_root, judge, dep).join("check.json");
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -1606,7 +1662,8 @@ pub fn gather_arms(
         let dir = run_root
             .join("tasks")
             .join(crate::artifacts::sanitize_component(dep));
-        let patch = std::fs::read_to_string(dir.join("result.patch")).unwrap_or_default();
+        let bytes = std::fs::read(dir.join("result.patch")).unwrap_or_default();
+        let patch = String::from_utf8_lossy(&bytes).into_owned();
         patches.insert(assignment.letter.clone(), patch.clone());
         let node = state.nodes.get(dep);
         let task = arm_tasks.get(dep);
@@ -1625,9 +1682,10 @@ pub fn gather_arms(
             status: node.map(|n| n.status).unwrap_or(TaskStatus::Pending),
             branch: read_branch(run_root, dep, info.as_ref()),
             output: node.map(|n| n.output.clone()).unwrap_or_default(),
+            turns: node.map(|n| n.turns.len()),
             metrics: metrics_for(node, now),
             diff: read_diff(run_root, dep, &patch),
-            check: read_check(run_root, dep),
+            check: read_check(run_root, &derby_task.id, dep),
         });
     }
     debug_assert_eq!(arms.len(), derby_task.depends_on.len());
@@ -1642,7 +1700,7 @@ fn check_timeout() -> u64 {
         .unwrap_or(DEFAULT_CHECK_SECS)
 }
 
-fn tail_log(bytes: &[u8]) -> String {
+pub(crate) fn tail_log(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(16 * 1024);
     let mut text = String::from_utf8_lossy(&bytes[start..]).into_owned();
     let lines: Vec<_> = text.lines().collect();
@@ -1655,130 +1713,54 @@ fn tail_log(bytes: &[u8]) -> String {
     text
 }
 
-async fn run_check_command(command: &str, cwd: &Path, timeout_secs: u64) -> CheckResult {
-    use tokio::io::AsyncReadExt;
-    let started = Instant::now();
-    let spawned = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            return CheckResult {
-                ran: true,
-                exit_code: None,
-                timed_out: false,
-                duration_secs: started.elapsed().as_secs(),
-                log_tail: format!("zori could not start the check: {e}\n"),
-                reason: None,
-            }
-        }
-    };
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout.take() {
-            let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr.take() {
-            let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let wait =
-        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await;
-    let (status, timed_out) = match wait {
-        Ok(Ok(status)) => (Some(status), false),
-        Ok(Err(_)) => (None, false),
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            (None, true)
-        }
-    };
-    let mut bytes = out_task.await.unwrap_or_default();
-    bytes.extend(err_task.await.unwrap_or_default());
-    CheckResult {
-        ran: true,
-        exit_code: status.and_then(|s| s.code()),
-        timed_out,
-        duration_secs: started.elapsed().as_secs(),
-        log_tail: tail_log(&bytes),
-        reason: None,
-    }
-}
-
-async fn write_check(run_root: &Path, dep: &str, check: &CheckResult, full_log: &str) {
-    let dir = run_root
-        .join("tasks")
-        .join(crate::artifacts::sanitize_component(dep));
-    if tokio::fs::create_dir_all(&dir).await.is_err() {
-        return;
-    }
-    if let Ok(json) = serde_json::to_vec_pretty(check) {
-        let _ = tokio::fs::write(dir.join("check.json"), json).await;
-    }
-    let _ = tokio::fs::write(dir.join("check.log"), full_log).await;
-}
-
 async fn run_arm_checks(
+    stop: &StopSet,
     run_root: &Path,
-    deps: &[String],
-    command: Option<&str>,
+    judge: &Task,
     timeout_secs: u64,
-) {
-    for dep in deps {
-        let dir = run_root
-            .join("tasks")
-            .join(crate::artifacts::sanitize_component(dep));
-        let Some(command) = command.map(str::trim).filter(|c| !c.is_empty()) else {
-            let check = CheckResult::not_run("no-check");
-            write_check(run_root, dep, &check, "").await;
-            continue;
-        };
+) -> anyhow::Result<()> {
+    let command = judge
+        .check
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    for dep in &judge.depends_on {
         let info = read_worktree(run_root, dep);
-        let usable = info
-            .as_ref()
-            .is_some_and(|i| i.mode.as_deref() == Some("worktree") && i.fallback.is_none());
-        if !usable {
-            let check = CheckResult::not_run("not-a-worktree");
-            write_check(run_root, dep, &check, "").await;
-            continue;
-        }
-        let Some(cwd) = info.as_ref().and_then(|i| worktree_path(run_root, i)) else {
-            let check = CheckResult::not_run("worktree-missing");
-            write_check(run_root, dep, &check, "").await;
-            continue;
+        let check = match (command, info) {
+            (None, _) => CheckResult::not_run("no-check"),
+            (Some(command), Some(info))
+                if info.mode.as_deref() == Some("worktree") && info.fallback.is_none() =>
+            {
+                match worktree_path(run_root, &info).filter(|p| p.is_dir()) {
+                    Some(cwd) => run_check_command(command, &cwd, timeout_secs, stop).await,
+                    None => CheckResult::not_run("worktree-missing"),
+                }
+            }
+            _ => CheckResult::not_run("not-a-worktree"),
         };
-        if !cwd.is_dir() {
-            let check = CheckResult::not_run("worktree-missing");
-            write_check(run_root, dep, &check, "").await;
-            continue;
+        // Each judge owns its check facts. Keep the latest result beside the
+        // arm as well for operators inspecting the run directory.
+        let json = serde_json::to_vec_pretty(&check)?;
+        for dir in [
+            check_dir(run_root, &judge.id, dep),
+            run_root
+                .join("tasks")
+                .join(crate::artifacts::sanitize_component(dep)),
+        ] {
+            std::fs::create_dir_all(&dir)?;
+            crate::artifacts::write_atomic(&dir.join("check.json"), &json)?;
+            crate::artifacts::write_atomic(&dir.join("check.log"), check.log_tail.as_bytes())?;
         }
-        let check = run_check_command(command, &cwd, timeout_secs).await;
-        let mut full = check.log_tail.clone();
-        if full.is_empty() {
-            full = std::fs::read_to_string(dir.join("check.log")).unwrap_or_default();
-        }
-        write_check(run_root, dep, &check, &full).await;
     }
+    Ok(())
 }
 
 /// Run the deterministic pre-step: objective checks first, then the artifact
 /// dossier the blind judge will see. It is deliberately total — a broken or
 /// missing arm becomes explicit facts, never a derby-node failure.
 #[allow(clippy::too_many_arguments)]
-pub async fn prepare_dossier(
+pub(crate) async fn prepare_dossier(
+    stop: &StopSet,
     run_root: &Path,
     run_id: &str,
     node_id: &str,
@@ -1787,7 +1769,7 @@ pub async fn prepare_dossier(
     state: &RunState,
     arm_tasks: &BTreeMap<String, Task>,
     now: u64,
-) -> Dossier {
+) -> anyhow::Result<Dossier> {
     let blind = blinding(run_id, node_id, &derby_task.depends_on);
     let timeout_secs = check_timeout();
     let command = derby_task
@@ -1796,32 +1778,22 @@ pub async fn prepare_dossier(
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_string);
-    run_arm_checks(
-        run_root,
-        &derby_task.depends_on,
-        command.as_deref(),
-        timeout_secs,
-    )
-    .await;
+    run_arm_checks(stop, run_root, derby_task, timeout_secs).await?;
     let (arms, patches) = gather_arms(run_root, state, derby_task, flow, arm_tasks, &blind, now);
-    let overlap = overlap(
-        &arms
-            .iter()
-            .map(|a| (a.letter.as_str(), a.diff.hunks.as_slice()))
-            .collect::<Vec<_>>(),
-    );
-    Dossier {
+    let overlap = overlap(&arms);
+    let ran = arms.iter().any(|arm| arm.check.ran);
+    Ok(Dossier {
         arms,
         patches,
         overlap,
         rubric: effective_rubric(derby_task.in_text()),
         blinding: blind,
         check: ReportCheck {
-            ran: command.is_some(),
+            ran,
             command,
             timeout_secs,
         },
-    }
+    })
 }
 
 fn metric_text(value: Option<&serde_json::Value>) -> String {
@@ -1856,8 +1828,56 @@ fn metric_value(arm: &ReportArm, key: &str) -> Option<serde_json::Value> {
     }
 }
 
-fn scrub_log(text: &str, run_root: &Path) -> String {
-    text.replace(&run_root.display().to_string(), "<run>")
+/// Redactions apply to prose/logs. Patches and hunk paths stay literal so
+/// that the judge can inspect source code and cite real file names.
+fn aliases(arm: &ReportArm, root: &Path) -> Vec<(String, String)> {
+    let checkout = root
+        .join("worktrees")
+        .join(crate::artifacts::sanitize_component(&arm.id));
+    let mut names = vec![
+        (checkout.display().to_string(), "<worktree>".into()),
+        (root.display().to_string(), "<run>".into()),
+        (arm.id.clone(), "<node>".into()),
+        (arm.harness.clone(), "<harness>".into()),
+    ];
+    if let Some(model) = &arm.model {
+        names.push((model.clone(), "<model>".into()));
+    }
+    if let Some(branch) = &arm.branch {
+        names.push((branch.clone(), "<branch>".into()));
+    }
+    names.extend(
+        arm.skills
+            .iter()
+            .enumerate()
+            .map(|(i, skill)| (skill.clone(), format!("<skill-{}>", i + 1))),
+    );
+    names.retain(|(name, _)| !name.is_empty());
+    names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    names
+}
+
+fn blind_text(text: &str, names: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = 0;
+    while start < text.len() {
+        let rest = &text[start..];
+        let preceding = text[..start].chars().next_back().is_some_and(word);
+        if let Some((name, alias)) = names.iter().find(|(name, _)| {
+            rest.starts_with(name)
+                && !(preceding && name.starts_with(word))
+                && !(name.ends_with(word) && rest[name.len()..].starts_with(word))
+        }) {
+            out.push_str(alias);
+            start += name.len();
+        } else {
+            let c = rest.chars().next().expect("nonempty suffix");
+            out.push(c);
+            start += c.len_utf8();
+        }
+    }
+    out
 }
 
 /// Render the deterministic blind dossier sections. The returned text starts
@@ -1883,23 +1903,24 @@ pub fn prompt_sections(dossier: &Dossier, run_root: &Path) -> String {
     for arm in &dossier.arms {
         s.push_str(&format!("\n\n# Arm {}\n\n", arm.letter));
         s.push_str("## Final report (agent claim, not a measured fact)\n\n");
-        s.push_str(if arm.output.trim().is_empty() {
-            "<empty final report>\n"
+        if arm.output.trim().is_empty() {
+            s.push_str("<empty final report>\n");
         } else {
-            arm.output.trim_end()
-        });
+            s.push_str(&blind_text(arm.output.trim_end(), &aliases(arm, run_root)));
+        }
         s.push_str("\n\n## Facts, measured by zori — not the agents\n\n");
-        s.push_str(&format!(
-            "- diff: {} files, {} additions, {} deletions; untracked: {}\n",
-            arm.diff.files,
-            arm.diff.additions,
-            arm.diff.deletions,
-            if arm.diff.untracked.is_empty() {
+        if let (Some(files), Some(added), Some(deleted)) =
+            (arm.diff.files, arm.diff.additions, arm.diff.deletions)
+        {
+            let untracked = if arm.diff.untracked.is_empty() {
                 "none".into()
             } else {
                 arm.diff.untracked.join(", ")
-            }
-        ));
+            };
+            s.push_str(&format!("- diff: {files} files, {added} additions, {deleted} deletions; untracked: {untracked}\n"));
+        } else {
+            s.push_str("- diff stat: unavailable\n");
+        }
         s.push_str(&format!(
             "- check: ran={} exit_code={} timed_out={} duration_secs={}\n",
             arm.check.ran,
@@ -1925,13 +1946,18 @@ pub fn prompt_sections(dossier: &Dossier, run_root: &Path) -> String {
             "tokens.input",
             "tokens.output",
             "cost_usd",
-            "usage_source",
         ] {
             s.push_str(&format!(
                 "| `{key}` | {} |\n",
                 metric_text(metric_value(arm, key).as_ref())
             ));
         }
+        let reported = if arm.metrics.usage_source == "none" {
+            "n/a"
+        } else {
+            "CLI-reported"
+        };
+        s.push_str(&format!("| `usage_source` | {reported} |\n"));
         s.push_str("\nHunk catalog (copy whole rows for hunk anchors):\n\n");
         if arm.diff.hunks.is_empty() {
             s.push_str("- <no text hunks>\n");
@@ -1941,7 +1967,7 @@ pub fn prompt_sections(dossier: &Dossier, run_root: &Path) -> String {
             }
         }
         s.push_str("\nCheck log tail:\n\n```text\n");
-        s.push_str(scrub_log(&arm.check.log_tail, run_root).trim_end());
+        s.push_str(blind_text(&arm.check.log_tail, &aliases(arm, run_root)).trim_end());
         s.push_str("\n```\n\nFull patch:\n\n```diff\n");
         s.push_str(
             dossier
@@ -1991,6 +2017,38 @@ fn delta(arms: &[ReportArm]) -> Option<Delta> {
     found
 }
 
+/// Enforce the measurable condition attached to the default completion score.
+/// An operator can replace that scale label in the effective rubric.
+pub(crate) fn parse_dossier_block(text: &str, dossier: &Dossier) -> Result<Block, Vec<String>> {
+    let letters = dossier
+        .arms
+        .iter()
+        .map(|a| a.letter.clone())
+        .collect::<Vec<_>>();
+    let block = parse(text, &letters, &dossier.rubric)?;
+    let needs_green = dossier.rubric.iter().any(|r| {
+        r.key == "task-solved" && r.labels.get("2").is_some_and(|s| s == "fully, check green")
+    });
+    if needs_green {
+        let mut errors = Vec::new();
+        for arm in &dossier.arms {
+            let green = arm.check.ran && arm.check.exit_code == Some(0) && !arm.check.timed_out;
+            if !green
+                && block
+                    .scores
+                    .iter()
+                    .any(|s| s.arm == arm.letter && s.criterion == "task-solved" && s.score == 2)
+            {
+                errors.push(format!("Arm {}: task-solved = 2 requires a green check. Revise its score and verdict total.", arm.letter));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+    }
+    Ok(block)
+}
+
 fn latest_block(node: &TaskNode) -> Option<(usize, Extracted<'_>)> {
     node.turns
         .iter()
@@ -2030,12 +2088,7 @@ pub fn build_report(
         &blind,
         generated_at,
     );
-    let overlap = overlap(
-        &arms
-            .iter()
-            .map(|a| (a.letter.as_str(), a.diff.hunks.as_slice()))
-            .collect::<Vec<_>>(),
-    );
+    let overlap = overlap(&arms);
     let dossier = Dossier {
         arms: arms.clone(),
         patches,
@@ -2045,13 +2098,32 @@ pub fn build_report(
         check: ReportCheck {
             command: derby_task.check.clone(),
             timeout_secs: check_timeout(),
-            ran: derby_task
-                .check
-                .as_deref()
-                .is_some_and(|c| !c.trim().is_empty()),
+            ran: arms.iter().any(|arm| arm.check.ran),
         },
     };
 
+    // The turn index alone can repeat after a rerun. Include the actual
+    // transcript, current status and all evidence (including metrics and checks).
+    let digest = crate::artifacts::sha256_hex(
+        &serde_json::to_vec(&(&dossier, &node.turns, node.status, &node.derby)).ok()?,
+    );
+    let dir = run_root
+        .join("tasks")
+        .join(crate::artifacts::sanitize_component(node_id));
+    let path = dir.join("derby.json");
+    #[derive(Serialize, Deserialize)]
+    struct CachedReport {
+        digest: String,
+        #[serde(flatten)]
+        report: Report,
+    }
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(cache) = serde_json::from_slice::<CachedReport>(&bytes) {
+            if cache.digest == digest {
+                return Some(cache.report);
+            }
+        }
+    }
     let mut report_state = compare::CompareState::Missing;
     let mut error = None;
     let mut analysis = String::new();
@@ -2079,10 +2151,9 @@ pub fn build_report(
                 }
             }
         }
-        let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
-        match parse(ex.block, &letters, &dossier.rubric) {
+        match parse_dossier_block(ex.block, &dossier) {
             Ok(block) => {
-                let (a, s, bad) = resolve(&block, &dossier);
+                let (a, s, bad) = resolve(&block, &dossier, run_root);
                 unanchored = bad.len();
                 approaches = a;
                 scores = s;
@@ -2101,7 +2172,7 @@ pub fn build_report(
         }
     }
 
-    Some(Report {
+    let report = Report {
         run: run_id.to_string(),
         node: node_id.to_string(),
         status: node.status,
@@ -2125,7 +2196,15 @@ pub fn build_report(
         },
         blinding: blind,
         generated_at,
-    })
+    };
+    let cache = CachedReport { digest, report };
+    if let Err(e) = std::fs::create_dir_all(&dir)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| crate::artifacts::write_atomic(&path, &serde_json::to_vec_pretty(&cache)?))
+    {
+        eprintln!("warning: writing Derby report {}: {e}", path.display());
+    }
+    Some(cache.report)
 }
 
 /// Synthesize the frozen compare-report shape over the same blind sources.
@@ -2144,7 +2223,7 @@ pub fn synthesize_compare(report: &Report) -> compare::Report {
             output: arm.output.clone(),
             metrics: compare::SourceMetrics {
                 secs: arm.metrics.secs,
-                turns: arm.metrics.attempts as usize,
+                turns: arm.turns.unwrap_or(arm.metrics.attempts as usize),
                 attempts: arm.metrics.attempts as usize,
             },
         })
@@ -2165,9 +2244,10 @@ pub fn synthesize_compare(report: &Report) -> compare::Report {
         let Some(group) = grouped.get(title) else {
             continue;
         };
-        let kind = if group.len() == report.arms.len() && report.arms.len() > 1 {
+        let covered = group.iter().map(|a| &a.arm).collect::<BTreeSet<_>>().len();
+        let kind = if covered == report.arms.len() && report.arms.len() > 1 {
             compare::IdeaKind::Shared
-        } else if group.len() > 1 {
+        } else if covered > 1 {
             compare::IdeaKind::Partial
         } else {
             compare::IdeaKind::Orphan
@@ -2242,7 +2322,7 @@ mod tests {
     }
 
     fn spike_dir() -> PathBuf {
-        PathBuf::from("/srv/dev/zori-runs/derby-1796416884368/tasks/spike/fixtures/label-export")
+        PathBuf::from("tests/fixtures/derby-labels")
     }
 
     fn fixture_arm(letter: &str) -> ReportArm {
@@ -2265,6 +2345,7 @@ mod tests {
             status: TaskStatus::Done,
             branch: Some(format!("hidden-branch-{letter}")),
             output: std::fs::read_to_string(dir.join("report.txt")).unwrap(),
+            turns: None,
             metrics: TaskMetrics {
                 secs: metricsraw["wall_s"].as_u64().unwrap(),
                 attempts: metricsraw["attempts"].as_u64().unwrap() as u32,
@@ -2284,9 +2365,10 @@ mod tests {
                 workspace_fallback: None,
             },
             diff: DiffStat {
-                files: stat["files"].as_u64().unwrap(),
-                additions: stat["added"].as_u64().unwrap(),
-                deletions: stat["deleted"].as_u64().unwrap(),
+                paths: Vec::new(),
+                files: stat["files"].as_u64(),
+                additions: stat["added"].as_u64(),
+                deletions: stat["deleted"].as_u64(),
                 untracked: Vec::new(),
                 hunks: hunk_index_from_patch(&patch),
             },
@@ -2315,12 +2397,7 @@ mod tests {
                 )
             })
             .collect();
-        let overlap = overlap(
-            &arms
-                .iter()
-                .map(|a| (a.letter.as_str(), a.diff.hunks.as_slice()))
-                .collect::<Vec<_>>(),
-        );
+        let overlap = overlap(&arms);
         Dossier {
             arms,
             patches,
@@ -2431,7 +2508,7 @@ mod tests {
             &dossier.rubric,
         )
         .unwrap();
-        let (approaches, scores, bad) = resolve(&block, &dossier);
+        let (approaches, scores, bad) = resolve(&block, &dossier, Path::new("test-run"));
         assert!(bad.is_empty(), "unanchored: {bad:?}");
         assert_eq!(approaches.len(), 3);
         assert_eq!(scores.len(), 12);
@@ -2463,7 +2540,8 @@ mod tests {
                         start: None,
                         end: None,
                     };
-                    hunk_hits += usize::from(resolve_anchor(&mut anchor, arm));
+                    hunk_hits +=
+                        usize::from(resolve_anchor(&mut anchor, arm, Path::new("test-run")));
                 }
                 if let Some(quote) = item.get("quote").and_then(|v| v.as_str()) {
                     quotes += 1;
@@ -2478,7 +2556,8 @@ mod tests {
                         start: None,
                         end: None,
                     };
-                    quote_hits += usize::from(resolve_anchor(&mut anchor, arm));
+                    quote_hits +=
+                        usize::from(resolve_anchor(&mut anchor, arm, Path::new("test-run")));
                 }
             }
         };
@@ -2547,8 +2626,17 @@ mod tests {
 
     #[test]
     fn blind_prompt_contains_facts_without_arm_identity_metadata() {
-        let dossier = fixture_dossier();
+        let mut dossier = fixture_dossier();
         let root = tempdir("prompt");
+        let arm = &mut dossier.arms[0];
+        arm.metrics.usage_source = arm.harness.clone();
+        arm.output = format!(
+            "Used {} on {} in {}/worktrees/{}.",
+            arm.model.as_ref().unwrap(),
+            arm.harness,
+            root.display(),
+            arm.id
+        );
         let prompt = prompt_sections(&dossier, &root);
         for arm in &dossier.arms {
             assert!(!prompt.contains(&arm.id), "{} leaked", arm.id);
@@ -2584,7 +2672,17 @@ mod tests {
     #[tokio::test]
     async fn check_timeout_is_a_fact_not_an_error() {
         let dir = tempdir("check-timeout");
-        let result = run_check_command("sleep 2; echo late", &dir, 1).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            run_check_command(
+                "echo started; sleep 60; echo late",
+                &dir,
+                1,
+                &StopSet::default(),
+            ),
+        )
+        .await
+        .expect("check exceeded its deadline");
         assert!(result.ran);
         assert!(result.timed_out);
         assert_eq!(result.exit_code, None);
@@ -2592,19 +2690,44 @@ mod tests {
 
     #[test]
     fn overlap_groups_all_some_and_only() {
-        let h = |file: &str| Hunk {
-            file: file.into(),
-            lines: [1, 1],
-        };
-        let a = vec![h("same.rs"), h("partial.rs"), h("a.rs")];
-        let b = vec![h("same.rs"), h("partial.rs"), h("b.rs")];
-        let c = vec![h("same.rs"), h("c.rs")];
-        let overlap = overlap(&[("A", &a), ("B", &b), ("C", &c)]);
+        let mut arms = fixture_dossier().arms;
+        for (i, arm) in arms.iter_mut().enumerate() {
+            let start = i as u32 + 1;
+            arm.diff.hunks = vec![Hunk {
+                file: "same.rs".into(),
+                lines: [1, 8],
+                base_lines: Some([start, 3]),
+            }];
+            arm.diff.paths = vec![format!("{}.rs", arm.letter.to_lowercase())];
+            if i < 2 {
+                arm.diff.paths.push("partial.rs".into());
+            }
+        }
+        let overlap = overlap(&arms);
+        let spans = &overlap.hunks["same.rs"];
+        assert_eq!(spans[0].arms, ["A"]);
+        assert_eq!(spans[1].arms, ["A", "B"]);
+        assert_eq!(spans[2].arms, ["A", "B", "C"]);
+        assert_eq!(spans[2].base_lines, [3, 3]);
         assert_eq!(overlap.all, vec!["same.rs"]);
         assert_eq!(overlap.some["partial.rs"], vec!["A", "B"]);
         assert_eq!(overlap.only["A"], vec!["a.rs"]);
         assert_eq!(overlap.only["B"], vec!["b.rs"]);
         assert_eq!(overlap.only["C"], vec!["c.rs"]);
+    }
+
+    #[test]
+    fn full_completion_requires_a_green_check_when_the_rubric_says_so() {
+        let mut dossier = fixture_dossier();
+        let text = canonical_spike_block(&dossier);
+        assert!(parse_dossier_block(&text, &dossier).is_ok());
+        dossier.arms[0].check.exit_code = Some(1);
+        dossier.arms[1].check = CheckResult::not_run("no-check");
+        assert_eq!(parse_dossier_block(&text, &dossier).unwrap_err().len(), 2);
+        dossier.rubric[0]
+            .labels
+            .insert("2".into(), "complete by inspection".into());
+        assert!(parse_dossier_block(&canonical_spike_block(&dossier), &dossier).is_ok());
     }
 
     #[test]
@@ -2636,6 +2759,7 @@ mod tests {
             hunks[0],
             Hunk {
                 file: "labels.py".into(),
+                base_lines: Some([5, 8]),
                 lines: [5, 16]
             }
         );
@@ -2643,6 +2767,7 @@ mod tests {
             hunks[1],
             Hunk {
                 file: "test_labels.py".into(),
+                base_lines: Some([9, 11]),
                 lines: [9, 15]
             }
         );

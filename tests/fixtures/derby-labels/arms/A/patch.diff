@@ -1,0 +1,30 @@
+diff --git a/labels.py b/labels.py
+index ac3cd6e7b9f3a4464ad9fa5fcc747ee03cfdec60..6f2100fb0b6bd1965ee93ec2ae0576b63acc2c8f 100644
+--- a/labels.py
++++ b/labels.py
+@@ -5,4 +5,12 @@ from collections.abc import Iterable
+ 
+ def export_labels(labels: Iterable[str]) -> str:
+     """Format a sequence of labels for one export cell."""
+-    return ", ".join(labels)
++    seen = set()
++    ordered = []
++    for raw in labels:
++        label = raw.strip()
++        key = label.casefold()
++        if label and key not in seen:
++            seen.add(key)
++            ordered.append(label)
++    return ", ".join(ordered)
+diff --git a/test_labels.py b/test_labels.py
+index 69a7ba4b1c7246630ea03d02ba53b6a36c9deafb..01f08b7d2bfea41bba88a8861ef0bbbef1d496ff 100644
+--- a/test_labels.py
++++ b/test_labels.py
+@@ -9,3 +9,7 @@ class LabelTests(unittest.TestCase):
+ 
+     def test_empty_export(self):
+         self.assertEqual(export_labels([]), "")
++
++    def test_first_spelling_wins(self):
++        labels = iter([" Delta ", "Straße", "straße ", "STRASSE", " "])
++        self.assertEqual(export_labels(labels), "Delta, Straße")

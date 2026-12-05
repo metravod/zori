@@ -1,0 +1,2 @@
+Used an insertion-ordered dictionary — its values retain the first spelling.
+Added two regression tests in `test_folding.py`.

@@ -1,8 +1,8 @@
 ---
-status: open
+status: active
 approved: pending operator
-updated: 2026-12-04
-by: coddy/gpt-5.6-terra
+updated: 2026-12-05
+by: codex/GPT-6
 branch: feature/derby
 ---
 # Worktrees by default and the Derby husky: implementation contract
@@ -339,7 +339,29 @@ Every implementer works only on their branch in their worktree, branched from `f
 - [x] A: runner worktrees, capture, metrics, token parsing — `feature/derby-runner`
 - [x] B: derby server — `feature/derby-server`
 - [x] C: dashboard UI — `feature/derby-ui`. Chromium walked the contract fixture and label-export spike at 1440×900 and 390×844 with stubbed endpoints. It checked chat/card entry, the six tabs, hunk and quote navigation, all three score evidence kinds, Timeline → arm chat and phone Back. The contract fixture also exercised Text compare and the running/invalid report states. The spike showed 8/8, 8/8 and 1/8 with check exits 0, 0 and 1. The Rust CI gate and all 11 web suites passed. Apply commands run from the project root and quote literal file paths.
-- [ ] Integration, live smoke, docs, .omut
+- [x] Integrated A → B → C, wrote the guide, verified the integrated binary and recorded both live runs below.
+- [ ] Repeat the exact Devin/Devin/Codex comparison when the Devin provider quota is available.
+
+## Integration verification on 2026-12-05
+
+The branch contains runner `1fc9499`, server `2632cd3`, and dashboard `fca386d`. Integration kept the runner's worktree and metrics lifecycle, placed the objective checks before judge spawn, and removed the dashboard fixture endpoint and fallback. [Workspace and Derby guide](../../docs/guide.md#judge-implementations-with-derby)
+
+| Live check | Result |
+|---|---|
+| Requested lineup | **Blocked by provider** in `Interval-20derby-1796489502806`. Both Devin `claude-opus-5-5-medium` processes were started, and both returned the weekly usage quota error. Codex `gpt-6.2-sol` completed. The scheduler skipped the dependent judge. |
+| Substitute lineup | **Pass**, `Interval-20fallback-1796489526511`. An echo brief requested an inclusive-interval coalescer. Two Codex `gpt-6.2-sol` arms differed only by the local `edge-cases` skill. The third used Coddy `neuraldeep/qwen3.8-27b`. The built-in Derby husky used the Fleet's Codex `gpt-6.2-sol` judge. |
+| Isolation and recovery | **Pass** in both runs. Each of the three arms had a distinct worktree and branch from the manifest's single base `7f864e5`. Attempt patches and stats existed even for the two failed launches. Each completed coding arm's accepted patch matched the diff from base to its retained branch. Both dashboard apply commands reproduced the displayed branch tree in disposable checkouts. |
+| Checks, metrics, overlap | **Pass** in the substitute run. The server ran `python3 -m unittest -v` in each arm. All exited 0. Log and patch downloads matched the artifacts. All three changed `intervals.py` in an overlapping base hunk. The skilled arm also changed the tests. Server wall times were 15 s for Coddy, 48 s for skilled Codex and 25 s for plain Codex. Codex reported tokens. Coddy tokens and all three costs were unavailable. |
+| Judge and artifacts | **Pass**. The rendered judge prompt contained the lettered evidence and omitted the arm IDs, harnesses, models and skill names. The report settled `ok` with three anchored approaches, twelve anchored rubric scores and zero repairs. All arms scored 8/8. The judge distinguished boundary-test coverage and allocation choices. The report and evidence links survived a server restart. |
+| Repair | **Pass**. A separate live echo judge requested a same-session correction, preserved its two failed check results and settled Done with an invalid block. Regression tests also exercise an unanchored quote followed by a successful correction, exhausted repair budgets and fresh reruns. |
+| Console | **Pass** in Chromium at 1440×900 and 390×844. All six tabs, the skill delta, branch commands, desktop paired diffs, phone single-arm diff, approach hunk/quote, all three score evidence types, Text compare, Timeline → transcript and phone Back worked against the live endpoints. Fleet's harness sheet put the chosen judge on a Derby node and wired three selected arms. Server and JS text comparisons matched field-for-field on the contract fixture. |
+| In-place compatibility | **Pass**. The unmodified `examples/single-coddy.yml` ran from the scratch project's original cwd and wrote the requested marker there. |
+
+Integration also records base-side hunk spans and binary/mode-only paths, isolates each judge's check logs, bounds check output and process-group lifetime, redacts identifying strings in reports and logs, persists the report at settlement, and refreshes it when the evidence changes. Missing diff stats are unavailable. The default full-completion score requires a successful measured check. Patches remain literal source evidence. Rubric additions and overrides use the documented plain-word directive lines.
+
+**CI** passed rustfmt, all-target locked Clippy with `-D warnings`, 336 library tests, five CLI tests and all eleven native web suites.
+
+**Next step:** Complete the exact-lineup smoke after quota resets, then have the independent reviewer assess this branch against the contract. Integration was directly assigned by the operator. The design approval marker remains pending.
 
 ## Review
 
