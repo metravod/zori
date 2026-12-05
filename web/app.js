@@ -1,6 +1,7 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import { Analysis } from './compare.js';
-import { S, set, closeAnalysis, useStore, boot, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { Derby } from './derby.js';
+import { S, set, closeAnalysis, closeDerby, useStore, boot, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
 import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, clock } from './icons.js';
@@ -162,7 +163,7 @@ function QuickAdd({ q }) {
     onClose=${() => set({ quick: null })} /></div>`;
 }
 
-const PHONE_PARTS = { Title, FolderPicker, Analysis };
+const PHONE_PARTS = { Title, FolderPicker, Analysis, Derby };
 function App() {
   const s = useStore();
   const [bootPickerOpen, setBootPickerOpen] = useState(false);
@@ -182,6 +183,7 @@ function App() {
       ${s.right && html`<${Panel} s=${s} side="right" />`}
       <${Strip} s=${s} side="right" />
     </div>
+    ${s.derby && html`<${Derby} key=${s.derby.node} s=${s} />`}
     ${s.analysis && html`<${Analysis} key=${s.analysis.node} s=${s} />`}
     <${StatusBar} s=${s} />
     <${DragGhost} d=${s.drag} k=${s.view.k} />
@@ -195,6 +197,10 @@ function App() {
 addEventListener('keydown', (e) => {
   if (S.analysis && (!S.narrow || phoneTop(S.m)?.v === 'analysis')) {
     if (e.key === 'Escape') { e.preventDefault(); S.narrow ? phoneBack() : closeAnalysis(); }
+    return;
+  }
+  if (S.derby && (!S.narrow || phoneTop(S.m)?.v === 'derby')) {
+    if (e.key === 'Escape') { e.preventDefault(); S.narrow ? phoneBack() : closeDerby(); }
     return;
   }
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);

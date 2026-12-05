@@ -8,6 +8,12 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("app.js", include_str!("../../web/app.js")),
     ("canvas.js", include_str!("../../web/canvas.js")),
     ("compare.js", include_str!("../../web/compare.js")),
+    ("derby.js", include_str!("../../web/derby.js")),
+    #[cfg(debug_assertions)]
+    (
+        "fixtures/derby-report.json",
+        include_str!("../../tests/fixtures/derby-report.json"),
+    ),
     ("graph.js", include_str!("../../web/graph.js")),
     ("husky.js", include_str!("../../web/husky.js")),
     ("icons.js", include_str!("../../web/icons.js")),

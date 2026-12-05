@@ -336,9 +336,9 @@ Every implementer works only on their branch in their worktree, branched from `f
 
 ## Open
 
-- [ ] A: runner worktrees, capture, metrics, token parsing — `feature/derby-runner`
+- [x] A: runner worktrees, capture, metrics, token parsing — `feature/derby-runner`
 - [x] B: derby server — `feature/derby-server`
-- [ ] C: dashboard UI — `feature/derby-ui`
+- [x] C: dashboard UI — `feature/derby-ui`. Chromium walked the contract fixture and label-export spike at 1440×900 and 390×844 with stubbed endpoints. It checked chat/card entry, the six tabs, hunk and quote navigation, all three score evidence kinds, Timeline → arm chat and phone Back. The contract fixture also exercised Text compare and the running/invalid report states. The spike showed 8/8, 8/8 and 1/8 with check exits 0, 0 and 1. The Rust CI gate and all 11 web suites passed. Apply commands run from the project root and quote literal file paths.
 - [ ] Integration, live smoke, docs, .omut
 
 ## Review
