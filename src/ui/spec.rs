@@ -76,6 +76,9 @@ pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<
                 t.id
             ));
         }
+        if let Err(error) = crate::config::validate_check(t) {
+            errors.push(error.to_string());
+        }
         if let Some(error) = missing_task_harness(t) {
             errors.push(error);
             continue;

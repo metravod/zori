@@ -225,6 +225,13 @@ impl RunDirs {
         self.task_dir(task_id).join("work")
     }
 
+    /// The retained Git checkout for this task.
+    pub fn worktree_dir(&self, task_id: &str) -> PathBuf {
+        self.root
+            .join("worktrees")
+            .join(sanitize_component(task_id))
+    }
+
     /// One attempt's directory (`r0`, `t<secs>`, …).
     pub fn attempt_dir(&self, task_id: &str, nonce: &str) -> PathBuf {
         self.task_dir(task_id).join(nonce)
@@ -384,6 +391,8 @@ pub struct Manifest {
     pub inputs: BTreeMap<String, String>,
     pub levels: Vec<Vec<String>>,
     pub tasks: BTreeMap<String, TaskEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_commits: BTreeMap<PathBuf, String>,
 }
 
 impl Manifest {
@@ -407,6 +416,7 @@ impl Manifest {
             inputs: inputs.clone(),
             levels: levels.to_vec(),
             tasks: BTreeMap::new(),
+            base_commits: BTreeMap::new(),
         }
     }
 }
@@ -492,6 +502,24 @@ impl ManifestStore {
         self.inner.lock().unwrap().clone()
     }
 
+    /// Pin a newly discovered repository before any attempt can use it.
+    pub(crate) fn with_base_commits<T>(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<PathBuf, String>) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self.inner.lock().unwrap();
+        let mut pins = guard.base_commits.clone();
+        let result = f(&mut pins)?;
+        if pins != guard.base_commits {
+            let previous = std::mem::replace(&mut guard.base_commits, pins);
+            if let Err(error) = self.flush_locked(&guard) {
+                guard.base_commits = previous;
+                return Err(error);
+            }
+        }
+        Ok(result)
+    }
+
     fn flush(&self) -> Result<()> {
         let guard = self.inner.lock().unwrap();
         self.flush_locked(&guard)
@@ -507,6 +535,19 @@ impl ManifestStore {
             .with_context(|| format!("renaming into {}", self.path.display()))?;
         Ok(())
     }
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".tmp");
+    let tmp = PathBuf::from(name);
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("publishing {}", path.display()))
+}
+
+pub(crate) fn write_task_result(task_dir: &Path, patch: &[u8], stat: &[u8]) -> Result<()> {
+    write_atomic(&task_dir.join("result.patch"), patch)?;
+    write_atomic(&task_dir.join("result.json"), stat)
 }
 
 /// Per-attempt detail written next to the outputs: the exact argv the harness

@@ -47,10 +47,13 @@ use exec::{
 pub use graph::GraphPatch;
 pub use groups::shutdown_signal;
 use groups::{install_death_handlers, GroupRegistration};
+#[cfg(test)]
+use paths::dry_preview;
+#[cfg(test)]
 pub(crate) use paths::effective_cwd;
 #[cfg(test)]
 use paths::project_dir_of;
-use paths::{dry_preview, RunArtifacts};
+use paths::{preview_paths, RunArtifacts};
 #[cfg(test)]
 use planning::DEFAULT_TIMEOUT_SECS;
 pub use planning::{dry_run, plan};

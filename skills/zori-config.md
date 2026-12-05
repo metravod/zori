@@ -55,7 +55,8 @@ tasks:                        # required, the list of nodes
   depends_on: [prepare]       # ids of tasks that must finish first
   optional: false             # true = best-effort branch: its failure doesn't sink the join
   cwd: /path                  # working directory of this task (overrides the flow cwd)
-  workspace: task             # task (isolated, default) | flow (work directly in the project)
+  workspace: worktree         # omit for auto; worktree (required Git) | task (scratch) | flow (in place)
+  check: cargo test           # optional objective command for a Derby node
   timeout_secs: 900           # overrides default_timeout_secs
   args: ["--flag"]            # trailing harness arguments (escape hatch)
   env: { K: V }               # task environment variables
@@ -69,6 +70,13 @@ tasks:                        # required, the list of nodes
 `skills`, `out`, `args`, `env` and `view`. Task fields win. The built-in
 `husky: compare` sets `view: compare` and needs a `harness` and `model` from
 the Fleet. For compare, wire the nodes to compare into it with `depends_on`.
+
+When `workspace` is omitted, a task in Git gets its own worktree at the
+run's pinned HEAD and a task outside Git uses its own scratch directory. Use
+`workspace: task` for the old scratch mode or `workspace: flow` to work in
+place. A worktree task's `cwd` maps into its checkout. Commit the shared
+starting point before running agents for a Derby. Use `check` on the Derby
+node to run the same objective command on each arm.
 
 ## How data flows along the edges
 

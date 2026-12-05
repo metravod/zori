@@ -66,7 +66,8 @@ fn plain_task(id: &str) -> Task {
         timeout_secs: None,
         optional: false,
         pos: None,
-        workspace: None,
+        workspace: Some(Workspace::Task),
+        check: None,
         chat: None,
     }
 }
@@ -106,7 +107,8 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
             depends_on: vec![],
             optional: false,
             pos: None,
-            workspace: None,
+            workspace: Some(Workspace::Task),
+            check: None,
             cwd: None,
             timeout_secs: None,
             args: vec![],
@@ -161,7 +163,7 @@ async fn artifacts_land_in_per_task_attempt_dirs() {
     );
 }
 
-/// `workspace: task` (the default): the child actually runs inside its
+/// `workspace: task`: the child actually runs inside its
 /// isolated work dir — the fix for agents writing into the repo root.
 #[tokio::test]
 async fn isolated_workdir_is_the_child_cwd() {
@@ -527,7 +529,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 depends_on: vec![],
                 optional: false,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -547,7 +550,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 depends_on: vec!["writer".to_string()],
                 optional: false,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -642,7 +646,8 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
             depends_on: vec![],
             optional: false,
             pos: None,
-            workspace: None,
+            workspace: Some(Workspace::Task),
+            check: None,
             cwd: None,
             timeout_secs: Some(timeout_secs),
             args: vec![],
@@ -1021,7 +1026,8 @@ async fn happy_path_captures_output_for_downstream() {
                 depends_on: vec![],
                 optional: false,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1041,7 +1047,8 @@ async fn happy_path_captures_output_for_downstream() {
                 depends_on: vec!["a".to_string()],
                 optional: false,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1117,7 +1124,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 depends_on: vec![],
                 optional: true,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1137,7 +1145,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 depends_on: vec!["a".to_string()],
                 optional: false,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1249,7 +1258,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 depends_on: vec![],
                 optional: false,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1269,7 +1279,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 depends_on: vec!["a".to_string()],
                 optional: false,
                 pos: None,
-                workspace: None,
+                workspace: Some(Workspace::Task),
+                check: None,
                 cwd: None,
                 timeout_secs: None,
                 args: vec![],
@@ -1300,4 +1311,455 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
         "the skip names its blocker 'a', got {err:?}"
     );
     let _ = std::fs::remove_dir_all(&run_dir);
+}
+
+/// Use disposable repositories so the default never leaves task branches in
+/// the source checkout running these tests.
+struct WorktreeFixture {
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+impl WorktreeFixture {
+    fn new() -> Self {
+        let root = test_runs_root().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        git_test(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("sub/tracked"), "tracked\n").unwrap();
+        git_test(&repo, &["add", "."]);
+        git_test(&repo, &["commit", "-qm", "base"]);
+        Self { root, repo }
+    }
+}
+
+impl Drop for WorktreeFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git_test(repo: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn git_flow(repo: &Path, script: &str) -> Flow {
+    let mut flow = sh_flow("git-flow", "a.b", script);
+    flow.cwd = Some(repo.to_path_buf());
+    flow.tasks[0].workspace = None;
+    flow
+}
+
+#[tokio::test]
+async fn worktrees_pin_base_and_isolate_arms_and_keep_their_changes() {
+    let test = WorktreeFixture::new();
+    let base = git_test(&test.repo, &["rev-parse", "HEAD"]);
+    let mut flow = git_flow(
+        &test.repo,
+        r#"set -eu
+git rev-parse HEAD
+test ! -e ../../local-only
+test "$(pwd)" = "$ZORI_TASK_WORK/sub"
+test ! -e result.txt
+printf '%s\n' "$ARM" > result.txt
+printf '\000\377binary' > binary
+"#,
+    );
+    flow.tasks[0].cwd = Some(test.repo.join("sub"));
+    flow.tasks[0].env.insert("ARM".into(), "first".into());
+    flow.tasks.push(Task {
+        id: "a-b".into(),
+        env: BTreeMap::from([("ARM".into(), "second".into())]),
+        ..flow.tasks[0].clone()
+    });
+    let plan = plan(&flow).unwrap();
+    let (dir, run_id) = artifacts::reserve_run_dir(&test.root, "pinned").unwrap();
+    let tracked = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap()
+    .with_unattended(true);
+    assert_eq!(
+        tracked.art.manifest.snapshot().base_commits[&test.repo],
+        base
+    );
+    std::fs::write(test.repo.join("base.txt"), "new base\n").unwrap();
+    git_test(&test.repo, &["add", "base.txt"]);
+    git_test(&test.repo, &["commit", "-qm", "mid-run commit"]);
+    std::fs::write(test.repo.join("local-only"), "uncommitted\n").unwrap();
+    // Adoption reloads the old pin even after the source checkout advanced.
+    let tracked = TrackedRun::new(flow, plan.clone(), &[], dir.clone(), dir.join("sessions"))
+        .unwrap()
+        .with_unattended(true);
+    let emitter = Emitter::new(crate::state::RunState::new(
+        run_id,
+        "git-flow".into(),
+        "test.yml".into(),
+        Some(dir),
+        plan.levels,
+        &[
+            ("a.b".into(), "shh".into(), None, false, vec![]),
+            ("a-b".into(), "shh".into(), None, false, vec![]),
+        ],
+    ));
+    tracked.run_all(&emitter).await;
+    let state = emitter.snapshot();
+    let dirs = &tracked.art.dirs;
+    let branches = [("a.b", "first"), ("a-b", "second")].map(|(id, report)| {
+        let node = &state.nodes[id];
+        assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+        assert_eq!(node.output.trim(), base);
+        assert_eq!(
+            node.metrics.as_ref().unwrap().verdict.as_deref(),
+            Some("accepted")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dirs.worktree_dir(id).join("base.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(!dirs.worktree_dir(id).join("local-only").exists());
+        let task_dir = dirs.task_dir(id);
+        let stat: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(task_dir.join("result.json")).unwrap()).unwrap();
+        assert_eq!(stat["files"], 2);
+        assert_eq!(stat["additions"], 1);
+        assert_eq!(stat["deletions"], 0);
+        assert_eq!(
+            stat["untracked"],
+            serde_json::json!(["sub/binary", "sub/result.txt"])
+        );
+        assert_eq!(
+            stat["hunks"],
+            serde_json::json!([{"file":"sub/result.txt","lines":[1,1]}])
+        );
+        let patch = std::fs::read_to_string(task_dir.join("result.patch")).unwrap();
+        assert!(patch.contains("GIT binary patch") && patch.contains(&format!("+{report}")));
+        assert_eq!(
+            patch,
+            std::fs::read_to_string(task_dir.join("r0/changes.patch")).unwrap()
+        );
+        let branch = std::fs::read_to_string(task_dir.join("branch")).unwrap();
+        assert_eq!(
+            git_test(
+                &test.repo,
+                &["show", &format!("{}:sub/result.txt", branch.trim())]
+            ),
+            report
+        );
+        assert!(git_test(&dirs.worktree_dir(id), &["status", "--porcelain"]).is_empty());
+        branch
+    });
+    assert_ne!(branches[0], branches[1]);
+    assert!(!test.repo.join("sub/result.txt").exists());
+    assert_eq!(
+        git_test(&test.repo, &["status", "--porcelain"]),
+        "?? local-only"
+    );
+}
+
+#[tokio::test]
+async fn workspace_modes_keep_in_place_and_scratch_and_report_auto_fallback() {
+    let test = WorktreeFixture::new();
+    let non_git = test.root.join("non-git");
+    std::fs::create_dir_all(&non_git).unwrap();
+    let mut flow = git_flow(&non_git, "pwd");
+    flow.tasks[0].id = "auto-nongit".into();
+    flow.tasks[0].cwd = Some(non_git.clone());
+    let auto = flow.tasks[0].clone();
+    flow.tasks.extend([
+        Task {
+            id: "strict-nongit".into(),
+            workspace: Some(Workspace::Worktree),
+            ..auto.clone()
+        },
+        Task {
+            id: "scratch".into(),
+            workspace: Some(Workspace::Task),
+            cwd: None,
+            ..auto.clone()
+        },
+        Task {
+            id: "explicit-scratch-cwd".into(),
+            workspace: Some(Workspace::Task),
+            ..auto.clone()
+        },
+        Task {
+            id: "flow".into(),
+            workspace: Some(Workspace::Flow),
+            cwd: Some(test.repo.join("sub")),
+            ..auto.clone()
+        },
+        Task {
+            id: "README".into(),
+            workspace: Some(Workspace::Worktree),
+            cwd: Some(test.repo.clone()),
+            ..auto.clone()
+        },
+    ]);
+    let unborn = test.root.join("unborn");
+    std::fs::create_dir_all(&unborn).unwrap();
+    git_test(&unborn, &["init", "-q"]);
+    flow.tasks.push(Task {
+        id: "fallback".into(),
+        cwd: Some(unborn),
+        ..auto
+    });
+    let state = run_fixture(&flow, &test.root).await;
+    for id in ["auto-nongit", "scratch", "fallback"] {
+        let n = &state.nodes[id];
+        assert_eq!(n.status, TaskStatus::Done, "{id}: {}", n.stderr);
+        assert!(n
+            .output
+            .trim()
+            .ends_with(&format!("tasks/{}/work", artifacts::sanitize_component(id))));
+        assert_eq!(
+            n.metrics.as_ref().unwrap().workspace_fallback.is_some(),
+            id == "fallback"
+        );
+    }
+    assert_eq!(
+        state.nodes["flow"].output.trim(),
+        test.repo.join("sub").to_str().unwrap()
+    );
+    assert_eq!(
+        state.nodes["explicit-scratch-cwd"].output.trim(),
+        non_git.to_str().unwrap()
+    );
+    assert_eq!(state.nodes["strict-nongit"].status, TaskStatus::Failed);
+    assert!(state.nodes["strict-nongit"]
+        .stderr
+        .contains("not inside a Git repository"));
+    assert_eq!(
+        state.nodes["README"].status,
+        TaskStatus::Done,
+        "{}",
+        state.nodes["README"].stderr
+    );
+    assert!(state.nodes["fallback"]
+        .stderr
+        .contains("Git worktree unavailable, using scratch"));
+}
+
+#[tokio::test]
+async fn worktree_chains_apply_patches_and_handle_strict_and_optional_conflicts() {
+    let test = WorktreeFixture::new();
+    let mut flow = git_flow(
+        &test.repo,
+        r#"set -eu
+case "$ARM" in
+  a|b) printf '%s\n' "$ARM" > base.txt ;;
+  chain) grep -qx a base.txt; printf 'inherited\n' > extra.txt ;;
+  join) grep -qx a base.txt; cat ;;
+esac
+"#,
+    );
+    let a = Task {
+        id: "a".into(),
+        env: BTreeMap::from([("ARM".into(), "a".into())]),
+        ..flow.tasks[0].clone()
+    };
+    let worker = |id: &str, arm: &str, deps: &[&str]| Task {
+        id: id.into(),
+        depends_on: deps.iter().map(|dep| (*dep).into()).collect(),
+        env: BTreeMap::from([("ARM".into(), arm.into())]),
+        ..a.clone()
+    };
+    flow.tasks = vec![
+        a.clone(),
+        Task {
+            optional: true,
+            ..worker("b", "b", &[])
+        },
+        worker("chain", "chain", &["a"]),
+        worker("optional", "join", &["a", "b"]),
+        worker("strict", "join", &["b", "a"]),
+        Task {
+            view: Some("derby".into()),
+            ..worker("derby", "noop", &["b", "a"])
+        },
+    ];
+    let state = run_fixture(&flow, &test.root).await;
+    for id in ["a", "b", "chain", "optional", "derby"] {
+        assert_eq!(
+            state.nodes[id].status,
+            TaskStatus::Done,
+            "{id}: {}",
+            state.nodes[id].stderr
+        );
+    }
+    assert!(state.nodes["optional"]
+        .output
+        .contains("patch did not apply"));
+    assert_eq!(state.nodes["strict"].status, TaskStatus::Failed);
+    assert_eq!(
+        state.nodes["strict"]
+            .metrics
+            .as_ref()
+            .unwrap()
+            .verdict
+            .as_deref(),
+        Some("patch-conflict")
+    );
+    let dir = RunDirs::open(state.out_dir.unwrap());
+    assert!(
+        std::fs::read_to_string(dir.attempt_dir("strict", "r0").join("err.txt"))
+            .unwrap()
+            .contains("patch-conflict")
+    );
+    let chain = std::fs::read_to_string(dir.task_dir("chain").join("result.patch")).unwrap();
+    assert!(chain.contains("+a") && chain.contains("+inherited"));
+    assert_eq!(
+        std::fs::read_to_string(dir.worktree_dir("derby").join("base.txt")).unwrap(),
+        "base\n"
+    );
+}
+
+#[tokio::test]
+async fn retried_worktree_captures_failure_before_reset_and_accepts_fresh_result() {
+    let test = WorktreeFixture::new();
+    let mut flow = git_flow(
+        &test.repo,
+        r#"set -eu
+test "$(cat base.txt)" = base
+test ! -e failed-attempt
+if [ ! -e "$ZORI_TASK_DIR/attempted" ]; then
+  echo failed > base.txt
+  echo leftover > failed-attempt
+  touch "$ZORI_TASK_DIR/attempted"
+  exit 7
+fi
+echo accepted > base.txt
+"#,
+    );
+    flow.tasks[0].id = "retry".into();
+    let state = run_fixture(&flow, &test.root).await;
+    let n = &state.nodes["retry"];
+    assert_eq!(n.status, TaskStatus::Done, "{}", n.stderr);
+    let m = n.metrics.as_ref().unwrap();
+    assert_eq!(
+        (m.attempts, m.retries, m.nudges, m.asks, m.timeouts),
+        (2, 1, 0, 0, 0)
+    );
+    assert!(m.tokens.is_none() && m.cost_usd.is_none());
+    assert_eq!(m.usage_source, "none");
+    let dir = RunDirs::open(state.out_dir.unwrap());
+    let task = dir.task_dir("retry");
+    let failed = std::fs::read_to_string(task.join("r0/changes.patch")).unwrap();
+    let accepted = std::fs::read_to_string(task.join("result.patch")).unwrap();
+    assert!(failed.contains("+failed") && failed.contains("failed-attempt"));
+    assert!(accepted.contains("+accepted") && !accepted.contains("failed-attempt"));
+    assert!(!dir.worktree_dir("retry").join("failed-attempt").exists());
+}
+
+#[test]
+fn worktree_dry_preview_maps_the_git_subdirectory_and_keeps_work_root() {
+    let test = WorktreeFixture::new();
+    let mut flow = git_flow(&test.repo, ":");
+    flow.tasks[0].cwd = Some(test.repo.join("sub"));
+    let (ctx, flag) = preview_paths(&flow, &flow.tasks[0]).unwrap();
+    let work = ctx.work_dir.unwrap();
+    assert!(work.ends_with("<run-id>/worktrees/a-2eb"));
+    assert_eq!(flag.unwrap(), work.join("sub"));
+    assert!(!work.exists());
+}
+
+#[tokio::test]
+async fn worktree_steer_keeps_files_and_a_rerun_archives_uncaptured_edits() {
+    let test = WorktreeFixture::new();
+    let mut flow: Flow = serde_yaml::from_str(
+        r#"
+name: steer-worktree
+watchdog: {retry: 0, nudges: 0, ask: false}
+harnesses:
+  codex:
+    command:
+      - sh
+      - -c
+      - |
+        if test -f marker; then
+          printf 'second\n' >> marker
+          echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
+        else
+          printf 'first\n' > marker
+          echo '{"type":"thread.started","thread_id":"mock-thread"}'
+          echo '{"type":"turn.completed","usage":{"input_tokens":4,"output_tokens":1,"cached_input_tokens":0}}'
+        fi
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"Complete."}}'
+tasks:
+  - {id: agent, harness: codex, in: go}
+"#,
+    )
+    .unwrap();
+    flow.cwd = Some(test.repo.clone());
+    let plan = plan(&flow).unwrap();
+    let (dir, run_id) = artifacts::reserve_run_dir(&test.root, "steer").unwrap();
+    let tracked =
+        TrackedRun::new(flow, plan.clone(), &[], dir.clone(), dir.join("sessions")).unwrap();
+    let emitter = Emitter::new(crate::state::RunState::new(
+        run_id,
+        "steer-worktree".into(),
+        "test.yml".into(),
+        Some(dir),
+        plan.levels,
+        &[("agent".into(), "codex".into(), None, false, vec![])],
+    ));
+    tracked.run_all(&emitter).await;
+    tracked
+        .steer(&emitter, "agent", "continue", None)
+        .await
+        .unwrap();
+    let state = emitter.snapshot();
+    let node = &state.nodes["agent"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    let metrics = node.metrics.as_ref().unwrap();
+    assert_eq!(metrics.attempts, 2);
+    assert_eq!(metrics.usage_source, "codex");
+    let tokens = metrics.tokens.as_ref().unwrap();
+    assert_eq!(
+        (tokens.input, tokens.output, tokens.cached),
+        (9, 3, Some(0))
+    );
+    let dirs = &tracked.art.dirs;
+    let checkout = dirs.worktree_dir("agent");
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("marker")).unwrap(),
+        "first\nsecond\n"
+    );
+
+    std::fs::write(checkout.join("unsaved.txt"), "after last capture\n").unwrap();
+    tracked.rerun(&emitter, "agent").await.unwrap();
+    assert_eq!(emitter.snapshot().nodes["agent"].status, TaskStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("marker")).unwrap(),
+        "first\n"
+    );
+    assert!(!checkout.join("unsaved.txt").exists());
+    let backup = dirs
+        .attempt_dir("agent", "r0-2")
+        .join("before-reset/changes.patch");
+    assert!(std::fs::read_to_string(backup)
+        .unwrap()
+        .contains("+after last capture"));
 }

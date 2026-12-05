@@ -12,16 +12,13 @@ zori-runs/<flow>-<unix-millis>/
                                status/timings/checksums (atomic rewrites)
   state.json                   the ui server's live state (zori ui runs)
   sessions/                    coddy session storage for this run
-  tasks/<task>/work/           the task's isolated working directory
-  tasks/<task>/<attempt>/      one attempt: r0 = first run, later IDs = follow-up attempts
-    prompt.txt  out.txt  err.txt  meta.json
+  worktrees/<task>/             retained Git checkout for the task
+  tasks/<task>/work/             isolated scratch directory
+  tasks/<task>/                 worktree.json, branch, base, result.json, result.patch
+  tasks/<task>/<attempt>/       r0 = first run, later IDs = follow-up attempts
+    prompt.txt  out.txt  err.txt  meta.json  diffstat.json  changes.patch
 ```
 
-* Each task runs **isolated by default**: its process cwd (and the harness's
-  `--cwd`/`-C` flag, always as an absolute path) is `tasks/<task>/work`, so
-  relative output paths land in a separate directory per task. Set `workspace: flow` on
-  a task that must operate directly in the project; an explicit `cwd:` always
-  wins over both.
 * The fully rendered prompt is kept per attempt — the provenance a re-run or
   a future `fork` replays. `meta.json` records the exact argv, env var *names*,
   child exit, supervision verdict, timings, checksums and zori executable
@@ -30,11 +27,59 @@ zori-runs/<flow>-<unix-millis>/
   remains active.
 * Prompts can name paths: `${run.dir}`, `${project.dir}` (the flow `cwd`, or
   zori's own), `${task.dir}`, `${task.work}`, and `${steps.<id>.dir}` — the
-  upstream task's subtree, so a join can read the files its branches wrote
-  (`${steps.a.dir}/work/note.txt`). Children also get `ZORI_RUN_DIR`,
+  upstream task's artifact subtree. Use `${steps.a.dir}/work/note.txt` for an
+  upstream scratch file. Children also get `ZORI_RUN_DIR`,
   `ZORI_TASK_DIR`, `ZORI_TASK_WORK`, `ZORI_PROJECT_DIR` in their env.
 * Run ids are millisecond stamps, monotonic in-process — back-to-back boots
   never share a directory.
+
+### Workspace modes
+
+| `workspace` | Where the task runs |
+|---|---|
+| Omitted (automatic) | In a Git checkout, each task gets its own worktree. Outside Git, each task gets its own scratch directory. If worktree setup fails, Zori uses scratch and records the cause in stderr and `metrics.workspace_fallback`. |
+| `worktree` | Requires Git and fails the task if checkout setup fails. |
+| `task` | Uses `tasks/<task>/work`, with the existing explicit `cwd` override. |
+| `flow` | Runs in place in the task's explicit `cwd`, the flow's `cwd`, or Zori's own directory. |
+
+For a worktree, Zori finds the repository from the task's `cwd`, the flow's
+`cwd`, or Zori's own directory, in that order. An in-repo subdirectory maps
+to the corresponding directory in the worktree. `${task.work}` and
+`ZORI_TASK_WORK` point at the worktree root. Existing flows with
+`workspace: task` or `workspace: flow` keep their cwd rules.
+
+**Commit the shared starting point before running Derby.** Zori pins each
+repository's HEAD in `manifest.json` at admission. The worktrees start at that
+commit even if HEAD moves during the run. Local uncommitted files stay in the
+original checkout. For a regular task, Zori applies completed upstream patches
+in `depends_on` order. A required dependency's conflict fails the node with
+`patch-conflict`. An optional dependency's conflict is reported in the brief
+and the rest of its inputs still apply. Derby and Compare read the separate
+results of their dependencies. A fresh retry recreates the task's starting
+tree and reapplies its inputs. If an interrupted attempt left uncaptured edits,
+Zori saves them under the new attempt's `before-reset/` directory before
+resetting. Steer resumes in the same worktree.
+
+Each worktree attempt records a binary-capable `changes.patch` relative to
+the pinned base, including untracked files Git does not ignore, and
+`diffstat.json` with counts and post-image hunk ranges. The accepted result
+is saved as `result.patch` and `result.json`. Zori records it on the
+`zori/<run-id>/<task>` branch, whose name is saved in the task's artifact
+directory. Apply `result.patch` from the original repository with
+`git apply /path/to/result.patch`, merge the result branch, or restore
+selected paths from it with `git checkout <branch> -- <path>`.
+
+Worktrees, branches and attempts are retained. When discarding a run, remove
+its run directory, then run `git worktree prune --expire now` in each
+affected repository and delete the run's branches tagged with the
+`zori/<run-id>/` prefix. The worktree directory's `README.md` records the
+cleanup commands. An external runs root keeps run artifacts outside the
+project checkout.
+
+The run state API exposes `nodes[<id>].metrics` with elapsed wall seconds,
+attempts, nudges, retries, ASK count, timeouts, the latest verdict, token usage
+and USD cost where reported. Token and cost totals use the available CLI
+events. Unreported values are JSON `null`, displayed as “n/a”.
 
 ## Steer it live: `zori ui`
 
