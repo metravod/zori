@@ -362,6 +362,7 @@ mod tests {
             optional: false,
             cwd: None,
             workspace: None,
+            check: None,
             timeout_secs: None,
             args: vec![],
             env: BTreeMap::new(),

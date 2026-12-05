@@ -310,6 +310,91 @@ pub struct CompareMark {
     pub state: String,
 }
 
+/// Token counts reported by the harness CLI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cached: Option<u64>,
+    pub reasoning: Option<u64>,
+}
+
+impl TokenUsage {
+    pub(crate) fn add(&mut self, usage: Self) {
+        self.input = self.input.saturating_add(usage.input);
+        self.output = self.output.saturating_add(usage.output);
+        add_reported(&mut self.cached, usage.cached, u64::saturating_add);
+        add_reported(&mut self.reasoning, usage.reasoning, u64::saturating_add);
+    }
+}
+
+pub(crate) fn add_reported<T: Copy>(
+    total: &mut Option<T>,
+    reported: Option<T>,
+    add: impl FnOnce(T, T) -> T,
+) {
+    if let Some(value) = reported {
+        *total = Some(total.map_or(value, |prior| add(prior, value)));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskMetrics {
+    pub secs: u64,
+    pub attempts: u32,
+    pub nudges: u32,
+    pub retries: u32,
+    pub asks: u32,
+    pub timeouts: u32,
+    pub verdict: Option<String>,
+    pub tokens: Option<TokenUsage>,
+    pub cost_usd: Option<f64>,
+    pub usage_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_fallback: Option<String>,
+}
+
+impl Default for TaskMetrics {
+    fn default() -> Self {
+        Self {
+            secs: 0,
+            attempts: 0,
+            nudges: 0,
+            retries: 0,
+            asks: 0,
+            timeouts: 0,
+            verdict: None,
+            tokens: None,
+            cost_usd: None,
+            usage_source: "none".into(),
+            workspace_fallback: None,
+        }
+    }
+}
+
+impl TaskMetrics {
+    pub(crate) fn record_usage(
+        &mut self,
+        source: &str,
+        tokens: Option<TokenUsage>,
+        cost: Option<f64>,
+    ) {
+        if tokens.is_some() || cost.is_some() {
+            self.usage_source = if self.usage_source == "none" || self.usage_source == source {
+                source.into()
+            } else {
+                "best-effort".into()
+            };
+        }
+        if let Some(tokens) = tokens {
+            self.tokens
+                .get_or_insert_with(TokenUsage::default)
+                .add(tokens);
+        }
+        add_reported(&mut self.cost_usd, cost, |a, b| a + b);
+    }
+}
+
 /// One DAG node: its identity, status, session handle, transcript and result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskNode {
@@ -354,6 +439,8 @@ pub struct TaskNode {
     /// Present after the compare gate has evaluated a `view: compare` node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<CompareMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<TaskMetrics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptSpan>,
     /// Unix seconds of each watchdog intervention (nudge, retry, extension).
@@ -391,10 +478,62 @@ impl TaskNode {
             questions: Vec::new(),
             proposal: None,
             compare: None,
+            metrics: None,
             attempts: Vec::new(),
             nudges: Vec::new(),
         }
     }
+    pub(crate) fn metrics_mut(&mut self) -> &mut TaskMetrics {
+        self.metrics.get_or_insert_with(|| TaskMetrics {
+            asks: count(self.questions.len()),
+            ..Default::default()
+        })
+    }
+
+    fn fill_metrics(&mut self, now: u64) {
+        if self.metrics.is_none() && self.attempts.is_empty() && !self.status.is_terminal() {
+            return;
+        }
+        let secs = self.attempts.first().map_or(0, |span| {
+            let end = self
+                .finished_at
+                .or_else(|| {
+                    self.status
+                        .is_terminal()
+                        .then(|| {
+                            self.recovered_at.or_else(|| {
+                                self.attempts
+                                    .last()
+                                    .and_then(|a| a.ended_at.or(a.execution_ended_at))
+                            })
+                        })
+                        .flatten()
+                })
+                .unwrap_or(now);
+            end.saturating_sub(span.started_at)
+        });
+        let attempts = count(self.attempts.len());
+        let verdict = self
+            .attempts
+            .iter()
+            .rev()
+            .find_map(|a| a.verdict.clone())
+            .or_else(|| {
+                self.status
+                    .is_terminal()
+                    .then(|| self.status.label().into())
+            });
+        let metrics = self.metrics_mut();
+        metrics.secs = secs;
+        metrics.attempts = attempts;
+        if metrics.verdict.is_none() {
+            metrics.verdict = verdict;
+        }
+    }
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// The whole run: metadata, the level plan, and a node per task.
@@ -534,7 +673,10 @@ pub struct Emitter {
 impl Emitter {
     /// Start an emitter from an initial state. Capacity is bounded; lagging SSE
     /// subscribers that miss snapshots simply refetch via `GET /api/runs/:id`.
-    pub fn new(initial: RunState) -> Self {
+    pub fn new(mut initial: RunState) -> Self {
+        for node in initial.nodes.values_mut() {
+            node.fill_metrics(now_secs());
+        }
         let (tx, _rx) = broadcast::channel(64);
         Emitter {
             state: Arc::new(Mutex::new(initial)),
@@ -580,17 +722,22 @@ impl Emitter {
     /// lock is held, so keep it cheap.
     pub fn mutate<F: FnOnce(&mut RunState) -> T, T>(&self, f: F) -> T {
         let mut st = self.state.lock().unwrap();
-        let before: Vec<(String, TaskStatus)> = st
+        let before: Vec<_> = st
             .nodes
             .iter()
-            .map(|(id, n)| (id.clone(), n.status))
+            .map(|(id, n)| (id.clone(), n.status, n.questions.len()))
             .collect();
         let result = f(&mut st);
         let now = now_secs();
-        for (id, was) in before {
+        for (id, was, questions) in before {
             let Some(n) = st.nodes.get_mut(&id) else {
                 continue;
             };
+            if n.questions.len() > questions && n.metrics.is_some() {
+                let new = count(n.questions.len() - questions);
+                let metrics = n.metrics_mut();
+                metrics.asks = metrics.asks.saturating_add(new);
+            }
             if n.status == was {
                 continue;
             }
@@ -621,6 +768,9 @@ impl Emitter {
             } else {
                 n.finished_at = None;
             }
+        }
+        for node in st.nodes.values_mut() {
+            node.fill_metrics(now);
         }
         st.recompute_status();
         st.updated_at = now;
@@ -821,6 +971,36 @@ mod tests {
         let attempt = &done.nodes["a"].attempts[0];
         assert_eq!(attempt.status.as_deref(), Some("failed"));
         assert_eq!(attempt.ended_at, done.nodes["a"].finished_at);
+    }
+
+    #[test]
+    fn metrics_snapshot_serializes_absent_and_reported_zero_distinctly() {
+        let em = Emitter::new(state());
+        em.start_execution("a", now_secs().saturating_sub(4));
+        em.start_execution("b", now_secs());
+        em.mutate(|s| {
+            s.nodes.get_mut("b").unwrap().metrics_mut().record_usage(
+                "codex",
+                Some(TokenUsage::default()),
+                Some(0.0),
+            );
+        });
+        em.set_status("a", TaskStatus::Done);
+        em.set_status("b", TaskStatus::Done);
+        let snapshot = em.snapshot();
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let a = &json["nodes"]["a"]["metrics"];
+        assert!(a["secs"].as_u64().unwrap() >= 4);
+        assert_eq!(a["attempts"], 1);
+        assert_eq!(a["usage_source"], "none");
+        assert!(a["tokens"].is_null() && a["cost_usd"].is_null());
+        let b = &json["nodes"]["b"]["metrics"];
+        assert_eq!(b["tokens"]["input"], 0);
+        assert_eq!(b["tokens"]["output"], 0);
+        assert_eq!(b["cost_usd"], 0.0);
+        assert_eq!(b["usage_source"], "codex");
+        let restored: RunState = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.nodes["b"].metrics, snapshot.nodes["b"].metrics);
     }
 
     #[test]

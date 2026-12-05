@@ -21,7 +21,8 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         timeout_secs: None,
         optional: false,
         pos: None,
-        workspace: None,
+        workspace: Some(Workspace::Task),
+        check: None,
         chat: None,
     }
 }
@@ -44,7 +45,8 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         timeout_secs: None,
         optional: false,
         pos: None,
-        workspace: None,
+        workspace: Some(Workspace::Task),
+        check: None,
         chat: None,
     }
 }
@@ -196,7 +198,13 @@ async fn run_all_completes_nodes_in_order() {
 
 /// Build a TrackedRun + Emitter for an arbitrary flow (the watchdog
 /// fixtures below need custom prompts/settings per test).
-async fn supervised_fixture(dir: &std::path::Path, flow: Flow) -> (TrackedRun, Emitter) {
+async fn supervised_fixture(dir: &std::path::Path, mut flow: Flow) -> (TrackedRun, Emitter) {
+    // The watchdog fixtures test process behavior in the legacy workspace.
+    // Give their YAML task literals a non-Git base instead of inheriting the
+    // source checkout that happens to be running cargo test.
+    if flow.cwd.is_none() {
+        flow.cwd = Some(dir.to_path_buf());
+    }
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
     let tr = TrackedRun::new(
@@ -727,7 +735,7 @@ harnesses:
     prompt_file_flag: --prompt-file
     command: [sh, -c, 'cat "$1"']
 tasks:
-  - {id: t, harness: filecli, in: hello-prompt-marker}
+  - {id: t, harness: filecli, workspace: task, in: hello-prompt-marker}
 "#,
     )
     .unwrap();
@@ -1106,6 +1114,8 @@ async fn watchdog_nudges_a_clipped_reply() {
         TaskStatus::Done,
         "nudge rescued the reply"
     );
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.attempts, m.nudges, m.retries), (2, 1, 0));
     let roles: Vec<Role> = s.nodes["a"].turns.iter().map(|t| t.role).collect();
     assert_eq!(
         roles,
@@ -1188,6 +1198,9 @@ async fn watchdog_parks_ask_and_answer_resumes() {
         TaskStatus::Pending,
         "barrier holds the dependent"
     );
+    let m = parked.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.attempts, m.asks), (1, 1));
+    assert_eq!(m.verdict.as_deref(), Some("ask"));
     assert_eq!(parked.status, crate::state::RunStatus::Running);
 
     // Answer from the "operator": the human turn lands, the session
@@ -1247,6 +1260,8 @@ async fn watchdog_unattended_auto_answers() {
         "no parking overnight"
     );
     assert_eq!(s.nodes["a"].ask, None);
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.attempts, m.asks, m.nudges), (2, 1, 0));
     let sys: Vec<&str> = s.nodes["a"]
         .turns
         .iter()
@@ -1698,6 +1713,9 @@ async fn tracked_timeout_records_the_reason() {
         s.nodes["a"].stderr
     );
 
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.timeouts, m.attempts), (1, 1));
+    assert!(m.secs >= 2, "{m:?}");
     let manifest: artifacts::Manifest =
         serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
             .unwrap();
@@ -1760,6 +1778,8 @@ async fn watchdog_ask_timeout_fails_the_node() {
         TaskStatus::Skipped,
         "cascade skips the dependent"
     );
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.timeouts, m.asks, m.attempts), (1, 1, 1));
     assert_eq!(s.status, crate::state::RunStatus::Failed);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2064,7 +2084,7 @@ async fn rerun_driver_error_marks_node_failed_not_running() {
     // path never recorded anything, so the node could never be re-run.
     let dir = std::env::temp_dir().join(format!("zori-trk-rerr-{}", now_secs()));
     let flow: Flow = serde_yaml::from_str(
-        "name: zomb\ndefault_timeout_secs: 10\nharnesses:\n  dead:\n    command: [/nonexistent/broken-cmd]\ntasks:\n  - id: a\n    harness: dead\n    in: hi\n",
+        "name: zomb\ndefault_timeout_secs: 10\nharnesses:\n  dead:\n    command: [/nonexistent/broken-cmd]\ntasks:\n  - id: a\n    harness: dead\n    workspace: task\n    in: hi\n",
     )
     .unwrap();
     let plan = plan(&flow).unwrap();

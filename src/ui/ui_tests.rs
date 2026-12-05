@@ -212,6 +212,8 @@ fn task_edit_accepts_leaf_fixes_but_not_topology() {
     fix.in_field = "hi, corrected".into();
     fix.out = Some("shorter answer".into());
     fix.model = None;
+    fix.workspace = Some(crate::config::Workspace::Worktree);
+    fix.check = Some("cargo test".into());
     assert!(validate_task_edit("a", existing, &fix, &f).is_ok());
 
     // Dropping an explicit dep = topology change: rejected.
@@ -283,6 +285,16 @@ fn validate_accepts_a_valid_flow_and_returns_levels() {
     let f = spec("name: x\ntasks:\n  - id: a\n    harness: echo\n    in: hello\n");
     let plan = validate_spec(&f).expect("valid");
     assert_eq!(plan.levels, vec![vec!["a".to_string()]]);
+}
+
+#[test]
+fn validate_check_accepts_commands_and_rejects_blank_or_oversized_values() {
+    let mut flow = spec("name: x\ntasks:\n  - {id: a, harness: echo, in: hello, workspace: worktree, check: cargo test}\n");
+    assert!(validate_spec(&flow).is_ok());
+    for invalid in [String::from("  "), "x".repeat(2001)] {
+        flow.tasks[0].check = Some(invalid);
+        assert!(validate_spec(&flow).unwrap_err().contains("check"));
+    }
 }
 
 #[test]
@@ -565,6 +577,7 @@ tasks:
     );
     for task in &mut flow.tasks {
         task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
     }
     let yaml = spec_to_yaml(&flow).unwrap();
     let path = flows.join("retry.yml");
@@ -650,8 +663,10 @@ tasks:
   - {id: c, harness: probe, model: c, in: third}
 "#,
     );
+    flow.cwd = Some(dir.clone());
     for task in &mut flow.tasks {
         task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
     }
     let yaml = spec_to_yaml(&flow).unwrap();
     let path = dir.join("admission.yml");
@@ -797,9 +812,9 @@ async fn reloaded_interrupted_nodes_are_stale_with_closed_attempt_spans() {
         r#"
 name: recovered
 tasks:
-  - {id: a, harness: echo, in: root}
-  - {id: b, harness: echo, in: middle, depends_on: [a]}
-  - {id: c, harness: echo, in: end, depends_on: [b]}
+  - {id: a, harness: echo, workspace: task, in: root}
+  - {id: b, harness: echo, workspace: task, in: middle, depends_on: [a]}
+  - {id: c, harness: echo, workspace: task, in: end, depends_on: [b]}
 "#,
     )
     .unwrap();
@@ -810,6 +825,7 @@ tasks:
     ])
     .snapshot();
     snapshot.flow_path = flow_path;
+    snapshot.out_dir = Some(run_dir.clone());
     let a = snapshot.nodes.get_mut("a").unwrap();
     a.started_at = Some(100);
     a.attempts.push(crate::state::AttemptSpan {
@@ -885,6 +901,7 @@ tasks:
         run.emitter.snapshot().status,
         crate::state::RunStatus::Completed
     );
+    wait_for_persisted_snapshot(&run.emitter).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1160,8 +1177,10 @@ tasks:
   - {id: join, harness: echo, in: summarize, depends_on: [producer]}
 "#,
     );
+    flow.cwd = Some(dir.clone());
     for task in &mut flow.tasks {
         task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
     }
     let yaml = spec_to_yaml(&flow).unwrap();
     let path = flows.join("live.yml");
@@ -1197,8 +1216,8 @@ tasks:
     // The original graph size does not cap independent live additions
     // when max_parallel is unset.
     let _ack = patch(json!({"add": [
-        {"id": "side-a", "harness": "probe", "model": "side-a", "in": "side", "cwd": dir},
-        {"id": "side-b", "harness": "probe", "model": "side-b", "in": "side", "cwd": dir}
+        {"id": "side-a", "harness": "probe", "model": "side-a", "in": "side", "cwd": dir, "workspace": "flow"},
+        {"id": "side-b", "harness": "probe", "model": "side-b", "in": "side", "cwd": dir, "workspace": "flow"}
     ]}))
     .await
     .unwrap();
@@ -1328,7 +1347,7 @@ harnesses:
     model_flag: --model
     prompt_via: stdin
 tasks:
-  - {{id: work, harness: probe, model: m, in: hi, cwd: {}}}
+  - {{id: work, harness: probe, model: m, in: hi, cwd: {}, workspace: flow}}
 "#,
         b.display()
     ));

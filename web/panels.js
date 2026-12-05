@@ -406,7 +406,16 @@ function Brief({ n }) {
     <label>Expected output (optional)</label>
     <textarea class="inp ta" rows="2" value=${t.out || ''} onInput=${(e) => up({ out: e.target.value || undefined })} placeholder="e.g. findings only, file:line + fix" />
     <label>Working directory</label>
-    <input class="inp" value=${t.cwd || ''} placeholder="workspace rule (task directory or flow)" onInput=${(e) => up({ cwd: e.target.value || undefined })} />
+    <input class="inp" value=${t.cwd || ''} placeholder="Folder within the project" onInput=${(e) => up({ cwd: e.target.value || undefined })} />
+    <label>Workspace</label>
+    <select class="inp" aria-label="Workspace" value=${t.workspace || ''} onChange=${(e) => up({ workspace: e.target.value || undefined })}>
+      <option value="">Automatic</option>
+      <option value="flow">In place</option>
+      <option value="task">Scratch</option>
+      <option value="worktree">Require Git worktree</option>
+    </select>
+    ${t.view === 'derby' && html`<label>Objective check (optional)</label>
+      <input class="inp" aria-label="Objective check" value=${t.check || ''} maxlength="2000" placeholder="cargo test" onInput=${(e) => up({ check: e.target.value || undefined })} />`}
     <label class="ck sw"><input type="checkbox" checked=${!!t.optional} onChange=${() => up({ optional: !t.optional })} /> optional (a failure does not fail the run)</label>
     <div class="row-in">${n.draft
       ? html`<button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run this node</button>`

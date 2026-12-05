@@ -1070,10 +1070,55 @@ pub(crate) fn resume_plan_with_model(
     }
 }
 
+/// Usage from trusted CLI event fields only. Text and tool payloads are never
+/// searched for usage, and absence differs from an explicitly reported zero.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CliUsage {
+    pub tokens: Option<crate::state::TokenUsage>,
+    pub cost_usd: Option<f64>,
+}
+
+impl CliUsage {
+    fn add(&mut self, tokens: Option<crate::state::TokenUsage>, cost: Option<f64>) {
+        if let Some(tokens) = tokens {
+            self.tokens.get_or_insert_with(Default::default).add(tokens);
+        }
+        crate::state::add_reported(&mut self.cost_usd, cost, |a, b| a + b);
+    }
+}
+
+fn event_tokens(
+    input: &serde_json::Value,
+    output: &serde_json::Value,
+    cached: &serde_json::Value,
+    reasoning: &serde_json::Value,
+) -> Option<crate::state::TokenUsage> {
+    Some(crate::state::TokenUsage {
+        input: input.as_u64()?,
+        output: output.as_u64()?,
+        cached: cached.as_u64(),
+        reasoning: reasoning.as_u64(),
+    })
+}
+
+fn model_usage(usage: &serde_json::Value) -> Option<crate::state::TokenUsage> {
+    event_tokens(
+        &usage["input_tokens"],
+        &usage["output_tokens"],
+        &usage["cache_read_input_tokens"],
+        &usage["reasoning_output_tokens"],
+    )
+}
+
+fn usd(value: &serde_json::Value) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
+}
+
 /// A parsed view of `codex exec --json` output: the resume key plus every agent
 /// message, in order. Lines we don't understand are ignored (forward-compat).
 #[derive(Debug, Default, Clone)]
 pub struct CodexEvent {
+    pub(crate) usage: CliUsage,
     pub thread_id: Option<String>,
     pub agent_messages: Vec<String>,
     pub turn_completed: bool,
@@ -1111,6 +1156,16 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexEvent {
             Some("turn.completed") => {
                 ev.turn_completed = true;
                 ev.error = None;
+                let usage = &val["usage"];
+                ev.usage.add(
+                    event_tokens(
+                        &usage["input_tokens"],
+                        &usage["output_tokens"],
+                        &usage["cached_input_tokens"],
+                        &usage["reasoning_output_tokens"],
+                    ),
+                    usd(&usage["cost_usd"]),
+                );
             }
             Some("thread.started") => {
                 // Review (minor): a blank `thread_id` is not a resume key. A
@@ -1155,6 +1210,7 @@ pub fn steerable(conn: &Connector) -> bool {
 /// every agent text part, in order. Unknown lines are ignored (forward-compat).
 #[derive(Debug, Default, Clone)]
 pub struct OpencodeEvent {
+    pub(crate) usage: CliUsage,
     pub session_id: Option<String>,
     pub agent_texts: Vec<String>,
     /// Offset of the final model step within the full transcript.
@@ -1191,6 +1247,17 @@ pub fn parse_opencode_jsonl(stdout: &str) -> OpencodeEvent {
             }
             Some("text" | "tool_use") => ev.stopped = false,
             Some("step_finish") => {
+                let part = &val["part"];
+                let tokens = &part["tokens"];
+                ev.usage.add(
+                    event_tokens(
+                        &tokens["input"],
+                        &tokens["output"],
+                        &tokens["cache"]["read"],
+                        &tokens["reasoning"],
+                    ),
+                    usd(&part["cost"]),
+                );
                 ev.stopped = ev.step_open
                     && val.pointer("/part/reason").and_then(|v| v.as_str()) == Some("stop");
                 ev.step_open = false;
@@ -1244,6 +1311,7 @@ pub fn parse_opencode_jsonl(stdout: &str) -> OpencodeEvent {
 /// Main-conversation text and the terminal result of Claude Code's JSONL stream.
 #[derive(Debug, Default)]
 pub struct ClaudeEvent {
+    pub(crate) usage: CliUsage,
     pub session_id: Option<String>,
     pub agent_texts: Vec<String>,
     pub result: Option<String>,
@@ -1261,6 +1329,7 @@ pub fn parse_claude_jsonl(stdout: &str) -> ClaudeEvent {
         match val["type"].as_str() {
             Some("system") if val["subtype"].as_str() == Some("init") => {}
             Some("assistant") if val["parent_tool_use_id"].is_null() => {
+                ev.usage.add(model_usage(&val["message"]["usage"]), None);
                 if let Some(content) = val.pointer("/message/content").and_then(|v| v.as_array()) {
                     ev.agent_texts.extend(
                         content
@@ -1271,6 +1340,12 @@ pub fn parse_claude_jsonl(stdout: &str) -> ClaudeEvent {
                 }
             }
             Some("result") => {
+                // The result's usage is the turn total. Assistant usage is
+                // a fallback for older or interrupted streams.
+                if let Some(tokens) = model_usage(&val["usage"]) {
+                    ev.usage.tokens = Some(tokens);
+                }
+                ev.usage.cost_usd = usd(&val["total_cost_usd"]);
                 let subtype = val["subtype"].as_str().unwrap_or("unknown result");
                 let result = val["result"].as_str();
                 if subtype != "success" || val["is_error"].as_bool() == Some(true) {
@@ -1310,6 +1385,7 @@ pub fn parse_claude_jsonl(stdout: &str) -> ClaudeEvent {
 /// Unknown records are ignored (forward-compat).
 #[derive(Debug, Default, Clone)]
 pub struct PiEvent {
+    pub(crate) usage: CliUsage,
     /// `id` of the leading `{"type":"session"}` header.
     pub session_id: Option<String>,
     /// Text blocks of each completed assistant message (empty ones skipped).
@@ -1378,6 +1454,16 @@ pub fn parse_pi_jsonl(stdout: &str) -> PiEvent {
                 if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
                     continue;
                 }
+                let usage = &msg["usage"];
+                ev.usage.add(
+                    event_tokens(
+                        &usage["input"],
+                        &usage["output"],
+                        &usage["cacheRead"],
+                        &usage["reasoning"],
+                    ),
+                    usd(&usage["cost"]["total"]),
+                );
                 let text = msg
                     .get("content")
                     .and_then(|c| c.as_array())
@@ -1422,6 +1508,7 @@ pub fn parse_pi_jsonl(stdout: &str) -> PiEvent {
 /// Full assistant messages and the terminal result from Qwen's stream-json.
 #[derive(Debug, Default)]
 pub struct QwenEvent {
+    pub(crate) usage: CliUsage,
     pub session_id: Option<String>,
     pub agent_texts: Vec<String>,
     /// Offset of the final assistant message within the reply.
@@ -1460,6 +1547,7 @@ pub fn parse_qwen_jsonl(stdout: &str) -> QwenEvent {
                 ev.session_id = ev.session_id.or_else(|| id.map(str::to_owned));
             }
             Some("assistant") => {
+                ev.usage.add(model_usage(&value["message"]["usage"]), None);
                 ev.session_id = ev.session_id.or_else(|| id.map(str::to_owned));
                 let start = ev.agent_texts.len();
                 ev.agent_texts.extend(
@@ -1477,6 +1565,10 @@ pub fn parse_qwen_jsonl(stdout: &str) -> QwenEvent {
                 }
             }
             Some("result") => {
+                if let Some(tokens) = model_usage(&value["usage"]) {
+                    ev.usage.tokens = Some(tokens);
+                }
+                ev.usage.cost_usd = usd(&value["total_cost_usd"]);
                 let is_error = value["is_error"].as_bool() == Some(true)
                     || subtype.is_some_and(|s| s == "error" || s.starts_with("error_"));
                 if is_error {
@@ -1534,6 +1626,7 @@ mod resume_tests {
             optional: false,
             pos: None,
             workspace: None,
+            check: None,
             cwd: None,
             timeout_secs: None,
             args: vec![],
@@ -2059,6 +2152,69 @@ not json at all
     }
 
     #[test]
+    fn codex_usage_reads_completed_turns_and_distinguishes_zero_from_missing() {
+        let empty = parse_codex_jsonl(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"I used 0 tokens","usage":{"input_tokens":9,"output_tokens":9}}}"#,
+        );
+        assert!(empty.usage.tokens.is_none() && empty.usage.cost_usd.is_none());
+        let zero = parse_codex_jsonl(
+            r#"{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0}}"#,
+        );
+        assert_eq!(
+            zero.usage.tokens,
+            Some(crate::state::TokenUsage {
+                input: 0,
+                output: 0,
+                cached: Some(0),
+                reasoning: None
+            })
+        );
+        let two = parse_codex_jsonl(concat!(
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":3,"cached_input_tokens":5}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":7,"reasoning_output_tokens":2}}"#
+        ));
+        assert_eq!(
+            two.usage.tokens,
+            Some(crate::state::TokenUsage {
+                input: 30,
+                output: 10,
+                cached: Some(5),
+                reasoning: Some(2)
+            })
+        );
+        assert!(two.usage.cost_usd.is_none());
+    }
+
+    #[test]
+    fn best_effort_usage_uses_terminal_totals_without_double_counting() {
+        let claude = parse_claude_jsonl(concat!(
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":1,"output_tokens":2}}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":5},"total_cost_usd":0.01}"#
+        ));
+        let assistant_only = parse_claude_jsonl(
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":3,"output_tokens":4}}}"#,
+        );
+        let opencode = parse_opencode_jsonl(
+            r#"{"type":"step_finish","part":{"tokens":{"input":3,"output":4,"cache":{"read":5}},"cost":0.01}}"#,
+        );
+        let pi = parse_pi_jsonl(
+            r#"{"type":"message_end","message":{"role":"assistant","usage":{"input":3,"output":4,"cacheRead":5,"cost":{"total":0.01}}}}"#,
+        );
+        let qwen = parse_qwen_jsonl(
+            r#"{"type":"result","subtype":"success","usage":{"input_tokens":3,"output_tokens":4},"total_cost_usd":0.01}"#,
+        );
+        for usage in [claude.usage, opencode.usage, pi.usage, qwen.usage] {
+            let tokens = usage.tokens.unwrap();
+            assert_eq!((tokens.input, tokens.output), (3, 4));
+            assert_eq!(usage.cost_usd, Some(0.01));
+        }
+        assert_eq!(assistant_only.usage.tokens.unwrap().output, 4);
+        assert!(assistant_only.usage.cost_usd.is_none());
+    }
+
+    #[test]
     fn codex_jsonl_parses_thread_and_agent_messages_in_order() {
         let sample = "\
 Reading extra prompt from stdin.
@@ -2426,6 +2582,7 @@ mod tests {
             optional: false,
             pos: None,
             workspace: None,
+            check: None,
             cwd: None,
             timeout_secs: None,
             args: args.iter().map(|s| s.to_string()).collect(),

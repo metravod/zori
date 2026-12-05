@@ -119,7 +119,8 @@ mod tests {
             timeout_secs: None,
             optional: false,
             pos: None,
-            workspace: None,
+            workspace: Some(crate::config::Workspace::Task),
+            check: None,
             chat: None,
         }
     }
