@@ -395,6 +395,27 @@ impl TaskMetrics {
     }
 }
 
+/// One blinded derby arm: the letter the judge saw and the real dependency it
+/// meant. Stored server-side and revealed only in the resolved report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DerbyBlinding {
+    pub letter: String,
+    pub dep: String,
+}
+
+/// The derby gate's durable per-attempt summary. Its shape mirrors the compare
+/// mark, plus the blind arm assignment that must survive reloads and repair
+/// rounds byte-for-byte.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DerbyMark {
+    pub fix_rounds: u32,
+    pub turn: usize,
+    pub unanchored: u32,
+    pub state: String,
+    #[serde(default)]
+    pub blinding: Vec<DerbyBlinding>,
+}
+
 /// One DAG node: its identity, status, session handle, transcript and result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskNode {
@@ -440,6 +461,8 @@ pub struct TaskNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<CompareMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derby: Option<DerbyMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<TaskMetrics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptSpan>,
@@ -478,6 +501,7 @@ impl TaskNode {
             questions: Vec::new(),
             proposal: None,
             compare: None,
+            derby: None,
             metrics: None,
             attempts: Vec::new(),
             nudges: Vec::new(),

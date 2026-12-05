@@ -63,8 +63,12 @@ pub const BUILTIN_PLANNER: &str = include_str!("../skills/zori-planner.md");
 /// `zori-compare` block whose verbatim quotes the server anchors and highlights.
 pub const BUILTIN_COMPARE: &str = include_str!("../skills/zori-compare.md");
 
+/// The derby husky's protocol: blind judgement of real patches, objective
+/// checks and server metrics, with every score tied to resolvable evidence.
+pub const BUILTIN_DERBY: &str = include_str!("../skills/zori-derby.md");
+
 /// Names of the built-in skills, in the order they are listed.
-pub const BUILTINS: &[&str] = &["zori-config", "zori-planner", "zori-compare"];
+pub const BUILTINS: &[&str] = &["zori-config", "zori-planner", "zori-compare", "zori-derby"];
 
 /// Where a skill came from — shown so an operator can tell a store file from
 /// a built-in one at a glance.
@@ -279,6 +283,11 @@ fn builtin_skill(name: &str) -> Option<Skill> {
         "zori-compare" => Some(from_markdown(
             "zori-compare".to_string(),
             BUILTIN_COMPARE,
+            SkillSource::BuiltIn,
+        )),
+        "zori-derby" => Some(from_markdown(
+            "zori-derby".to_string(),
+            BUILTIN_DERBY,
             SkillSource::BuiltIn,
         )),
         _ => None,

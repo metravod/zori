@@ -67,6 +67,7 @@ mod catalog;
 mod chat;
 mod compare;
 mod control;
+mod derby;
 mod guard;
 mod proposal;
 mod router;
@@ -94,6 +95,7 @@ use control::{
     answer, boot_flow, epoch_secs, patch_graph, rerun, rerun_stale, run_flow, slug, steer, stop,
     BootReq,
 };
+use derby::get_derby;
 #[cfg(test)]
 use guard::normalize_host;
 use guard::{boundary_guard, AllowedHosts};

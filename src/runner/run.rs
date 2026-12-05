@@ -424,6 +424,13 @@ impl TrackedRun {
             .cloned()
     }
 
+    fn derby_arm_tasks(&self, task: &Task) -> BTreeMap<String, Task> {
+        task.depends_on
+            .iter()
+            .filter_map(|dep| self.task(dep).map(|t| (dep.clone(), t)))
+            .collect()
+    }
+
     /// Register an operator edit for the task with this id (which must already
     /// exist in the plan — the console validates that before calling).
     pub fn override_task(&self, task: Task) {
@@ -712,14 +719,14 @@ impl TrackedRun {
     /// report. Ordinary nodes keep their transcript — a watchdog auto-retry
     /// boots through the same path and its earlier notes ("exit 1") must stay.
     fn reset_node(&self, emitter: &Emitter, id: &str) {
-        let is_compare = self
-            .task(id)
-            .is_some_and(|t| t.view.as_deref() == Some("compare"));
+        let view = self.task(id).and_then(|t| t.view);
+        let transcript_reset = matches!(view.as_deref(), Some("compare") | Some("derby"));
         emitter.mutate(|st| {
             let n = st.nodes.get_mut(id).expect("claimed node");
             n.session = None;
             n.compare = None;
-            if is_compare {
+            n.derby = None;
+            if transcript_reset {
                 n.turns.clear();
             }
             n.output.clear();
@@ -1134,6 +1141,11 @@ impl TrackedRun {
                         mode = fix;
                         continue;
                     }
+                    if let Some(fix) = self.derby_gate(emitter, task).await {
+                        Self::count_nudge(emitter, &task.id);
+                        mode = fix;
+                        continue;
+                    }
                     break (status, captured);
                 }
             }
@@ -1478,6 +1490,216 @@ impl TrackedRun {
         None
     }
 
+    /// Validate and anchor the newest `zori-derby` block, then spend at most
+    /// two same-session repair turns on missing, invalid or unanchored evidence.
+    /// The node's success/failure remains the agent harness's result; a bad
+    /// machine-readable block never fails the node.
+    pub(super) async fn derby_gate(&self, emitter: &Emitter, task: &Task) -> Option<ExecMode> {
+        if task.view.as_deref() != Some("derby") {
+            return None;
+        }
+        let snap = emitter.snapshot();
+        let node = snap.nodes.get(&task.id)?;
+        let (turn_index, turn) = node
+            .turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, turn)| turn.role == Role::Agent)?;
+
+        let extraction = crate::derby::extract(&turn.text);
+        if extraction.is_none()
+            && node
+                .turns
+                .iter()
+                .take(turn_index)
+                .any(|t| t.role == Role::Agent && crate::derby::extract(&t.text).is_some())
+        {
+            return None;
+        }
+
+        let run_root = self.art.dirs.root().to_path_buf();
+        let arm_tasks = self.derby_arm_tasks(task);
+        let computed = crate::derby::blinding(&snap.run_id, &task.id, &task.depends_on);
+        let blind = node
+            .derby
+            .as_ref()
+            .filter(|mark| !mark.blinding.is_empty())
+            .map(|mark| mark.blinding.clone())
+            .unwrap_or_else(|| computed.clone());
+        let dossier_path = self.art.dirs.task_dir(&task.id).join("derby-dossier.json");
+        let dossier = std::fs::read_to_string(&dossier_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<crate::derby::Dossier>(&text).ok())
+            .filter(|cached| cached.blinding == blind)
+            .unwrap_or_else(|| {
+                let (arms, patches) = crate::derby::gather_arms(
+                    &run_root,
+                    &snap,
+                    task,
+                    &self.flow,
+                    &arm_tasks,
+                    &blind,
+                    now_secs(),
+                );
+                let overlap = crate::derby::overlap(
+                    &arms
+                        .iter()
+                        .map(|a| (a.letter.as_str(), a.diff.hunks.as_slice()))
+                        .collect::<Vec<_>>(),
+                );
+                crate::derby::Dossier {
+                    arms,
+                    patches,
+                    overlap,
+                    rubric: crate::derby::effective_rubric(task.in_text()),
+                    blinding: blind.clone(),
+                    check: crate::derby::ReportCheck {
+                        command: task.check.clone(),
+                        timeout_secs: crate::derby::DEFAULT_CHECK_SECS,
+                        ran: task.check.as_deref().is_some_and(|c| !c.trim().is_empty()),
+                    },
+                }
+            });
+        let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
+
+        let mut unanchored = Vec::new();
+        let request;
+        let mut mark_state = crate::compare::CompareState::Missing;
+        match extraction {
+            None => {
+                request = crate::derby::FixRequest::NoBlock;
+            }
+            Some(ex) => match crate::derby::parse(ex.block, &letters, &dossier.rubric) {
+                Ok(block) => {
+                    let (_, _, bad) = crate::derby::resolve(&block, &dossier);
+                    mark_state = if bad.is_empty() {
+                        crate::compare::CompareState::Ok
+                    } else {
+                        crate::compare::CompareState::Partial
+                    };
+                    unanchored = bad.clone();
+                    request = if bad.is_empty() {
+                        crate::derby::FixRequest::Anchors(Vec::new())
+                    } else {
+                        crate::derby::FixRequest::Anchors(bad)
+                    };
+                }
+                Err(errors) => {
+                    mark_state = crate::compare::CompareState::Invalid;
+                    request = crate::derby::FixRequest::Errors(errors);
+                }
+            },
+        }
+
+        let prior_fix = node.derby.as_ref().map(|mark| mark.fix_rounds).unwrap_or(0);
+        let resumable_here = resumable(&node.session);
+        let session = node.session.clone();
+        let issue_count = match &request {
+            crate::derby::FixRequest::NoBlock => 1,
+            crate::derby::FixRequest::Errors(errors) => errors.len(),
+            crate::derby::FixRequest::Anchors(items) => items.len(),
+        };
+        if issue_count == 0 {
+            emitter.mutate(|st| {
+                if let Some(n) = st.nodes.get_mut(&task.id) {
+                    n.derby = Some(crate::state::DerbyMark {
+                        fix_rounds: prior_fix,
+                        turn: turn_index,
+                        unanchored: 0,
+                        state: mark_state.as_str().to_string(),
+                        blinding: blind.clone(),
+                    });
+                }
+            });
+            return None;
+        }
+
+        let repair = prior_fix < crate::derby::MAX_DERBY_FIXES && resumable_here;
+        let fix_rounds = if repair { prior_fix + 1 } else { prior_fix };
+        let fix_text = repair.then(|| crate::derby::fix_instruction(&request));
+        if repair {
+            emitter.append_turn(
+                &task.id,
+                Role::System,
+                format!(
+                    "[zori] derby block needs fixing — {} unresolved item(s) (round {}/{})",
+                    issue_count,
+                    fix_rounds,
+                    crate::derby::MAX_DERBY_FIXES
+                ),
+            );
+        }
+        emitter.mutate(|st| {
+            if let Some(n) = st.nodes.get_mut(&task.id) {
+                n.derby = Some(crate::state::DerbyMark {
+                    fix_rounds,
+                    turn: turn_index,
+                    unanchored: unanchored.len() as u32,
+                    state: mark_state.as_str().to_string(),
+                    blinding: blind.clone(),
+                });
+            }
+        });
+        if let Some(text) = fix_text {
+            return Some(ExecMode::Resume(session.expect("resumable checked"), text));
+        }
+        None
+    }
+
+    /// Render a derby first-run prompt: interpolate the operator text as usual,
+    /// replace the standard `# <dependency>` sections with the deterministic
+    /// blind dossier, then keep skills, output spec and protocol in their usual
+    /// closing positions.
+    fn render_derby_prompt(
+        &self,
+        task: &Task,
+        outputs: &HashMap<String, String>,
+        ctx: &PromptCtx,
+        preamble: Option<&str>,
+        skills: Option<&str>,
+        dossier: &crate::derby::Dossier,
+    ) -> Result<String> {
+        let mut bare = task.clone();
+        bare.depends_on.clear();
+        bare.out = None;
+        let mut s = render_prompt(&bare, &self.inputs, outputs, ctx, None, None)?;
+        s.push_str(&crate::derby::prompt_sections(
+            dossier,
+            self.art.dirs.root(),
+        ));
+        if let Some(sk) = skills.map(str::trim).filter(|p| !p.is_empty()) {
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str("\n\n");
+            s.push_str(sk);
+            s.push('\n');
+        }
+        if let Some(out) = task
+            .out
+            .as_ref()
+            .map(|o| o.trim())
+            .filter(|o| !o.is_empty())
+        {
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str("\n# Output\n");
+            s.push_str(out);
+            s.push('\n');
+        }
+        if let Some(pre) = preamble.map(str::trim).filter(|p| !p.is_empty()) {
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push('\n');
+            s.push_str(pre);
+            s.push('\n');
+        }
+        Ok(s)
+    }
+
     async fn wait_for_answers(
         &self,
         emitter: &Emitter,
@@ -1751,6 +1973,39 @@ impl TrackedRun {
             ));
         }
 
+        // A derby judge never sees the standard dependency sections. Before
+        // its first spawn zori runs the objective check in every arm worktree
+        // and freezes the blind dossier; repair turns reuse the same session
+        // and therefore the same frozen evidence.
+        let derby_dossier =
+            if task.view.as_deref() == Some("derby") && matches!(mode, ExecMode::FirstRun { .. }) {
+                let snap = emitter.snapshot();
+                let arm_tasks = self.derby_arm_tasks(task);
+                Some(
+                    crate::derby::prepare_dossier(
+                        self.art.dirs.root(),
+                        &snap.run_id,
+                        &task.id,
+                        task,
+                        &self.flow,
+                        &snap,
+                        &arm_tasks,
+                        now_secs(),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+        if let Some(dossier) = &derby_dossier {
+            // The dossier is frozen for the whole attempt: repair resumes in
+            // later t* attempt directories must judge the same evidence rather
+            // than re-running checks or re-reading a moving arm artifact.
+            if let Ok(bytes) = serde_json::to_vec_pretty(dossier) {
+                let _ = tokio::fs::write(task_dir.join("derby-dossier.json"), bytes).await;
+            }
+        }
+
         // The scripted harnesses — `echo` (test probe) and `prompt` (the
         // starting block) — run no process; `prompt` shares the path because
         // its output is likewise just the rendered prompt. The whole steer
@@ -1773,14 +2028,24 @@ impl TrackedRun {
                 ExecMode::FirstRun {
                     outputs,
                     operator_context,
-                } => render_prompt(
-                    task,
-                    &self.inputs,
-                    outputs,
-                    &ctx,
-                    operator_context.as_deref(),
-                    skills.as_deref(),
-                )?,
+                } => match &derby_dossier {
+                    Some(dossier) => self.render_derby_prompt(
+                        task,
+                        outputs,
+                        &ctx,
+                        operator_context.as_deref(),
+                        skills.as_deref(),
+                        dossier,
+                    )?,
+                    None => render_prompt(
+                        task,
+                        &self.inputs,
+                        outputs,
+                        &ctx,
+                        operator_context.as_deref(),
+                        skills.as_deref(),
+                    )?,
+                },
                 ExecMode::Resume(_, human) => human.clone(),
                 ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
             };
@@ -1884,14 +2149,24 @@ impl TrackedRun {
                     (None, None) => None,
                 };
                 let skills = skill_block(&self.flow, task)?;
-                let prompt = render_prompt(
-                    task,
-                    &self.inputs,
-                    outputs,
-                    &ctx,
-                    extra.as_deref(),
-                    skills.as_deref(),
-                )?;
+                let prompt = match &derby_dossier {
+                    Some(dossier) => self.render_derby_prompt(
+                        task,
+                        outputs,
+                        &ctx,
+                        extra.as_deref(),
+                        skills.as_deref(),
+                        dossier,
+                    )?,
+                    None => render_prompt(
+                        task,
+                        &self.inputs,
+                        outputs,
+                        &ctx,
+                        extra.as_deref(),
+                        skills.as_deref(),
+                    )?,
+                };
                 let mut sp = connectors::plan(&conn, task, &prompt, flag_cwd.as_deref())?;
                 // Coddy: mint a fixed session id and isolate it so a sibling
                 // task in the same cwd can never be the "most recent".
