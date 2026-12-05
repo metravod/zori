@@ -8,6 +8,7 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("app.js", include_str!("../../web/app.js")),
     ("canvas.js", include_str!("../../web/canvas.js")),
     ("compare.js", include_str!("../../web/compare.js")),
+    ("derby.js", include_str!("../../web/derby.js")),
     ("graph.js", include_str!("../../web/graph.js")),
     ("husky.js", include_str!("../../web/husky.js")),
     ("icons.js", include_str!("../../web/icons.js")),
@@ -161,6 +162,7 @@ fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs/:id/events", get(events))
         .route("/api/runs/:id/transcript/:node", get(transcript))
         .route("/api/runs/:id/compare/:node", get(get_compare))
+        .route("/api/runs/:id/derby/:node", get(get_derby))
         .route("/api/runs/:id/steer", post(steer))
         .route("/api/runs/:id/answer", post(answer))
         .route("/api/runs/:id/rerun", post(rerun))

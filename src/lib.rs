@@ -19,6 +19,7 @@ pub mod compare;
 pub mod config;
 pub mod connectors;
 pub mod dag;
+pub mod derby;
 pub mod fleet;
 pub mod husky;
 pub mod models;

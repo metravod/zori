@@ -1,0 +1,35 @@
+diff --git a/README.md b/README.md
+index 0396f42dcd01c3807e280a1efedb8e9e401c7857..868fc49801ef666f51b64025be83493b8929e822 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,3 @@
+ # Desk exports
+ 
+ Run the exporter once per queue.
+-Use UTF-8 when saving the CSV.
+diff --git a/labels.py b/labels.py
+index ac3cd6e7b9f3a4464ad9fa5fcc747ee03cfdec60..e07aa8857c4b5cd094347fb2ea4104d103d0b593 100644
+--- a/labels.py
++++ b/labels.py
+@@ -5,4 +5,9 @@ from collections.abc import Iterable
+ 
+ def export_labels(labels: Iterable[str]) -> str:
+     """Format a sequence of labels for one export cell."""
+-    return ", ".join(labels)
++    result = []
++    for raw in labels:
++        label = raw.strip()
++        if label and label.lower() not in [item.lower() for item in result]:
++            result.append(label)
++    return ", ".join(result)
+diff --git a/test_labels.py b/test_labels.py
+index 69a7ba4b1c7246630ea03d02ba53b6a36c9deafb..475bb06fd3e579a08dd032c6ce6a6ca7edaa7f1c 100644
+--- a/test_labels.py
++++ b/test_labels.py
+@@ -9,3 +9,6 @@ class LabelTests(unittest.TestCase):
+ 
+     def test_empty_export(self):
+         self.assertEqual(export_labels([]), "")
++
++    def test_trim_and_deduplicate(self):
++        self.assertEqual(export_labels([" Bug ", "bug", "", "Docs"]), "Bug, Docs")

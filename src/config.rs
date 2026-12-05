@@ -100,14 +100,13 @@ pub struct Task {
     /// Per-task working directory; overrides the flow `cwd`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    /// Where this task's file side-effects land. `task` (default): an isolated
-    /// `<run>/tasks/<id>/work/` dir created per task, so parallel agents never
-    /// clobber each other or the repo, and a fork can attribute state. `flow`:
-    /// the pre-isolation behaviour — the process cwd is the flow `cwd` (or
-    /// zori's), for tasks that must operate directly in the project. An
-    /// explicit `cwd:` still wins over both.
+    /// Worktree by default inside Git, with the legacy scratch fallback.
+    /// Explicit task/flow modes preserve their previous cwd rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+    /// Objective check command used by a Derby node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     /// Per-task timeout in seconds; overrides `default_timeout_secs`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -202,11 +201,24 @@ pub enum Workspace {
     /// The flow's cwd (or zori's own cwd) — the pre-isolation behaviour,
     /// for tasks that must edit the project in place.
     Flow,
+    /// A dedicated Git worktree at this run's pinned base.
+    Worktree,
 }
 
 /// serde helper: omit a bool that is just the default `false`.
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+pub(crate) fn validate_check(task: &Task) -> anyhow::Result<()> {
+    if let Some(check) = &task.check {
+        anyhow::ensure!(
+            !check.trim().is_empty() && check.chars().count() <= 2000,
+            "task '{}': check must contain 1–2000 characters and cannot be blank",
+            task.id
+        );
+    }
+    Ok(())
 }
 
 impl Task {

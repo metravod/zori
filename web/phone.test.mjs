@@ -102,6 +102,15 @@ eq('idea pushes a detail on the node analysis', phoneTop(ideaNav), { v: 'analysi
 eq('idea crumb names its analysis', crumbLabel(ideaNav.stacks.runs, 'runs', 'x'), 'Analysis');
 eq('back from an idea restores analysis', phonePopNav(ideaNav), analysisNav);
 eq('back from analysis restores node', phonePopNav(analysisNav), nodeNav);
+// A derby view carries a node, so a second node's report must stack rather
+// than be deduped away (review: "Open derby" on a second node was a no-op).
+const derbyNav = phonePushNav(nodeNav, { v: 'derby', node: 'judge' });
+const derbyOther = phonePushNav(derbyNav, { v: 'derby', node: 'other' });
+eq('a second derby node stacks instead of deduping', phoneTop(derbyOther), { v: 'derby', node: 'other' });
+eq('the second derby stacks on the first', derbyOther.stacks.runs,
+  [...nodeNav.stacks.runs, { v: 'derby', node: 'judge' }, { v: 'derby', node: 'other' }]);
+eq('re-opening the same derby node does not grow the stack', phoneTop(phonePushNav(derbyOther, { v: 'derby', node: 'other' })), { v: 'derby', node: 'other' });
+eq('back from the second derby restores the first', phonePopNav(derbyOther), derbyNav);
 eq('run crumb names the tab', crumbLabel([{ v: 'run' }], 'launch', 'x'), 'Launch');
 {
   const t0 = 1_000_000;

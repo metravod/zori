@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "worktree.rs"]
+mod worktree;
+pub(super) use worktree::PatchConflict;
+use worktree::{Checkout, Repo, Worktrees};
+
 /// Everything the artifact layer needs while a run executes: the run's
 /// directory tree, its manifest, and the project dir agents are pointed at.
 /// Bundled once per run and cloned into each spawned task.
@@ -8,6 +13,7 @@ pub struct RunArtifacts {
     pub dirs: RunDirs,
     pub manifest: ManifestStore,
     pub project_dir: Option<PathBuf>,
+    worktrees: Worktrees,
 }
 
 impl RunArtifacts {
@@ -24,11 +30,14 @@ impl RunArtifacts {
         let run_id = dirs.run_id();
         let manifest = Self::init_manifest(&dirs, &run_id, flow, plan, inputs)?;
         let project_dir = project_dir_of(flow);
-        Ok(RunArtifacts {
+        let art = RunArtifacts {
             dirs,
             manifest,
             project_dir,
-        })
+            worktrees: Worktrees::default(),
+        };
+        art.worktrees.pin_flow(&art, flow);
+        Ok(art)
     }
 
     fn init_manifest(
@@ -56,18 +65,6 @@ impl RunArtifacts {
     }
 }
 
-/// Resolve where a task's process runs and what its harness cwd flag says:
-/// an explicit `task.cwd` wins (flag mirrors it, as always); otherwise
-/// `workspace: task` (the default) runs in the task's isolated work dir and
-/// tells the harness so; `workspace: flow` keeps the pre-isolation behaviour
-/// (the flow cwd / zori cwd, no flag).
-///
-/// Both returned paths are ABSOLUTE. The child is spawned with its process
-/// cwd already set to this directory, and harnesses resolve their cwd flag
-/// (`-C` for codex, `--cwd` for coddy) relative to their own process cwd —
-/// a relative flag therefore doubles the path and the CLI dies instantly with
-/// ENOENT (the live zori-review failure of 2026-11-17: codex was pointed at
-/// `<work>/zori-runs/<run>/tasks/<id>/work`, which never exists).
 pub(crate) fn effective_cwd(
     flow_cwd: &Option<PathBuf>,
     task: &Task,
@@ -77,22 +74,176 @@ pub(crate) fn effective_cwd(
         let abs = artifacts::absolute(c);
         return Ok((abs.clone(), Some(abs)));
     }
-    match task.workspace.unwrap_or(Workspace::Task) {
-        Workspace::Task => {
-            let w = work.context("workspace: task needs the run's work dir")?;
-            let abs = artifacts::absolute(w);
-            Ok((abs.clone(), Some(abs)))
+    if task.workspace == Some(Workspace::Flow) {
+        return Ok((base_dir(flow_cwd, task), None));
+    }
+    let abs = artifacts::absolute(work.context("workspace: task needs the run's work dir")?);
+    Ok((abs.clone(), Some(abs)))
+}
+
+fn base_dir(flow_cwd: &Option<PathBuf>, task: &Task) -> PathBuf {
+    task.cwd.as_deref().or(flow_cwd.as_deref()).map_or_else(
+        || std::env::current_dir().unwrap_or_default(),
+        artifacts::absolute,
+    )
+}
+
+pub(super) fn inherits_patches(task: &Task) -> bool {
+    // Analysis nodes compare independent results, including competing edits.
+    !matches!(task.view.as_deref(), Some("compare" | "derby"))
+}
+
+fn wants_worktree(task: &Task) -> bool {
+    matches!(task.workspace, None | Some(Workspace::Worktree))
+}
+
+pub(super) struct AttemptWorkspace {
+    pub cwd: PathBuf,
+    pub flag: Option<PathBuf>,
+    pub work: PathBuf,
+    pub checkout: Option<Checkout>,
+    pub fallback: Option<String>,
+    pub skipped_patches: Vec<String>,
+}
+
+pub(super) struct Captured {
+    checkout: Checkout,
+    attempt_dir: PathBuf,
+}
+
+impl Captured {
+    pub(super) async fn publish(self, task_dir: PathBuf) -> Result<()> {
+        tokio::task::spawn_blocking(move || self.checkout.publish(&task_dir, &self.attempt_dir))
+            .await
+            .context("publishing worktree result")?
+    }
+}
+
+pub(super) async fn capture(
+    checkout: Option<Checkout>,
+    attempt_dir: &Path,
+) -> Result<Option<Captured>> {
+    let Some(checkout) = checkout else {
+        return Ok(None);
+    };
+    let attempt_dir = attempt_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        checkout.capture(&attempt_dir)?;
+        Ok(Some(Captured {
+            checkout,
+            attempt_dir,
+        }))
+    })
+    .await
+    .context("capturing worktree result")?
+}
+
+impl RunArtifacts {
+    pub(super) async fn prepare_workspace(
+        &self,
+        flow_cwd: Option<PathBuf>,
+        task: Task,
+        deps: Vec<(String, bool)>,
+        fresh: bool,
+        attempt_dir: PathBuf,
+    ) -> Result<AttemptWorkspace> {
+        let art = self.clone();
+        tokio::task::spawn_blocking(move || {
+            art.prepare(&flow_cwd, &task, deps, fresh, &attempt_dir)
+        })
+        .await
+        .context("workspace worker")?
+    }
+
+    fn prepare(
+        &self,
+        flow_cwd: &Option<PathBuf>,
+        task: &Task,
+        deps: Vec<(String, bool)>,
+        fresh: bool,
+        attempt_dir: &Path,
+    ) -> Result<AttemptWorkspace> {
+        let task_dir = self.dirs.task_dir(&task.id);
+        let work = self.dirs.work_dir(&task.id);
+        let saved = if fresh {
+            None
+        } else {
+            worktree::saved_mode(&task_dir)?
+        };
+        // Steer pre-worktree runs and fallback attempts in their original cwd.
+        let use_worktree = if fresh {
+            wants_worktree(task)
+        } else {
+            saved.as_ref().is_some_and(|mode| mode.mode == "worktree")
+        };
+        let legacy_resume = !fresh && saved.is_none();
+        let mut fallback = saved.and_then(|mode| mode.fallback);
+        if use_worktree {
+            let base = base_dir(flow_cwd, task);
+            let checkout = match self.worktrees.probe(&base) {
+                Ok(Some(repo)) => self
+                    .worktrees
+                    .prepare(self, task, repo, fresh, attempt_dir)
+                    .map(Some),
+                Ok(None) if fresh && task.workspace.is_none() => Ok(None),
+                Ok(None) => Err(anyhow!("{} is not inside a Git repository", base.display())),
+                Err(error) => Err(error),
+            };
+            match checkout {
+                Ok(Some(checkout)) => {
+                    let skipped_patches = if fresh {
+                        checkout.apply_dependencies(&self.dirs, deps)?
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(AttemptWorkspace {
+                        cwd: checkout.cwd.clone(),
+                        flag: Some(checkout.cwd.clone()),
+                        work: checkout.root.clone(),
+                        checkout: Some(checkout),
+                        fallback: None,
+                        skipped_patches,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) if fresh && task.workspace.is_none() => {
+                    fallback = Some(format!("{error:#}"))
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Workspace::Flow => {
-            let base = flow_cwd
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_default();
-            // Same tilde/relative treatment as the other branches (review F05):
-            // a flow with `cwd: ~/x` and `workspace: flow` otherwise spawns in
-            // the literal `<zori>/~/x`.
-            Ok((artifacts::absolute(&base), None))
+        let mode = if task.workspace == Some(Workspace::Flow) {
+            "flow"
+        } else {
+            "task"
+        };
+        let (cwd, flag) = if fallback.is_some() || (task.workspace.is_none() && !legacy_resume) {
+            // Under auto mode cwd selects a repo to isolate from. If there is
+            // no worktree, fall back to isolated scratch even with task.cwd.
+            let abs = artifacts::absolute(&work);
+            (abs.clone(), Some(abs))
+        } else {
+            effective_cwd(flow_cwd, task, Some(&work))?
+        };
+        if fresh {
+            worktree::record_legacy(&task_dir, mode, fallback.as_deref())?;
+            // The previous result still exists under its attempt directory.
+            for name in ["result.patch", "result.json"] {
+                match std::fs::remove_file(task_dir.join(name)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
+        Ok(AttemptWorkspace {
+            cwd,
+            flag,
+            work,
+            checkout: None,
+            fallback,
+            skipped_patches: vec![],
+        })
     }
 }
 
@@ -111,32 +262,67 @@ pub(super) fn project_dir_of(flow: &Flow) -> Option<PathBuf> {
     }
 }
 
-/// Review M10: the preview ctx and the `-C`/`--cwd` flag [`dry_run`] would
-/// show. A dry run has no tree, so the paths are built in the *shape* the
-/// real run gets (`<runs-root>/<run-id>/tasks/<id>[/work]`, the run id left
-/// as a literal placeholder), and the cwd choice goes through the very same
-/// [`effective_cwd`] the drivers use. Previously dry-run interpolated with an
-/// empty ctx — any `${task.work}` / `${run.dir}` / `${task.dir}` /
-/// `${project.dir}` died with "unknown reference" — and passed only
-/// `task.cwd` as the flag, so a default codex task's printed argv silently
-/// lost its `-C`: the preview claimed a command that would never run.
-pub(super) fn dry_preview(flow: &Flow, task: &Task) -> (PromptCtx, Option<PathBuf>) {
+/// Resolve the same workspace shape without creating a checkout or pinning HEAD.
+pub(super) fn preview_paths(flow: &Flow, task: &Task) -> Result<(PromptCtx, Option<PathBuf>)> {
     let run_dir = artifacts::runs_root().join("<run-id>");
-    let task_dir = run_dir
-        .join("tasks")
-        .join(artifacts::sanitize_component(&task.id));
-    let work_dir = task_dir.join("work");
-    // The task-workspace branch (the only one that can error) gets its work
-    // dir, so the Err arm is unreachable by construction.
-    let (_cwd, flag_cwd) = effective_cwd(&flow.cwd, task, Some(&work_dir))
-        .expect("dry preview always supplies a work dir");
-    (
+    let dirs = RunDirs::open(run_dir.clone());
+    let base = base_dir(&flow.cwd, task);
+    let repo = if wants_worktree(task) {
+        match Repo::probe(&base) {
+            Err(error) if task.workspace.is_none() => {
+                eprintln!(
+                    "warning: {}",
+                    workspace_stderr(String::new(), Some(&format!("{error:#}")))
+                );
+                None
+            }
+            result => result?,
+        }
+    } else {
+        None
+    };
+    let (work_dir, flag_cwd) = if let Some(repo) = repo {
+        let root = artifacts::absolute(&dirs.worktree_dir(&task.id));
+        let cwd = repo.map_cwd(&root);
+        (root, Some(cwd))
+    } else {
+        anyhow::ensure!(
+            task.workspace != Some(Workspace::Worktree),
+            "{} is not inside a Git repository",
+            base.display()
+        );
+        let work = dirs.work_dir(&task.id);
+        let flag = if task.workspace.is_none() {
+            Some(artifacts::absolute(&work))
+        } else {
+            effective_cwd(&flow.cwd, task, Some(&work))?.1
+        };
+        (work, flag)
+    };
+    Ok((
         PromptCtx {
             run_dir: Some(run_dir),
-            task_dir: Some(task_dir),
+            task_dir: Some(dirs.task_dir(&task.id)),
             work_dir: Some(work_dir),
             project_dir: project_dir_of(flow),
         },
         flag_cwd,
-    )
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn dry_preview(flow: &Flow, task: &Task) -> (PromptCtx, Option<PathBuf>) {
+    preview_paths(flow, task).expect("preview paths")
+}
+
+pub(super) fn workspace_stderr(stderr: String, fallback: Option<&str>) -> String {
+    if let Some(reason) = fallback {
+        if stderr.is_empty() {
+            format!("Git worktree unavailable, using scratch: {reason}")
+        } else {
+            format!("{stderr}\nGit worktree unavailable, using scratch: {reason}")
+        }
+    } else {
+        stderr
+    }
 }

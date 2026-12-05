@@ -21,7 +21,8 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         timeout_secs: None,
         optional: false,
         pos: None,
-        workspace: None,
+        workspace: Some(Workspace::Task),
+        check: None,
         chat: None,
     }
 }
@@ -44,7 +45,8 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         timeout_secs: None,
         optional: false,
         pos: None,
-        workspace: None,
+        workspace: Some(Workspace::Task),
+        check: None,
         chat: None,
     }
 }
@@ -196,7 +198,13 @@ async fn run_all_completes_nodes_in_order() {
 
 /// Build a TrackedRun + Emitter for an arbitrary flow (the watchdog
 /// fixtures below need custom prompts/settings per test).
-async fn supervised_fixture(dir: &std::path::Path, flow: Flow) -> (TrackedRun, Emitter) {
+async fn supervised_fixture(dir: &std::path::Path, mut flow: Flow) -> (TrackedRun, Emitter) {
+    // The watchdog fixtures test process behavior in the legacy workspace.
+    // Give their YAML task literals a non-Git base instead of inheriting the
+    // source checkout that happens to be running cargo test.
+    if flow.cwd.is_none() {
+        flow.cwd = Some(dir.to_path_buf());
+    }
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
     let tr = TrackedRun::new(
@@ -727,7 +735,7 @@ harnesses:
     prompt_file_flag: --prompt-file
     command: [sh, -c, 'cat "$1"']
 tasks:
-  - {id: t, harness: filecli, in: hello-prompt-marker}
+  - {id: t, harness: filecli, workspace: task, in: hello-prompt-marker}
 "#,
     )
     .unwrap();
@@ -1106,6 +1114,8 @@ async fn watchdog_nudges_a_clipped_reply() {
         TaskStatus::Done,
         "nudge rescued the reply"
     );
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.attempts, m.nudges, m.retries), (2, 1, 0));
     let roles: Vec<Role> = s.nodes["a"].turns.iter().map(|t| t.role).collect();
     assert_eq!(
         roles,
@@ -1188,6 +1198,9 @@ async fn watchdog_parks_ask_and_answer_resumes() {
         TaskStatus::Pending,
         "barrier holds the dependent"
     );
+    let m = parked.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.attempts, m.asks), (1, 1));
+    assert_eq!(m.verdict.as_deref(), Some("ask"));
     assert_eq!(parked.status, crate::state::RunStatus::Running);
 
     // Answer from the "operator": the human turn lands, the session
@@ -1247,6 +1260,8 @@ async fn watchdog_unattended_auto_answers() {
         "no parking overnight"
     );
     assert_eq!(s.nodes["a"].ask, None);
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.attempts, m.asks, m.nudges), (2, 1, 0));
     let sys: Vec<&str> = s.nodes["a"]
         .turns
         .iter()
@@ -1698,6 +1713,9 @@ async fn tracked_timeout_records_the_reason() {
         s.nodes["a"].stderr
     );
 
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.timeouts, m.attempts), (1, 1));
+    assert!(m.secs >= 2, "{m:?}");
     let manifest: artifacts::Manifest =
         serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
             .unwrap();
@@ -1760,6 +1778,8 @@ async fn watchdog_ask_timeout_fails_the_node() {
         TaskStatus::Skipped,
         "cascade skips the dependent"
     );
+    let m = s.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!((m.timeouts, m.asks, m.attempts), (1, 1, 1));
     assert_eq!(s.status, crate::state::RunStatus::Failed);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2064,7 +2084,7 @@ async fn rerun_driver_error_marks_node_failed_not_running() {
     // path never recorded anything, so the node could never be re-run.
     let dir = std::env::temp_dir().join(format!("zori-trk-rerr-{}", now_secs()));
     let flow: Flow = serde_yaml::from_str(
-        "name: zomb\ndefault_timeout_secs: 10\nharnesses:\n  dead:\n    command: [/nonexistent/broken-cmd]\ntasks:\n  - id: a\n    harness: dead\n    in: hi\n",
+        "name: zomb\ndefault_timeout_secs: 10\nharnesses:\n  dead:\n    command: [/nonexistent/broken-cmd]\ntasks:\n  - id: a\n    harness: dead\n    workspace: task\n    in: hi\n",
     )
     .unwrap();
     let plan = plan(&flow).unwrap();
@@ -3239,5 +3259,246 @@ async fn rerun_of_a_compare_node_resets_the_fix_budget_and_transcript() {
     .unwrap();
     assert_eq!(report.state, crate::compare::CompareState::Partial);
     assert_eq!(report.fixes.sent, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf {
+    let blind = crate::derby::blinding("sup-1", "derby", &["a".into(), "b".into()]);
+    let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
+    let rubric = crate::derby::default_rubric();
+    let mut approaches = Vec::new();
+    let mut scores = Vec::new();
+    let mut verdicts = Vec::new();
+    for (i, assignment) in blind.iter().enumerate() {
+        let quote = if correct_on_fix {
+            format!("say {}", assignment.dep)
+        } else {
+            format!("missing quote {}", assignment.dep)
+        };
+        approaches.push(serde_json::json!({
+            "id": format!("ap-{i}"),
+            "arm": assignment.letter,
+            "title": format!("{} approach", assignment.dep),
+            "anchor": {"kind":"quote","quote":quote}
+        }));
+        for criterion in &rubric {
+            scores.push(serde_json::json!({
+                "arm": assignment.letter,
+                "criterion": criterion.key,
+                "score": if criterion.key == "task-solved" { 1 } else { 2 },
+                "evidence": {"kind":"metric","metric":"check.exit_code"},
+                "note": "fixture"
+            }));
+        }
+        verdicts.push(serde_json::json!({
+            "arm": assignment.letter,
+            "score": 7,
+            "strengths": ["fixture strength"],
+            "weaknesses": ["fixture limitation"]
+        }));
+    }
+    let valid = serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "arms": letters,
+        "rubric": rubric,
+        "approaches": approaches,
+        "scores": scores,
+        "verdicts": verdicts,
+        "difference": {"exists": false, "answer": "No difference in this fixture."}
+    }))
+    .unwrap();
+    let mut first: serde_json::Value = serde_json::from_str(&valid).unwrap();
+    first["approaches"][0]["anchor"]["quote"] = "this passage does not exist".into();
+    let path = dir.join("derbycli.sh");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/bin/sh
+if grep -q 'FULL corrected' "$2"; then
+cat <<'REPLY'
+corrected analysis
+
+```zori-derby
+{valid}
+```
+REPLY
+else
+cat <<'REPLY'
+first derby analysis
+
+```zori-derby
+{first}
+```
+REPLY
+fi
+"#
+        ),
+    )
+    .unwrap();
+    path
+}
+
+async fn derby_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = derby_harness_script(dir, false);
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "derbycli".to_string(),
+        crate::config::HarnessOverride {
+            transcript_chat: Some(true),
+            command: Some(vec!["sh".into(), script.display().to_string()]),
+            prompt_via: Some(PromptVia::File),
+            prompt_file_flag: Some("--prompt-file".into()),
+            ..Default::default()
+        },
+    );
+    let mut derby = echo_task("derby", &["a", "b"]);
+    derby.harness = "derbycli".into();
+    derby.in_field = "judge these".into();
+    derby.view = Some("derby".into());
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(0),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "derby-gate".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(10),
+        max_parallel: Some(1),
+        tasks: vec![echo_task("a", &[]), echo_task("b", &[]), derby],
+    };
+    supervised_fixture(dir, flow).await
+}
+
+#[tokio::test]
+async fn derby_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("derby-gate-ok"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = derby_harness_script(&dir, true);
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "derbycli".to_string(),
+        crate::config::HarnessOverride {
+            transcript_chat: Some(true),
+            command: Some(vec!["sh".into(), script.display().to_string()]),
+            prompt_via: Some(PromptVia::File),
+            prompt_file_flag: Some("--prompt-file".into()),
+            ..Default::default()
+        },
+    );
+    let mut derby = echo_task("derby", &["a", "b"]);
+    derby.harness = "derbycli".into();
+    derby.in_field = "judge these".into();
+    derby.view = Some("derby".into());
+    let flow = Flow {
+        skills: vec![],
+        skills_dirs: vec![],
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(0),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "derby-gate".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(10),
+        max_parallel: Some(1),
+        tasks: vec![echo_task("a", &[]), echo_task("b", &[]), derby],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let state = em.snapshot();
+    let node = &state.nodes["derby"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    let mark = node.derby.as_ref().expect("derby mark recorded");
+    assert_eq!(mark.fix_rounds, 1);
+    assert_eq!(mark.state, "ok");
+    // The correction is schema-valid, but quotes are deliberately unanchored in
+    // the no-artifact echo fixture only when correct_on_fix is false. Here the
+    // final reply is valid and must have consumed exactly one repair round.
+    assert!(node.turns.iter().any(|t| t.role == Role::System
+        && t.text.contains("derby block needs fixing")
+        && t.text.contains("round 1/2")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn derby_gate_exhausts_two_fix_rounds_and_still_settles_done() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("derby-gate-exhausted"));
+    let (tr, em) = derby_gate_fixture(&dir).await;
+    tr.run_all(&em).await;
+    let state = em.snapshot();
+    let node = &state.nodes["derby"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Done,
+        "a bad block never fails the node"
+    );
+    let mark = node.derby.as_ref().expect("derby mark recorded");
+    assert_eq!(mark.fix_rounds, crate::derby::MAX_DERBY_FIXES);
+    assert_eq!(mark.state, "partial");
+    assert_eq!(mark.unanchored, 2);
+    let rounds = node
+        .turns
+        .iter()
+        .filter(|t| t.role == Role::System && t.text.contains("derby block needs fixing"))
+        .count();
+    assert_eq!(rounds, 2, "exactly the bounded two fix requests");
+    assert_eq!(mark.blinding.len(), 2);
+    assert!(mark
+        .blinding
+        .iter()
+        .all(|b| b.letter == "A" || b.letter == "B"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rerun_of_a_derby_node_resets_the_fix_budget_and_transcript() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("derby-gate-rerun"));
+    let (tr, em) = derby_gate_fixture(&dir).await;
+    tr.run_all(&em).await;
+    let before = em.snapshot();
+    let first = &before.nodes["derby"];
+    assert_eq!(
+        first.derby.as_ref().unwrap().fix_rounds,
+        crate::derby::MAX_DERBY_FIXES
+    );
+    assert_eq!(
+        first.turns.iter().filter(|t| t.role == Role::Agent).count(),
+        3,
+        "the exhausted first run records three agent turns"
+    );
+
+    tr.rerun(&em, "derby").await.unwrap();
+
+    let state = em.snapshot();
+    let node = &state.nodes["derby"];
+    assert_eq!(node.status, TaskStatus::Done);
+    assert_eq!(
+        node.turns.iter().filter(|t| t.role == Role::Agent).count(),
+        3,
+        "the rerun re-records its own transcript instead of appending to the stale one"
+    );
+    let mark = node.derby.as_ref().expect("derby mark recorded");
+    assert_eq!(mark.fix_rounds, crate::derby::MAX_DERBY_FIXES);
+    assert_eq!(mark.state, "partial");
+    assert_eq!(mark.unanchored, 2);
+    let rounds = node
+        .turns
+        .iter()
+        .filter(|t| t.role == Role::System && t.text.contains("derby block needs fixing"))
+        .count();
+    assert_eq!(
+        rounds, 2,
+        "the fresh attempt gets its own bounded two fix requests"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

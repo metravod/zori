@@ -1,0 +1,2 @@
+Kept the first trimmed spelling in an ordered list. A separate set tracks folded keys.
+Regression coverage uses a generator with blanks and Unicode duplicates.

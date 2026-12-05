@@ -1,6 +1,6 @@
 import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
-import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
+import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
   openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
@@ -180,7 +180,7 @@ function HuskyForm({ s, initial, otherNames, lockName, onApply, onCancel }) {
     <label>Arguments (JSON) <textarea class="inp ta" rows="2" value=${args} onInput=${(e) => { setArgs(e.target.value); setError(''); }} /></label>
     <label>Environment (JSON) <textarea class="inp ta" rows="2" value=${env} onInput=${(e) => { setEnv(e.target.value); setError(''); }} /></label>
     <label>View <select class="inp" value=${draft.view || ''} onChange=${(e) => change({ view: e.target.value || null })}>
-      <option value="">Default</option><option value="compare">Compare</option>
+      <option value="">Default</option><option value="compare">Compare</option><option value="derby">Derby</option>
     </select></label>
     ${error && html`<div class="husky-error" role="alert">${error}</div>`}
     <div class="row-in"><button type="button" class="btn" onClick=${onCancel}>Cancel</button><button class="btn pri" type="submit">Apply</button></div>
@@ -188,7 +188,7 @@ function HuskyForm({ s, initial, otherNames, lockName, onApply, onCancel }) {
 }
 
 function chosenDrop(husky, drop) {
-  if (husky.view !== 'compare' || S.sel.length < 2) return drop;
+  if (!['compare', 'derby'].includes(husky.view) || S.sel.length < 2) return drop;
   const selected = nodes().filter((node) => S.sel.includes(node.id));
   if (selected.length < 2) return drop;
   const ys = selected.map((node) => node.y);
@@ -251,7 +251,7 @@ function FleetHuskies({ s, tabs }) {
         return html`<div class="husky-item" key=${husky.name}>
           <button class=${'fl husky-preset' + (editing ? ' fleet-choice' : '')} disabled=${s.fleetBusy || (editing && husky.builtin)}
             title=${husky.description || husky.name} onPointerDown=${onPointerDown} onClick=${onClick}>
-            <${Icon} n=${husky.view === 'compare' ? 'compare' : 'fleet'} s=${15} />
+            <${Icon} n=${['compare', 'derby'].includes(husky.view) ? husky.view : 'fleet'} s=${15} />
             <span class="husky-copy">
               <span class="husky-title"><strong>${husky.name}</strong>
                 ${husky.builtin && html`<span class="dim">built-in</span>`}
@@ -406,7 +406,16 @@ function Brief({ n }) {
     <label>Expected output (optional)</label>
     <textarea class="inp ta" rows="2" value=${t.out || ''} onInput=${(e) => up({ out: e.target.value || undefined })} placeholder="e.g. findings only, file:line + fix" />
     <label>Working directory</label>
-    <input class="inp" value=${t.cwd || ''} placeholder="workspace rule (task directory or flow)" onInput=${(e) => up({ cwd: e.target.value || undefined })} />
+    <input class="inp" value=${t.cwd || ''} placeholder="Folder within the project" onInput=${(e) => up({ cwd: e.target.value || undefined })} />
+    <label>Workspace</label>
+    <select class="inp" aria-label="Workspace" value=${t.workspace || ''} onChange=${(e) => up({ workspace: e.target.value || undefined })}>
+      <option value="">Automatic</option>
+      <option value="flow">In place</option>
+      <option value="task">Scratch</option>
+      <option value="worktree">Require Git worktree</option>
+    </select>
+    ${t.view === 'derby' && html`<label>Objective check (optional)</label>
+      <input class="inp" aria-label="Objective check" value=${t.check || ''} maxlength="2000" placeholder="cargo test" onInput=${(e) => up({ check: e.target.value || undefined })} />`}
     <label class="ck sw"><input type="checkbox" checked=${!!t.optional} onChange=${() => up({ optional: !t.optional })} /> optional (a failure does not fail the run)</label>
     <div class="row-in">${n.draft
       ? html`<button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run this node</button>`
@@ -439,7 +448,7 @@ const nodeDrafts = new Map();
 export const nodeDraftKey = (runId, id, qid) => `${runId || ''}:${id}:${qid ?? ''}`;
 // `phone`: full-screen node screen — no prev/next/✕, Transcript/Output/Brief
 // order, node actions above a one-line composer.
-export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
+export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onOpenDerby = openDerby }) {
   const id = s.sel[0], n = nodes(s).find((x) => x.id === id);
   const [tab, setTab] = useState('Transcript');
   const [msg, setMsg] = useState('');
@@ -484,6 +493,7 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis }) {
       ${note && html`<span title=${note.title}>${note.text}</span>`}</div>
     <div class="tabs">${(phone ? ['Transcript', 'Output', 'Brief'] : ['Transcript', 'Brief', 'Output']).map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
+    ${tab === 'Transcript' && n.task?.view === 'derby' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenDerby(id)}><${Icon} n="derby" /> Open derby</button></div>`}
     <div class="np-scroll">
       <div class=${'np-body' + (tab === 'Transcript' ? ' np-log' : '')} ref=${bodyRef} onScroll=${tail.onScroll}>
         ${tab === 'Transcript' && html`<${Transcript} n=${n} compact=${phone} failActions=${phone ? null : html`<${RerunMenu} n=${n} split />`} />`}

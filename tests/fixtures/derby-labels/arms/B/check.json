@@ -1,0 +1,15 @@
+{
+  "command": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-v"
+  ],
+  "timeout_s": 10,
+  "exit_code": 0,
+  "timed_out": false,
+  "elapsed_ms": 73,
+  "log_tail": "test_casefold_and_first_spelling (test_contract.ExportContract) ... ok\ntest_generator_and_order (test_contract.ExportContract) ... ok\ntest_ignores_empty_labels (test_contract.ExportContract) ... ok\ntest_blank_and_repeated_labels (test_folding.FoldingTests) ... ok\ntest_full_case_fold (test_folding.FoldingTests) ... ok\ntest_empty_export (test_labels.LabelTests) ... ok\ntest_preserves_order (test_labels.LabelTests) ... ok\n\n----------------------------------------------------------------------\nRan 7 tests in 0.001s\n\nOK"
+}

@@ -3,7 +3,7 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus,
-  openRun, openAnalysis, closeAnalysis, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet } from './store.js';
+  openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
 import { levels } from './graph.js';
@@ -11,6 +11,7 @@ import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons
 import { Version } from './version.js';
 
 export const PHONE_TABS = ['inbox', 'runs', 'launch', 'planner', 'fleet'];
+const STACK_VIEWS = ['run', 'node', 'analysis', 'derby'];
 const TAB_DEFS = [
   ['inbox', 'Inbox', 'inbox'], ['runs', 'Runs', 'runs'], ['launch', 'Launch', 'play'],
   ['planner', 'Planner', 'planner'], ['fleet', 'Fleet', 'fleet'],
@@ -25,14 +26,19 @@ export function normalizePhoneNav(m) {
   if (!m || typeof m !== 'object') return base;
   const tab = PHONE_TABS.includes(m.tab) ? m.tab : base.tab;
   const stacks = { ...base.stacks };
-  for (const t of PHONE_TABS) if (Array.isArray(m.stacks?.[t])) stacks[t] = m.stacks[t].filter((e) => e && ['run', 'node', 'analysis'].includes(e.v));
+  for (const t of PHONE_TABS) if (Array.isArray(m.stacks?.[t])) stacks[t] = m.stacks[t].filter((e) => e && STACK_VIEWS.includes(e.v));
   return { tab, stacks };
 }
 export function phonePushNav(m, entry) {
   const nav = normalizePhoneNav(m), cur = nav.stacks[nav.tab];
-  if (!entry || !['run', 'node', 'analysis'].includes(entry.v)) return nav;
+  if (!entry || !STACK_VIEWS.includes(entry.v)) return nav;
   const prev = cur[cur.length - 1];
-  if (prev?.v === entry.v && (entry.v !== 'analysis' || (prev.node === entry.node && prev.idea === entry.idea))) return nav;
+  // Same view on the same subject is a no-op; a different subject must stack.
+  // `derby` carries a node like `analysis` does, so the comparison keys on the
+  // fields rather than on the view name — deduping every same-view push made
+  // "Open derby" on a second node a silent no-op (review).
+  if (prev?.v === entry.v && (entry.node === undefined
+    || (prev.node === entry.node && prev.idea === entry.idea))) return nav;
   return { ...nav, stacks: { ...nav.stacks, [nav.tab]: [...cur, entry] } };
 }
 export function phoneTabNav(m, tab, root = false) {
@@ -115,6 +121,7 @@ export function crumbLabel(stack, tab, run) {
   if (!prev) return TAB_LABEL[tab] || tab;
   if (prev.v === 'run') return run;
   if (prev.v === 'analysis') return 'Analysis';
+  if (prev.v === 'derby') return 'Derby';
   return 'Node';
 }
 
@@ -189,7 +196,10 @@ function applyBack(next) {
       set({ analysis: { ...a, idea: entry.idea || null, view: entry.idea || !a.report ? 'idea' : 'report' } });
     }
   }
-  set({ m: next });
+  const leavingDerby = phoneTop(S.m)?.v === 'derby' && S.derby && phoneTop(next)?.v !== 'derby';
+  const judge = leavingDerby && S.derby.node;
+  set({ m: next, ...(judge && phoneTop(next)?.v === 'node' ? { sel: [judge], selEdge: null } : {}) });
+  if (leavingDerby) closeDerby();
 }
 let historyWired = false;
 export function wirePhoneHistory() {
@@ -211,6 +221,7 @@ export function initPhoneMode() {
     if (S.narrow !== mq.matches) set({ narrow: mq.matches });
     if (mq.matches) {
       replaceHist(S.m);
+      if (S.derby && !S.m.stacks[S.m.tab].some((e) => e.v === 'derby' && e.node === S.derby.node)) pushPhone({ v: 'derby', node: S.derby.node });
       if (S.analysis && phoneTop(S.m)?.v !== 'analysis') {
         pushPhone({ v: 'analysis', node: S.analysis.node });
         if (S.analysis.idea) pushPhone({ v: 'analysis', node: S.analysis.node, idea: S.analysis.idea });
@@ -356,10 +367,15 @@ function PhoneScreen({ s, nav, parts }) {
   const top = phoneTop(nav);
   if (top?.v === 'run') return html`<${PhoneRun} s=${s} parts=${parts} />`;
   const open = (node) => { openAnalysis(node); pushPhone({ v: 'analysis', node }); };
-  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone onOpenAnalysis=${open} /></div>`;
+  const openDerbyView = (node) => { openDerby(node); pushPhone({ v: 'derby', node }); };
+  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone onOpenAnalysis=${open} onOpenDerby=${openDerbyView} /></div>`;
   if (top?.v === 'analysis') {
     const Analysis = parts.Analysis;
     return s.analysis?.node === top.node && html`<${Analysis} key=${top.node} s=${s} phone />`;
+  }
+  if (top?.v === 'derby') {
+    const Derby = parts.Derby;
+    return s.derby?.node === top.node && html`<${Derby} key=${top.node} s=${s} phone />`;
   }
   if (nav.tab === 'inbox') return html`<${PhoneInbox} s=${s} />`;
   if (nav.tab === 'runs') return html`<div class="phone-panel"><${Runs} s=${s} onOpenRun=${openPhoneRun} onNewCanvas=${openPhoneDraft} /></div>`;
@@ -374,8 +390,10 @@ export function Phone({ s, parts }) {
   const nav = normalizePhoneNav(s.m), top = phoneTop(nav), count = attention().length;
   // Discard entries whose node no longer belongs to this run.
   useEffect(() => {
+    if (phoneTop(S.m) !== top) return;
     const gone = top?.v === 'node' ? !S.sel[0] || !nodes().some((n) => n.id === S.sel[0])
-      : top?.v === 'analysis' ? S.analysis?.node !== top.node || !S.snap?.nodes?.[top.node] : false;
+      : top?.v === 'analysis' ? S.analysis?.node !== top.node || !S.snap?.nodes?.[top.node]
+      : top?.v === 'derby' ? S.derby?.node !== top.node || !S.snap?.nodes?.[top.node] : false;
     if (gone) {
       const next = phonePopNav(S.m);
       set({ m: next });

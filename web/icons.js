@@ -15,6 +15,7 @@ const P = {
   play: '<path d="M7 5l11 7-11 7z"/>', stop: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
   compare: '<path d="M8 3v14M5 14l3 3 3-3M16 21V7M13 10l3-3 3 3"/>',
+  derby: '<path d="M5 21V4"/><path d="M5 4h14l-3.5 5L19 14H5"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/>', plus: '<path d="M12 5v14M5 12h14"/>', minus: '<path d="M5 12h14"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>', check: '<path d="M5 12l5 5 9-10"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',

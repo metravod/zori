@@ -1,0 +1,32 @@
+diff --git a/labels.py b/labels.py
+index ac3cd6e7b9f3a4464ad9fa5fcc747ee03cfdec60..721ae039b6ca6235d9037ca0e77ae5ddc0a9741a 100644
+--- a/labels.py
++++ b/labels.py
+@@ -5,4 +5,9 @@ from collections.abc import Iterable
+ 
+ def export_labels(labels: Iterable[str]) -> str:
+     """Format a sequence of labels for one export cell."""
+-    return ", ".join(labels)
++    unique = {}
++    for raw in labels:
++        label = raw.strip()
++        if label:
++            unique.setdefault(label.casefold(), label)
++    return ", ".join(unique.values())
+diff --git a/test_folding.py b/test_folding.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1fe74bd4adfe3c470f54f9fca1d26c220b8fa8f
+--- /dev/null
++++ b/test_folding.py
+@@ -0,0 +1,11 @@
++import unittest
++
++from labels import export_labels
++
++
++class FoldingTests(unittest.TestCase):
++    def test_blank_and_repeated_labels(self):
++        self.assertEqual(export_labels([" ", " Kiwi", "KIWI ", "Fig"]), "Kiwi, Fig")
++
++    def test_full_case_fold(self):
++        self.assertEqual(export_labels(["Straße", "STRASSE"]), "Straße")

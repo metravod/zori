@@ -78,7 +78,7 @@ impl StopFlag {
 /// node flag AND bumps the epoch, so `fired()` only needs to listen on the
 /// node and shutdown flags. The epoch check also denies an admission made
 /// with a run-stop already pending.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct StopSet {
     pub(crate) node: StopFlag,
     pub(crate) epoch: u64,

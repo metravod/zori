@@ -424,6 +424,13 @@ impl TrackedRun {
             .cloned()
     }
 
+    fn derby_arm_tasks(&self, task: &Task) -> BTreeMap<String, Task> {
+        task.depends_on
+            .iter()
+            .filter_map(|dep| self.task(dep).map(|t| (dep.clone(), t)))
+            .collect()
+    }
+
     /// Register an operator edit for the task with this id (which must already
     /// exist in the plan — the console validates that before calling).
     pub fn override_task(&self, task: Task) {
@@ -712,14 +719,14 @@ impl TrackedRun {
     /// report. Ordinary nodes keep their transcript — a watchdog auto-retry
     /// boots through the same path and its earlier notes ("exit 1") must stay.
     fn reset_node(&self, emitter: &Emitter, id: &str) {
-        let is_compare = self
-            .task(id)
-            .is_some_and(|t| t.view.as_deref() == Some("compare"));
+        let view = self.task(id).and_then(|t| t.view);
+        let transcript_reset = matches!(view.as_deref(), Some("compare") | Some("derby"));
         emitter.mutate(|st| {
             let n = st.nodes.get_mut(id).expect("claimed node");
             n.session = None;
             n.compare = None;
-            if is_compare {
+            n.derby = None;
+            if transcript_reset {
                 n.turns.clear();
             }
             n.output.clear();
@@ -833,13 +840,7 @@ impl TrackedRun {
                     Ok(())
                 }
                 Err(e) => {
-                    tracked.finish_node(
-                        &emitter,
-                        &claim,
-                        TaskStatus::Failed,
-                        Some(format!("driver error: {e:#}")),
-                        false,
-                    );
+                    tracked.finish_node(&emitter, &claim, TaskStatus::Failed, Some(&e), false);
                     Err(e)
                 }
             }
@@ -853,7 +854,7 @@ impl TrackedRun {
         emitter: &Emitter,
         claim: &NodeClaim,
         status: TaskStatus,
-        error: Option<String>,
+        error: Option<&anyhow::Error>,
         refresh: bool,
     ) {
         let detail = {
@@ -867,7 +868,12 @@ impl TrackedRun {
                     q.closed = true;
                 }
                 if let Some(error) = error {
-                    n.stderr = error;
+                    let metrics = n.metrics_mut();
+                    metrics.verdict = Some(workspace_error_verdict(error).into());
+                    n.stderr = paths::workspace_stderr(
+                        format!("driver error: {error:#}"),
+                        metrics.workspace_fallback.as_deref(),
+                    );
                 } else if status == TaskStatus::Stopped {
                     // Name the real cause — an operator stop or a supervisor
                     // shutdown — and keep whatever the child already printed.
@@ -889,6 +895,24 @@ impl TrackedRun {
                 detail
             })
         };
+        if status == TaskStatus::Done {
+            if let Some(task) = self
+                .task(&claim.id)
+                .filter(|t| t.view.as_deref() == Some("derby"))
+            {
+                let snap = emitter.snapshot();
+                crate::derby::build_report(
+                    &snap.run_id,
+                    &task.id,
+                    &task,
+                    &self.flow,
+                    &snap,
+                    self.art.dirs.root(),
+                    &self.derby_arm_tasks(&task),
+                    now_secs(),
+                );
+            }
+        }
         emitter.emit(RunEvent::Finished(&claim.id, status, &detail));
     }
 
@@ -974,10 +998,10 @@ impl TrackedRun {
         let manual = matches!(mode, ExecMode::Resume(..));
         if !conn.is_agent && conn.id != "echo" {
             let nonce = mode_nonce(&mode, 0);
-            return self
+            let (_, status, captured) = self
                 .exec_once(emitter, task, &mode, &nonce, None, false, stop)
-                .await
-                .map(|(_, status)| status);
+                .await?;
+            return self.publish_result(task, status, captured).await;
         }
         let settings = supervision_settings(&self.flow, task, self.unattended);
         let mut nudges_left = if manual { 0 } else { settings.nudges };
@@ -993,10 +1017,10 @@ impl TrackedRun {
         let mut attempt_no: u32 = 0;
         let mut mode = mode;
 
-        loop {
+        let (status, captured) = loop {
             emitter.set_status(&task.id, TaskStatus::Queued);
             let nonce = mode_nonce(&mode, attempt_no);
-            let (verdict, status) = self
+            let (verdict, status, captured) = self
                 .exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop)
                 .await?;
             let n = &emitter.snapshot().nodes[&task.id];
@@ -1007,32 +1031,36 @@ impl TrackedRun {
             // exited on its own before the stop — while anything unfinished
             // (a parked question) settles `Stopped` through `finish_node`.
             if stop.is_fired() {
-                return Ok(if status.is_terminal() {
-                    status
-                } else {
-                    TaskStatus::Stopped
-                });
+                break (
+                    if status.is_terminal() {
+                        status
+                    } else {
+                        TaskStatus::Stopped
+                    },
+                    captured,
+                );
             }
             // A failed summary must never replay the original task. The last
             // attempt and its partial output are already in the manifest.
             if matches!(mode, ExecMode::CoddySummary { .. }) && verdict != Verdict::Ok {
-                return Ok(status);
+                break (status, captured);
             }
             match verdict {
                 // The process stop verdict ends the drive without another turn.
-                Verdict::Stopped => return Ok(TaskStatus::Stopped),
+                Verdict::Stopped => break (TaskStatus::Stopped, captured),
                 Verdict::CoddyStepLimit(steps) => {
                     let Some(SessionRef::Coddy {
                         sessions_dir,
                         session_id,
                     }) = n.session.clone()
                     else {
-                        return Ok(status);
+                        break (status, captured);
                     };
                     if nudges_left == 0 {
-                        return Ok(status);
+                        break (status, captured);
                     }
                     nudges_left -= 1;
+                    Self::count_nudge(emitter, &task.id);
                     Self::watchdog_note(emitter, &task.id, format!(
                         "[watchdog] Coddy hit its limit of {steps} steps. Requesting the final report in the same session."
                     ));
@@ -1082,11 +1110,14 @@ impl TrackedRun {
                         .wait_for_answers(emitter, &task.id, settings.ask_timeout_secs, stop)
                         .await
                     else {
-                        return Ok(if stop.is_fired() {
-                            TaskStatus::Stopped
-                        } else {
-                            TaskStatus::Failed
-                        });
+                        break (
+                            if stop.is_fired() {
+                                TaskStatus::Stopped
+                            } else {
+                                TaskStatus::Failed
+                            },
+                            captured,
+                        );
                     };
                     // The answer is a fresh planner turn too, so it reasons from
                     // the board the operator holds now (`answer_question` stored
@@ -1098,6 +1129,7 @@ impl TrackedRun {
                 }
                 Verdict::Nudge(kind) if nudges_left > 0 && resumable(&n.session) => {
                     nudges_left -= 1;
+                    Self::count_nudge(emitter, &task.id);
                     Self::watchdog_note(
                         emitter,
                         &task.id,
@@ -1118,17 +1150,44 @@ impl TrackedRun {
                 // node both gates are no-ops.
                 _ => {
                     if let Some(fix) = self.proposal_gate(emitter, task).await {
+                        Self::count_nudge(emitter, &task.id);
                         mode = fix;
                         continue;
                     }
                     if let Some(fix) = self.compare_gate(emitter, task).await {
+                        Self::count_nudge(emitter, &task.id);
                         mode = fix;
                         continue;
                     }
-                    return Ok(status);
+                    if let Some(fix) = self.derby_gate(emitter, task).await {
+                        Self::count_nudge(emitter, &task.id);
+                        mode = fix;
+                        continue;
+                    }
+                    break (status, captured);
                 }
             }
+        };
+        self.publish_result(task, status, captured).await
+    }
+
+    async fn publish_result(
+        &self,
+        task: &Task,
+        status: TaskStatus,
+        captured: Option<paths::Captured>,
+    ) -> Result<TaskStatus> {
+        if let (TaskStatus::Done, Some(captured)) = (status, captured) {
+            captured.publish(self.art.dirs.task_dir(&task.id)).await?;
         }
+        Ok(status)
+    }
+
+    fn count_nudge(emitter: &Emitter, id: &str) {
+        emitter.mutate(|st| {
+            let metrics = st.nodes.get_mut(id).expect("executing node").metrics_mut();
+            metrics.nudges = metrics.nudges.saturating_add(1);
+        });
     }
 
     /// Preserve operator turns in the order they arrived. Answers also appear
@@ -1449,6 +1508,210 @@ impl TrackedRun {
         None
     }
 
+    /// Validate and anchor the newest `zori-derby` block, then spend at most
+    /// two same-session repair turns on missing, invalid or unanchored evidence.
+    /// The node's success/failure remains the agent harness's result; a bad
+    /// machine-readable block never fails the node.
+    pub(super) async fn derby_gate(&self, emitter: &Emitter, task: &Task) -> Option<ExecMode> {
+        if task.view.as_deref() != Some("derby") {
+            return None;
+        }
+        let snap = emitter.snapshot();
+        let node = snap.nodes.get(&task.id)?;
+        let (turn_index, turn) = node
+            .turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, turn)| turn.role == Role::Agent)?;
+
+        let extraction = crate::derby::extract(&turn.text);
+        if extraction.is_none()
+            && node
+                .turns
+                .iter()
+                .take(turn_index)
+                .any(|t| t.role == Role::Agent && crate::derby::extract(&t.text).is_some())
+        {
+            return None;
+        }
+
+        let run_root = self.art.dirs.root().to_path_buf();
+        let arm_tasks = self.derby_arm_tasks(task);
+        let computed = crate::derby::blinding(&snap.run_id, &task.id, &task.depends_on);
+        let blind = node
+            .derby
+            .as_ref()
+            .filter(|mark| !mark.blinding.is_empty())
+            .map(|mark| mark.blinding.clone())
+            .unwrap_or_else(|| computed.clone());
+        let dossier_path = self.art.dirs.task_dir(&task.id).join("derby-dossier.json");
+        let dossier = std::fs::read_to_string(&dossier_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<crate::derby::Dossier>(&text).ok())
+            .filter(|cached| cached.blinding == blind)
+            .unwrap_or_else(|| {
+                let (arms, patches) = crate::derby::gather_arms(
+                    &run_root,
+                    &snap,
+                    task,
+                    &self.flow,
+                    &arm_tasks,
+                    &blind,
+                    now_secs(),
+                );
+                let overlap = crate::derby::overlap(&arms);
+                crate::derby::Dossier {
+                    arms,
+                    patches,
+                    overlap,
+                    rubric: crate::derby::effective_rubric(task.in_text()),
+                    blinding: blind.clone(),
+                    check: crate::derby::ReportCheck {
+                        command: task.check.clone(),
+                        timeout_secs: crate::derby::DEFAULT_CHECK_SECS,
+                        ran: task.check.as_deref().is_some_and(|c| !c.trim().is_empty()),
+                    },
+                }
+            });
+
+        let mut unanchored = Vec::new();
+        let request;
+        let mut mark_state = crate::compare::CompareState::Missing;
+        match extraction {
+            None => {
+                request = crate::derby::FixRequest::NoBlock;
+            }
+            Some(ex) => match crate::derby::parse_dossier_block(ex.block, &dossier) {
+                Ok(block) => {
+                    let (_, _, bad) = crate::derby::resolve(&block, &dossier, &run_root);
+                    mark_state = if bad.is_empty() {
+                        crate::compare::CompareState::Ok
+                    } else {
+                        crate::compare::CompareState::Partial
+                    };
+                    unanchored = bad.clone();
+                    request = if bad.is_empty() {
+                        crate::derby::FixRequest::Anchors(Vec::new())
+                    } else {
+                        crate::derby::FixRequest::Anchors(bad)
+                    };
+                }
+                Err(errors) => {
+                    mark_state = crate::compare::CompareState::Invalid;
+                    request = crate::derby::FixRequest::Errors(errors);
+                }
+            },
+        }
+
+        let prior_fix = node.derby.as_ref().map(|mark| mark.fix_rounds).unwrap_or(0);
+        let resumable_here = resumable(&node.session);
+        let session = node.session.clone();
+        let issue_count = match &request {
+            crate::derby::FixRequest::NoBlock => 1,
+            crate::derby::FixRequest::Errors(errors) => errors.len(),
+            crate::derby::FixRequest::Anchors(items) => items.len(),
+        };
+        if issue_count == 0 {
+            emitter.mutate(|st| {
+                if let Some(n) = st.nodes.get_mut(&task.id) {
+                    n.derby = Some(crate::state::DerbyMark {
+                        fix_rounds: prior_fix,
+                        turn: turn_index,
+                        unanchored: 0,
+                        state: mark_state.as_str().to_string(),
+                        blinding: blind.clone(),
+                    });
+                }
+            });
+            return None;
+        }
+
+        let repair = prior_fix < crate::derby::MAX_DERBY_FIXES && resumable_here;
+        let fix_rounds = if repair { prior_fix + 1 } else { prior_fix };
+        let fix_text = repair.then(|| crate::derby::fix_instruction(&request));
+        if repair {
+            emitter.append_turn(
+                &task.id,
+                Role::System,
+                format!(
+                    "[zori] derby block needs fixing — {} unresolved item(s) (round {}/{})",
+                    issue_count,
+                    fix_rounds,
+                    crate::derby::MAX_DERBY_FIXES
+                ),
+            );
+        }
+        emitter.mutate(|st| {
+            if let Some(n) = st.nodes.get_mut(&task.id) {
+                n.derby = Some(crate::state::DerbyMark {
+                    fix_rounds,
+                    turn: turn_index,
+                    unanchored: unanchored.len() as u32,
+                    state: mark_state.as_str().to_string(),
+                    blinding: blind.clone(),
+                });
+            }
+        });
+        if let Some(text) = fix_text {
+            return Some(ExecMode::Resume(session.expect("resumable checked"), text));
+        }
+        None
+    }
+
+    /// Render a derby first-run prompt: interpolate the operator text as usual,
+    /// replace the standard `# <dependency>` sections with the deterministic
+    /// blind dossier, then keep skills, output spec and protocol in their usual
+    /// closing positions.
+    fn render_derby_prompt(
+        &self,
+        task: &Task,
+        outputs: &HashMap<String, String>,
+        ctx: &PromptCtx,
+        preamble: Option<&str>,
+        skills: Option<&str>,
+        dossier: &crate::derby::Dossier,
+    ) -> Result<String> {
+        let mut bare = task.clone();
+        bare.depends_on.clear();
+        bare.out = None;
+        let mut s = render_prompt(&bare, &self.inputs, outputs, ctx, None, None)?;
+        s.push_str(&crate::derby::prompt_sections(
+            dossier,
+            self.art.dirs.root(),
+        ));
+        if let Some(sk) = skills.map(str::trim).filter(|p| !p.is_empty()) {
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str("\n\n");
+            s.push_str(sk);
+            s.push('\n');
+        }
+        if let Some(out) = task
+            .out
+            .as_ref()
+            .map(|o| o.trim())
+            .filter(|o| !o.is_empty())
+        {
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str("\n# Output\n");
+            s.push_str(out);
+            s.push('\n');
+        }
+        if let Some(pre) = preamble.map(str::trim).filter(|p| !p.is_empty()) {
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push('\n');
+            s.push_str(pre);
+            s.push('\n');
+        }
+        Ok(s)
+    }
+
     async fn wait_for_answers(
         &self,
         emitter: &Emitter,
@@ -1472,6 +1735,7 @@ impl TrackedRun {
             let mut failed = false;
             emitter.mutate(|st| {
                 let n = st.nodes.get_mut(id).expect("executing node");
+                let mut timed_out = false;
                 let mut open: Vec<_> = n.questions.iter_mut().filter(|q| !q.closed).collect();
                 if let Some(q) = open.iter().find(|q| q.answer.is_none()) {
                     n.ask = Some(format!("ASK: {}", q.text));
@@ -1480,6 +1744,7 @@ impl TrackedRun {
                     n.stderr = if self.operator_input_closed.load(Ordering::Relaxed) {
                         "watchdog: operator input closed before an answer".into()
                     } else if expired {
+                        timed_out = true;
                         format!("watchdog: operator answer timed out after {timeout_secs}s")
                     } else {
                         return;
@@ -1500,6 +1765,10 @@ impl TrackedRun {
                     q.closed = true;
                 }
                 n.ask = None;
+                if timed_out {
+                    let metrics = n.metrics_mut();
+                    metrics.timeouts = metrics.timeouts.saturating_add(1);
+                }
             });
             if failed || response.is_some() {
                 return response;
@@ -1587,7 +1856,7 @@ impl TrackedRun {
         supervision: Option<&Settings>,
         supervise_failures: bool,
         stop: &StopSet,
-    ) -> Result<(Verdict, TaskStatus)> {
+    ) -> Result<(Verdict, TaskStatus, Option<paths::Captured>)> {
         let permit = tokio::select! {
             biased;
             _ = stop.fired() => None,
@@ -1596,7 +1865,7 @@ impl TrackedRun {
         let Some(permit) = permit.filter(|_| !stop.is_fired()) else {
             let reason = self.stopped_before_execution();
             self.record_no_execution(emitter, task, TaskStatus::Stopped, &reason);
-            return Ok((Verdict::Stopped, TaskStatus::Stopped));
+            return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
         };
         let conn = connector_for(&self.flow, task)?;
         let timeout = timeout_for(task, self.default_timeout);
@@ -1606,15 +1875,150 @@ impl TrackedRun {
         // fresh attempts, t<secs> per steer/watchdog resume — the old flat
         // nonce-suffixed names, now one directory per attempt).
         let task_dir = self.art.dirs.ensure_task(&task.id)?;
-        let work_dir = self.art.dirs.work_dir(&task.id);
-        let (attempt_dir, nonce) = self.art.dirs.claim_attempt(&task.id, nonce)?;
+        let (attempt_dir, attempt_nonce) = self.art.dirs.claim_attempt(&task.id, nonce)?;
+        let is_retry = nonce.starts_with('r') && nonce != "r0";
+        let nonce = attempt_nonce;
+        let fresh = matches!(mode, ExecMode::FirstRun { .. });
+        let deps = if fresh && paths::inherits_patches(task) {
+            let snap = emitter.snapshot();
+            task.depends_on
+                .iter()
+                .filter_map(|id| {
+                    snap.nodes
+                        .get(id)
+                        .filter(|node| node.status == TaskStatus::Done)
+                        .map(|node| (id.clone(), node.optional))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let workspace = self
+            .art
+            .prepare_workspace(
+                self.flow.cwd.clone(),
+                task.clone(),
+                deps,
+                fresh,
+                attempt_dir.clone(),
+            )
+            .await;
+        let paths::AttemptWorkspace {
+            cwd,
+            flag: flag_cwd,
+            work: work_dir,
+            checkout,
+            fallback,
+            skipped_patches,
+        } = match workspace {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                if fresh {
+                    emitter.mutate(|st| {
+                        st.nodes
+                            .get_mut(&task.id)
+                            .expect("claimed node")
+                            .metrics_mut()
+                            .workspace_fallback = None;
+                    });
+                }
+                tokio::fs::write(attempt_dir.join("err.txt"), format!("{error:#}")).await?;
+                self.art.manifest.record_attempt(
+                    &task.id,
+                    &task.harness,
+                    task.model.clone(),
+                    task.optional,
+                    &nonce,
+                    AttemptRecord {
+                        status: "failed".into(),
+                        error: Some(format!("{error:#}")),
+                        exit_code: None,
+                        started_at: None,
+                        ended_at: Some(now_secs()),
+                        cwd: None,
+                        session: None,
+                        out: None,
+                        details: artifacts::AttemptDetails {
+                            queued_at,
+                            verdict: Some(workspace_error_verdict(&error).into()),
+                            process: None,
+                        },
+                    },
+                );
+                return Err(error);
+            }
+        };
+        emitter.mutate(|st| {
+            let node = st.nodes.get_mut(&task.id).expect("claimed node");
+            node.metrics_mut().workspace_fallback = fallback.clone();
+        });
         let ctx = PromptCtx {
             run_dir: Some(self.art.dirs.root().to_path_buf()),
             task_dir: Some(task_dir.clone()),
             work_dir: Some(work_dir.clone()),
             project_dir: self.art.project_dir.clone(),
         };
-        let (cwd, flag_cwd) = effective_cwd(&self.flow.cwd, task, Some(&work_dir))?;
+        let mode_with_patch_notes = match mode {
+            ExecMode::FirstRun {
+                outputs,
+                operator_context,
+            } if !skipped_patches.is_empty() => {
+                let mut outputs = outputs.clone();
+                for id in skipped_patches {
+                    outputs
+                        .entry(id)
+                        .or_default()
+                        .push_str("\n\n[Zori: this optional dependency's patch did not apply.]");
+                }
+                Some(ExecMode::FirstRun {
+                    outputs,
+                    operator_context: operator_context.clone(),
+                })
+            }
+            _ => None,
+        };
+        let mode = mode_with_patch_notes.as_ref().unwrap_or(mode);
+        if let Some(reason) = &fallback {
+            emitter.emit(RunEvent::Notice(
+                &task.id,
+                &format!("Git worktree unavailable, using scratch: {reason}"),
+            ));
+        }
+
+        // A derby judge never sees the standard dependency sections. Before
+        // its first spawn zori runs the objective check in every arm worktree
+        // and freezes the blind dossier; repair turns reuse the same session
+        // and therefore the same frozen evidence.
+        let derby_dossier =
+            if task.view.as_deref() == Some("derby") && matches!(mode, ExecMode::FirstRun { .. }) {
+                let snap = emitter.snapshot();
+                let arm_tasks = self.derby_arm_tasks(task);
+                Some(
+                    crate::derby::prepare_dossier(
+                        stop,
+                        self.art.dirs.root(),
+                        &snap.run_id,
+                        &task.id,
+                        task,
+                        &self.flow,
+                        &snap,
+                        &arm_tasks,
+                        now_secs(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+        if let Some(dossier) = &derby_dossier {
+            // The dossier is frozen for the whole attempt: repair resumes in
+            // later t* attempt directories must judge the same evidence rather
+            // than re-running checks or re-reading a moving arm artifact.
+            artifacts::write_atomic(
+                &task_dir.join("derby-dossier.json"),
+                &serde_json::to_vec_pretty(dossier)?,
+            )?;
+        }
 
         // The scripted harnesses — `echo` (test probe) and `prompt` (the
         // starting block) — run no process; `prompt` shares the path because
@@ -1638,14 +2042,24 @@ impl TrackedRun {
                 ExecMode::FirstRun {
                     outputs,
                     operator_context,
-                } => render_prompt(
-                    task,
-                    &self.inputs,
-                    outputs,
-                    &ctx,
-                    operator_context.as_deref(),
-                    skills.as_deref(),
-                )?,
+                } => match &derby_dossier {
+                    Some(dossier) => self.render_derby_prompt(
+                        task,
+                        outputs,
+                        &ctx,
+                        operator_context.as_deref(),
+                        skills.as_deref(),
+                        dossier,
+                    )?,
+                    None => render_prompt(
+                        task,
+                        &self.inputs,
+                        outputs,
+                        &ctx,
+                        operator_context.as_deref(),
+                        skills.as_deref(),
+                    )?,
+                },
                 ExecMode::Resume(_, human) => human.clone(),
                 ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
             };
@@ -1675,8 +2089,11 @@ impl TrackedRun {
             let status = attempt_status(&verdict, error.is_some(), supervision);
             let _ = tokio::fs::write(attempt_dir.join("prompt.txt"), &reply).await;
             let _ = tokio::fs::write(attempt_dir.join("out.txt"), &reply).await;
-            let _ =
-                tokio::fs::write(attempt_dir.join("err.txt"), error.as_deref().unwrap_or("")).await;
+            let stderr =
+                paths::workspace_stderr(error.clone().unwrap_or_default(), fallback.as_deref());
+            let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr).await;
+            let captured = paths::capture(checkout, &attempt_dir).await;
+            let unattended_asks = unattended_asks(supervision, &verdict, &reply);
             let ended_at = now_secs();
             let session = Some(SessionRef::Echo);
             self.persist_attempt(
@@ -1714,11 +2131,14 @@ impl TrackedRun {
                         ts: now_secs(),
                     });
                     n.output = reply.clone();
-                    n.stderr = error.unwrap_or_default();
+                    n.stderr = stderr;
+                    let metrics = n.metrics_mut();
+                    metrics.retries += u32::from(is_retry);
+                    metrics.asks = metrics.asks.saturating_add(unattended_asks);
                     commit_attempt(n, status, &verdict, ended_at);
                 }
             });
-            return Ok((verdict, status));
+            return Ok((verdict, status, captured?));
         }
 
         // Build the argv: first-run via plan()+track_args, resume via resume_plan.
@@ -1743,14 +2163,24 @@ impl TrackedRun {
                     (None, None) => None,
                 };
                 let skills = skill_block(&self.flow, task)?;
-                let prompt = render_prompt(
-                    task,
-                    &self.inputs,
-                    outputs,
-                    &ctx,
-                    extra.as_deref(),
-                    skills.as_deref(),
-                )?;
+                let prompt = match &derby_dossier {
+                    Some(dossier) => self.render_derby_prompt(
+                        task,
+                        outputs,
+                        &ctx,
+                        extra.as_deref(),
+                        skills.as_deref(),
+                        dossier,
+                    )?,
+                    None => render_prompt(
+                        task,
+                        &self.inputs,
+                        outputs,
+                        &ctx,
+                        extra.as_deref(),
+                        skills.as_deref(),
+                    )?,
+                };
                 let mut sp = connectors::plan(&conn, task, &prompt, flag_cwd.as_deref())?;
                 // Coddy: mint a fixed session id and isolate it so a sibling
                 // task in the same cwd can never be the "most recent".
@@ -1910,7 +2340,7 @@ impl TrackedRun {
                 None,
                 None,
             );
-            return Ok((Verdict::Stopped, TaskStatus::Stopped));
+            return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
         }
         if matches!(mode, ExecMode::FirstRun { .. }) {
             self.reset_node(emitter, &task.id);
@@ -2020,15 +2450,17 @@ impl TrackedRun {
         if out.started_at.is_none() {
             let reason = self.stopped_before_execution();
             self.record_no_execution(emitter, task, TaskStatus::Stopped, &reason);
-            return Ok((Verdict::Stopped, TaskStatus::Stopped));
+            return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
         }
 
         // Turn the raw capture into (a) what flows downstream and (b) the
         // transcript line. Only assistant text from JSONL goes downstream.
         let mut accepted_warning = None;
+        let mut usage = connectors::CliUsage::default();
         let (agent_reply, final_reply, resolved_session, stream_error) = match conn.id.as_str() {
             "codex" => {
                 let mut ev = connectors::parse_codex_jsonl(&out.stdout);
+                usage = std::mem::take(&mut ev.usage);
                 let error = ev.error.or_else(|| {
                     (!ev.turn_completed && !ev.agent_messages.is_empty())
                         .then(|| "Codex stream ended before turn.completed".to_owned())
@@ -2044,7 +2476,8 @@ impl TrackedRun {
                 )
             }
             "opencode" => {
-                let ev = connectors::parse_opencode_jsonl(&out.stdout);
+                let mut ev = connectors::parse_opencode_jsonl(&out.stdout);
+                usage = std::mem::take(&mut ev.usage);
                 let final_reply = ev.agent_texts[ev.final_step_start..].join("\n\n");
                 let facts = Attempt {
                     reply: &final_reply,
@@ -2079,7 +2512,8 @@ impl TrackedRun {
                 }
             }
             "claude" => {
-                let ev = connectors::parse_claude_jsonl(&out.stdout);
+                let mut ev = connectors::parse_claude_jsonl(&out.stdout);
+                usage = std::mem::take(&mut ev.usage);
                 let error = ev.error.or_else(|| {
                     ((out.success || !ev.agent_texts.is_empty()) && ev.result.is_none())
                         .then(|| "Claude Code stream ended before result".to_owned())
@@ -2094,7 +2528,8 @@ impl TrackedRun {
                 (reply, None, session.or(harness_session), error)
             }
             "pi" => {
-                let ev = connectors::parse_pi_jsonl(&out.stdout);
+                let mut ev = connectors::parse_pi_jsonl(&out.stdout);
+                usage = std::mem::take(&mut ev.usage);
                 let error = ev.error.or_else(|| {
                     if !out.success {
                         return None; // Preserve pi startup errors and the exit status.
@@ -2124,6 +2559,7 @@ impl TrackedRun {
             }
             "qwen" => {
                 let mut ev = connectors::parse_qwen_jsonl(&out.stdout);
+                usage = std::mem::take(&mut ev.usage);
                 let error = ev.error.or_else(|| {
                     (!ev.result_received && out.success)
                         .then(|| "Qwen Code stream ended before its result".to_owned())
@@ -2241,6 +2677,8 @@ impl TrackedRun {
             out.stderr.clone()
         };
 
+        let stderr_final = paths::workspace_stderr(stderr_final, fallback.as_deref());
+        let unattended_asks = unattended_asks(supervision, &verdict, facts.reply);
         // Persist the full captured text, including on timeout:
         // one directory per attempt under the task's subtree, plus the
         // manifest record with the session handle a fork would need to resume.
@@ -2259,6 +2697,7 @@ impl TrackedRun {
         {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }
+        let captured = paths::capture(checkout, &attempt_dir).await;
         let session = resolved_session.clone().or_else(|| {
             emitter
                 .snapshot()
@@ -2307,12 +2746,21 @@ impl TrackedRun {
                 n.output = agent_reply.clone();
                 n.stderr = stderr_final.clone();
                 n.exit_code = out.exit_code;
+                let metrics = n.metrics_mut();
+                metrics.retries += u32::from(is_retry);
+                metrics.asks = metrics.asks.saturating_add(unattended_asks);
+                metrics.timeouts += u32::from(out.timed_out);
+                metrics.record_usage(
+                    if conn.id == "codex" { "codex" } else { "best-effort" },
+                    usage.tokens,
+                    usage.cost_usd,
+                );
                 commit_attempt(n, status, &verdict, ended_at);
                 n.progress.bytes = out.stdout.len();
                 n.progress.activity_events = None;
             }
         });
-        Ok((verdict, status))
+        Ok((verdict, status, captured?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2357,6 +2805,29 @@ impl TrackedRun {
     }
 }
 
+fn workspace_error_verdict(error: &anyhow::Error) -> &'static str {
+    if error.is::<paths::PatchConflict>() {
+        "patch-conflict"
+    } else {
+        "driver-error"
+    }
+}
+
+fn unattended_asks(supervision: Option<&Settings>, verdict: &Verdict, reply: &str) -> u32 {
+    if !supervision.is_some_and(|settings| settings.ask && settings.unattended) {
+        return 0;
+    }
+    let mut fence = None;
+    let count = reply
+        .lines()
+        .filter_map(|line| crate::watchdog::protocol_line(line, &mut fence))
+        .filter_map(crate::watchdog::question_line)
+        .count();
+    u32::try_from(count)
+        .unwrap_or(u32::MAX)
+        .max(u32::from(matches!(verdict, Verdict::Ask(_))))
+}
+
 fn attempt_status(verdict: &Verdict, failed: bool, settings: Option<&Settings>) -> TaskStatus {
     match verdict {
         Verdict::Stopped => TaskStatus::Stopped,
@@ -2372,6 +2843,7 @@ fn commit_attempt(
     verdict: &Verdict,
     ended_at: u64,
 ) {
+    node.metrics_mut().verdict = Some(verdict_label(verdict).into());
     let attempt = node.attempts.last_mut().expect("started attempt");
     attempt.ended_at = Some(ended_at);
     attempt.status = Some(status.label().to_string());

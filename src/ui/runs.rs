@@ -183,7 +183,6 @@ pub(super) fn spawn_persister(
     let (flush_tx, mut flush_rx) =
         tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::io::Result<()>>>();
     tokio::spawn(async move {
-        let _ownership = ownership;
         let path = dir.join("state.json");
         let mut dirty = None;
         loop {
@@ -217,6 +216,8 @@ pub(super) fn spawn_persister(
                 let _ = ack.send(result);
             }
         }
+        // Release the advisory lock before notifying waiters that persistence stopped.
+        drop(ownership);
     });
     PersisterHandle { flush_tx }
 }

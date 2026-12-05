@@ -24,6 +24,9 @@ pub(super) const LIVE_SECS: u64 = 3;
 
 /// Build the execution plan for a flow, surfacing DAG errors as `anyhow`.
 pub fn plan(flow: &Flow) -> Result<ExecutionPlan> {
+    for task in &flow.tasks {
+        crate::config::validate_check(task)?;
+    }
     let pairs: Vec<(String, Vec<String>)> = flow
         .tasks
         .iter()
@@ -60,8 +63,14 @@ pub fn dry_run(
             // M10: preview paths (placeholders for the not-yet-created tree)
             // and the same cwd choice the real drivers make, so the printed
             // argv is honest: path refs interpolate instead of erroring, and
-            // a workspace:task codex task shows its real `-C`.
-            let (ctx, flag_cwd) = dry_preview(flow, task);
+            // isolated tasks show the real shape of the harness cwd flag.
+            let (ctx, flag_cwd) = preview_paths(flow, task)?;
+            let worktrees = artifacts::absolute(ctx.run_dir.as_deref().expect("preview run dir"))
+                .join("worktrees");
+            let worktree_cwd = flag_cwd.as_ref().filter(|cwd| cwd.starts_with(&worktrees));
+            if let Some(cwd) = worktree_cwd {
+                println!("  [{id}] worktree cwd: {}", cwd.display());
+            }
             let preamble = crate::watchdog::preamble_applies(&conn)
                 .then(|| crate::watchdog::preamble(&supervision_settings(flow, task, unattended)))
                 .flatten();
@@ -101,9 +110,6 @@ pub fn dry_run(
                     }
                 }
             }
-            if task.cwd.is_none() && task.workspace.unwrap_or(Workspace::Task) == Workspace::Task {
-                println!("         (isolated cwd: <run>/tasks/{id}/work — created at run time)");
-            }
             // sp.argv already begins with the program, so print it alone.
             println!(
                 "  [{}] {}  (harness={}, model={:?})",
@@ -112,6 +118,12 @@ pub fn dry_run(
                 task.harness,
                 task.model
             );
+            if worktree_cwd.is_none()
+                && task.cwd.is_none()
+                && matches!(task.workspace, None | Some(Workspace::Task))
+            {
+                println!("         (isolated cwd: <run>/tasks/{id}/work — created at run time)");
+            }
             // so downstream dry-run renders see a placeholder
             outputs.insert(id.clone(), format!("<output of {id}>"));
         }

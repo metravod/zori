@@ -1,0 +1,22 @@
+{
+  "wall_s": 81,
+  "attempts": 2,
+  "nudges": 0,
+  "retries": 1,
+  "ask_count": 0,
+  "timeouts": 1,
+  "verdict": "done",
+  "tokens_in": null,
+  "tokens_out": null,
+  "cost_usd": null,
+  "attempt_spans_s": [
+    [
+      0,
+      21
+    ],
+    [
+      25,
+      81
+    ]
+  ]
+}

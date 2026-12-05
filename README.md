@@ -64,6 +64,8 @@ Every run keeps its prompts, outputs and attempt metadata under `zori-runs/`.
 
 Several agents on one task give you several reports that agree on some points and differ on others. Select those nodes, add the built-in **compare** husky and pick a Fleet model for it. It lands to their right, wired to each one. Its agent maps which ideas every agent had, which only some had, and which only one had. **Open analysis** shows those groups, each idea anchored to a verbatim quote highlighted in the source's output. Select any text and **Ask** to question the compare agent in its own session.
 
+For coding tasks, wire the same arms to a **derby** husky and give it a test command. Each arm works from the same commit in its own Git worktree. The judge scores lettered patches and reports against the check results. **Open derby** reveals the agents, their scores, and the evidence behind each score. [Derby guide](docs/guide.md#judge-implementations-with-derby)
+
 ## From your phone
 
 Below 768px the console switches to a phone layout. **Inbox** collects the open run's questions, failures, stale nodes and planner proposals as cards you can answer or rerun with one tap. **Runs** shows a run as a vertical graph, one row per level, with **Stop run** at the top. A node opens full screen with its transcript, output, brief and a follow-up box. A compare node's analysis opens full screen too. **Launch**, **Planner** and **Fleet** work there as well. Editing the canvas is still a desktop job.
