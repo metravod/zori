@@ -33,7 +33,12 @@ export function phonePushNav(m, entry) {
   const nav = normalizePhoneNav(m), cur = nav.stacks[nav.tab];
   if (!entry || !STACK_VIEWS.includes(entry.v)) return nav;
   const prev = cur[cur.length - 1];
-  if (prev?.v === entry.v && (entry.v !== 'analysis' || (prev.node === entry.node && prev.idea === entry.idea))) return nav;
+  // Same view on the same subject is a no-op; a different subject must stack.
+  // `derby` carries a node like `analysis` does, so the comparison keys on the
+  // fields rather than on the view name — deduping every same-view push made
+  // "Open derby" on a second node a silent no-op (review).
+  if (prev?.v === entry.v && (entry.node === undefined
+    || (prev.node === entry.node && prev.idea === entry.idea))) return nav;
   return { ...nav, stacks: { ...nav.stacks, [nav.tab]: [...cur, entry] } };
 }
 export function phoneTabNav(m, tab, root = false) {
