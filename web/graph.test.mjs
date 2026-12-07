@@ -31,6 +31,10 @@ eq('uniqueId counts up', uniqueId('x', new Set(['x', 'x-2'])), 'x-3');
 eq('serverTask keeps unknown fields and drops canvas keys',
   serverTask({ id: 'n', harness: 'coddy', model: '', in: 'hi', depends_on: [], skills: ['s'], env: { A: '1' }, feeds: ['z'], born: 1, x: 10.4, y: 20.6 }),
   { id: 'n', harness: 'coddy', in: 'hi', skills: ['s'], env: { A: '1' }, pos: { x: 10, y: 21 } });
+eq('serverTask preserves permission_mode when set and drops empty',
+  serverTask({ id: 'n', harness: 'agy', in: 'hi', permission_mode: 'plan' }).permission_mode, 'plan');
+eq('serverTask omits empty permission_mode',
+  'permission_mode' in serverTask({ id: 'n', harness: 'agy', in: 'hi', permission_mode: '' }), false);
 
 const cards = [{ id: 'a', x: 0, y: 0 }, { id: 'b', x: 0, y: 400 }];
 eq('drop right of a card wires to it', nearestOut(cards, W + 80, H / 2 + 30)?.id, 'a');

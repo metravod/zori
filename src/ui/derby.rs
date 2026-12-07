@@ -129,6 +129,7 @@ mod tests {
             optional: false,
             pos: None,
             workspace: Some(crate::config::Workspace::Task),
+            permission_mode: None,
             chat: None,
         }
     }
@@ -143,6 +144,7 @@ mod tests {
             harnesses: BTreeMap::new(),
             inputs: BTreeMap::new(),
             cwd: None,
+            permission_mode: None,
             default_timeout_secs: None,
             max_parallel: None,
             tasks: vec![

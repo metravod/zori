@@ -2144,6 +2144,7 @@ impl TrackedRun {
         // Build the argv: first-run via plan()+track_args, resume via resume_plan.
         // The ask-protocol preamble rides on first-run prompts of real agents
         // only (echo/prompt are handled above).
+        let effective_mode = task.permission_mode.or(self.flow.permission_mode);
         let (mut sp, harness_session, prompt) = match &mode {
             ExecMode::FirstRun {
                 outputs,
@@ -2181,7 +2182,13 @@ impl TrackedRun {
                         skills.as_deref(),
                     )?,
                 };
-                let mut sp = connectors::plan(&conn, task, &prompt, flag_cwd.as_deref())?;
+                let mut sp = connectors::plan_with_mode(
+                    &conn,
+                    task,
+                    &prompt,
+                    flag_cwd.as_deref(),
+                    effective_mode,
+                )?;
                 // Coddy: mint a fixed session id and isolate it so a sibling
                 // task in the same cwd can never be the "most recent".
                 // Review M5: merged at the `--` terminator, not appended —
@@ -2253,7 +2260,13 @@ impl TrackedRun {
                 if continued.prompt_file_flag.is_some() && continued.prompt_via == PromptVia::Arg {
                     continued.prompt_via = PromptVia::File;
                 }
-                let sp = connectors::plan(&continued, task, &prompt, flag_cwd.as_deref())?;
+                let sp = connectors::plan_with_mode(
+                    &continued,
+                    task,
+                    &prompt,
+                    flag_cwd.as_deref(),
+                    effective_mode,
+                )?;
                 (
                     sp,
                     Some(SessionRef::Transcript {
@@ -2263,13 +2276,14 @@ impl TrackedRun {
                 )
             }
             ExecMode::Resume(session, human) => {
-                let sp = connectors::resume_plan_with_model(
+                let sp = connectors::resume_plan_with_options(
                     &conn,
                     session,
                     human,
                     Some(&cwd),
                     &task.args,
                     task.model.as_deref(),
+                    effective_mode,
                 )?;
                 // Reuse the stored session handle (context must persist).
                 (sp, Some(session.clone()), human.clone())
@@ -2279,7 +2293,13 @@ impl TrackedRun {
                 session_id,
             } => {
                 let prompt = crate::watchdog::CODDY_SUMMARY;
-                let mut sp = connectors::plan(&conn, task, prompt, flag_cwd.as_deref())?;
+                let mut sp = connectors::plan_with_mode(
+                    &conn,
+                    task,
+                    prompt,
+                    flag_cwd.as_deref(),
+                    effective_mode,
+                )?;
                 connectors::insert_track_args(
                     &mut sp.argv,
                     connectors::track_args(&conn, session_id, sessions_dir),

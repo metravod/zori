@@ -355,6 +355,32 @@ a narrower mode with `args: ["--mode", "plan"]` or `["--mode", "accept-edits"]`
 saved conversation with `--resume <conversation_id>`, repeating the task's
 `--model` so Antigravity keeps the same model across turns.
 
+Every built-in agent with permission flags (`coddy`, `codex`, `opencode`, `claude`,
+`qwen`, `agy`, plus `devin` from `~/.zori/harnesses.yml`) also honours a semantic
+`permission_mode` field on a task (or as a flow default): `bypass` (default),
+`accept-edits`, `plan`, or `default`. Each harness maps the chosen mode to its
+own CLI flag on first runs and follow-ups; explicit task `args` still take
+precedence. Not every CLI has every semantic mode: the console only offers the
+modes the harness supports, and a YAML-only unsupported non-bypass mode degrades
+to that harness's non-bypass default rather than silently keeping bypass. An
+explicit `bypass` likewise restores the harness's bypass flags when an override
+narrowed its default args. In the console, switch any node's mode from its
+**Brief** tab and rerun it with the change — nodes with bypass disabled show a
+subtle mode tag on their card.
+
+Custom harnesses in `~/.zori/harnesses.yml` can opt in with a
+`permission_modes:` map from the semantic names to that CLI's arguments:
+
+```yaml
+my-agent:
+  command: ["my-agent", "run"]
+  permission_modes:
+    bypass: ["--approve-all"]
+    accept-edits: ["--approve", "edits"]
+    plan: ["--approve", "none"]
+    default: []
+```
+
 Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN`, `ZORI_OPENCODE_BIN`, `ZORI_CLAUDE_BIN`,
 `ZORI_PI_BIN`, `ZORI_QWEN_BIN` or `ZORI_AGY_BIN` to select another executable.
 

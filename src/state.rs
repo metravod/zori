@@ -425,6 +425,9 @@ pub struct TaskNode {
     pub harness: String,
     pub model: Option<String>,
     pub optional: bool,
+    /// Effective or task-level permission mode (D15), omitted when unset/bypass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<crate::config::PermissionMode>,
     /// Ids this node waits for — copied from the flow so the UI can draw the
     /// DAG edges straight from a snapshot, without re-reading the YAML.
     #[serde(default)]
@@ -487,6 +490,7 @@ impl TaskNode {
             harness: harness.to_string(),
             model,
             optional,
+            permission_mode: None,
             depends_on,
             status: TaskStatus::Pending,
             recovered_at: None,

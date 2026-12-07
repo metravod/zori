@@ -1484,3 +1484,26 @@ tasks:
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn harnesses_endpoint_advertises_permission_modes() {
+    let Json(list) = catalog::harnesses().await;
+    let body = serde_json::to_value(&list).unwrap();
+    let arr = body.as_array().unwrap();
+    let find = |id: &str| arr.iter().find(|h| h["id"] == id).unwrap();
+
+    for id in ["coddy", "codex", "opencode", "claude", "qwen", "agy"] {
+        let modes = find(id)["permission_modes"].as_array().unwrap();
+        assert!(
+            modes.len() >= 2,
+            "{id} should advertise bypass and at least one non-bypass mode: {modes:?}"
+        );
+        assert_eq!(modes[0]["id"], "bypass");
+    }
+    for id in ["pi", "echo", "prompt"] {
+        assert!(
+            find(id).get("permission_modes").is_none(),
+            "{id} should omit permission_modes"
+        );
+    }
+}

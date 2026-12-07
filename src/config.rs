@@ -23,6 +23,10 @@ pub struct Flow {
     /// Default working directory for tasks that do not set their own `cwd`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// Default permission mode for tasks that do not set their own
+    /// `permission_mode`. `None` defaults to `Bypass` (D15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     /// Default per-task timeout in seconds. Default 1800 (agents can be slow).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_timeout_secs: Option<u64>,
@@ -104,6 +108,10 @@ pub struct Task {
     /// Explicit task/flow modes preserve their previous cwd rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+    /// Permission / execution mode for the CLI agent (D15).
+    /// `None` inherits the flow's `permission_mode` (or defaults to `Bypass`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     /// Objective check command used by a Derby node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
@@ -205,6 +213,41 @@ pub enum Workspace {
     Worktree,
 }
 
+/// Semantic CLI agent permission / execution mode (D15).
+///
+/// Each harness maps these to its own CLI flags (see `Connector::permission_modes`).
+/// `Bypass` is the default when unset so headless runs do not hang on prompts;
+/// operators can switch any node off bypass from the Brief tab or YAML.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    /// Full-access / bypass mode (zori default, D15).
+    Bypass,
+    /// Auto-approve workspace edits without unrestricted bypass.
+    AcceptEdits,
+    /// Read-only / plan mode — analyze without modifying files.
+    Plan,
+    /// Standard non-bypass mode (CLI's default / safe approval policy).
+    Default,
+}
+
+impl PermissionMode {
+    /// True when this mode disables bypass.
+    pub fn is_non_bypass(self) -> bool {
+        self != Self::Bypass
+    }
+
+    /// Short kebab-case identifier matching serde serialization.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bypass => "bypass",
+            Self::AcceptEdits => "accept-edits",
+            Self::Plan => "plan",
+            Self::Default => "default",
+        }
+    }
+}
+
 /// serde helper: omit a bool that is just the default `false`.
 fn is_false(b: &bool) -> bool {
     !*b
@@ -279,6 +322,10 @@ pub struct HarnessOverride {
     /// single-value flags overridable the way codex's `-s` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaceable_flags: Vec<String>,
+    /// Optional mapping from semantic permission modes (`bypass`, `accept-edits`,
+    /// `plan`, `default`) to CLI args for this harness.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permission_modes: BTreeMap<PermissionMode, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
@@ -343,6 +390,7 @@ mod tests {
         let bare = Flow {
             name: "g".into(),
             cwd: None,
+            permission_mode: None,
             default_timeout_secs: None,
             max_parallel: None,
             inputs: BTreeMap::new(),
@@ -354,5 +402,55 @@ mod tests {
         };
         let out = serde_yaml::to_string(&bare).unwrap();
         assert!(!out.contains("skills"), "empty skills omitted: {out}");
+    }
+
+    #[test]
+    fn harness_permission_modes_parse_from_yaml_keys() {
+        let yaml = r#"
+command: ["my-agent", "run"]
+permission_modes:
+  bypass: ["--approve-all"]
+  accept-edits: ["--approve", "edits"]
+  plan: ["--approve", "none"]
+  default: []
+"#;
+        let o: HarnessOverride = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            o.permission_modes[&PermissionMode::Bypass],
+            vec!["--approve-all".to_string()]
+        );
+        assert_eq!(
+            o.permission_modes[&PermissionMode::AcceptEdits],
+            vec!["--approve".to_string(), "edits".to_string()]
+        );
+        assert!(o.permission_modes[&PermissionMode::Default].is_empty());
+    }
+
+    #[test]
+    fn permission_mode_round_trips_and_omits_when_absent() {
+        let yaml = "name: f\npermission_mode: plan\ntasks:\n\
+                    - id: a\n  harness: agy\n  in: hi\n  permission_mode: accept-edits\n\
+                    - id: b\n  harness: agy\n  in: yo\n";
+        let flow: Flow = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(flow.permission_mode, Some(PermissionMode::Plan));
+        assert_eq!(
+            flow.tasks[0].permission_mode,
+            Some(PermissionMode::AcceptEdits)
+        );
+        assert_eq!(flow.tasks[1].permission_mode, None);
+
+        let out = serde_yaml::to_string(&flow).unwrap();
+        let reparsed: Flow = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(reparsed.permission_mode, Some(PermissionMode::Plan));
+        assert_eq!(
+            reparsed.tasks[0].permission_mode,
+            Some(PermissionMode::AcceptEdits)
+        );
+        assert_eq!(reparsed.tasks[1].permission_mode, None);
+        assert_eq!(
+            out.matches("permission_mode:").count(),
+            2,
+            "unset task permission_mode omitted: {out}"
+        );
     }
 }

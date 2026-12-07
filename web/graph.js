@@ -59,6 +59,7 @@ export function serverTask(t) {
   if (x != null && y != null) task.pos = { x: Math.round(x), y: Math.round(y) };
   if (task.model == null || task.model === '') delete task.model;
   if (task.cwd == null || task.cwd === '') delete task.cwd;
+  if (task.permission_mode == null || task.permission_mode === '') delete task.permission_mode;
   if (!task.depends_on?.length) delete task.depends_on;
   if (task.in == null) task.in = '';
   return task;

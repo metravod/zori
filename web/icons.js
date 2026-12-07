@@ -33,6 +33,7 @@ const P = {
   fit: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>', user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   steer: '<path d="M4 17l6-6 4 4 6-8"/><path d="M14 7h6v6"/>', grip: '<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01"/>',
   undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>', trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  shield: '<path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/>',
 };
 export const Icon = ({ n, s = 14, w = 1.8, cls = '' }) => html`<svg class=${'ic ' + cls} width=${s} height=${s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=${w} stroke-linecap="round" stroke-linejoin="round" dangerouslySetInnerHTML=${{ __html: P[n] || '' }} />`;
 
@@ -55,3 +56,5 @@ export const size = (b) => (!b ? '0 B' : b < 1024 ? `${b} B` : b < 1048576 ? `${
 export const firstLine = (s) => (s || '').split('\n').map((l) => l.trim()).find(Boolean) || '';
 export const dur = (s) => (s == null || s <= 0 ? '—' : s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`);
 export const clock = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+export const MODE_BADGE = { 'accept-edits': 'accept-edits', plan: 'plan', default: 'no-bypass' };
+export const nonBypassMode = (m) => (m && m !== 'bypass' ? m : null);

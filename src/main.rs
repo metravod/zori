@@ -322,6 +322,11 @@ async fn run_in_terminal(
         plan.levels.clone(),
         &tasks,
     );
+    for t in &flow.tasks {
+        if let Some(n) = state.nodes.get_mut(&t.id) {
+            n.permission_mode = t.permission_mode.or(flow.permission_mode);
+        }
+    }
     state.recompute_status();
     let emitter = Emitter::new(state).with_event_handler(|event| match event {
         RunEvent::Notice(..) => eprintln!("{event}"),

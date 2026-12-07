@@ -269,6 +269,7 @@ pub(super) async fn rerun(
                 n.harness = incoming.harness.clone();
                 n.model = incoming.model.clone();
                 n.optional = incoming.optional;
+                n.permission_mode = incoming.permission_mode.or(m.tracked.flow.permission_mode);
             }
         });
         // Persist the corrected flow so a server restart doesn't lose the fix.
@@ -588,6 +589,11 @@ pub(super) async fn boot_flow(
         run_plan.levels.clone(),
         &tasks_meta,
     );
+    for t in &flow.tasks {
+        if let Some(n) = run_state.nodes.get_mut(&t.id) {
+            n.permission_mode = t.permission_mode.or(flow.permission_mode);
+        }
+    }
     run_state.is_chat = is_chat;
     let emitter = Emitter::new(run_state);
     if is_chat {

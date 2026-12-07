@@ -22,6 +22,7 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         optional: false,
         pos: None,
         workspace: Some(Workspace::Task),
+        permission_mode: None,
         check: None,
         chat: None,
     }
@@ -46,6 +47,7 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         optional: false,
         pos: None,
         workspace: Some(Workspace::Task),
+        permission_mode: None,
         check: None,
         chat: None,
     }
@@ -62,6 +64,7 @@ fn preview_flow(task: Task) -> Flow {
         cwd: None,
         default_timeout_secs: None,
         max_parallel: None,
+        permission_mode: None,
         tasks: vec![task],
     }
 }
@@ -138,6 +141,7 @@ async fn tracked_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &["a"])],
     };
@@ -361,6 +365,7 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             inputs: BTreeMap::new(),
             cwd: None,
             default_timeout_secs: Some(10),
+            permission_mode: None,
             max_parallel: None,
             watchdog: None,
             harnesses: BTreeMap::from([(
@@ -1098,6 +1103,7 @@ echo '{"type":"turn.completed"}'
         cwd: None,
         watchdog: None,
         default_timeout_secs: Some(10),
+        permission_mode: None,
         max_parallel: None,
         harnesses: BTreeMap::from([("codex".into(), harness)]),
         tasks: vec![
@@ -1163,6 +1169,7 @@ async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
         harnesses: BTreeMap::new(),
         inputs: BTreeMap::new(),
         cwd: None,
+        permission_mode: None,
         default_timeout_secs: None,
         max_parallel: Some(2),
         watchdog: None,
@@ -1216,6 +1223,7 @@ async fn watchdog_nudges_a_clipped_reply() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         watchdog: None,
         tasks: vec![Task {
@@ -1280,6 +1288,7 @@ async fn watchdog_parks_ask_and_answer_resumes() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         watchdog: None,
         tasks: vec![
@@ -1361,6 +1370,7 @@ async fn watchdog_unattended_auto_answers() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         watchdog: Some(crate::config::Watchdog {
             unattended: Some(true),
@@ -1590,6 +1600,7 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         watchdog: None, // defaults: retry 1
         tasks: vec![Task {
@@ -1750,6 +1761,7 @@ async fn tracked_failed_attempt_records_the_reason() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![Task {
             harness: "exit3".into(),
@@ -1812,6 +1824,7 @@ async fn tracked_timeout_records_the_reason() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(2),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![Task {
             harness: "hanger".into(),
@@ -1867,6 +1880,7 @@ async fn watchdog_ask_timeout_fails_the_node() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         watchdog: Some(crate::config::Watchdog {
             ask_timeout_secs: Some(1),
@@ -1920,6 +1934,7 @@ async fn prompt_block_runs_scripted_and_feeds_dependents() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![
             Task {
@@ -2024,6 +2039,7 @@ async fn sleeper_fixture(
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel,
         tasks,
     };
@@ -2268,6 +2284,7 @@ async fn rerun_refuses_unfinished_deps_before_wiping_the_node() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &["a"])],
     };
@@ -2333,6 +2350,7 @@ async fn rerun_stale_holds_back_nodes_with_unfinished_deps() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &["a"])],
     };
@@ -2386,6 +2404,7 @@ async fn optional_failed_dep_does_not_block_join() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![
             {
@@ -2476,6 +2495,7 @@ async fn chat_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter, Task)
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(20),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![task.clone()],
     };
@@ -2748,6 +2768,7 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(60),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![
             Task {
@@ -2948,6 +2969,7 @@ async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(60),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![
             Task {
@@ -3121,6 +3143,7 @@ async fn stop_node_settles_node_and_skips_dependents() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(60),
+        permission_mode: None,
         max_parallel: None,
         tasks: vec![
             Task {
@@ -3232,6 +3255,7 @@ async fn compare_gate_fixture(
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(10),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
     };
@@ -3491,6 +3515,7 @@ async fn derby_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(10),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), derby],
     };
@@ -3531,6 +3556,7 @@ async fn derby_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
         inputs: BTreeMap::new(),
         cwd: None,
         default_timeout_secs: Some(10),
+        permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), derby],
     };

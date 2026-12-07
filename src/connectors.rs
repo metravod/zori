@@ -14,7 +14,15 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use crate::config::{HarnessOverride, PromptVia, Task};
+use crate::config::{HarnessOverride, PermissionMode, PromptVia, Task};
+
+/// One selectable permission/execution mode advertised by a harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionModeSpec {
+    pub id: PermissionMode,
+    pub label: String,
+    pub args: Vec<String>,
+}
 
 /// A fully-resolved connector: built-in merged with any user override.
 #[derive(Debug, Clone)]
@@ -52,10 +60,99 @@ pub struct Connector {
     /// the built-in occurrences of all of them. Only flags whose value never
     /// begins with `-` may be listed, so value-stripping stays safe.
     pub replaceable_flags: Vec<String>,
+    /// Selectable permission/execution modes for this harness (D15).
+    /// Empty for harnesses without permission modes (`pi`, `echo`, `prompt`).
+    pub permission_modes: Vec<PermissionModeSpec>,
+    /// Flag group stripped from `extra_args` when a task's `permission_mode`
+    /// overrides the default bypass flag (and checked in `task.args` so
+    /// explicit task `args` always win).
+    pub permission_flags: Vec<String>,
     /// Built-in env for the child process.
     pub env: BTreeMap<String, String>,
     /// Whether this harness is a real agent (false for `echo`). Drives warnings.
     pub is_agent: bool,
+}
+
+impl Connector {
+    /// Resolve CLI args for a semantic `PermissionMode` on this connector.
+    /// Returns `None` when the connector has no permission modes (`pi`, `echo`).
+    /// For a non-bypass mode not explicitly listed on this harness (e.g. `plan`
+    /// on `opencode`), falls back to `Default` or the last non-bypass mode so
+    /// disabling bypass always takes effect.
+    pub fn permission_mode_args(&self, mode: PermissionMode) -> Option<&[String]> {
+        if let Some(spec) = self.permission_modes.iter().find(|m| m.id == mode) {
+            return Some(&spec.args);
+        }
+        if mode.is_non_bypass() {
+            if let Some(spec) = self
+                .permission_modes
+                .iter()
+                .find(|m| m.id == PermissionMode::Default)
+            {
+                return Some(&spec.args);
+            }
+            if let Some(spec) = self
+                .permission_modes
+                .iter()
+                .rev()
+                .find(|m| m.id.is_non_bypass())
+            {
+                return Some(&spec.args);
+            }
+        }
+        None
+    }
+}
+
+fn mode_spec(id: PermissionMode, label: &str, args: &[&str]) -> PermissionModeSpec {
+    PermissionModeSpec {
+        id,
+        label: label.into(),
+        args: args.iter().map(|s| (*s).into()).collect(),
+    }
+}
+
+fn default_mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Bypass => "Bypass (default)",
+        PermissionMode::AcceptEdits => "Accept edits",
+        PermissionMode::Plan => "Plan (read-only)",
+        PermissionMode::Default => "Default (no bypass)",
+    }
+}
+
+fn collect_mode_flags(modes: &[PermissionModeSpec]) -> Vec<String> {
+    let mut flags = Vec::new();
+    for spec in modes {
+        for tok in &spec.args {
+            if tok.starts_with('-') {
+                let flag = tok.split_once('=').map_or(tok.as_str(), |(f, _)| f);
+                if !flags.iter().any(|existing| existing == flag) {
+                    flags.push(flag.to_string());
+                }
+            }
+        }
+    }
+    flags
+}
+
+fn specs_from_map(map: &BTreeMap<PermissionMode, Vec<String>>) -> Vec<PermissionModeSpec> {
+    let order = [
+        PermissionMode::Bypass,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::Default,
+    ];
+    order
+        .into_iter()
+        .filter_map(|id| {
+            map.get(&id).map(|args| PermissionModeSpec {
+                id,
+                label: default_mode_label(id).into(),
+                args: args.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Environment var that overrides each built-in command's argv[0]/entrypoint.
@@ -69,6 +166,7 @@ const ENV_BIN: &[(&str, &str)] = &[
     ("agy", "ZORI_AGY_BIN"),
 ];
 const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
+const CODDY_EXECUTION_MODE_FLAGS: &[&str] = &["--mode", "-mode"];
 
 const QWEN_APPROVAL_FLAGS: &[&str] = &["--approval-mode", "--yolo", "-y"];
 const QWEN_OUTPUT_FLAGS: &[&str] = &["--output-format", "-o"];
@@ -175,6 +273,8 @@ fn builtin(id: &str) -> Option<Connector> {
             supports_model: false,
             extra_args: vec![],
             replaceable_flags: vec![],
+            permission_modes: vec![],
+            permission_flags: vec![],
             env: BTreeMap::new(),
             is_agent: false,
         },
@@ -197,6 +297,34 @@ fn builtin(id: &str) -> Option<Connector> {
             ],
             replaceable_flags: CODDY_PERMISSION_FLAGS
                 .iter()
+                .chain(CODDY_EXECUTION_MODE_FLAGS)
+                .map(|flag| (*flag).into())
+                .collect(),
+            permission_modes: vec![
+                mode_spec(
+                    PermissionMode::Bypass,
+                    "Bypass (default)",
+                    &["--permission-mode", "bypass"],
+                ),
+                mode_spec(
+                    PermissionMode::AcceptEdits,
+                    "Accept edits",
+                    &["--permission-mode", "accept_edits"],
+                ),
+                mode_spec(
+                    PermissionMode::Plan,
+                    "Plan (read-only)",
+                    &["--mode", "plan", "--permission-mode", "ask"],
+                ),
+                mode_spec(
+                    PermissionMode::Default,
+                    "Ask (no bypass)",
+                    &["--permission-mode", "ask"],
+                ),
+            ],
+            permission_flags: CODDY_PERMISSION_FLAGS
+                .iter()
+                .chain(CODDY_EXECUTION_MODE_FLAGS)
                 .map(|flag| (*flag).into())
                 .collect(),
             env: BTreeMap::new(),
@@ -224,6 +352,20 @@ fn builtin(id: &str) -> Option<Connector> {
             // A task that passes its own sandbox policy replaces the built-in
             // `-s danger-full-access` rather than emitting a second `-s`.
             replaceable_flags: vec!["-s".into(), "--sandbox".into()],
+            permission_modes: vec![
+                mode_spec(
+                    PermissionMode::Bypass,
+                    "Bypass (full access)",
+                    &["-s", "danger-full-access"],
+                ),
+                mode_spec(
+                    PermissionMode::AcceptEdits,
+                    "Workspace write",
+                    &["-s", "workspace-write"],
+                ),
+                mode_spec(PermissionMode::Plan, "Read-only", &["-s", "read-only"]),
+            ],
+            permission_flags: vec!["-s".into(), "--sandbox".into()],
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -258,6 +400,15 @@ fn builtin(id: &str) -> Option<Connector> {
             // token after it.
             extra_args: vec!["--auto".into()],
             replaceable_flags: vec!["--auto".into()],
+            permission_modes: vec![
+                mode_spec(PermissionMode::Bypass, "Bypass (--auto)", &["--auto"]),
+                mode_spec(
+                    PermissionMode::Default,
+                    "Default (no bypass)",
+                    &["--auto=false"],
+                ),
+            ],
+            permission_flags: vec!["--auto".into()],
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -280,6 +431,29 @@ fn builtin(id: &str) -> Option<Connector> {
                 "bypassPermissions".into(),
             ],
             replaceable_flags: vec!["--permission-mode".into()],
+            permission_modes: vec![
+                mode_spec(
+                    PermissionMode::Bypass,
+                    "Bypass (default)",
+                    &["--permission-mode", "bypassPermissions"],
+                ),
+                mode_spec(
+                    PermissionMode::AcceptEdits,
+                    "Accept edits",
+                    &["--permission-mode", "acceptEdits"],
+                ),
+                mode_spec(
+                    PermissionMode::Plan,
+                    "Plan (read-only)",
+                    &["--permission-mode", "plan"],
+                ),
+                mode_spec(
+                    PermissionMode::Default,
+                    "Manual (no bypass)",
+                    &["--permission-mode", "manual"],
+                ),
+            ],
+            permission_flags: vec!["--permission-mode".into()],
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -306,6 +480,8 @@ fn builtin(id: &str) -> Option<Connector> {
             supports_model: true,
             extra_args: vec![],
             replaceable_flags: vec![],
+            permission_modes: vec![],
+            permission_flags: vec![],
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -323,6 +499,32 @@ fn builtin(id: &str) -> Option<Connector> {
             supports_model: true,
             extra_args: vec!["--approval-mode=yolo".into()],
             replaceable_flags: QWEN_APPROVAL_FLAGS
+                .iter()
+                .map(|flag| (*flag).into())
+                .collect(),
+            permission_modes: vec![
+                mode_spec(
+                    PermissionMode::Bypass,
+                    "Bypass (yolo)",
+                    &["--approval-mode=yolo"],
+                ),
+                mode_spec(
+                    PermissionMode::AcceptEdits,
+                    "Auto-edit",
+                    &["--approval-mode=auto-edit"],
+                ),
+                mode_spec(
+                    PermissionMode::Plan,
+                    "Plan (read-only)",
+                    &["--approval-mode=plan"],
+                ),
+                mode_spec(
+                    PermissionMode::Default,
+                    "Default (no bypass)",
+                    &["--approval-mode=default"],
+                ),
+            ],
+            permission_flags: QWEN_APPROVAL_FLAGS
                 .iter()
                 .map(|flag| (*flag).into())
                 .collect(),
@@ -354,6 +556,32 @@ fn builtin(id: &str) -> Option<Connector> {
                 .iter()
                 .map(|flag| (*flag).into())
                 .collect(),
+            permission_modes: vec![
+                mode_spec(
+                    PermissionMode::Bypass,
+                    "Bypass (default)",
+                    &["--dangerously-skip-permissions"],
+                ),
+                mode_spec(
+                    PermissionMode::AcceptEdits,
+                    "Accept edits",
+                    &["--mode", "accept-edits"],
+                ),
+                mode_spec(
+                    PermissionMode::Plan,
+                    "Plan (read-only)",
+                    &["--mode", "plan"],
+                ),
+                mode_spec(
+                    PermissionMode::Default,
+                    "Auto (no bypass)",
+                    &["--mode", "auto"],
+                ),
+            ],
+            permission_flags: AGY_PERMISSION_FLAGS
+                .iter()
+                .map(|flag| (*flag).into())
+                .collect(),
             env: BTreeMap::new(),
             is_agent: true,
         },
@@ -371,6 +599,8 @@ fn builtin(id: &str) -> Option<Connector> {
             supports_model: false,
             extra_args: vec![],
             replaceable_flags: vec![],
+            permission_modes: vec![],
+            permission_flags: vec![],
             env: BTreeMap::new(),
             is_agent: false,
         },
@@ -467,6 +697,34 @@ fn user_defined(id: &str, o: &HarnessOverride) -> Result<Connector> {
         Some(cmd) => cmd.clone(),
         None => bail!("harness '{id}' needs a command (no built-in and no command override)"),
     };
+    let permission_modes = if !o.permission_modes.is_empty() {
+        specs_from_map(&o.permission_modes)
+    } else if id == "devin"
+        && o.replaceable_flags
+            .iter()
+            .any(|flag| flag == "--permission-mode")
+    {
+        vec![
+            mode_spec(
+                PermissionMode::Bypass,
+                "Bypass (dangerous)",
+                &["--permission-mode", "dangerous"],
+            ),
+            mode_spec(
+                PermissionMode::AcceptEdits,
+                "Accept edits",
+                &["--permission-mode", "accept-edits"],
+            ),
+            mode_spec(
+                PermissionMode::Default,
+                "Normal (no bypass)",
+                &["--permission-mode", "normal"],
+            ),
+        ]
+    } else {
+        vec![]
+    };
+    let permission_flags = collect_mode_flags(&permission_modes);
     Ok(Connector {
         transcript_chat: o.transcript_chat.unwrap_or(false),
         id: id.into(),
@@ -482,6 +740,8 @@ fn user_defined(id: &str, o: &HarnessOverride) -> Result<Connector> {
         supports_model: o.model_flag.is_some(),
         extra_args: o.extra_args.clone(),
         replaceable_flags: o.replaceable_flags.clone(),
+        permission_modes,
+        permission_flags,
         env: o.env.clone(),
         is_agent: true,
     })
@@ -532,6 +792,27 @@ fn apply_override(c: &mut Connector, o: &HarnessOverride) {
     if !o.replaceable_flags.is_empty() {
         c.replaceable_flags = o.replaceable_flags.clone();
     }
+    if !o.permission_modes.is_empty() {
+        // Permission modes are a map, so an override refines per key rather
+        // than wiping the built-in modes it does not mention.
+        for (id, args) in &o.permission_modes {
+            if let Some(spec) = c.permission_modes.iter_mut().find(|spec| spec.id == *id) {
+                spec.args = args.clone();
+            } else {
+                c.permission_modes.push(PermissionModeSpec {
+                    id: *id,
+                    label: default_mode_label(*id).into(),
+                    args: args.clone(),
+                });
+            }
+        }
+        c.permission_modes.sort_by_key(|spec| spec.id);
+        for flag in collect_mode_flags(&c.permission_modes) {
+            if !c.permission_flags.contains(&flag) {
+                c.permission_flags.push(flag);
+            }
+        }
+    }
     for (k, v) in &o.env {
         c.env.insert(k.clone(), v.clone());
     }
@@ -543,6 +824,8 @@ fn apply_override(c: &mut Connector, o: &HarnessOverride) {
 fn compose_over(flow: &HarnessOverride, personal: &HarnessOverride) -> HarnessOverride {
     let mut env = personal.env.clone();
     env.extend(flow.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let mut permission_modes = personal.permission_modes.clone();
+    permission_modes.extend(flow.permission_modes.iter().map(|(k, v)| (*k, v.clone())));
     HarnessOverride {
         transcript_chat: flow.transcript_chat.or(personal.transcript_chat),
         description: flow
@@ -590,6 +873,7 @@ fn compose_over(flow: &HarnessOverride, personal: &HarnessOverride) -> HarnessOv
         } else {
             flow.replaceable_flags.clone()
         },
+        permission_modes,
         env,
     }
 }
@@ -620,6 +904,18 @@ pub fn plan(
     prompt: &str,
     cwd_flag: Option<&Path>,
 ) -> Result<SpawnPlan> {
+    plan_with_mode(conn, task, prompt, cwd_flag, task.permission_mode)
+}
+
+/// Like [`plan`], with an explicit effective `permission_mode` (e.g.
+/// `task.permission_mode.or(flow.permission_mode)`).
+pub fn plan_with_mode(
+    conn: &Connector,
+    task: &Task,
+    prompt: &str,
+    cwd_flag: Option<&Path>,
+    permission_mode: Option<PermissionMode>,
+) -> Result<SpawnPlan> {
     plan_with_model(
         conn,
         &task.id,
@@ -627,6 +923,7 @@ pub fn plan(
         &task.args,
         prompt,
         cwd_flag,
+        permission_mode,
     )
 }
 
@@ -637,6 +934,7 @@ fn plan_with_model(
     task_args: &[String],
     prompt: &str,
     cwd_flag: Option<&Path>,
+    permission_mode: Option<PermissionMode>,
 ) -> Result<SpawnPlan> {
     if model.is_some() && !conn.supports_model {
         bail!(
@@ -706,15 +1004,28 @@ fn plan_with_model(
     // its value) is dropped so the CLI sees a single value (e.g. codex `-s`),
     // not two. Without this, a read-only reviewer got both `-s danger-full-access`
     // and `-s read-only`, working only by clap last-wins luck.
-    let extra: Vec<String> = if !conn.replaceable_flags.is_empty()
+    let task_overrides_replaceable = !conn.replaceable_flags.is_empty()
         && task_args
             .iter()
-            .any(|a| flag_in_group(a, &conn.replaceable_flags))
-    {
+            .any(|a| flag_in_group(a, &conn.replaceable_flags));
+    let task_overrides_permission = !conn.permission_flags.is_empty()
+        && task_args
+            .iter()
+            .any(|a| flag_in_group(a, &conn.permission_flags));
+    let mode_args = permission_mode
+        .filter(|_| !task_overrides_permission)
+        .and_then(|m| conn.permission_mode_args(m));
+    let mut extra: Vec<String> = if task_overrides_replaceable {
         strip_flag_group(&conn.extra_args, &conn.replaceable_flags)
     } else {
         conn.extra_args.clone()
     };
+    if let Some(margs) = mode_args {
+        if !conn.permission_flags.is_empty() {
+            extra = strip_flag_group(&extra, &conn.permission_flags);
+        }
+        extra.extend(margs.iter().cloned());
+    }
     argv.extend(extra);
     argv.extend(task_args.iter().cloned());
 
@@ -928,6 +1239,18 @@ pub(crate) fn resume_plan_with_model(
     task_args: &[String],
     task_model: Option<&str>,
 ) -> Result<SpawnPlan> {
+    resume_plan_with_options(conn, session, prompt, cwd, task_args, task_model, None)
+}
+
+pub(crate) fn resume_plan_with_options(
+    conn: &Connector,
+    session: &crate::state::SessionRef,
+    prompt: &str,
+    cwd: Option<&Path>,
+    task_args: &[String],
+    task_model: Option<&str>,
+    permission_mode: Option<PermissionMode>,
+) -> Result<SpawnPlan> {
     match session {
         crate::state::SessionRef::Coddy {
             sessions_dir,
@@ -953,8 +1276,22 @@ pub(crate) fn resume_plan_with_model(
             full.push("-no-stdin".into());
             // Set the mode for this invocation even if the stored session
             // predates the default. The task can narrow the mode on both paths.
-            if let Some(permission_args) = last_value_flag(task_args, CODDY_PERMISSION_FLAGS)
-                .or_else(|| last_value_flag(&conn.extra_args, CODDY_PERMISSION_FLAGS))
+            if task_args
+                .iter()
+                .any(|arg| flag_in_group(arg, &conn.permission_flags))
+            {
+                // Explicit task args win as a set: carry the operator's mode
+                // and permission flags rather than mixing them with zori's.
+                if let Some(mode_args) = last_value_flag(task_args, CODDY_EXECUTION_MODE_FLAGS) {
+                    full.extend_from_slice(mode_args);
+                }
+                if let Some(permission_args) = last_value_flag(task_args, CODDY_PERMISSION_FLAGS) {
+                    full.extend_from_slice(permission_args);
+                }
+            } else if let Some(margs) = permission_mode.and_then(|m| conn.permission_mode_args(m)) {
+                full.extend(margs.iter().cloned());
+            } else if let Some(permission_args) =
+                last_value_flag(&conn.extra_args, CODDY_PERMISSION_FLAGS)
             {
                 full.extend_from_slice(permission_args);
             }
@@ -1028,12 +1365,16 @@ pub(crate) fn resume_plan_with_model(
                 .cloned()
                 .collect();
             if own.is_empty() {
-                full.extend(
-                    conn.extra_args
-                        .iter()
-                        .filter(|a| flag_in_group(a, &conn.replaceable_flags))
-                        .cloned(),
-                );
+                if let Some(margs) = permission_mode.and_then(|m| conn.permission_mode_args(m)) {
+                    full.extend(margs.iter().cloned());
+                } else {
+                    full.extend(
+                        conn.extra_args
+                            .iter()
+                            .filter(|a| flag_in_group(a, &conn.replaceable_flags))
+                            .cloned(),
+                    );
+                }
             } else {
                 full.extend(own);
             }
@@ -1056,7 +1397,15 @@ pub(crate) fn resume_plan_with_model(
             }
             // Keep per-invocation settings such as permissions and tool lists.
             // Claude Code restores the saved model when no override is supplied.
-            let mut sp = plan_with_model(conn, &conn.id, None, task_args, prompt, cwd)?;
+            let mut sp = plan_with_model(
+                conn,
+                &conn.id,
+                None,
+                task_args,
+                prompt,
+                cwd,
+                permission_mode,
+            )?;
             let mut track = track_args(conn, session_id, Path::new(""));
             track.extend(["--resume".into(), session_id.clone()]);
             insert_track_args(&mut sp.argv, track);
@@ -1081,7 +1430,15 @@ pub(crate) fn resume_plan_with_model(
                 .take_while(|arg| arg.as_str() != "--")
                 .any(|arg| matches!(arg.as_str(), "--api-key" | "--provider"));
             let model = task_model.filter(|_| needs_model);
-            let mut plan = plan_with_model(conn, "pi resume", model, task_args, prompt, cwd)?;
+            let mut plan = plan_with_model(
+                conn,
+                "pi resume",
+                model,
+                task_args,
+                prompt,
+                cwd,
+                permission_mode,
+            )?;
             insert_track_args(
                 &mut plan.argv,
                 pi_session_args("--session", session_id, sessions_dir),
@@ -1095,7 +1452,15 @@ pub(crate) fn resume_plan_with_model(
             // Qwen restores the conversation, but can revert to the configured
             // default model without the first run's --model. Reuse task options
             // for model, auth and permissions on the follow-up.
-            let mut sp = plan_with_model(conn, &conn.id, task_model, task_args, prompt, cwd)?;
+            let mut sp = plan_with_model(
+                conn,
+                &conn.id,
+                task_model,
+                task_args,
+                prompt,
+                cwd,
+                permission_mode,
+            )?;
             sp.argv = strip_flag_group(&sp.argv, QWEN_SESSION_FLAGS);
             let mut track = track_args(conn, "", Path::new(""));
             track.extend(["--resume".into(), session_id.clone()]);
@@ -1108,7 +1473,15 @@ pub(crate) fn resume_plan_with_model(
             }
             // Antigravity restores the conversation, and repeating --model keeps
             // the task's chosen model instead of reverting to the CLI default.
-            let mut sp = plan_with_model(conn, &conn.id, task_model, task_args, prompt, cwd)?;
+            let mut sp = plan_with_model(
+                conn,
+                &conn.id,
+                task_model,
+                task_args,
+                prompt,
+                cwd,
+                permission_mode,
+            )?;
             let prefix = conn.command.len().min(sp.argv.len());
             let mut argv = sp.argv[..prefix].to_vec();
             argv.extend(strip_flag_group(&sp.argv[prefix..], AGY_SESSION_FLAGS));
@@ -1852,6 +2225,7 @@ mod resume_tests {
             optional: false,
             pos: None,
             workspace: None,
+            permission_mode: None,
             check: None,
             cwd: None,
             timeout_secs: None,
@@ -3034,6 +3408,7 @@ mod tests {
             optional: false,
             pos: None,
             workspace: None,
+            permission_mode: None,
             check: None,
             cwd: None,
             timeout_secs: None,
@@ -3473,6 +3848,7 @@ mod tests {
             prompt_file_args: vec!["-p".into()],
             models_cmd: vec!["sh".into(), "-c".into(), "echo swe-2-high".into()],
             replaceable_flags: vec!["--permission-mode".into()],
+            permission_modes: Default::default(),
             env: Default::default(),
         }
     }
@@ -3567,5 +3943,292 @@ mod tests {
         };
         let c = resolve_with("coddy", Some(&flow), &personal).unwrap();
         assert_eq!(c.command, vec!["coddy-flow"]);
+    }
+
+    #[test]
+    fn permission_mode_override_refines_one_mode_without_dropping_the_rest() {
+        let mut ov = HarnessOverride {
+            permission_modes: BTreeMap::from([(
+                PermissionMode::Plan,
+                vec!["--mode".into(), "careful".into()],
+            )]),
+            ..Default::default()
+        };
+        ov.command = Some(vec!["agy-local".into()]);
+        let personal = BTreeMap::from([("agy".to_string(), ov)]);
+        let c = resolve_with("agy", None, &personal).unwrap();
+        for mode in [
+            PermissionMode::Bypass,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Default,
+        ] {
+            assert!(
+                c.permission_modes.iter().any(|spec| spec.id == mode),
+                "{mode:?} survives: {:?}",
+                c.permission_modes
+            );
+        }
+        assert_eq!(
+            c.permission_mode_args(PermissionMode::Plan),
+            Some(&["--mode".to_string(), "careful".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn permission_mode_disables_bypass_per_harness_and_respects_task_args() {
+        let empty = BTreeMap::new();
+
+        // coddy: accept-edits replaces --permission-mode bypass
+        let coddy = resolve_with("coddy", None, &empty).unwrap();
+        let mut t = task("a", "coddy", &[]);
+        t.permission_mode = Some(PermissionMode::AcceptEdits);
+        let sp = plan(&coddy, &t, "hi", None).unwrap();
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "accept_edits"]));
+        assert!(!sp.argv.contains(&"bypass".to_string()));
+
+        t.permission_mode = Some(PermissionMode::Plan);
+        let sp = plan(&coddy, &t, "hi", None).unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "ask"]));
+        assert!(!sp.argv.contains(&"bypass".to_string()));
+
+        // An execution-mode override is part of the same CLI surface: it must
+        // not leave the built-in permission bypass behind.
+        let mut t = task("a2", "coddy", &["--mode", "plan"]);
+        t.permission_mode = Some(PermissionMode::AcceptEdits);
+        let sp = plan(&coddy, &t, "hi", None).unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!sp.argv.contains(&"bypass".to_string()));
+
+        // codex: read-only replaces -s danger-full-access
+        let codex = resolve_with("codex", None, &empty).unwrap();
+        let mut t = task("b", "codex", &[]);
+        t.permission_mode = Some(PermissionMode::Plan);
+        let sp = plan(&codex, &t, "hi", None).unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["-s", "read-only"]));
+        assert!(!sp.argv.contains(&"danger-full-access".to_string()));
+
+        // explicit task.args still wins over permission_mode
+        let mut t = task("b2", "codex", &["-s", "workspace-write"]);
+        t.permission_mode = Some(PermissionMode::Plan);
+        let sp = plan(&codex, &t, "hi", None).unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["-s", "workspace-write"]));
+        assert!(!sp.argv.contains(&"read-only".to_string()));
+
+        // opencode: any non-bypass mode emits --auto=false
+        let opencode = resolve_with("opencode", None, &empty).unwrap();
+        let mut t = task("c", "opencode", &[]);
+        t.permission_mode = Some(PermissionMode::Plan);
+        let sp = plan(&opencode, &t, "hi", None).unwrap();
+        assert!(sp.argv.contains(&"--auto=false".to_string()));
+        assert!(!sp.argv.contains(&"--auto".to_string()));
+
+        // claude: default is manual rather than bypass
+        let claude = resolve_with("claude", None, &empty).unwrap();
+        let mut t = task("d", "claude", &[]);
+        t.permission_mode = Some(PermissionMode::Default);
+        let sp = plan(&claude, &t, "hi", None).unwrap();
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "manual"]));
+        assert!(!sp.argv.contains(&"bypassPermissions".to_string()));
+
+        // qwen: plan replaces --approval-mode=yolo
+        let qwen = resolve_with("qwen", None, &empty).unwrap();
+        let mut t = task("e", "qwen", &[]);
+        t.permission_mode = Some(PermissionMode::Plan);
+        let sp = plan(&qwen, &t, "hi", None).unwrap();
+        assert!(sp.argv.contains(&"--approval-mode=plan".to_string()));
+        assert!(!sp.argv.contains(&"--approval-mode=yolo".to_string()));
+
+        // agy: plan replaces --dangerously-skip-permissions
+        let agy = resolve_with("agy", None, &empty).unwrap();
+        let mut t = task("f", "agy", &[]);
+        t.permission_mode = Some(PermissionMode::Plan);
+        let sp = plan(&agy, &t, "hi", None).unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!sp
+            .argv
+            .contains(&"--dangerously-skip-permissions".to_string()));
+
+        // pi has no permission modes; setting one is a safe no-op
+        let pi = resolve_with("pi", None, &empty).unwrap();
+        assert!(pi.permission_modes.is_empty());
+        let mut t = task("g", "pi", &[]);
+        t.permission_mode = Some(PermissionMode::Plan);
+        let sp = plan(&pi, &t, "hi", None).unwrap();
+        assert_eq!(sp.argv, vec!["pi", "-p"]);
+
+        // devin personal harness preserves --respect-workspace-trust when switching mode
+        let mut devin_ov = devin_like();
+        devin_ov.extra_args = vec![
+            "--permission-mode".into(),
+            "dangerous".into(),
+            "--respect-workspace-trust".into(),
+            "false".into(),
+        ];
+        devin_ov.replaceable_flags = vec![
+            "--permission-mode".into(),
+            "--respect-workspace-trust".into(),
+        ];
+        let personal = BTreeMap::from([("devin".to_string(), devin_ov)]);
+        let devin = resolve_with("devin", None, &personal).unwrap();
+        let mut t = task("h", "devin", &[]);
+        t.permission_mode = Some(PermissionMode::Default);
+        let sp = plan(&devin, &t, "hi", None).unwrap();
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "normal"]));
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--respect-workspace-trust", "false"]));
+        assert!(!sp.argv.contains(&"dangerous".to_string()));
+
+        // An explicit bypass selection is meaningful too: it restores the
+        // harness's bypass flags when an override narrowed its default args.
+        let mut devin_ov = devin_like();
+        devin_ov.extra_args = vec![
+            "--permission-mode".into(),
+            "normal".into(),
+            "--respect-workspace-trust".into(),
+            "false".into(),
+        ];
+        devin_ov.replaceable_flags = vec![
+            "--permission-mode".into(),
+            "--respect-workspace-trust".into(),
+        ];
+        let personal = BTreeMap::from([("devin".to_string(), devin_ov)]);
+        let devin = resolve_with("devin", None, &personal).unwrap();
+        let mut t = task("i", "devin", &[]);
+        t.permission_mode = Some(PermissionMode::Bypass);
+        let sp = plan(&devin, &t, "hi", None).unwrap();
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dangerous"]));
+        assert!(!sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "normal"]));
+    }
+
+    #[test]
+    fn effective_permission_mode_comes_from_the_flow_and_task_override_wins() {
+        let empty = BTreeMap::new();
+        let agy = resolve_with("agy", None, &empty).unwrap();
+        let flow_task = task("flow-mode", "agy", &[]);
+        let sp = plan_with_mode(
+            &agy,
+            &flow_task,
+            "hi",
+            None,
+            flow_task.permission_mode.or(Some(PermissionMode::Plan)),
+        )
+        .unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["--mode", "plan"]));
+
+        let mut override_task = task("task-mode", "agy", &[]);
+        override_task.permission_mode = Some(PermissionMode::Bypass);
+        let sp = plan_with_mode(
+            &agy,
+            &override_task,
+            "hi",
+            None,
+            override_task.permission_mode.or(Some(PermissionMode::Plan)),
+        )
+        .unwrap();
+        assert!(sp
+            .argv
+            .contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!sp.argv.windows(2).any(|w| w == ["--mode", "plan"]));
+    }
+
+    #[test]
+    fn resume_carries_permission_mode_across_harnesses() {
+        let empty = BTreeMap::new();
+
+        let coddy = resolve_with("coddy", None, &empty).unwrap();
+        let sp = resume_plan_with_options(
+            &coddy,
+            &crate::state::SessionRef::Coddy {
+                sessions_dir: std::path::PathBuf::from("/tmp/s"),
+                session_id: "sid".into(),
+            },
+            "next",
+            None,
+            &[],
+            None,
+            Some(PermissionMode::AcceptEdits),
+        )
+        .unwrap();
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "accept_edits"]));
+        assert!(!sp.argv.contains(&"bypass".to_string()));
+
+        let sp = resume_plan_with_options(
+            &coddy,
+            &crate::state::SessionRef::Coddy {
+                sessions_dir: std::path::PathBuf::from("/tmp/s"),
+                session_id: "sid".into(),
+            },
+            "next",
+            None,
+            &[],
+            None,
+            Some(PermissionMode::Plan),
+        )
+        .unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "ask"]));
+        assert!(!sp.argv.contains(&"bypass".to_string()));
+
+        let opencode = resolve_with("opencode", None, &empty).unwrap();
+        let sp = resume_plan_with_options(
+            &opencode,
+            &crate::state::SessionRef::Opencode {
+                session_id: "ses_1".into(),
+            },
+            "next",
+            None,
+            &[],
+            None,
+            Some(PermissionMode::Default),
+        )
+        .unwrap();
+        assert!(sp.argv.contains(&"--auto=false".to_string()));
+        assert!(!sp.argv.contains(&"--auto".to_string()));
+
+        let agy = resolve_with("agy", None, &empty).unwrap();
+        let sp = resume_plan_with_options(
+            &agy,
+            &crate::state::SessionRef::Agy {
+                conversation_id: "conv_1".into(),
+            },
+            "next",
+            None,
+            &[],
+            Some("gemini-4"),
+            Some(PermissionMode::Plan),
+        )
+        .unwrap();
+        assert!(sp.argv.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!sp
+            .argv
+            .contains(&"--dangerously-skip-permissions".to_string()));
     }
 }

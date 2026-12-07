@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Serialize)]
+pub(super) struct PermissionModeInfo {
+    id: crate::config::PermissionMode,
+    label: String,
+    args: Vec<String>,
+}
+
 /// A built-in harness as the builder sees it: enough to render a select box
 /// and decide whether a `model:` field makes sense for it.
 #[derive(Serialize)]
@@ -10,6 +17,8 @@ pub(super) struct HarnessInfo {
     command: String,
     prompt_via: &'static str,
     is_agent: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    permission_modes: Vec<PermissionModeInfo>,
 }
 
 pub(super) async fn planner_catalog() -> Json<crate::catalog::Catalog> {
@@ -64,6 +73,15 @@ pub(super) async fn harnesses() -> Json<Vec<HarnessInfo>> {
                     crate::config::PromptVia::File => "file",
                 },
                 is_agent: c.is_agent,
+                permission_modes: c
+                    .permission_modes
+                    .into_iter()
+                    .map(|m| PermissionModeInfo {
+                        id: m.id,
+                        label: m.label,
+                        args: m.args,
+                    })
+                    .collect(),
             });
         }
     }

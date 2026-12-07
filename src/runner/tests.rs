@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Flow, HarnessOverride, PromptVia, Task};
+use crate::config::{Flow, HarnessOverride, PermissionMode, PromptVia, Task};
 use std::collections::BTreeMap;
 
 /// An isolated runs root per test call: runner tests must never litter
@@ -67,6 +67,7 @@ fn plain_task(id: &str) -> Task {
         optional: false,
         pos: None,
         workspace: Some(Workspace::Task),
+        permission_mode: None,
         check: None,
         chat: None,
     }
@@ -91,6 +92,7 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
         cwd: None,
         default_timeout_secs: Some(20),
         max_parallel: None,
+        permission_mode: None,
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![Task {
@@ -108,6 +110,7 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
             optional: false,
             pos: None,
             workspace: Some(Workspace::Task),
+            permission_mode: None,
             check: None,
             cwd: None,
             timeout_secs: None,
@@ -115,6 +118,54 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
             env: BTreeMap::new(),
         }],
     }
+}
+
+#[tokio::test]
+async fn flow_permission_mode_reaches_process_and_explicit_bypass_wins() {
+    let root = test_runs_root();
+    let mut flow = sh_flow("mode-e2e", "inherit", r#"printf '%s\n' "$@""#);
+    // `sh -c` consumes the first appended word as $0; give the script a
+    // fixed argv0 so harness flags are visible in "$@".
+    flow.harnesses
+        .get_mut("shh")
+        .unwrap()
+        .command
+        .as_mut()
+        .unwrap()
+        .push("sh".into());
+    flow.harnesses.get_mut("shh").unwrap().permission_modes = BTreeMap::from([
+        (PermissionMode::Bypass, vec!["--test-bypass".to_string()]),
+        (PermissionMode::Plan, vec!["--test-plan".to_string()]),
+    ]);
+    flow.permission_mode = Some(PermissionMode::Plan);
+    let mut explicit = flow.tasks[0].clone();
+    explicit.id = "explicit-bypass".into();
+    explicit.permission_mode = Some(PermissionMode::Bypass);
+    flow.tasks.push(explicit);
+
+    let report = run_fixture(&flow, &root).await;
+    assert_eq!(report.nodes["inherit"].status, TaskStatus::Done);
+    assert_eq!(report.nodes["explicit-bypass"].status, TaskStatus::Done);
+    assert!(
+        report.nodes["inherit"].output.contains("--test-plan"),
+        "inherited argv: {}",
+        report.nodes["inherit"].output
+    );
+    assert!(
+        report.nodes["explicit-bypass"]
+            .output
+            .contains("--test-bypass"),
+        "explicit bypass argv: {}",
+        report.nodes["explicit-bypass"].output
+    );
+    assert!(
+        !report.nodes["explicit-bypass"]
+            .output
+            .contains("--test-plan"),
+        "explicit bypass must not inherit plan: {}",
+        report.nodes["explicit-bypass"].output
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// The per-task artifact layout: every attempt lands under
@@ -446,6 +497,7 @@ async fn prompt_block_feeds_a_child_process() {
         cwd: None,
         default_timeout_secs: Some(20),
         max_parallel: None,
+        permission_mode: None,
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![
@@ -512,6 +564,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
         cwd: None,
         default_timeout_secs: Some(20),
         max_parallel: None,
+        permission_mode: None,
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![
@@ -530,6 +583,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,
@@ -551,6 +605,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,
@@ -630,6 +685,7 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
         cwd: None,
         default_timeout_secs: Some(timeout_secs),
         max_parallel: None,
+        permission_mode: None,
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![Task {
@@ -647,6 +703,7 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
             optional: false,
             pos: None,
             workspace: Some(Workspace::Task),
+            permission_mode: None,
             check: None,
             cwd: None,
             timeout_secs: Some(timeout_secs),
@@ -1009,6 +1066,7 @@ async fn happy_path_captures_output_for_downstream() {
         cwd: None,
         default_timeout_secs: Some(20),
         max_parallel: None,
+        permission_mode: None,
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![
@@ -1027,6 +1085,7 @@ async fn happy_path_captures_output_for_downstream() {
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,
@@ -1048,6 +1107,7 @@ async fn happy_path_captures_output_for_downstream() {
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,
@@ -1107,6 +1167,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
         cwd: None,
         default_timeout_secs: Some(20),
         max_parallel: None,
+        permission_mode: None,
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![
@@ -1125,6 +1186,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 optional: true,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,
@@ -1146,6 +1208,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,
@@ -1241,6 +1304,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
         cwd: None,
         default_timeout_secs: Some(20),
         max_parallel: None,
+        permission_mode: None,
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![
@@ -1259,6 +1323,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,
@@ -1280,6 +1345,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
+                permission_mode: None,
                 check: None,
                 cwd: None,
                 timeout_secs: None,

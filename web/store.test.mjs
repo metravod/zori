@@ -1,4 +1,5 @@
-import { S, set, attention, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer } from './store.js';
+import { S, set, nodes, attention, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer } from './store.js';
+import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll } from './panels.js';
 
 let failed = 0, passed = 0;
@@ -103,6 +104,25 @@ set({
   } finally {
     globalThis.fetch = originalFetch;
   }
+}
+
+reset();
+set({
+  flow: { name: 'modes', permission_mode: 'plan', tasks: [
+    { id: 'inherited', harness: 'agy', in: 'a' },
+    { id: 'override', harness: 'agy', in: 'b', permission_mode: 'bypass' },
+  ] },
+  drafts: { d1: { id: 'd1', harness: 'codex', in: 'c', permission_mode: 'accept-edits', x: 0, y: 0 } },
+});
+{
+  const by = Object.fromEntries(nodes().map((n) => [n.id, n]));
+  eq('task inherits flow permission_mode', by.inherited.permission_mode, 'plan');
+  eq('task permission_mode overrides flow default', by.override.permission_mode, 'bypass');
+  eq('draft carries its permission_mode', by.d1.permission_mode, 'accept-edits');
+  eq('nonBypassMode hides unset and bypass', [nonBypassMode(null), nonBypassMode('bypass')], [null, null]);
+  eq('nonBypassMode surfaces non-bypass modes with badge labels',
+    ['accept-edits', 'plan', 'default'].map((m) => MODE_BADGE[nonBypassMode(m)]),
+    ['accept-edits', 'plan', 'no-bypass']);
 }
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }

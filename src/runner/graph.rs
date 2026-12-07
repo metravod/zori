@@ -224,16 +224,15 @@ impl TrackedRun {
             }
             for id in &added {
                 let t = &graph[id];
-                st.nodes.insert(
-                    id.clone(),
-                    TaskNode::new(
-                        id,
-                        &t.harness,
-                        t.model.clone(),
-                        t.optional,
-                        t.depends_on.clone(),
-                    ),
+                let mut node = TaskNode::new(
+                    id,
+                    &t.harness,
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
                 );
+                node.permission_mode = t.permission_mode.or(self.flow.permission_mode);
+                st.nodes.insert(id.clone(), node);
             }
             for id in &rewired {
                 if let Some(n) = st.nodes.get_mut(id) {

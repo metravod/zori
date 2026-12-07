@@ -75,9 +75,10 @@ export function nodes(s = S) {
     if (s.runId && !n) continue;
     const p = s.pos[t.id] || { x: 0, y: 0 };
     out.push({ ...(n || {}), task: t, id: t.id, harness: n?.harness || t.harness, model: n?.model ?? t.model, depends_on: n?.depends_on || t.depends_on || [],
-      optional: n?.optional ?? !!t.optional, status: n?.status || 'draft', x: p.x, y: p.y, draft: !s.runId });
+      optional: n?.optional ?? !!t.optional, permission_mode: n?.permission_mode ?? t.permission_mode ?? s.flow?.permission_mode ?? null,
+      status: n?.status || 'draft', x: p.x, y: p.y, draft: !s.runId });
   }
-  for (const d of Object.values(s.drafts)) out.push({ ...d, task: d, status: 'draft', draft: true, depends_on: d.depends_on || [] });
+  for (const d of Object.values(s.drafts)) out.push({ ...d, task: d, permission_mode: d.permission_mode ?? s.flow?.permission_mode ?? null, status: 'draft', draft: true, depends_on: d.depends_on || [] });
   return out;
 }
 export const byId = (id) => nodes().find((n) => n.id === id);

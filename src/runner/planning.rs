@@ -92,7 +92,13 @@ pub fn dry_run(
                 outputs.insert(id.clone(), format!("<output of {id}>"));
                 continue;
             }
-            let mut sp = connectors::plan(&conn, task, &prompt, flag_cwd.as_deref())?;
+            let mut sp = connectors::plan_with_mode(
+                &conn,
+                task,
+                &prompt,
+                flag_cwd.as_deref(),
+                task.permission_mode.or(flow.permission_mode),
+            )?;
             if !conn.transcript_chat || conn.id == "coddy" {
                 let sessions = ctx
                     .run_dir

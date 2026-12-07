@@ -3,7 +3,7 @@
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
-import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine } from './icons.js';
+import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
 import { W, H } from './graph.js';
 
 export { W, H };
@@ -71,6 +71,8 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
   const huskyTag = n.task?.husky
     ? html`<span class="chip card-husky" title=${n.task.husky}><${Icon} n=${viewIcon} s=${10} /><span>${n.task.husky}</span></span>`
     : viewIcon !== 'fleet' && html`<${Icon} n=${viewIcon} s=${12} />`;
+  const mode = nonBypassMode(n.permission_mode ?? n.task?.permission_mode);
+  const modeTag = mode && html`<span class="card-mode" title=${`Mode: ${mode} (bypass off)`}><${Icon} n="shield" s=${9} />${MODE_BADGE[mode] || mode}</span>`;
   const fresh = n.born && Date.now() - n.born < 1200;
   const failed = n.status === 'failed';
   const ask = (n.questions || []).some((q) => !q.closed && q.answer == null);
@@ -95,8 +97,8 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
       <span class="badge"><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span></div>
     ${flow
-      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${huskyTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
-      : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
+      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${huskyTag}${modeTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
+      : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${modeTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
     <div class="card-metrics">
       <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n))}</span><i />
       <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span>

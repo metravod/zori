@@ -390,6 +390,24 @@ function Brief({ n }) {
   const [edit, setEdit] = useState(null);
   const t = n.draft ? n.task : { ...n.task, ...(edit || {}) };
   const up = (patch) => (n.draft ? updateDraft(n.id, patch) : setEdit({ ...(edit || {}), ...patch }));
+  const hInfo = S.harnesses.find((x) => x.id === t.harness);
+  const modes = hInfo?.permission_modes || [];
+  const flowMode = S.flow?.permission_mode || null;
+  const effectiveMode = t.permission_mode || flowMode || 'bypass';
+  const activeMode = modes.find((m) => m.id === effectiveMode)
+    || (effectiveMode !== 'bypass' && (modes.find((m) => m.id === 'default') || [...modes].reverse().find((m) => m.id !== 'bypass')))
+    || modes[0];
+  const selectedMode = t.permission_mode
+    ? (modes.some((m) => m.id === t.permission_mode) ? t.permission_mode : activeMode?.id || '')
+    : '';
+  const pickHarness = (h, m) => {
+    const patch = { harness: h, model: m };
+    if (h !== t.harness && t.permission_mode) {
+      const nextModes = S.harnesses.find((x) => x.id === h)?.permission_modes || [];
+      if (!nextModes.some((x) => x.id === t.permission_mode)) patch.permission_mode = undefined;
+    }
+    up(patch);
+  };
   return html`<div class="brief">
     ${t.husky && html`<div class="husky-brief"><span class="dim">Husky</span>
       <span class="chip">${t.husky}</span>
@@ -397,7 +415,13 @@ function Brief({ n }) {
     </div>`}
     <label>Harness · model</label>
     ${t.husky && !t.harness && html`<div class="husky-error">Put a harness on this husky. Pick a harness and model from your Fleet.</div>`}
-    <${ModelPicker} harness=${t.harness} model=${t.model} onPick=${(h, m) => up({ harness: h, model: m })} />
+    <${ModelPicker} harness=${t.harness} model=${t.model} onPick=${pickHarness} />
+    ${modes.length > 0 && html`<label>Agent mode</label>
+      <select class="inp" aria-label="Agent mode" value=${selectedMode} onChange=${(e) => up({ permission_mode: e.target.value || undefined })}>
+        <option value="">Flow default (${flowMode || 'bypass'})</option>
+        ${modes.map((m) => html`<option value=${m.id}>${m.label}</option>`)}
+      </select>
+      ${activeMode?.args?.length > 0 && html`<div class="dim hint">CLI: ${activeMode.args.join(' ')}</div>`}`}
     <label>Inputs (wired on the canvas)</label>
     <div class="chain">${n.depends_on.length ? n.depends_on.map((d) => html`<span class="chip">${d}<button onClick=${() => disconnect(d, n.id)} title="unwire">×</button></span>`) : html`<span class="dim">none — pull a wire into this card</span>`}</div>
     <div class="dim hint">Each input’s result is appended to the prompt under “${'# <id>'}”.</div>

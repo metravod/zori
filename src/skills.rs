@@ -371,6 +371,7 @@ mod tests {
             optional: false,
             cwd: None,
             workspace: None,
+            permission_mode: None,
             check: None,
             timeout_secs: None,
             args: vec![],
@@ -386,6 +387,7 @@ mod tests {
         Flow {
             name: "f".into(),
             cwd: None,
+            permission_mode: None,
             default_timeout_secs: None,
             max_parallel: None,
             inputs: BTreeMap::new(),
