@@ -331,6 +331,19 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             "Qwen authentication failed",
             false,
         ),
+        (
+            "agy",
+            r#"{"event":"init","conversation_id":"conv-1"}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Partial result"}}"#,
+            "before result",
+            false,
+        ),
+        (
+            "agy",
+            r#"{"event":"result","result":{"conversation_id":"conv-1","status":"ERROR","response":"","error":"Antigravity authentication failed","num_turns":0}}"#,
+            "Antigravity authentication failed",
+            false,
+        ),
     ];
     for (harness, stream, reason, resume) in cases {
         let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-watchdog-stream"));
@@ -502,6 +515,114 @@ tasks:
         assert!(state.nodes["b"].output.contains("resumed and finished"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn agy_streams_chunked_ask_and_resumes_conversation() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-agy-ask"));
+    let log = dir.join("calls.log");
+    let script = format!(
+        r#"
+prompt=$(cat)
+printf 'ARGV:%s\nPROMPT:%s\n---\n' "$*" "$prompt" >> '{}'
+case " $* " in
+  *" --resume conv-agy-1 "*)
+    printf '%s\n' \
+      '{{"event":"init","conversation_id":"conv-agy-1"}}' \
+      '{{"event":"step_update","step_update":{{"conversation_id":"conv-agy-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Picked "}}}}' \
+      '{{"event":"step_update","step_update":{{"conversation_id":"conv-agy-1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"option A.\n","usage":{{"input_tokens":20,"output_tokens":5,"thinking_tokens":2,"cache_read_tokens":10}}}}}}' \
+      '{{"event":"result","result":{{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"Picked option A.\n","num_turns":2,"usage":{{"input_tokens":120,"output_tokens":15,"thinking_tokens":5,"cache_read_tokens":10}}}}}}'
+    ;;
+  *)
+    printf '%s\n' \
+      '{{"event":"init","conversation_id":"conv-agy-1"}}' \
+      '{{"event":"step_update","step_update":{{"conversation_id":"conv-agy-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"ASK: Pick "}}}}' \
+      '{{"event":"step_update","step_update":{{"conversation_id":"conv-agy-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"A or B?\n","usage":{{"input_tokens":100,"output_tokens":10,"thinking_tokens":3,"cache_read_tokens":0}}}}}}' \
+      '{{"event":"result","result":{{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"ASK: Pick A or B?\n","num_turns":1,"usage":{{"input_tokens":100,"output_tokens":10,"thinking_tokens":3,"cache_read_tokens":0}}}}}}'
+    ;;
+esac
+"#,
+        log.display()
+    );
+    let mut flow: Flow = serde_yaml::from_str(
+        r#"
+name: agy-ask
+default_timeout_secs: 10
+tasks:
+  - id: a
+    harness: agy
+    model: gemini-4-neon-high
+    in: start
+  - id: b
+    harness: echo
+    in: "got: ${steps.a.output}"
+    depends_on: [a]
+"#,
+    )
+    .unwrap();
+    flow.harnesses.insert(
+        "agy".into(),
+        crate::config::HarnessOverride {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), script, "agy".into()]),
+            ..Default::default()
+        },
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let tr = Arc::new(tr);
+    let run = tokio::spawn({
+        let tr = Arc::clone(&tr);
+        let em = em.clone();
+        async move { tr.run_all(&em).await }
+    });
+
+    // Wait for the chunked ASK to park the node.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = em.snapshot();
+        if st.nodes["a"].status == TaskStatus::Waiting {
+            assert_eq!(st.nodes["a"].questions.len(), 1);
+            assert_eq!(st.nodes["a"].questions[0].text, "Pick A or B?");
+            assert!(matches!(
+                st.nodes["a"].session,
+                Some(SessionRef::Agy { ref conversation_id }) if conversation_id == "conv-agy-1"
+            ));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node did not park in Waiting: {:?}",
+            st.nodes["a"].status
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Answer the parked question and let the resumed turn finish the DAG.
+    tr.answer(&em, "a", "Use A").await.unwrap();
+    run.await.unwrap();
+
+    let st = em.snapshot();
+    assert_eq!(st.nodes["a"].status, TaskStatus::Done);
+    assert_eq!(st.nodes["a"].output, "Picked option A.\n");
+    assert_eq!(st.nodes["b"].status, TaskStatus::Done);
+    assert!(st.nodes["b"].output.contains("Picked option A."));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("--model gemini-4-neon-high"), "{calls}");
+    assert!(calls.contains("--resume conv-agy-1"), "{calls}");
+    assert!(calls.contains("PROMPT:Use A"), "{calls}");
+    // Cumulative metrics sum turn 1 (100/10/0/3) + turn 2 (20/5/10/2) without double-counting.
+    let metrics = st.nodes["a"].metrics.as_ref().unwrap();
+    assert_eq!(metrics.usage_source, "best-effort");
+    assert_eq!(
+        metrics.tokens,
+        Some(crate::state::TokenUsage {
+            input: 120,
+            output: 15,
+            cached: Some(10),
+            reasoning: Some(5),
+        })
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ description: The zori flow schema — how to build a valid pipeline YAML from th
 # Skill: zori configuration
 
 You are the pipeline planner for **zori**: one task run at once by several CLI
-agents (coddy, codex, opencode, claude, pi, qwen) over a small DAG. The operator describes
+agents (coddy, codex, opencode, claude, pi, qwen, agy) over a small DAG. The operator describes
 the goal in words; your job is to decompose it into tasks and return **a
 complete, valid flow YAML** that zori accepts without edits.
 
@@ -48,7 +48,7 @@ tasks:                        # required, the list of nodes
 - id: review                  # required; unique; referenced by ${steps.review.output}
   husky: reviewer             # optional named preset from the Fleet
   view: compare               # optional console analysis view
-  harness: codex              # required after expansion; coddy | codex | opencode | claude | pi | qwen | echo | prompt | custom
+  harness: codex              # required after expansion; coddy | codex | opencode | claude | pi | qwen | agy | echo | prompt | custom
   model: gpt-5-codex          # if the harness supports per-run model selection
   in: "${inputs.brief}"       # prompt: text, or a reference ${steps.<id>.output} / ${inputs.<name>}
   out: "What the result should be" # plain-words spec of the result; reaches the agent as a "# Output" section
@@ -99,6 +99,7 @@ node to run the same objective command on each arm.
 | claude | yes (`--model`) | Claude Code aliases and model IDs, with session resume |
 | pi | yes (`provider/model`) | minimal agent, many providers |
 | qwen | yes (`--model`) | Qwen Code with configured providers and project session resume |
+| agy | yes (`--model`) | Antigravity CLI models with conversation resume |
 | echo | — | probe: prints the prompt, for smoke tests |
 | prompt | — | starter block: output = the rendered prompt (data) |
 

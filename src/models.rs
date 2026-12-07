@@ -17,6 +17,7 @@
 //!   `--provider`/`--model`. The default is `defaultProvider`/`defaultModel`
 //!   from pi's `settings.json`.
 //! - **qwen** — reads the user settings for configured providers and the default.
+//! - **agy** — `agy models` prints `<id>\t<display name>` lines.
 //! - **custom harnesses** — a `models_cmd` override (any argv whose stdout is
 //!   one model id per line) makes them listable too.
 //! - **echo / prompt** — no per-run model (`supports_model: false`), so there
@@ -101,6 +102,7 @@ pub async fn list_models(conn: &Connector, ov: Option<&HarnessOverride>) -> Resu
         "claude" => claude_models(conn).await,
         "pi" => pi_models(conn).await,
         "qwen" => qwen_models(conn).await,
+        "agy" => agy_models(conn).await,
         _ if !conn.supports_model => bail!(
             "harness '{}' has no per-run model selection, so there is nothing to list",
             conn.id
@@ -424,6 +426,54 @@ fn qwen_entries(text: &str) -> Result<ModelList> {
         default,
         source: String::new(),
     })
+}
+
+async fn agy_models(conn: &Connector) -> Result<ModelList> {
+    let Some(bin) = conn.command.first() else {
+        bail!("agy connector has an empty command");
+    };
+    let argv = vec![bin.clone(), "models".into()];
+    let out = run_capture(&argv, &conn.env, None).await?;
+    let (models, metadata) = parse_agy_models(&out);
+    Ok(ModelList {
+        harness: "agy".into(),
+        models,
+        metadata,
+        default: None,
+        source: format!("`{bin} models`"),
+    })
+}
+
+/// `agy models` prints `<id>\t<Display Name>` when piped (and space-padded
+/// columns on a TTY). Keep the id, attach the display name when present, and
+/// deduplicate while preserving CLI order.
+pub fn parse_agy_models(out: &str) -> (Vec<String>, BTreeMap<String, ModelInfo>) {
+    let mut ids = Vec::new();
+    let mut metadata = BTreeMap::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (id, name) = match trimmed.split_once('\t') {
+            Some((id, rest)) => (id.trim(), rest.trim()),
+            None => match trimmed.split_once(char::is_whitespace) {
+                Some((id, rest)) => (id.trim(), rest.trim()),
+                None => (trimmed, ""),
+            },
+        };
+        if id.is_empty() {
+            continue;
+        }
+        ids.push(id.to_owned());
+        if !name.is_empty() {
+            metadata.entry(id.to_owned()).or_insert_with(|| ModelInfo {
+                display_name: Some(name.to_owned()),
+                ..Default::default()
+            });
+        }
+    }
+    (dedup(ids), metadata)
 }
 
 fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -771,6 +821,36 @@ mod tests {
         );
         assert_eq!(list.metadata["local/model"].context_tokens, Some(32000));
         assert!(qwen_entries("{}").unwrap().models.is_empty());
+    }
+
+    #[test]
+    fn agy_models_parse_tab_and_space_columns() {
+        let out = "\
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-high\tDuplicate Ignored
+
+claude-sonnet-5-5-high         Claude Sonnet 5.5 (High)
+bare-model-id
+";
+        let (models, metadata) = parse_agy_models(out);
+        assert_eq!(
+            models,
+            [
+                "gemini-4-neon-high",
+                "claude-sonnet-5-5-high",
+                "bare-model-id"
+            ]
+        );
+        assert_eq!(
+            metadata["gemini-4-neon-high"].display_name.as_deref(),
+            Some("Gemini 4 Neon (High)")
+        );
+        assert_eq!(
+            metadata["claude-sonnet-5-5-high"].display_name.as_deref(),
+            Some("Claude Sonnet 5.5 (High)")
+        );
+        assert!(!metadata.contains_key("bare-model-id"));
+        assert!(parse_agy_models("").0.is_empty());
     }
 
     #[test]

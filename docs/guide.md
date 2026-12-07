@@ -235,13 +235,13 @@ run continues unattended and auto-answers.
   cancelled input request, the watchdog checks the final step's text. A usable
   reply goes downstream immediately. The attempt retains the original exit
   code, diagnostic and raw stream, and the node chat records the decision.
-- **A failed attempt** (timeout, non-zero exit, a Codex, OpenCode, Claude Code, pi or Qwen Code stream error,
+- **A failed attempt** (timeout, non-zero exit, a Codex, OpenCode, Claude Code, pi, Qwen Code or Antigravity stream error,
   an interrupted model turn, or a standalone diagnostic such as `connection lost` or
   `usage limit exceeded`) is **retried from
   scratch** — a fresh session, a fresh attempt dir (`r1`, `r2`, …).
   Deterministic driver errors (a broken prompt, a missing binary) are not
   retried. The manifest records the reason alongside the actual exit code.
-  Failed Codex, OpenCode, Claude Code, pi and Qwen Code attempts retain the
+  Failed Codex, OpenCode, Claude Code, pi, Qwen Code and Antigravity attempts retain the
   captured event stream in `stdout.log`.
 - **Blocking questions** use a standalone `ASK: Which branch?` line. The agent
   ends its turn and the node waits for the operator: in the console through
@@ -286,7 +286,7 @@ tasks:
 ```
 
 Absent block = the defaults shown (the supervisor is on; `ask: false` +
-`nudges: 0` + `retry: 0` switches it off). Coddy, Codex, OpenCode, Claude Code, pi and Qwen Code receive the question
+`nudges: 0` + `retry: 0` switches it off). Coddy, Codex, OpenCode, Claude Code, pi, Qwen Code and Antigravity receive the question
 protocol by default.
 Text CLIs can opt in with `transcript_chat: true` in their harness definition.
 The console posts `{node, question_id, text}` to
@@ -328,6 +328,7 @@ pos: {id: {x, y}}}` and applies it atomically.
 | claude | ✅ | `claude -p --model <alias-or-id>` reads the prompt from stdin. `zori models claude` lists models reported by Claude Code. |
 | pi | ✅ | `pi -p --provider <p> --model <m>`, prompt on stdin — `model: <p>/<m>` splits at the first `/` (`pi --list-models` lists yours); a bare id or `id:<thinking>` goes to `--model` alone |
 | qwen | ✅ | `printf '%s' "<prompt>" \| qwen --model <id> --output-format stream-json` · resume with `--resume <id>` in the same project |
+| agy | ✅ | `printf '%s' "<prompt>" \| agy --model <id> --input-format text --output-format stream-json` · resume with `--resume <conversation_id>` (`agy models` lists yours) |
 
 Coddy runs with `--permission-mode bypass` on first runs and follow-up turns. A task can choose a narrower mode for both, for example `args: ["--permission-mode", "accept_edits"]`.
 
@@ -347,13 +348,20 @@ Choose a narrower mode with `args: ["--approval-mode", "plan"]`. Steering
 uses `--resume <session_id>` in the same project and requires chat recording.
 Zori repeats the task's model choice on follow-ups so Qwen keeps the same model.
 
+Antigravity (`agy`) reads the prompt from stdin (`--input-format text`) and runs
+with `--dangerously-skip-permissions` on first runs and follow-up turns. Choose
+a narrower mode with `args: ["--mode", "plan"]` or `["--mode", "accept-edits"]`
+(the task's `--mode` replaces the built-in bypass flag). Steering resumes the
+saved conversation with `--resume <conversation_id>`, repeating the task's
+`--model` so Antigravity keeps the same model across turns.
+
 Use `ZORI_CODDY_BIN`, `ZORI_CODEX_BIN`, `ZORI_OPENCODE_BIN`, `ZORI_CLAUDE_BIN`,
-`ZORI_PI_BIN` or `ZORI_QWEN_BIN` to select another executable.
+`ZORI_PI_BIN`, `ZORI_QWEN_BIN` or `ZORI_AGY_BIN` to select another executable.
 
 `zori models` and the console's Fleet panel discover models from the Coddy
 configuration, `codex debug models`, `opencode models`, the Claude Code SDK
-initialization response, `pi --list-models` (as `provider/model`), and Qwen
-Code's user `settings.json` (`modelProviders` and `model.name`). Qwen's interactive
+initialization response, `pi --list-models` (as `provider/model`), Qwen
+Code's user `settings.json` (`modelProviders` and `model.name`), and `agy models`. Qwen's interactive
 `/model` picker can also include provider presets and project settings. A custom
 harness becomes listable by giving its override a `models_cmd`: an argv whose
 stdout is one model id per line.

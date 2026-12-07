@@ -141,6 +141,7 @@ pub(super) async fn spawn_captured(
     let stdout = ObservedOutput(stdout, activity.as_ref().map(|a| a.stdout.clone()));
     let question_node = node_id.to_owned();
     let mut plain_text_fence = None;
+    let mut agy_delta_buf = String::new();
     let mut stdout_task = tokio::spawn(read_stream_with(stdout, out_buf.clone(), move |line| {
         let Some((emitter, harness)) = &observer else {
             return;
@@ -169,6 +170,25 @@ pub(super) async fn spawn_captured(
             "qwen" => {
                 for text in connectors::parse_qwen_jsonl(line).agent_texts {
                     publish_questions(emitter, &question_node, &text, &mut None);
+                }
+            }
+            "agy" => {
+                let (delta, flush) = connectors::agy_live_delta(line);
+                if let Some(delta) = delta {
+                    agy_delta_buf.push_str(&delta);
+                    while let Some(pos) = agy_delta_buf.find('\n') {
+                        let complete: String = agy_delta_buf.drain(..=pos).collect();
+                        publish_questions(
+                            emitter,
+                            &question_node,
+                            &complete,
+                            &mut plain_text_fence,
+                        );
+                    }
+                }
+                if flush && !agy_delta_buf.is_empty() {
+                    let rest = std::mem::take(&mut agy_delta_buf);
+                    publish_questions(emitter, &question_node, &rest, &mut plain_text_fence);
                 }
             }
             _ => publish_questions(emitter, &question_node, line, &mut plain_text_fence),

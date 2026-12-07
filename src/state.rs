@@ -158,6 +158,8 @@ pub enum SessionRef {
     },
     /// Qwen Code resumes the project-scoped `session_id` from stream-json.
     Qwen { session_id: String },
+    /// Antigravity resumes the `conversation_id` from stream-json via `--resume`.
+    Agy { conversation_id: String },
     /// The `echo` harness: a scripted fake session, keyed by task id. Steering
     /// it just appends turns and replies with a canned echo — no model, which
     /// is what lets the whole steering path be tested in CI.

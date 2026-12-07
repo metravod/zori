@@ -2578,6 +2578,22 @@ impl TrackedRun {
                     error,
                 )
             }
+            "agy" => {
+                let mut ev = connectors::parse_agy_jsonl(&out.stdout);
+                usage = std::mem::take(&mut ev.usage);
+                let error = ev.error.or_else(|| {
+                    ((out.success || !ev.agent_texts.is_empty()) && !ev.result_received)
+                        .then(|| "Antigravity stream ended before result".to_owned())
+                });
+                let sess = ev
+                    .session_id
+                    .map(|conversation_id| SessionRef::Agy { conversation_id });
+                let reply = ev
+                    .result
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
+                (reply, None, sess.or(harness_session), error)
+            }
             _ => (out.stdout.clone(), None, harness_session, None),
         };
         let facts = Attempt {
@@ -2692,7 +2708,7 @@ impl TrackedRun {
         if (fail_reason.is_some() || accepted_warning.is_some())
             && matches!(
                 conn.id.as_str(),
-                "codex" | "opencode" | "claude" | "pi" | "qwen"
+                "codex" | "opencode" | "claude" | "pi" | "qwen" | "agy"
             )
         {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;

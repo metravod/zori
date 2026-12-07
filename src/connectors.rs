@@ -1,6 +1,6 @@
 //! Harness connectors: how a task becomes an argv + stdin for a CLI agent.
 //!
-//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode, claude, pi, qwen —
+//! Built-ins cover the CLIs the owner drives — coddy, codex, opencode, claude, pi, qwen, agy —
 //! plus an `echo` harness used by smoke tests and `zori run --dry-run` so the
 //! DAG can be exercised without spending any model tokens. Every connector is
 //! overridable from config (see `HarnessOverride`) and via env vars, because
@@ -66,6 +66,7 @@ const ENV_BIN: &[(&str, &str)] = &[
     ("claude", "ZORI_CLAUDE_BIN"),
     ("pi", "ZORI_PI_BIN"),
     ("qwen", "ZORI_QWEN_BIN"),
+    ("agy", "ZORI_AGY_BIN"),
 ];
 const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
 
@@ -79,6 +80,9 @@ const QWEN_SESSION_FLAGS: &[&str] = &[
     "--session-id",
     "--fork-session",
 ];
+const AGY_PERMISSION_FLAGS: &[&str] = &["--dangerously-skip-permissions", "--mode"];
+const AGY_OUTPUT_FLAGS: &[&str] = &["--output-format"];
+const AGY_SESSION_FLAGS: &[&str] = &["--resume", "-r", "--conversation", "--continue", "-c"];
 
 /// Built-in connector ids in stable display order. `zori harnesses` and the
 /// console's `/api/harnesses` iterate this instead of re-listing ids (the UI
@@ -86,7 +90,7 @@ const QWEN_SESSION_FLAGS: &[&str] = &[
 /// missing from `/api/harnesses` while present everywhere else).
 pub fn builtin_ids() -> &'static [&'static str] {
     &[
-        "prompt", "coddy", "codex", "opencode", "claude", "pi", "qwen", "echo",
+        "prompt", "coddy", "codex", "opencode", "claude", "pi", "qwen", "agy", "echo",
     ]
 }
 
@@ -325,6 +329,34 @@ fn builtin(id: &str) -> Option<Connector> {
             env: BTreeMap::new(),
             is_agent: true,
         },
+        // Antigravity CLI (`agy`): `--input-format text` reads the prompt from
+        // stdin (keeping large and dash-leading prompts out of argv) and runs
+        // non-interactively without needing `-p <prompt>`. `--dangerously-skip-permissions`
+        // stays last so `strip_flag_group` can safely replace it when a task
+        // picks `--mode <mode>` or `--dangerously-skip-permissions=false`.
+        "agy" => Connector {
+            transcript_chat: false,
+            id: id.into(),
+            command: vec!["agy".into()],
+            model_flag: Some("--model".into()),
+            cwd_flag: None,
+            prompt_via: PromptVia::Stdin,
+            prompt_arg: None,
+            prompt_file_flag: None,
+            prompt_file_args: vec![],
+            supports_model: true,
+            extra_args: vec![
+                "--input-format".into(),
+                "text".into(),
+                "--dangerously-skip-permissions".into(),
+            ],
+            replaceable_flags: AGY_PERMISSION_FLAGS
+                .iter()
+                .map(|flag| (*flag).into())
+                .collect(),
+            env: BTreeMap::new(),
+            is_agent: true,
+        },
         "echo" => Connector {
             transcript_chat: false,
             id: id.into(),
@@ -488,6 +520,13 @@ fn apply_override(c: &mut Connector, o: &HarnessOverride) {
             .any(|arg| flag_in_group(arg, QWEN_APPROVAL_FLAGS))
     {
         c.extra_args = strip_flag_group(&c.extra_args, QWEN_APPROVAL_FLAGS);
+    }
+    if c.id == "agy"
+        && o.extra_args
+            .iter()
+            .any(|arg| flag_in_group(arg, AGY_PERMISSION_FLAGS))
+    {
+        c.extra_args = strip_flag_group(&c.extra_args, AGY_PERMISSION_FLAGS);
     }
     c.extra_args.extend(o.extra_args.iter().cloned());
     if !o.replaceable_flags.is_empty() {
@@ -687,6 +726,12 @@ fn plan_with_model(
         argv.push(p);
     }
 
+    if conn.id == "agy" {
+        // Leave --output-format to track_args so task or profile args cannot
+        // suppress the stream-json envelope, while leaving conn.command intact.
+        argv = strip_flag_group(&argv, AGY_OUTPUT_FLAGS);
+    }
+
     let program = conn
         .command
         .first()
@@ -825,6 +870,7 @@ pub fn track_args(
         // Create a session with a known id so even an interrupted run can be steered.
         "pi" => pi_session_args("--session-id", session_id, sessions_dir),
         "qwen" => vec!["--output-format".into(), "stream-json".into()],
+        "agy" => vec!["--output-format".into(), "stream-json".into()],
         // Echo needs nothing (the exec layer scripts it); other harnesses are
         // tracked opaquely and not steerable.
         _ => vec![],
@@ -1056,6 +1102,22 @@ pub(crate) fn resume_plan_with_model(
             insert_track_args(&mut sp.argv, track);
             Ok(sp)
         }
+        crate::state::SessionRef::Agy { conversation_id } => {
+            if conversation_id.trim().is_empty() {
+                bail!("agy conversation id is blank; this session cannot be resumed");
+            }
+            // Antigravity restores the conversation, and repeating --model keeps
+            // the task's chosen model instead of reverting to the CLI default.
+            let mut sp = plan_with_model(conn, &conn.id, task_model, task_args, prompt, cwd)?;
+            let prefix = conn.command.len().min(sp.argv.len());
+            let mut argv = sp.argv[..prefix].to_vec();
+            argv.extend(strip_flag_group(&sp.argv[prefix..], AGY_SESSION_FLAGS));
+            sp.argv = argv;
+            let mut track = track_args(conn, "", Path::new(""));
+            track.extend(["--resume".into(), conversation_id.clone()]);
+            insert_track_args(&mut sp.argv, track);
+            Ok(sp)
+        }
         crate::state::SessionRef::Echo => {
             // Handled by the exec layer (a canned reply, no process). Reaching
             // here means a caller forgot to special-case echo.
@@ -1202,7 +1264,7 @@ pub fn steerable(conn: &Connector) -> bool {
     conn.transcript_chat
         || matches!(
             conn.id.as_str(),
-            "coddy" | "codex" | "opencode" | "claude" | "pi" | "qwen" | "echo"
+            "coddy" | "codex" | "opencode" | "claude" | "pi" | "qwen" | "agy" | "echo"
         )
 }
 
@@ -1600,6 +1662,170 @@ pub fn parse_qwen_jsonl(stdout: &str) -> QwenEvent {
     ev
 }
 
+/// Assistant messages and the terminal result from Antigravity's stream-json.
+#[derive(Debug, Default)]
+pub struct AgyEvent {
+    pub(crate) usage: CliUsage,
+    pub session_id: Option<String>,
+    pub agent_texts: Vec<String>,
+    pub result_received: bool,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Extract one line's `agent_response` delta and whether the step or stream
+/// ended, so the live capture observer can assemble complete lines across
+/// chunked `text_delta` updates without splitting `ASK:` prompts mid-line.
+pub(crate) fn agy_live_delta(line: &str) -> (Option<String>, bool) {
+    let line = line.trim();
+    if !line.starts_with('{') {
+        return (None, false);
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return (None, false);
+    };
+    match val["event"].as_str() {
+        Some("step_update") => {
+            let update = &val["step_update"];
+            if update["step_type"].as_str() == Some("agent_response") {
+                let delta = update["text_delta"].as_str().map(str::to_owned);
+                let done = update["state"].as_str() == Some("DONE");
+                (delta, done)
+            } else {
+                (None, false)
+            }
+        }
+        Some("result") => (None, true),
+        _ => (None, false),
+    }
+}
+
+fn agy_usage(usage: &serde_json::Value) -> Option<crate::state::TokenUsage> {
+    event_tokens(
+        &usage["input_tokens"],
+        &usage["output_tokens"],
+        &usage["cache_read_tokens"],
+        &usage["thinking_tokens"],
+    )
+}
+
+/// Parse the JSONL that `agy --output-format stream-json` prints on stdout.
+/// Assistant text arrives as chunked `text_delta` updates per `step_index`,
+/// and the terminal `result` repeats the final response. Step usage records
+/// this attempt's exact tokens (whereas `result.usage` is cumulative across
+/// resumed turns), so step usage wins when present.
+pub fn parse_agy_jsonl(stdout: &str) -> AgyEvent {
+    let mut ev = AgyEvent::default();
+    let mut step_usage = CliUsage::default();
+    let mut current_step: Option<u64> = None;
+    let mut current_text = String::new();
+    let flush = |texts: &mut Vec<String>, buf: &mut String| {
+        if !buf.trim().is_empty() {
+            texts.push(std::mem::take(buf));
+        } else {
+            buf.clear();
+        }
+    };
+
+    for line in stdout.lines().map(str::trim).filter(|s| s.starts_with('{')) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match val["event"].as_str() {
+            Some("init") => {
+                if ev.session_id.is_none() {
+                    ev.session_id = val["conversation_id"]
+                        .as_str()
+                        .or_else(|| val["init"]["conversation_id"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                }
+            }
+            Some("step_update") => {
+                let update = &val["step_update"];
+                if ev.session_id.is_none() {
+                    ev.session_id = update["conversation_id"]
+                        .as_str()
+                        .or_else(|| val["conversation_id"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                }
+                if update["step_type"].as_str() == Some("agent_response") {
+                    let idx = update["step_index"].as_u64();
+                    if current_step.is_some() && idx != current_step {
+                        flush(&mut ev.agent_texts, &mut current_text);
+                    }
+                    current_step = idx;
+                    if let Some(delta) = update["text_delta"].as_str() {
+                        current_text.push_str(delta);
+                    }
+                    if update["state"].as_str() == Some("DONE") {
+                        flush(&mut ev.agent_texts, &mut current_text);
+                        current_step = None;
+                        step_usage.add(
+                            agy_usage(&update["usage"]),
+                            usd(&update["usage"]["cost_usd"]),
+                        );
+                    }
+                }
+            }
+            Some("result") => {
+                flush(&mut ev.agent_texts, &mut current_text);
+                let res = &val["result"];
+                let status = res["status"].as_str();
+                let error_text = res["error"].as_str().filter(|s| !s.trim().is_empty());
+                let is_success = status == Some("SUCCESS") && error_text.is_none();
+                if step_usage.tokens.is_none()
+                    && (is_success || res["num_turns"].as_u64().unwrap_or(0) > 0)
+                {
+                    step_usage.tokens = agy_usage(&res["usage"]);
+                }
+                if step_usage.cost_usd.is_none() {
+                    step_usage.cost_usd =
+                        usd(&res["cost_usd"]).or_else(|| usd(&res["total_cost_usd"]));
+                }
+                if is_success {
+                    if ev.session_id.is_none() {
+                        ev.session_id = res["conversation_id"]
+                            .as_str()
+                            .or_else(|| val["conversation_id"].as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned);
+                    }
+                    ev.result = Some(res["response"].as_str().unwrap_or_default().to_owned());
+                } else {
+                    // A startup failure (e.g. unknown --resume id) echoes the rejected id.
+                    let detail = error_text
+                        .or_else(|| res["response"].as_str().filter(|s| !s.trim().is_empty()))
+                        .or_else(|| {
+                            res["finished_reason"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| status.filter(|s| !s.trim().is_empty()))
+                        .unwrap_or("Antigravity stream error");
+                    ev.error = Some(detail.to_owned());
+                }
+                ev.result_received = true;
+                break;
+            }
+            Some("error") => {
+                let detail = val["error"]["message"]
+                    .as_str()
+                    .or_else(|| val["error"].as_str())
+                    .or_else(|| val["message"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Antigravity stream error");
+                ev.error = Some(detail.to_owned());
+            }
+            _ => {}
+        }
+    }
+    flush(&mut ev.agent_texts, &mut current_text);
+    ev.usage = step_usage;
+    ev
+}
+
 #[cfg(test)]
 mod resume_tests {
     use super::*;
@@ -1823,6 +2049,232 @@ warning
         assert_eq!(ev.session_id.as_deref(), Some("saved"));
         assert_eq!(ev.error.as_deref(), Some("Qwen Code stream error"));
         assert!(!parse_qwen_jsonl("stopped\n{").result_received);
+    }
+
+    #[test]
+    fn agy_keeps_task_options_on_resume_and_delivers_prompts_on_stdin() {
+        let mut conn = builtin("agy").unwrap();
+        apply_env_bin(&mut conn, "/opt/agy".into());
+        assert!(steerable(&conn));
+        let mut task = plain_task("t", "agy");
+        task.model = Some("gemini-4-neon-high".into());
+        let mut first = plan(&conn, &task, "-first", None).unwrap();
+        assert_eq!(first.stdin_prompt.as_deref(), Some("-first"));
+        assert!(first
+            .argv
+            .contains(&"--dangerously-skip-permissions".to_owned()));
+        insert_track_args(&mut first.argv, track_args(&conn, "", Path::new("")));
+        assert_eq!(
+            first.argv,
+            [
+                "/opt/agy",
+                "--model",
+                "gemini-4-neon-high",
+                "--input-format",
+                "text",
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+
+        task.args = ["--mode", "plan", "--effort", "low"]
+            .map(str::to_owned)
+            .into();
+        let mut first = plan(&conn, &task, "-first", None).unwrap();
+        insert_track_args(&mut first.argv, track_args(&conn, "", Path::new("")));
+        let session = SessionRef::Agy {
+            conversation_id: "conv-1".into(),
+        };
+        let resumed = resume_plan_with_model(
+            &conn,
+            &session,
+            "-follow-up",
+            None,
+            &task.args,
+            task.model.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(resumed.program, "/opt/agy");
+        assert_eq!(resumed.stdin_prompt.as_deref(), Some("-follow-up"));
+        assert_eq!(
+            first.argv,
+            [
+                "/opt/agy",
+                "--model",
+                "gemini-4-neon-high",
+                "--input-format",
+                "text",
+                "--mode",
+                "plan",
+                "--effort",
+                "low",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+        let mut expected = first.argv;
+        expected.extend(["--resume".into(), "conv-1".into()]);
+        assert_eq!(resumed.argv, expected);
+
+        let blank = SessionRef::Agy {
+            conversation_id: " ".into(),
+        };
+        assert!(resume_plan_with_model(
+            &conn,
+            &blank,
+            "hi",
+            None,
+            &task.args,
+            task.model.as_deref()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("blank"));
+    }
+
+    #[test]
+    fn agy_reserves_tracking_flags_and_applies_narrowest_permission_override() {
+        let mut conn = builtin("agy").unwrap();
+        apply_override(
+            &mut conn,
+            &HarnessOverride {
+                extra_args: [
+                    "--mode",
+                    "accept-edits",
+                    "--sandbox",
+                    "--output-format",
+                    "text",
+                ]
+                .map(str::to_owned)
+                .into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            conn.extra_args,
+            [
+                "--input-format",
+                "text",
+                "--mode",
+                "accept-edits",
+                "--sandbox",
+                "--output-format",
+                "text"
+            ]
+        );
+        let mut task = plain_task("t", "agy");
+        task.args = [
+            "--mode=plan",
+            "--continue",
+            "--conversation",
+            "old",
+            "--output-format=json",
+        ]
+        .map(str::to_owned)
+        .into();
+        let session = SessionRef::Agy {
+            conversation_id: "conv-1".into(),
+        };
+        let mut first = plan(&conn, &task, "first", None).unwrap();
+        insert_track_args(&mut first.argv, track_args(&conn, "", Path::new("")));
+        assert_eq!(
+            first.argv,
+            [
+                "agy",
+                "--input-format",
+                "text",
+                "--sandbox",
+                "--mode=plan",
+                "--continue",
+                "--conversation",
+                "old",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+        let resumed = resume_plan_with_model(
+            &conn,
+            &session,
+            "follow-up",
+            None,
+            &task.args,
+            task.model.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.argv,
+            [
+                "agy",
+                "--input-format",
+                "text",
+                "--sandbox",
+                "--mode=plan",
+                "--output-format",
+                "stream-json",
+                "--resume",
+                "conv-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_parses_recorded_stream_and_per_turn_step_usage() {
+        let ev = parse_agy_jsonl(include_str!("../tests/fixtures/agy-stream.jsonl"));
+        assert_eq!(
+            ev.session_id.as_deref(),
+            Some("4c099c7f-75ec-4215-982f-1b50d3f689a9")
+        );
+        assert_eq!(
+            ev.agent_texts,
+            ["Earlier, you asked me to reply with `OK`. The current directory is `/workspace`.\n"]
+        );
+        assert_eq!(
+            ev.result.as_deref(),
+            Some("Earlier, you asked me to reply with `OK`. The current directory is `/workspace`.\n")
+        );
+        assert!(ev.result_received);
+        assert!(ev.error.is_none());
+        // Step usage sums only this turn's steps (2287+2237, 151+32, 7782+8020, 112+4),
+        // not the cumulative conversation total in result.usage (14355).
+        assert_eq!(
+            ev.usage.tokens,
+            Some(crate::state::TokenUsage {
+                input: 4524,
+                output: 183,
+                cached: Some(15802),
+                reasoning: Some(116),
+            })
+        );
+    }
+
+    #[test]
+    fn agy_reports_result_failure_without_a_phantom_session() {
+        let ev = parse_agy_jsonl(
+            r#"error: conversation "0000" not found
+{"event":"result","result":{"conversation_id":"0000","status":"ERROR","response":"","error":"conversation \"0000\" not found","num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}"#,
+        );
+        assert!(ev.result_received);
+        assert!(ev.session_id.is_none());
+        assert_eq!(ev.error.as_deref(), Some("conversation \"0000\" not found"));
+        assert!(ev.usage.tokens.is_none());
+        assert!(ev.agent_texts.is_empty());
+
+        let fallback_usage = parse_agy_jsonl(
+            r#"{"event":"result","result":{"conversation_id":"conv-ok","status":"SUCCESS","response":"Done","num_turns":1,"usage":{"input_tokens":10,"output_tokens":4,"thinking_tokens":2,"cache_read_tokens":3}}}"#,
+        );
+        assert_eq!(fallback_usage.session_id.as_deref(), Some("conv-ok"));
+        assert_eq!(fallback_usage.result.as_deref(), Some("Done"));
+        assert_eq!(
+            fallback_usage.usage.tokens,
+            Some(crate::state::TokenUsage {
+                input: 10,
+                output: 4,
+                cached: Some(3),
+                reasoning: Some(2),
+            })
+        );
+        assert!(!parse_agy_jsonl("stopped\n{").result_received);
     }
 
     #[test]
