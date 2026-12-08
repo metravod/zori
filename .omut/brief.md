@@ -1,9 +1,9 @@
 ---
 status: active
-updated: 2026-12-07
-verified: 2026-12-07
+updated: 2026-12-08
+verified: 2026-12-08
 dreamed: 2026-11-25
-by: agy/gemini-4-neon-high
+by: devin/SWE-2.1-medium
 ---
 ## Why
 Run one task across several CLI coding agents at once so the operator can compare how they handle the same brief without driving several terminals. The design grows from real tasks.
@@ -17,7 +17,7 @@ Zori is a Rust CLI and an embedded local web console. A YAML flow connects tasks
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.5.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-07
 
 ## Now
-Per-node CLI agent permission mode switching (D15) is implemented on `feature/agent-mode-toggle-devin` (`/srv/dev/zori-wt/agent-mode-toggle-devin`): semantic `permission_mode` (`bypass`, `accept-edits`, `plan`, `default`) on flows and tasks, harness-specific CLI mapping on first runs and supported follow-ups, explicit task `args` precedence, `/api/harnesses` mode metadata, a Brief-tab **Agent mode** selector, and a small card tag only when bypass is off. A parallel implementation exists on `feature/agent-mode-toggle` (`e66d80f`) and the operator should choose or merge deliberately. Gate green here: fmt, clippy `-D warnings`, 350 lib + 5 CLI tests, 11 web suites. [Permission mode thread](threads/agent-mode-toggle.md)
+Per-node CLI agent permission mode switching (D15) is integrated on `integration/agent-mode-toggle` (`/srv/dev/zori-wt/agent-mode-toggle-integration`): semantic `permission_mode` (`bypass`, `accept-edits`, `plan`, `default`) on flows and tasks, harness-specific CLI mapping on first runs and supported follow-ups, explicit task `args` precedence, `/api/harnesses` mode metadata, a Brief-tab **Agent mode** selector, and a small card tag only when bypass is off. The Devin arm was selected over the parallel agy implementation after direct comparison. Gate green: fmt, clippy `-D warnings`, 350 lib + 5 CLI tests, 11 web suites, plus an 8/8 targeted headless-Chromium Brief/card clickthrough; not yet merged to `main`. [Permission mode thread](threads/agent-mode-toggle.md)
 
 The Antigravity CLI (`agy`) harness shipped in **v0.5.5** on main (`b2d61b6`, bump `e3ddff4`, tag `v0.5.5`): stdin prompt delivery (`--input-format text`), `--dangerously-skip-permissions` replaceable by `--mode`, `--output-format stream-json` parsing with per-turn step usage and chunked `ASK:` line buffering, `--resume <conversation_id>` preserving `--model`, `agy models` discovery, catalog entry, and `.hz-agy` badge style. CI on main green (fmt, clippy `-D warnings`, 342 lib + 5 CLI tests, 11 web suites); release run green on all four native targets, tap updated, published linux x86_64 archive verified against SHA256SUMS and reports `zori 0.5.5` with `agy` found. [Antigravity harness](threads/agy-harness.md)
 
@@ -71,6 +71,6 @@ Release history and the checks behind each feature are in the [log](log.md).
 - Smoke-test pi and Qwen Code through `zori` with configured providers after installing any missing CLI. Verify model discovery, a first turn and console steering. [Harness verification](threads/harness-verification.md)
 - Compose nodes on the canvas from runner, directory and skills; save them as huskies. Plan and open questions in the [thread](threads/canvas-composition.md).
 - Redo F4 (history comments) and the remaining review work on main. [Follow-ups](threads/one-engine-followups.md)
-- Extend the permission-mode switch (D15) to a personal/global default; flow and task switching are implemented on `feature/agent-mode-toggle-devin`.
+- Extend the permission-mode switch (D15) to a personal/global default; flow and task switching are integrated on `integration/agent-mode-toggle`.
 - Validate the planner proposal and rerun interactions in a browser with installed agents.
 - Repeat the Devin comparison after quota resets and independently review the integrated [Derby branch](threads/derby.md#review).
