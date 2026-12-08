@@ -168,8 +168,8 @@ const MD = (() => {
         out += '<blockquote>' + blocks(body.join('\n')) + '</blockquote>';
         i--; continue;
       }
-      if (isTable(lines, i)) { const [html, next] = table(lines, i); out += html; i = next - 1; continue; }
-      if (ITEM.test(line)) { const [html, next] = listBlock(lines, i); out += html; i = next - 1; continue; }
+      if (isTable(lines, i)) { flush(); const [html, next] = table(lines, i); out += html; i = next - 1; continue; }
+      if (ITEM.test(line)) { flush(); const [html, next] = listBlock(lines, i); out += html; i = next - 1; continue; }
       para.push(line);
     }
     if (fence !== null) out += code();          // unterminated fence: still show the code

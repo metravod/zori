@@ -86,6 +86,11 @@ has('table alignment', '| a |\n|:--:|\n| 1 |', '<th style="text-align:center">a<
 
 // a list interrupted by prose must not swallow it
 has('list stops at prose', '- one\n\ntail text', '</ul><p>tail text</p>');
+// prose immediately before a list or table must flush before it, not after
+has('paragraph before list without blank line', 'Intro:\n1. first\n2. second',
+  '<p>Intro:</p><ol><li>first</li><li>second</li></ol>');
+has('paragraph before table without blank line', 'Summary:\n| a |\n|---|\n| 1 |',
+  '<p>Summary:</p><table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>');
 // a fence is not a heading/table even when its body looks like one
 has('fence shields content', '```\n# not a heading\n```', '<code># not a heading</code>');
 // ---- what must never appear in the output ------------------------------
