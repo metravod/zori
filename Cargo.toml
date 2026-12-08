@@ -2,7 +2,7 @@
 name = "zori"
 version = "0.5.6"
 edition = "2021"
-description = "Run local CLI coding agents in parallel and connect their outputs with YAML flows."
+description = "From running agents to engineering workflows — design, execute, observe and compare AI coding workflows across local CLI agents."
 license = "MIT"
 repository = "https://github.com/metravod/zori"
 

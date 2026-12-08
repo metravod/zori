@@ -1,9 +1,8 @@
-<h1 align="center">zori▌</h1>
+<h1 align="center">zori</h1>
 
 <p align="center">
-  <b>One task, a whole team of CLI coding agents.</b><br>
-  Hand it to several agents at once, watch them work side by side,<br>
-  and pass their answers to whoever reconciles them.
+  <b>From running agents to engineering workflows.</b><br>
+  Design, execute, observe and compare AI coding workflows.
 </p>
 
 <p align="center">
@@ -15,9 +14,9 @@
 
 <p align="center">
   <a href="#start">Start</a> ·
-  <a href="#build-the-graph">Build the graph</a> ·
-  <a href="#while-it-runs">While it runs</a> ·
-  <a href="#compare-the-answers">Compare</a> ·
+  <a href="#design-the-workflow">Design</a> ·
+  <a href="#execute-and-observe">Execute &amp; observe</a> ·
+  <a href="#compare-and-judge">Compare &amp; judge</a> ·
   <a href="#from-your-phone">Phone</a> ·
   <a href="docs/guide.md">Guide</a> ·
   <a href="docs/releases.md">Releases</a>
@@ -27,7 +26,17 @@
   <img src="docs/img/console.png" alt="The zori console: a six-agent graph mid-run" width="100%">
 </p>
 
-You draw the graph in the browser — or describe the job and let the planner draw it.
+zori is a local-first Rust CLI and embedded web console for orchestrating the CLI coding agents you already use — **Codex**, **Claude Code**, **OpenCode**, **Coddy**, **pi**, **Qwen Code**, **Antigravity (`agy`)**, plus any custom CLI via [`~/.zori/harnesses.yml`](docs/guide.md#adding-a-harness-the-personal-store). Every agent runs locally under your own accounts and models.
+
+Instead of juggling terminals and copy-pasting between tabs, wire agents into repeatable graphs:
+
+- **Parallel implementation derby** — hand the same spec to several agents in isolated Git worktrees, run your test suite in each, and have a blind judge score the patches.
+- **Multi-agent research & review** — fan out an architecture question or code review across different model families and map where they agree and diverge.
+- **Staged pipelines** — chain planning, implementation, cross-family review and fixes with outputs and Git patches flowing downstream automatically.
+
+### Why not just N terminals?
+
+Running several agents in tmux panes works until they need to coordinate. With plain terminals you end up creating worktrees by hand, copy-pasting outputs from one agent into the next, babysitting stalled or hung runs, re-reading three long reports to figure out where they disagree, and losing track of which prompt produced which patch. zori automates the plumbing — worktree isolation, patch chaining, retries/nudges, question routing, full provenance under `zori-runs/`, and structured Compare/Derby evaluation — while still letting you drop into any agent's live session to steer it.
 
 ## Start
 
@@ -36,47 +45,52 @@ brew install metravod/tap/zori
 zori ui
 ```
 
-That is the whole setup. `zori ui` serves a local console at `http://127.0.0.1:8787`; pick a project folder on first boot and you are on the canvas. Prebuilt macOS and Linux binaries for arm64 and x86_64 are on [GitHub Releases](https://github.com/metravod/zori/releases) — verify the archive against `SHA256SUMS`, drop `zori` on your PATH, and from then on `zori update` upgrades it in place, or the console's version chip does it with one click (Homebrew installs use `brew upgrade`).
+That is the whole setup. `zori ui` serves a local console at `http://127.0.0.1:8787`; pick a project folder on first boot and you are on the canvas. Prebuilt macOS and Linux binaries for arm64 and x86_64 are on [GitHub Releases](https://github.com/metravod/zori/releases) — verify the archive against `SHA256SUMS`, drop `zori` on your PATH, and from then on `zori update` upgrades it in place, or the console's version chip does it with one click (Homebrew installs use `brew upgrade metravod/tap/zori`).
 
-You also need the agents themselves: install and sign in to the CLIs you want. zori drives **Codex**, **Coddy**, **OpenCode**, **Claude Code**, **pi**, **Qwen Code** and **Antigravity (`agy`)**, each with your own account and models. `zori harnesses` shows which ones it can find.
+Install and sign in to the agent CLIs you want to drive; `zori harnesses` shows which ones are detected. Want to try the DAG mechanics without spending a single token? Run the offline echo workflow:
 
-## Build the graph
+```sh
+zori run examples/smoke-echo.yml
+```
 
-Drag a harness·model chip from **Fleet** onto the canvas, write the task's brief, pull a card's **●** onto another card to wire them. An edge carries data: the downstream prompt receives each input's result under `# <id>`. Then **Run flow**.
+## Design the workflow
 
-Or skip all of that: open **Planner**, describe the job, and the supermodel proposes a graph. zori validates the proposal before you see it and nothing launches until you say so — **Place on canvas** to edit it first, or **Run as new run** to launch it as proposed.
+- **Visual canvas:** drag a harness·model chip from **Fleet** onto the canvas, write the task's brief, pull a card's **●** onto another card to wire them, and click **Run flow**. An edge carries data: the downstream prompt receives each input's result under `# <id>`, and in a Git repo upstream code changes chain forward as patches.
+- **Planner:** skip manual wiring — open **Planner**, describe the job, and let a planner model propose the graph. zori validates the proposal before you see it and launches nothing until you say so: **Place on canvas** to edit it first, or **Run as new run** to launch as proposed.
+- **Huskies & skills:** save reusable task presets — harness, model, working directory, skills, args and env — as named **Huskies** in the Fleet and drop them onto any graph.
+- **No YAML required:** the fleet, briefs, wiring and working directories all live in the console. zori still saves every graph as a portable flow file, so you can commit one and replay it headlessly with `zori run <flow>.yml`.
 
-<!-- ![The planner proposing a review graph](docs/img/planner.png) -->
+## Execute and observe
 
-No YAML to write, no config file to learn — the fleet, the briefs, the wiring and the working directories all live in the console. (zori does save each graph as a flow file, so you can commit one and replay it headlessly with `zori run <flow>.yml`. Writing one by hand is an option, not a step.)
+- **Isolated Git worktrees by default:** in a Git repository, each task gets its own worktree off a pinned base commit so parallel agents never clobber each other. Accepted results are saved as `result.patch` and a `zori/<run-id>/<task>` branch ready to inspect, apply or merge.
+- **Live telemetry:** each card shows status, elapsed time, turns, output size, token/cost totals where reported, and the agent's current activity line — including print-mode agents that keep their pipes quiet until the end.
+- **Watchdog & human-in-the-loop:** extends a deadline when there is real progress, retries what fails, nudges a stalled reply, and surfaces agent questions in **need you** instead of letting the run hang.
+- **Live steering & editable graphs:** open a node to read its transcript or send a follow-up in that agent's own session. A changed answer marks downstream nodes stale, and **Rerun stale** refreshes them. A live run stays editable: add a node and it starts once its inputs are done; wire, unwire or remove anything not currently running.
+- **Per-node permission modes:** pick `bypass`, `accept-edits`, `plan` or `default` per flow or per node right in the Brief tab — for example, read-only `plan` for reviewers and `bypass` for implementers.
 
-## While it runs
+Every run keeps its prompts, outputs, patches, diffstats and attempt metadata under `zori-runs/`.
 
-- Each card shows its status, elapsed time, turns, output size and the agent's current line — including print-mode agents that keep their pipes quiet until the end.
-- A watchdog extends a deadline when there is real progress, retries what fails, nudges a stalled reply, and brings an agent's question to your inbox (**need you** in the top bar) instead of letting the run hang.
-- Open a node to read the transcript or send a follow-up: it resumes that agent's own session. A changed answer marks everything downstream stale, and **Rerun stale** refreshes it.
-- A live run stays editable: add a node and it starts once its inputs are done; wire, unwire or delete anything that is not currently working.
-- **Huskies** are named task presets in the Fleet — harness, model, working directory, skills, args and env in one chip you drop on the canvas.
+## Compare and judge
 
-Every run keeps its prompts, outputs and attempt metadata under `zori-runs/`.
-
-## Compare the answers
+### Compare reports
 
 Several agents on one task give you several reports that agree on some points and differ on others. Select those nodes, add the built-in **compare** husky and pick a Fleet model for it. It lands to their right, wired to each one. Its agent maps which ideas every agent had, which only some had, and which only one had. **Open analysis** shows those groups, each idea anchored to a verbatim quote highlighted in the source's output. Select any text and **Ask** to question the compare agent in its own session.
 
-For coding tasks, wire the same arms to a **derby** husky and give it a test command. Each arm works from the same commit in its own Git worktree. The judge scores lettered patches and reports against the check results. **Open derby** reveals the agents, their scores, and the evidence behind each score. [Derby guide](docs/guide.md#judge-implementations-with-derby)
+### Judge implementations with Derby
+
+For coding tasks, wire the competing arms to a **derby** husky and give it a test or check command. Each arm works from the same commit in its own Git worktree, zori runs the checks inside each worktree, and a blind judge scores anonymized patches and reports against the check results. **Open derby** reveals the agents, their scores, diffs, check logs and the verbatim evidence behind each score. [Derby guide](docs/guide.md#judge-implementations-with-derby)
 
 ## From your phone
 
-Below 768px the console switches to a phone layout. **Inbox** collects the open run's questions, failures, stale nodes and planner proposals as cards you can answer or rerun with one tap. **Runs** shows a run as a vertical graph, one row per level, with **Stop run** at the top. A node opens full screen with its transcript, output, brief and a follow-up box. A compare node's analysis opens full screen too. **Launch**, **Planner** and **Fleet** work there as well. Editing the canvas is still a desktop job.
+Below 768px the console switches to a phone layout. **Inbox** collects the open run's questions, failures and stale nodes as cards you can answer or rerun with one tap. **Runs** shows a run as a vertical graph, one row per level, with **Stop run** at the top. Nodes, Compare analyses and Derby dashboards all open full screen with transcripts, outputs, briefs and a follow-up composer. **Launch**, **Planner** and **Fleet** work there as well. Editing the canvas is still a desktop job.
 
 To reach the console from a phone, bind it to an address the phone can reach, such as your machine's Tailscale IP: `zori ui --bind 100.x.y.z:8787`. The console has no authentication, so use a private network, not a public interface.
 
 ## Before you point it at real work
 
-The console binds to loopback and has **no authentication**. Keep it there, on a private network, or behind a proxy you control. Agents run with their permission prompts bypassed by default, because a headless agent cannot answer one; a task can choose a narrower mode. Run flows and skills whose commands you are willing to grant that.
+The console binds to loopback and has **no authentication**. Keep it there, on a private network, or behind a proxy you control. Agents run with their permission prompts bypassed by default, because a headless agent cannot answer one; use `permission_mode` (`plan`, `accept-edits`, `default`) per flow or per task when you want a narrower sandbox. Run flows and skills whose commands you are willing to grant that.
 
-The [usage guide](docs/guide.md) covers the console in full, the watchdog, model discovery per CLI, skills and the personal stores. [examples/](examples/) has an offline fan-out you can run without any account.
+The [usage guide](docs/guide.md) covers the console in full, worktree modes, the watchdog, model discovery per CLI, skills and the personal stores. [examples/](examples/) has ready-to-run flows, including an offline fan-out.
 
 <p align="center">
   <img src="docs/img/sled.jpg" alt="A team of robot sled dogs pulling one sled under the aurora" width="100%"><br>
