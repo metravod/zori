@@ -13,4 +13,4 @@ by: codex/GPT-6
 
 **Verified by automated checks on the merged code** — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, 257 library tests, 3 CLI tests and 93 web unit checks. Recorded stream samples cover all three parsers. The branch reviews also ran pi 1.7.0 and Qwen Code 0.29.1 against local model stubs. [pi branch checks](pi-harness.md) · [Qwen stream fixture](../../tests/fixtures/qwen-stream.jsonl)
 
-**Next step** — After installing any missing CLI and configuring providers, run `zori models pi` and `zori models qwen`. Run one task with each listed model, steer the completed node through the console and confirm that the session ID, conversation history and model carry over.
+**Next step:** After installing any missing CLI and configuring providers, run `zori models pi` and `zori models qwen`. Run one task with each listed model, steer the completed node through the console and confirm that the session ID, conversation history and model carry over.

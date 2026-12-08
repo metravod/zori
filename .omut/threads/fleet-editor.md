@@ -1,6 +1,6 @@
 ---
-status: active
-updated: 2026-12-01
+status: done
+updated: 2026-12-08
 by: codex/GPT-6
 ---
 # Fleet editor in the graph console

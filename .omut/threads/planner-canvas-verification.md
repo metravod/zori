@@ -1,6 +1,7 @@
 ---
-status: active
-updated: 2026-11-22
+status: parked
+parked_because: priority
+updated: 2026-12-08
 by: codex/GPT-6
 ---
 # Verify planner proposals on an editable canvas

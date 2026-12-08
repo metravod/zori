@@ -1,6 +1,6 @@
 ---
-status: active
-updated: 2026-12-03
+status: done
+updated: 2026-12-08
 by: opencode/glm-5.4
 ---
 # Console UI polish

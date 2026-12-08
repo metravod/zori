@@ -1,6 +1,7 @@
 ---
 status: done
 created: 2026-12-01
+updated: 2026-12-01
 by: devin/swe-2-high
 ---
 # Stop run/node button (D12 stop half)

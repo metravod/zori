@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 updated: 2026-12-08
 by: devin/SWE-2.1-medium
 ---

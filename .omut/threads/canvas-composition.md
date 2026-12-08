@@ -1,5 +1,5 @@
 ---
-status: open
+status: active
 updated: 2026-11-29
 by: devin/claude-opus
 ---
