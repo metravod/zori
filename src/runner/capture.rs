@@ -3,7 +3,7 @@ use super::*;
 /// Append-only line buffer shared between a reader and the capture loop, so a
 /// killed child still leaves its partial output for the artifact files.
 #[derive(Clone, Default)]
-struct SharedBuf {
+pub(super) struct SharedBuf {
     text: Arc<StdMutex<String>>,
     nbytes: Arc<AtomicUsize>,
     nlines: Arc<AtomicUsize>,
@@ -11,7 +11,7 @@ struct SharedBuf {
 }
 
 impl SharedBuf {
-    fn push_line(&self, line: &str) {
+    pub(super) fn push_line(&self, line: &str) {
         self.nbytes.fetch_add(line.len() + 1, Ordering::Relaxed);
         self.nlines.fetch_add(1, Ordering::Relaxed);
         let mut g = self.text.lock().unwrap();
@@ -30,7 +30,7 @@ impl SharedBuf {
     fn lines(&self) -> usize {
         self.nlines.load(Ordering::Relaxed)
     }
-    fn snapshot(&self) -> String {
+    pub(super) fn snapshot(&self) -> String {
         self.text.lock().unwrap().clone()
     }
 }
@@ -223,8 +223,7 @@ pub(super) async fn spawn_captured(
     // it works; when present it wins over the pipe view, and the last one
     // is kept between events so the card never flickers back to zero.
     let mut session_live: Option<SessionLive> = None;
-    let mut devin_live: Option<DevinLive> = None;
-    let push_progress = |secs: u64, session: Option<&SessionLive>, devin: Option<&DevinLive>| {
+    let push_progress = |secs: u64, session: Option<&SessionLive>| {
         let (bytes, lines, last) = match session {
             Some(s) => (s.bytes as usize, s.messages, s.line.clone()),
             None => (out_buf.bytes(), out_buf.lines(), activity_line()),
@@ -234,10 +233,7 @@ pub(super) async fn spawn_captured(
                 n.progress.bytes = bytes;
                 n.progress.lines = lines;
                 n.progress.elapsed_secs = secs;
-                if let Some(d) = devin {
-                    n.progress.activity_events = Some(d.events);
-                    n.progress.activity.clone_from(&d.line);
-                } else if !last.is_empty() {
+                if !last.is_empty() {
                     n.progress.activity = last.clone();
                 }
             }
@@ -311,18 +307,15 @@ pub(super) async fn spawn_captured(
                     // pipe bytes for every harness that streams.
                     emitter.emit(RunEvent::Progress(node_id, secs,
                         session_live.as_ref().map_or(out_buf.bytes(), |s| s.bytes as usize)));
-                    push_progress(secs, session_live.as_ref(), devin_live.as_ref());
+                    push_progress(secs, session_live.as_ref());
                 }
                 _ = live.tick() => {
                     if let Some(activity) = &mut activity {
                         if let Some(fresh) = activity.poll() {
                             session_live = Some(fresh);
                         }
-                        if let Some(fresh) = activity.poll_devin() {
-                            devin_live = Some(fresh);
-                        }
                     }
-                    push_progress(start.elapsed().as_secs(), session_live.as_ref(), devin_live.as_ref());
+                    push_progress(start.elapsed().as_secs(), session_live.as_ref());
                 }
             }
         }
@@ -375,7 +368,7 @@ pub(super) async fn spawn_captured(
     stdout_task.abort();
     stderr_task.abort();
 
-    push_progress(start.elapsed().as_secs(), None, devin_live.as_ref());
+    push_progress(start.elapsed().as_secs(), None);
 
     let stdout_text = out_buf.snapshot();
     let stderr_text = err_buf.snapshot();

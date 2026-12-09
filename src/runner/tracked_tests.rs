@@ -682,13 +682,13 @@ async fn text_cli_waits_for_operator_then_releases_review_and_recovers_old_turn(
         r#"
 name: transcript-review
 harnesses:
-  devin:
+  text-cli:
     transcript_chat: true
     command:
       - sh
       - -c
       - |
-        # Like the real Devin CLI: without `-p` it starts an interactive
+        # Like a print-mode text CLI: without `-p` it starts an interactive
         # session and never prints a reply, so a follow-up must keep `-p`.
         test "$1" = -p || exit 6
         shift
@@ -707,17 +707,15 @@ harnesses:
             ;;
           *)
             case "$1" in *'ASK_INLINE:'*) ;; *) exit 7 ;; esac
-            echo 'warning: rejected a tool call that requires confirmation.' >&2
-            echo 'How would you like me to proceed?'
-            echo '- Provide a local diff.'
+            echo 'ASK: How would you like me to proceed?'
             ;;
         esac
-      - devin
+      - text-cli
     prompt_arg: -p
     prompt_file_flag: --prompt-file
     prompt_file_args: [-p]
 tasks:
-  - {id: swe, harness: devin, in: original brief, args: [--permission-mode, auto]}
+  - {id: swe, harness: text-cli, in: original brief, args: [--permission-mode, auto]}
   - {id: join, harness: echo, in: compare, depends_on: [swe]}
 "#,
     )
@@ -769,64 +767,360 @@ tasks:
 }
 
 #[cfg(unix)]
+fn fake_acp_agent_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("acp")
+        .join("fake_acp_agent.py")
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn devin_activity_reaches_running_node_without_polluting_its_reply() {
-    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-activity"));
-    let flow: Flow = serde_yaml::from_str(
+async fn devin_acp_streams_reply_thoughts_tool_calls_usage_and_resumes_session() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-full"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
         r#"
-name: devin-activity
+name: devin-acp-full
 harnesses:
   devin:
-    transcript_chat: true
-    command:
-      - sh
-      - -c
-      - |
-        printf '%s\n' \
-          '2026-12-01T12:38:46Z INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 0 message nodes for session test' \
-          '2026-12-01T12:38:46Z INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 2 message nodes for session test' \
-          '2026-12-01T12:38:47Z INFO chisel_core::translator: Permission decision for tool read: auto-decided Some(Allow) by cog' \
-          > "$CHISEL_PURE_ACP_STDERR" || exit 7
-        sleep 5
-        printf 'review complete\n'
+    command: [python3, "{}", --mode, full]
 tasks:
-  - {id: swe, harness: devin, in: review this}
-  - {id: join, harness: echo, in: compare, depends_on: [swe]}
+  - {{id: swe, harness: devin, in: read hello.txt}}
+  - {{id: join, harness: echo, in: compare, depends_on: [swe]}}
 "#,
-    )
+        agent.display()
+    ))
     .unwrap();
     let (tr, em) = supervised_fixture(&dir, flow).await;
-    let mut snapshots = em.subscribe();
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    let node = &snap.nodes["swe"];
+    assert_eq!(node.status, TaskStatus::Done);
+    assert_eq!(node.output, "ZORI-PROBE-CONTENT-7");
+    assert_eq!(
+        node.turns.iter().filter(|t| t.role == Role::Agent).count(),
+        1,
+        "streamed agent turn must not be duplicated at commit"
+    );
+    assert!(!node.thoughts.is_empty(), "agent_thought_chunk captured");
+    assert_eq!(node.tool_calls.len(), 1);
+    assert_eq!(node.tool_calls[0].status.as_deref(), Some("completed"));
+    assert_eq!(node.tool_calls[0].exit_code, Some(0));
+    assert!(
+        node.progress.activity.starts_with("Last tool: "),
+        "card activity shows Last tool: {:?}",
+        node.progress.activity
+    );
+    let metrics = node.metrics.as_ref().expect("metrics recorded");
+    assert_eq!(metrics.usage_source, "acp");
+    let tokens = metrics.tokens.as_ref().expect("tokens recorded");
+    assert!(tokens.input > 0 && tokens.output > 0);
+    assert!(
+        matches!(&node.session, Some(SessionRef::Devin { id }) if id == "showy-redcurrant"),
+        "ACP sessionId persisted: {:?}",
+        node.session
+    );
+    assert!(snap.nodes["join"].output.contains("ZORI-PROBE-CONTENT-7"));
+
+    // Steer resumes the saved session via `session/load` in a new process.
+    tr.steer(&em, "swe", "follow up", None).await.unwrap();
+    let after = em.snapshot();
+    assert_eq!(after.nodes["swe"].status, TaskStatus::Done);
+    assert_eq!(after.nodes["swe"].output, "ZORI-PROBE-CONTENT-7");
+    assert!(
+        matches!(&after.nodes["swe"].session, Some(SessionRef::Devin { id }) if id == "showy-redcurrant")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_acp_permission_request_prompts_operator_and_unblocks_agent() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-perm"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: devin-acp-perm
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, permission_reject]
+tasks:
+  - {{id: swe, harness: devin, in: write created.txt}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
     let worker = tokio::spawn({
+        let tr = tr.clone();
         let em = em.clone();
         async move { tr.run_all(&em).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
+
+    let qid = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let snapshot = snapshots.recv().await.unwrap();
-            let node = &snapshot.nodes["swe"];
-            if node.progress.activity_events.is_some() {
-                assert_eq!(node.status, TaskStatus::Running);
-                assert_eq!(node.progress.activity_events, Some(2));
-                assert_eq!(node.progress.activity, "Last tool: read");
-                assert_eq!(node.progress.bytes, 0);
-                assert!(node.output.is_empty());
-                break;
+            let s = em.snapshot();
+            let n = &s.nodes["swe"];
+            if n.status == TaskStatus::Waiting && !n.questions.is_empty() {
+                let q = &n.questions[0];
+                assert!(
+                    !q.options.is_empty(),
+                    "permission options surfaced as ASK options"
+                );
+                return q.id;
             }
-            assert_ne!(node.status, TaskStatus::Failed);
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await
-    .expect("Devin's activity is visible before it replies");
-    worker.await.unwrap();
-    let snapshot = em.snapshot();
-    let node = &snapshot.nodes["swe"];
+    .expect("node parked on permission ASK");
+
+    tr.answer_question(&em, "swe", Some(qid), "reject_once", None)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let final_snap = em.snapshot();
+    let node = &final_snap.nodes["swe"];
     assert_eq!(node.status, TaskStatus::Done);
-    assert_eq!(node.progress.activity_events, None);
-    assert_eq!(node.output, "review complete\n");
-    assert!(node.stderr.is_empty());
-    assert!(snapshot.nodes["join"].output.contains(&node.output));
-    assert!(!dir.join("run/tasks/swe/r0/.devin-activity.log").exists());
+    assert_eq!(node.output, "permission:reject_once");
+    assert!(node.questions.iter().all(|q| q.closed));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_acp_operator_stop_sends_cancel_and_settles_stopped() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-cancel"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: devin-acp-cancel
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, cancel]
+tasks:
+  - {{id: swe, harness: devin, in: count slowly}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let worker = tokio::spawn({
+        let tr = tr.clone();
+        let em = em.clone();
+        async move { tr.run_all(&em).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let s = em.snapshot();
+            if s.nodes["swe"].status == TaskStatus::Running
+                && s.nodes["swe"].session.is_some()
+                && !s.nodes["swe"].turns.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("ACP turn started streaming");
+
+    tr.stop_node("swe");
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["swe"].status, TaskStatus::Stopped);
+    assert!(
+        snap.nodes["swe"].output.contains("cancel_before_sigterm"),
+        "expected session/cancel before SIGTERM, got {:?}",
+        snap.nodes["swe"].output
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_acp_dead_agent_during_permission_wait_exits_promptly() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-perm-eof"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: devin-acp-perm-eof
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, permission_eof]
+tasks:
+  - {{id: swe, harness: devin, in: die while waiting for permission}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+
+    // Must detect EOF promptly (not hang until the attempt deadline or forever).
+    tokio::time::timeout(Duration::from_secs(5), tr.run_all(&em))
+        .await
+        .expect("dead agent during permission wait must not hang");
+
+    let snap = em.snapshot();
+    let node = &snap.nodes["swe"];
+    assert_eq!(node.status, TaskStatus::Failed);
+    assert!(
+        node.questions.iter().all(|q| q.closed),
+        "permission question must be closed on agent EOF"
+    );
+    assert!(
+        node.metrics.as_ref().is_some_and(|m| m.retries >= 1),
+        "EOF during permission wait should trigger retry, got {:?}",
+        node.metrics
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_acp_permission_mode_calls_set_mode_and_unattended_respects_bypass() {
+    let agent = fake_acp_agent_path();
+
+    // 1. Default (unset) permission_mode maps to ACP `bypass`; explicit `plan` maps to `plan`.
+    let dir1 = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-set-mode"));
+    let flow1: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: devin-acp-set-mode
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, set_mode_echo]
+tasks:
+  - {{id: default_bypass, harness: devin, in: check mode}}
+  - {{id: explicit_plan, harness: devin, permission_mode: plan, in: check mode}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr1, em1) = supervised_fixture(&dir1, flow1).await;
+    tr1.run_all(&em1).await;
+    let snap1 = em1.snapshot();
+    assert_eq!(snap1.nodes["default_bypass"].output, "mode:bypass");
+    assert_eq!(snap1.nodes["explicit_plan"].output, "mode:plan");
+    std::fs::remove_dir_all(dir1).unwrap();
+
+    // 2. Unattended mode: Bypass auto-approves `allow_once`; non-bypass rejects `reject_once`
+    //    and increments `metrics.asks`.
+    let dir2 = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-unattended-perm"));
+    let flow2: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: devin-acp-unattended-perm
+watchdog:
+  enabled: true
+  unattended: true
+  ask: true
+  nudges: 0
+  retry: 0
+  extend_on_progress: false
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, permission_reject]
+tasks:
+  - {{id: bypass_task, harness: devin, in: write file}}
+  - {{id: safe_task, harness: devin, permission_mode: accept-edits, in: write file}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr2, em2) = supervised_fixture(&dir2, flow2).await;
+    tr2.run_all(&em2).await;
+    let snap2 = em2.snapshot();
+    assert_eq!(snap2.nodes["bypass_task"].status, TaskStatus::Done);
+    assert_eq!(snap2.nodes["bypass_task"].output, "permission:allow_once");
+    assert_eq!(
+        snap2.nodes["bypass_task"]
+            .metrics
+            .as_ref()
+            .map_or(0, |m| m.asks),
+        0
+    );
+    assert_eq!(snap2.nodes["safe_task"].status, TaskStatus::Done);
+    assert_eq!(snap2.nodes["safe_task"].output, "permission:reject_once");
+    assert_eq!(
+        snap2.nodes["safe_task"]
+            .metrics
+            .as_ref()
+            .map_or(0, |m| m.asks),
+        1
+    );
+    std::fs::remove_dir_all(dir2).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_acp_session_load_rpc_error_falls_back_to_new_session() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-load-fallback"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: devin-acp-load-fallback
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, load_fail]
+tasks:
+  - {{id: swe, harness: devin, in: first turn}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    assert_eq!(em.snapshot().nodes["swe"].status, TaskStatus::Done);
+
+    // Steer invokes `session/load`, which returns RPC error -32001; runner must
+    // fall back to `session/new` and complete cleanly.
+    tr.steer(&em, "swe", "follow up after expired session", None)
+        .await
+        .unwrap();
+    let after = em.snapshot();
+    assert_eq!(after.nodes["swe"].status, TaskStatus::Done);
+    assert_eq!(after.nodes["swe"].output, "recovered-new-session");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_acp_eof_without_stop_reason_retries() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("devin-acp-eof"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: devin-acp-eof
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, eof_on_prompt]
+tasks:
+  - {{id: swe, harness: devin, in: crash mid-turn}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    let node = &snap.nodes["swe"];
+    assert_eq!(node.status, TaskStatus::Failed);
+    let metrics = node.metrics.as_ref().expect("metrics present");
+    assert!(
+        metrics.retries >= 1,
+        "EOF without stopReason must trigger watchdog retry, got {metrics:?}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

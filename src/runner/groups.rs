@@ -30,6 +30,14 @@ impl GroupRegistration {
         }
     }
 
+    pub(super) fn send_sigterm(&self) {
+        #[cfg(unix)]
+        if let Some(pg) = self.pgid {
+            // ESRCH (already gone) is fine to ignore here.
+            unsafe { libc::killpg(pg, libc::SIGTERM) };
+        }
+    }
+
     /// SIGTERM the group, give it a moment to exit on its own, then SIGKILL.
     /// Reaching the whole group (not just the direct child) is the point: the
     /// agent CLIs spawn their own tool subprocesses.

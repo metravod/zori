@@ -85,6 +85,7 @@ pub(super) fn resumable(session: &Option<SessionRef>) -> bool {
                 | SessionRef::Pi { .. }
                 | SessionRef::Qwen { .. }
                 | SessionRef::Agy { .. }
+                | SessionRef::Devin { .. }
                 | SessionRef::Echo
                 | SessionRef::Transcript { .. }
         )

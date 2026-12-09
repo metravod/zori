@@ -71,6 +71,8 @@ pub struct Connector {
     pub env: BTreeMap<String, String>,
     /// Whether this harness is a real agent (false for `echo`). Drives warnings.
     pub is_agent: bool,
+    /// Whether this harness speaks the Agent Client Protocol (ACP) over stdio JSON-RPC.
+    pub acp: bool,
 }
 
 impl Connector {
@@ -164,6 +166,7 @@ const ENV_BIN: &[(&str, &str)] = &[
     ("pi", "ZORI_PI_BIN"),
     ("qwen", "ZORI_QWEN_BIN"),
     ("agy", "ZORI_AGY_BIN"),
+    ("devin", "ZORI_DEVIN_BIN"),
 ];
 const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
 const CODDY_EXECUTION_MODE_FLAGS: &[&str] = &["--mode", "-mode"];
@@ -188,7 +191,7 @@ const AGY_SESSION_FLAGS: &[&str] = &["--resume", "-r", "--conversation", "--cont
 /// missing from `/api/harnesses` while present everywhere else).
 pub fn builtin_ids() -> &'static [&'static str] {
     &[
-        "prompt", "coddy", "codex", "opencode", "claude", "pi", "qwen", "agy", "echo",
+        "prompt", "coddy", "codex", "opencode", "claude", "pi", "qwen", "agy", "devin", "echo",
     ]
 }
 
@@ -277,6 +280,7 @@ fn builtin(id: &str) -> Option<Connector> {
             permission_flags: vec![],
             env: BTreeMap::new(),
             is_agent: false,
+            acp: false,
         },
         "coddy" => Connector {
             transcript_chat: false,
@@ -329,6 +333,7 @@ fn builtin(id: &str) -> Option<Connector> {
                 .collect(),
             env: BTreeMap::new(),
             is_agent: true,
+            acp: false,
         },
         "codex" => Connector {
             transcript_chat: false,
@@ -368,6 +373,7 @@ fn builtin(id: &str) -> Option<Connector> {
             permission_flags: vec!["-s".into(), "--sandbox".into()],
             env: BTreeMap::new(),
             is_agent: true,
+            acp: false,
         },
         // OpenCode: `opencode run` is a one-shot non-interactive driver. The
         // prompt is a trailing positional; stdout carries exactly the agent's
@@ -411,6 +417,7 @@ fn builtin(id: &str) -> Option<Connector> {
             permission_flags: vec!["--auto".into()],
             env: BTreeMap::new(),
             is_agent: true,
+            acp: false,
         },
         "claude" => Connector {
             transcript_chat: false,
@@ -456,6 +463,7 @@ fn builtin(id: &str) -> Option<Connector> {
             permission_flags: vec!["--permission-mode".into()],
             env: BTreeMap::new(),
             is_agent: true,
+            acp: false,
         },
         // pi (earendil-works/pi, `@earendil-works/pi-coding-agent`): `-p`
         // runs the prompt once and exits. The prompt goes on stdin, which pi
@@ -484,6 +492,7 @@ fn builtin(id: &str) -> Option<Connector> {
             permission_flags: vec![],
             env: BTreeMap::new(),
             is_agent: true,
+            acp: false,
         },
         "qwen" => Connector {
             transcript_chat: false,
@@ -530,6 +539,7 @@ fn builtin(id: &str) -> Option<Connector> {
                 .collect(),
             env: BTreeMap::new(),
             is_agent: true,
+            acp: false,
         },
         // Antigravity CLI (`agy`): `--input-format text` reads the prompt from
         // stdin (keeping large and dash-leading prompts out of argv) and runs
@@ -584,6 +594,35 @@ fn builtin(id: &str) -> Option<Connector> {
                 .collect(),
             env: BTreeMap::new(),
             is_agent: true,
+            acp: false,
+        },
+        // Devin CLI over ACP (`devin acp [--model M] --process-model in-process`):
+        // runs in-process in the task's cwd, speaking bidirectional JSON-RPC 2.0
+        // on stdio (streaming chunks, thoughts, tool calls, permission requests,
+        // token usage, and native `session/load` resume).
+        "devin" => Connector {
+            transcript_chat: false,
+            id: id.into(),
+            command: vec!["devin".into(), "acp".into()],
+            model_flag: Some("--model".into()),
+            cwd_flag: None,
+            prompt_via: PromptVia::Stdin,
+            prompt_arg: None,
+            prompt_file_flag: None,
+            prompt_file_args: vec![],
+            supports_model: true,
+            extra_args: vec!["--process-model".into(), "in-process".into()],
+            replaceable_flags: vec!["--process-model".into()],
+            permission_modes: vec![
+                mode_spec(PermissionMode::Bypass, "Bypass (ACP)", &[]),
+                mode_spec(PermissionMode::AcceptEdits, "Accept edits (ACP)", &[]),
+                mode_spec(PermissionMode::Plan, "Plan (ACP)", &[]),
+                mode_spec(PermissionMode::Default, "Default (ACP)", &[]),
+            ],
+            permission_flags: vec![],
+            env: BTreeMap::new(),
+            is_agent: true,
+            acp: true,
         },
         "echo" => Connector {
             transcript_chat: false,
@@ -603,6 +642,7 @@ fn builtin(id: &str) -> Option<Connector> {
             permission_flags: vec![],
             env: BTreeMap::new(),
             is_agent: false,
+            acp: false,
         },
         _ => return None,
     };
@@ -668,9 +708,24 @@ pub fn resolve_with(
     match c {
         Some(mut c) => {
             if let Some(p) = &personal {
-                apply_override(&mut c, p);
+                if c.id == "devin" && c.acp && is_legacy_devin_override(p) {
+                    apply_legacy_devin_personal(&mut c, p);
+                } else {
+                    apply_override(&mut c, p);
+                }
             }
             if let Some(o) = flow {
+                if c.acp
+                    && o.transcript_chat == Some(true)
+                    && o.command.as_ref().is_none_or(Vec::is_empty)
+                {
+                    bail!(
+                        "harness '{}' uses ACP; setting transcript_chat: true requires \
+                         overriding `command` as well (otherwise raw prompts would be \
+                         written to the ACP JSON-RPC server)",
+                        c.id
+                    );
+                }
                 apply_override(&mut c, o);
             }
             Ok(c)
@@ -699,28 +754,6 @@ fn user_defined(id: &str, o: &HarnessOverride) -> Result<Connector> {
     };
     let permission_modes = if !o.permission_modes.is_empty() {
         specs_from_map(&o.permission_modes)
-    } else if id == "devin"
-        && o.replaceable_flags
-            .iter()
-            .any(|flag| flag == "--permission-mode")
-    {
-        vec![
-            mode_spec(
-                PermissionMode::Bypass,
-                "Bypass (dangerous)",
-                &["--permission-mode", "dangerous"],
-            ),
-            mode_spec(
-                PermissionMode::AcceptEdits,
-                "Accept edits",
-                &["--permission-mode", "accept-edits"],
-            ),
-            mode_spec(
-                PermissionMode::Default,
-                "Normal (no bypass)",
-                &["--permission-mode", "normal"],
-            ),
-        ]
     } else {
         vec![]
     };
@@ -744,12 +777,52 @@ fn user_defined(id: &str, o: &HarnessOverride) -> Result<Connector> {
         permission_flags,
         env: o.env.clone(),
         is_agent: true,
+        acp: false,
     })
+}
+
+/// Detect a pre-ACP personal `~/.zori/harnesses.yml` entry for `devin`
+/// (print-mode `-p` / `transcript_chat: true` / `--prompt-file`).
+fn is_legacy_devin_override(o: &HarnessOverride) -> bool {
+    o.transcript_chat == Some(true)
+        || o.prompt_arg.is_some()
+        || o.prompt_file_flag.is_some()
+        || matches!(o.prompt_via, Some(PromptVia::Arg | PromptVia::File))
+}
+
+/// Migrate a legacy personal `devin` entry onto the built-in ACP connector:
+/// preserve a custom binary path (keeping the `acp` subcommand) and env vars,
+/// while dropping print-mode flags that `devin acp` does not accept.
+fn apply_legacy_devin_personal(c: &mut Connector, o: &HarnessOverride) {
+    if let Some(cmd) = &o.command {
+        if let Some(bin) = cmd.first().filter(|b| !b.trim().is_empty()) {
+            apply_env_bin(c, bin.clone());
+            if cmd.len() > 1 {
+                eprintln!(
+                    "warning: migrating legacy personal 'devin' entry to ACP: kept binary '{}', dropped extra command tokens {:?}",
+                    bin,
+                    &cmd[1..]
+                );
+            }
+        }
+    }
+    for (k, v) in &o.env {
+        c.env.insert(k.clone(), v.clone());
+    }
 }
 
 /// Apply an override on top of any connector (built-in or user-defined):
 /// a `Some(..)` field replaces, `extra_args` append, `env` merges per key.
 fn apply_override(c: &mut Connector, o: &HarnessOverride) {
+    if let Some(tc) = o.transcript_chat {
+        c.transcript_chat = tc;
+        if tc && c.acp {
+            c.acp = false;
+            if !c.replaceable_flags.is_empty() {
+                c.extra_args = strip_flag_group(&c.extra_args, &c.replaceable_flags);
+            }
+        }
+    }
     if let Some(cmd) = &o.command {
         if !cmd.is_empty() {
             c.command = cmd.clone();
@@ -960,42 +1033,44 @@ fn plan_with_model(
         argv.push(cwd.display().to_string());
     }
 
-    // Prompt delivery.
+    // Prompt delivery (ACP harnesses receive prompts over JSON-RPC `session/prompt`).
     let mut stdin_prompt = None;
     let mut file_prompt = None;
     // A positional prompt that would parse as a flag gets sent last, after a
     // `--` terminator — with task args *before* the terminator so they stay
     // flags rather than becoming part of the prompt text (review F02).
     let mut trailing_prompt: Option<String> = None;
-    match conn.prompt_via {
-        PromptVia::Arg => {
-            if let Some(flag) = &conn.prompt_arg {
-                argv.push(flag.clone());
-                argv.push(prompt.to_string());
-            } else if prompt.starts_with('-') {
-                trailing_prompt = Some(prompt.to_string());
-            } else {
-                argv.push(prompt.to_string());
+    if !conn.acp {
+        match conn.prompt_via {
+            PromptVia::Arg => {
+                if let Some(flag) = &conn.prompt_arg {
+                    argv.push(flag.clone());
+                    argv.push(prompt.to_string());
+                } else if prompt.starts_with('-') {
+                    trailing_prompt = Some(prompt.to_string());
+                } else {
+                    argv.push(prompt.to_string());
+                }
             }
-        }
-        PromptVia::Stdin => stdin_prompt = Some(prompt.to_string()),
-        PromptVia::File => {
-            // Without a flag there is no way to tell the CLI where the prompt
-            // file is; silently writing one and never passing it produced
-            // exit-0 runs that never saw the prompt (review F02).
-            let Some(flag) = &conn.prompt_file_flag else {
-                bail!(
-                    "task '{}': harness '{}' declares prompt_via: file but has no \
-                     prompt_file_flag — the prompt could never reach the CLI. Set \
-                     prompt_file_flag in the harness override, or use prompt_via: arg/stdin.",
-                    task_id,
-                    conn.id
-                );
-            };
-            file_prompt = Some(prompt.to_string());
-            argv.extend(conn.prompt_file_args.iter().cloned());
-            argv.push(flag.clone());
-            argv.push("__ZORI_PROMPT_FILE__".into());
+            PromptVia::Stdin => stdin_prompt = Some(prompt.to_string()),
+            PromptVia::File => {
+                // Without a flag there is no way to tell the CLI where the prompt
+                // file is; silently writing one and never passing it produced
+                // exit-0 runs that never saw the prompt (review F02).
+                let Some(flag) = &conn.prompt_file_flag else {
+                    bail!(
+                        "task '{}': harness '{}' declares prompt_via: file but has no \
+                         prompt_file_flag — the prompt could never reach the CLI. Set \
+                         prompt_file_flag in the harness override, or use prompt_via: arg/stdin.",
+                        task_id,
+                        conn.id
+                    );
+                };
+                file_prompt = Some(prompt.to_string());
+                argv.extend(conn.prompt_file_args.iter().cloned());
+                argv.push(flag.clone());
+                argv.push("__ZORI_PROMPT_FILE__".into());
+            }
         }
     }
 
@@ -1491,6 +1566,22 @@ pub(crate) fn resume_plan_with_options(
             insert_track_args(&mut sp.argv, track);
             Ok(sp)
         }
+        crate::state::SessionRef::Devin { id } => {
+            if id.trim().is_empty() {
+                bail!("devin session id is blank; this session cannot be resumed");
+            }
+            // ACP resume spawns a fresh `devin acp` server; the runner issues
+            // `session/load` with `id` before `session/prompt`.
+            plan_with_model(
+                conn,
+                &conn.id,
+                task_model,
+                task_args,
+                prompt,
+                cwd,
+                permission_mode,
+            )
+        }
         crate::state::SessionRef::Echo => {
             // Handled by the exec layer (a canned reply, no process). Reaching
             // here means a caller forgot to special-case echo.
@@ -1634,10 +1725,11 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexEvent {
 /// True when a harness family can be steered through the console. Drives the
 /// UI (input box enabled) and gates `resume_plan`.
 pub fn steerable(conn: &Connector) -> bool {
-    conn.transcript_chat
+    conn.acp
+        || conn.transcript_chat
         || matches!(
             conn.id.as_str(),
-            "coddy" | "codex" | "opencode" | "claude" | "pi" | "qwen" | "agy" | "echo"
+            "coddy" | "codex" | "opencode" | "claude" | "pi" | "qwen" | "agy" | "devin" | "echo"
         )
 }
 
@@ -3880,24 +3972,25 @@ mod tests {
 
     #[test]
     fn personal_store_defines_a_new_harness_end_to_end() {
-        let personal = BTreeMap::from([("devin".to_string(), devin_like())]);
-        let c = resolve_with("devin", None, &personal).unwrap();
+        let personal = BTreeMap::from([("mydevin".to_string(), devin_like())]);
+        let c = resolve_with("mydevin", None, &personal).unwrap();
         assert_eq!(c.command, vec!["devin"]);
         assert!(c.supports_model && c.model_flag.as_deref() == Some("--model"));
         assert_eq!(c.prompt_arg.as_deref(), Some("-p"));
         assert_eq!(c.extra_args, vec!["--permission-mode", "accept-edits"]);
         assert!(c.is_agent);
+        assert!(!c.acp);
     }
 
     #[test]
     fn flow_refines_personal_and_concatenates_extra_args() {
-        let personal = BTreeMap::from([("devin".to_string(), devin_like())]);
+        let personal = BTreeMap::from([("mydevin".to_string(), devin_like())]);
         let flow = HarnessOverride {
             extra_args: vec!["--cloud".into()],
             model_flag: Some("--model".into()), // same value, wins per field
             ..Default::default()
         };
-        let c = resolve_with("devin", Some(&flow), &personal).unwrap();
+        let c = resolve_with("mydevin", Some(&flow), &personal).unwrap();
         // personal first, flow appended — a flow narrows, never loses the base
         assert_eq!(
             c.extra_args,
@@ -4067,23 +4160,37 @@ mod tests {
         let sp = plan(&pi, &t, "hi", None).unwrap();
         assert_eq!(sp.argv, vec!["pi", "-p"]);
 
-        // devin personal harness preserves --respect-workspace-trust when switching mode
-        let mut devin_ov = devin_like();
-        devin_ov.extra_args = vec![
+        // custom personal harness preserves --respect-workspace-trust when switching mode
+        let mut custom_ov = devin_like();
+        custom_ov.extra_args = vec![
             "--permission-mode".into(),
             "dangerous".into(),
             "--respect-workspace-trust".into(),
             "false".into(),
         ];
-        devin_ov.replaceable_flags = vec![
+        custom_ov.replaceable_flags = vec![
             "--permission-mode".into(),
             "--respect-workspace-trust".into(),
         ];
-        let personal = BTreeMap::from([("devin".to_string(), devin_ov)]);
-        let devin = resolve_with("devin", None, &personal).unwrap();
-        let mut t = task("h", "devin", &[]);
+        custom_ov.permission_modes = BTreeMap::from([
+            (
+                PermissionMode::Bypass,
+                vec!["--permission-mode".into(), "dangerous".into()],
+            ),
+            (
+                PermissionMode::AcceptEdits,
+                vec!["--permission-mode".into(), "accept-edits".into()],
+            ),
+            (
+                PermissionMode::Default,
+                vec!["--permission-mode".into(), "normal".into()],
+            ),
+        ]);
+        let personal = BTreeMap::from([("custom-cli".to_string(), custom_ov)]);
+        let custom = resolve_with("custom-cli", None, &personal).unwrap();
+        let mut t = task("h", "custom-cli", &[]);
         t.permission_mode = Some(PermissionMode::Default);
-        let sp = plan(&devin, &t, "hi", None).unwrap();
+        let sp = plan(&custom, &t, "hi", None).unwrap();
         assert!(sp
             .argv
             .windows(2)
@@ -4096,22 +4203,32 @@ mod tests {
 
         // An explicit bypass selection is meaningful too: it restores the
         // harness's bypass flags when an override narrowed its default args.
-        let mut devin_ov = devin_like();
-        devin_ov.extra_args = vec![
+        let mut custom_ov = devin_like();
+        custom_ov.extra_args = vec![
             "--permission-mode".into(),
             "normal".into(),
             "--respect-workspace-trust".into(),
             "false".into(),
         ];
-        devin_ov.replaceable_flags = vec![
+        custom_ov.replaceable_flags = vec![
             "--permission-mode".into(),
             "--respect-workspace-trust".into(),
         ];
-        let personal = BTreeMap::from([("devin".to_string(), devin_ov)]);
-        let devin = resolve_with("devin", None, &personal).unwrap();
-        let mut t = task("i", "devin", &[]);
+        custom_ov.permission_modes = BTreeMap::from([
+            (
+                PermissionMode::Bypass,
+                vec!["--permission-mode".into(), "dangerous".into()],
+            ),
+            (
+                PermissionMode::Default,
+                vec!["--permission-mode".into(), "normal".into()],
+            ),
+        ]);
+        let personal = BTreeMap::from([("custom-cli".to_string(), custom_ov)]);
+        let custom = resolve_with("custom-cli", None, &personal).unwrap();
+        let mut t = task("i", "custom-cli", &[]);
         t.permission_mode = Some(PermissionMode::Bypass);
-        let sp = plan(&devin, &t, "hi", None).unwrap();
+        let sp = plan(&custom, &t, "hi", None).unwrap();
         assert!(sp
             .argv
             .windows(2)
@@ -4120,6 +4237,85 @@ mod tests {
             .argv
             .windows(2)
             .any(|w| w == ["--permission-mode", "normal"]));
+    }
+
+    #[test]
+    fn builtin_devin_uses_acp_in_process_and_resumes_via_session_ref() {
+        let empty = BTreeMap::new();
+        assert!(builtin_ids().contains(&"devin"));
+        let devin = resolve_with("devin", None, &empty).unwrap();
+        assert!(devin.is_agent);
+        assert!(devin.acp);
+        assert!(devin.supports_model);
+        assert!(!devin.transcript_chat);
+        assert_eq!(devin.command, vec!["devin", "acp"]);
+        for mode in [
+            PermissionMode::Bypass,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Default,
+        ] {
+            assert!(
+                devin.permission_modes.iter().any(|m| m.id == mode),
+                "devin should advertise {mode:?}"
+            );
+        }
+
+        let t = task("d1", "devin", &[]);
+        let sp = plan(&devin, &t, "hello prompt", None).unwrap();
+        assert_eq!(sp.program, "devin");
+        assert_eq!(
+            sp.argv,
+            vec!["devin", "acp", "--process-model", "in-process"]
+        );
+        assert!(sp.stdin_prompt.is_none());
+        assert!(sp.file_prompt.is_none());
+
+        let mut tm = task("d2", "devin", &[]);
+        tm.model = Some("swe-2-1-medium".into());
+        let sp = plan(&devin, &tm, "hello prompt", None).unwrap();
+        assert_eq!(
+            sp.argv,
+            vec![
+                "devin",
+                "acp",
+                "--model",
+                "swe-2-1-medium",
+                "--process-model",
+                "in-process",
+            ]
+        );
+
+        let resume = resume_plan_with_model(
+            &devin,
+            &crate::state::SessionRef::Devin {
+                id: "showy-redcurrant".into(),
+            },
+            "follow up",
+            None,
+            &[],
+            Some("swe-2-1-medium"),
+        )
+        .unwrap();
+        assert_eq!(
+            resume.argv,
+            vec![
+                "devin",
+                "acp",
+                "--model",
+                "swe-2-1-medium",
+                "--process-model",
+                "in-process",
+            ]
+        );
+        assert!(resume_plan(
+            &devin,
+            &crate::state::SessionRef::Devin { id: "  ".into() },
+            "follow up",
+            None,
+            &[],
+        )
+        .is_err());
     }
 
     #[test]
@@ -4230,5 +4426,63 @@ mod tests {
         assert!(!sp
             .argv
             .contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn legacy_personal_devin_migrates_to_acp_preserving_binary_and_env() {
+        let legacy_single = HarnessOverride {
+            command: Some(vec!["/opt/devin/bin/devin".into()]),
+            transcript_chat: Some(true),
+            prompt_arg: Some("-p".into()),
+            extra_args: vec!["--permission-mode".into(), "dangerous".into()],
+            env: BTreeMap::from([("DEVIN_TOKEN".into(), "tok".into())]),
+            ..Default::default()
+        };
+        let personal = BTreeMap::from([("devin".to_string(), legacy_single)]);
+
+        let conn = resolve_with("devin", None, &personal).unwrap();
+        assert!(conn.acp);
+        assert!(!conn.transcript_chat);
+        assert_eq!(conn.command, vec!["/opt/devin/bin/devin", "acp"]);
+        assert_eq!(conn.env.get("DEVIN_TOKEN").map(String::as_str), Some("tok"));
+        assert!(!conn.extra_args.contains(&"--permission-mode".to_string()));
+
+        // Multi-token legacy command (e.g. ["/opt/devin/bin/devin", "-p"]) also keeps the binary.
+        let legacy_multi = HarnessOverride {
+            command: Some(vec!["/custom/devin".into(), "-p".into()]),
+            prompt_via: Some(PromptVia::File),
+            ..Default::default()
+        };
+        let personal_multi = BTreeMap::from([("devin".to_string(), legacy_multi)]);
+        let conn_multi = resolve_with("devin", None, &personal_multi).unwrap();
+        assert!(conn_multi.acp);
+        assert_eq!(conn_multi.command, vec!["/custom/devin", "acp"]);
+    }
+
+    #[test]
+    fn flow_transcript_chat_on_devin_requires_command_and_strips_acp_extra_args() {
+        let empty = BTreeMap::new();
+        let bad_flow = HarnessOverride {
+            transcript_chat: Some(true),
+            ..Default::default()
+        };
+        let err = resolve_with("devin", Some(&bad_flow), &empty).unwrap_err();
+        assert!(
+            err.to_string().contains("requires overriding `command`"),
+            "unexpected error: {err}"
+        );
+
+        let ok_flow = HarnessOverride {
+            transcript_chat: Some(true),
+            command: Some(vec!["devin".into()]),
+            prompt_via: Some(PromptVia::Arg),
+            prompt_arg: Some("-p".into()),
+            ..Default::default()
+        };
+        let conn = resolve_with("devin", Some(&ok_flow), &empty).unwrap();
+        assert!(!conn.acp);
+        assert!(conn.transcript_chat);
+        assert!(!conn.extra_args.contains(&"--process-model".to_string()));
+        assert!(!conn.extra_args.contains(&"in-process".to_string()));
     }
 }

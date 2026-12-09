@@ -259,34 +259,6 @@ pub fn accept_opencode_report(facts: &Attempt, events: &crate::connectors::Openc
         ) == Verdict::Ok
 }
 
-/// A headless Devin that lost tool access can exit successfully with a plain
-/// question and optional choices. Keep fenced examples and report prose out.
-pub fn devin_access_question<'a>(reply: &'a str, stderr: &str) -> Option<&'a str> {
-    if !stderr.contains("rejected a tool call that requires confirmation") {
-        return None;
-    }
-    let mut fence = None;
-    let mut candidate = None;
-    for line in reply.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("```") || line.starts_with("~~~") {
-            protocol_line(line, &mut fence);
-            candidate = None;
-        } else if fence.is_none() {
-            if line.ends_with('?') && !line.starts_with(['>', '#', '-', '*']) {
-                candidate = Some(line);
-            } else if !line.starts_with("- ")
-                && !line.starts_with("* ")
-                && !line
-                    .split_once(". ")
-                    .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            {
-                candidate = None;
-            }
-        }
-    }
-    candidate
-}
-
 /// The first standalone blocking or inline question outside a fenced example.
 pub fn ask_of(reply: &str) -> Option<String> {
     let mut fence = None;

@@ -130,6 +130,30 @@ pub struct Turn {
     pub ts: u64,
 }
 
+/// Separate thought/reasoning block streamed by an ACP agent (kept out of the final answer).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThoughtEntry {
+    pub text: String,
+    pub ts: u64,
+}
+
+/// Structured tool call streamed by an ACP agent (`tool_call` / `tool_call_update`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolCallNode {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
+    pub ts: u64,
+}
+
 /// How to resume this node's agent session, per harness family.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -160,6 +184,8 @@ pub enum SessionRef {
     Qwen { session_id: String },
     /// Antigravity resumes the `conversation_id` from stream-json via `--resume`.
     Agy { conversation_id: String },
+    /// Devin (ACP) resumes via `session/load` with the ACP `sessionId`.
+    Devin { id: String },
     /// The `echo` harness: a scripted fake session, keyed by task id. Steering
     /// it just appends turns and replies with a canned echo — no model, which
     /// is what lets the whole steering path be tested in CI.
@@ -440,6 +466,12 @@ pub struct TaskNode {
     /// Present once the node has run far enough to record a session.
     pub session: Option<SessionRef>,
     pub turns: Vec<Turn>,
+    /// Separate thought/reasoning track streamed by ACP agents (not part of the final answer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thoughts: Vec<ThoughtEntry>,
+    /// Structured tool calls streamed by ACP agents (status, exit code, output).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallNode>,
     pub output: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
@@ -496,6 +528,8 @@ impl TaskNode {
             recovered_at: None,
             session: None,
             turns: Vec::new(),
+            thoughts: Vec::new(),
+            tool_calls: Vec::new(),
             output: String::new(),
             stderr: String::new(),
             exit_code: None,

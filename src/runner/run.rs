@@ -731,6 +731,8 @@ impl TrackedRun {
             }
             n.output.clear();
             n.stderr.clear();
+            n.thoughts.clear();
+            n.tool_calls.clear();
             n.exit_code = None;
             n.progress = Default::default();
         });
@@ -2368,16 +2370,10 @@ impl TrackedRun {
 
         // Record the session handle before spawning, so even a crash keeps the
         // id (the transcript still shows captured stdout; the id survives).
-        let is_devin = conn.id == "devin";
-        if harness_session.is_some() || is_devin {
+        if let Some(sess) = &harness_session {
             emitter.mutate(|st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
-                    if let Some(sess) = &harness_session {
-                        n.session = Some(sess.clone());
-                    }
-                    if is_devin {
-                        n.progress = Default::default();
-                    }
+                    n.session = Some(sess.clone());
                 }
             });
         }
@@ -2395,42 +2391,76 @@ impl TrackedRun {
         // Print-mode activity feeds the card independently of deadline policy.
         let coddy_live = matches!(harness_session.as_ref(), Some(SessionRef::Coddy { .. }));
         let extend = supervision.is_some_and(|s| s.extend_on_progress && conn.is_agent);
-        let mut activity = Activity::new(harness_session.as_ref()).extend(extend);
-        let devin_live = is_devin && activity.capture_devin(&attempt_dir, &mut env);
+        let activity = Activity::new(harness_session.as_ref()).extend(extend);
         #[cfg(test)]
         if let Some(probe) = &self.pre_spawn_probe {
             probe(&task.id);
         }
-        let out = spawn_captured(
-            &sp.program,
-            &sp.argv,
-            conn.prompt_via,
-            sp.stdin_prompt.as_deref(),
-            Some(&cwd),
-            &env,
-            timeout,
-            &task.id,
-            emitter,
-            (coddy_live || devin_live || extend).then_some(activity),
-            supervision
-                .filter(|s| {
-                    !summarizing
-                        && s.ask
-                        && !s.unattended
-                        && crate::watchdog::preamble_applies(&conn)
-                })
-                .map(|_| conn.id.clone()),
-            stop,
-        )
-        .await;
+        let ask_enabled = supervision.is_some_and(|s| {
+            !summarizing && s.ask && !s.unattended && crate::watchdog::preamble_applies(&conn)
+        });
+        let ask_timeout_secs = supervision.map_or(0, |s| s.ask_timeout_secs);
+        let (out_res, acp_result) = if conn.acp {
+            let resume_sid = match &harness_session {
+                Some(SessionRef::Devin { id }) => Some(id.as_str()),
+                _ => None,
+            };
+            match acp_exec::spawn_acp(
+                &sp.program,
+                &sp.argv,
+                &prompt,
+                &cwd,
+                &env,
+                timeout,
+                &task.id,
+                emitter,
+                extend.then_some(activity),
+                resume_sid,
+                task.model.as_deref(),
+                effective_mode,
+                ask_enabled,
+                ask_timeout_secs,
+                &self.answers,
+                stop,
+            )
+            .await
+            {
+                Ok(acp_out) => (
+                    Ok(acp_out.tracked),
+                    Some((
+                        acp_out.reply,
+                        acp_out.session_id,
+                        acp_out.usage,
+                        acp_out.stream_error,
+                        acp_out.streamed_turn,
+                        acp_out.unattended_asks,
+                    )),
+                ),
+                Err(e) => (Err(e), None),
+            }
+        } else {
+            let out = spawn_captured(
+                &sp.program,
+                &sp.argv,
+                conn.prompt_via,
+                sp.stdin_prompt.as_deref(),
+                Some(&cwd),
+                &env,
+                timeout,
+                &task.id,
+                emitter,
+                (coddy_live || extend).then_some(activity),
+                ask_enabled.then(|| conn.id.clone()),
+                stop,
+            )
+            .await;
+            (out, None)
+        };
 
         drop(permit);
 
-        let mut env_keys = env_keys(&conn, task);
-        if devin_live {
-            env_keys.push(DEVIN_LOG_ENV.to_owned());
-        }
-        let mut out = match out {
+        let env_keys = env_keys(&conn, task);
+        let mut out = match out_res {
             Ok(out) => out,
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -2477,145 +2507,159 @@ impl TrackedRun {
         // transcript line. Only assistant text from JSONL goes downstream.
         let mut accepted_warning = None;
         let mut usage = connectors::CliUsage::default();
-        let (agent_reply, final_reply, resolved_session, stream_error) = match conn.id.as_str() {
-            "codex" => {
-                let mut ev = connectors::parse_codex_jsonl(&out.stdout);
-                usage = std::mem::take(&mut ev.usage);
-                let error = ev.error.or_else(|| {
-                    (!ev.turn_completed && !ev.agent_messages.is_empty())
-                        .then(|| "Codex stream ended before turn.completed".to_owned())
-                });
-                let sess = ev
-                    .thread_id
-                    .map(|thread_id| SessionRef::Codex { thread_id });
-                (
-                    ev.agent_messages.join("\n\n"),
-                    ev.agent_messages.pop(),
-                    sess.or(harness_session),
-                    error,
-                )
-            }
-            "opencode" => {
-                let mut ev = connectors::parse_opencode_jsonl(&out.stdout);
-                usage = std::mem::take(&mut ev.usage);
-                let final_reply = ev.agent_texts[ev.final_step_start..].join("\n\n");
-                let facts = Attempt {
-                    reply: &final_reply,
-                    success: out.success,
-                    timed_out: out.timed_out,
-                    exit_code: out.exit_code,
-                };
-                let accept = supervision.is_some_and(|s| s.ask || s.retry > 0 || s.nudges > 0)
-                    && crate::watchdog::accept_opencode_report(&facts, &ev);
-                let sess = ev
-                    .session_id
-                    .map(|session_id| SessionRef::Opencode { session_id });
-                if accept {
-                    accepted_warning = ev.late_input_error;
-                    (
-                        final_reply.clone(),
-                        Some(final_reply),
-                        sess.or(harness_session),
-                        None,
-                    )
-                } else {
-                    let error = ev.error.or(ev.late_input_error).or_else(|| {
-                        ev.step_open
-                            .then(|| "OpenCode stream ended before step_finish".to_owned())
-                    });
-                    (
-                        ev.agent_texts.join("\n\n"),
-                        Some(final_reply),
-                        sess.or(harness_session),
-                        error,
-                    )
+        let mut streamed_turn = false;
+        let mut acp_unattended_asks: u32 = 0;
+        let (agent_reply, final_reply, resolved_session, stream_error) =
+            if let Some((reply, acp_sid, acp_usage, acp_err, did_stream, perm_asks)) = acp_result {
+                usage = acp_usage;
+                streamed_turn = did_stream;
+                acp_unattended_asks = perm_asks;
+                let sess = acp_sid.map(|id| SessionRef::Devin { id });
+                (reply, None, sess.or(harness_session), acp_err)
+            } else {
+                match conn.id.as_str() {
+                    "codex" => {
+                        let mut ev = connectors::parse_codex_jsonl(&out.stdout);
+                        usage = std::mem::take(&mut ev.usage);
+                        let error = ev.error.or_else(|| {
+                            (!ev.turn_completed && !ev.agent_messages.is_empty())
+                                .then(|| "Codex stream ended before turn.completed".to_owned())
+                        });
+                        let sess = ev
+                            .thread_id
+                            .map(|thread_id| SessionRef::Codex { thread_id });
+                        (
+                            ev.agent_messages.join("\n\n"),
+                            ev.agent_messages.pop(),
+                            sess.or(harness_session),
+                            error,
+                        )
+                    }
+                    "opencode" => {
+                        let mut ev = connectors::parse_opencode_jsonl(&out.stdout);
+                        usage = std::mem::take(&mut ev.usage);
+                        let final_reply = ev.agent_texts[ev.final_step_start..].join("\n\n");
+                        let facts = Attempt {
+                            reply: &final_reply,
+                            success: out.success,
+                            timed_out: out.timed_out,
+                            exit_code: out.exit_code,
+                        };
+                        let accept = supervision
+                            .is_some_and(|s| s.ask || s.retry > 0 || s.nudges > 0)
+                            && crate::watchdog::accept_opencode_report(&facts, &ev);
+                        let sess = ev
+                            .session_id
+                            .map(|session_id| SessionRef::Opencode { session_id });
+                        if accept {
+                            accepted_warning = ev.late_input_error;
+                            (
+                                final_reply.clone(),
+                                Some(final_reply),
+                                sess.or(harness_session),
+                                None,
+                            )
+                        } else {
+                            let error = ev.error.or(ev.late_input_error).or_else(|| {
+                                ev.step_open
+                                    .then(|| "OpenCode stream ended before step_finish".to_owned())
+                            });
+                            (
+                                ev.agent_texts.join("\n\n"),
+                                Some(final_reply),
+                                sess.or(harness_session),
+                                error,
+                            )
+                        }
+                    }
+                    "claude" => {
+                        let mut ev = connectors::parse_claude_jsonl(&out.stdout);
+                        usage = std::mem::take(&mut ev.usage);
+                        let error = ev.error.or_else(|| {
+                            ((out.success || !ev.agent_texts.is_empty()) && ev.result.is_none())
+                                .then(|| "Claude Code stream ended before result".to_owned())
+                        });
+                        let session = ev
+                            .session_id
+                            .map(|session_id| SessionRef::Claude { session_id });
+                        let reply = ev
+                            .result
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
+                        (reply, None, session.or(harness_session), error)
+                    }
+                    "pi" => {
+                        let mut ev = connectors::parse_pi_jsonl(&out.stdout);
+                        usage = std::mem::take(&mut ev.usage);
+                        let error = ev.error.or_else(|| {
+                            if !out.success {
+                                return None; // Preserve pi startup errors and the exit status.
+                            }
+                            if !ev.completed {
+                                return Some("pi stream ended before agent_settled".to_owned());
+                            }
+                            let expected = match &harness_session {
+                                Some(SessionRef::Pi { session_id, .. }) => {
+                                    Some(session_id.as_str())
+                                }
+                                _ => None,
+                            };
+                            if ev.session_id.is_none() || ev.session_id.as_deref() != expected {
+                                return Some(
+                                    "pi stream did not confirm the requested session id".to_owned(),
+                                );
+                            }
+                            ev.final_text
+                                .is_none()
+                                .then(|| "pi stream has no final assistant message".to_owned())
+                        });
+                        let reply = if error.is_some() || !out.success {
+                            ev.agent_texts.join("\n\n")
+                        } else {
+                            ev.final_text.clone().unwrap_or_default()
+                        };
+                        (reply, ev.final_text, harness_session, error)
+                    }
+                    "qwen" => {
+                        let mut ev = connectors::parse_qwen_jsonl(&out.stdout);
+                        usage = std::mem::take(&mut ev.usage);
+                        let error = ev.error.or_else(|| {
+                            (!ev.result_received && out.success)
+                                .then(|| "Qwen Code stream ended before its result".to_owned())
+                        });
+                        let sess = ev
+                            .session_id
+                            .map(|session_id| SessionRef::Qwen { session_id });
+                        if ev.agent_texts.is_empty() {
+                            ev.agent_texts.extend(ev.result_text);
+                        }
+                        let final_reply = ev.agent_texts[ev.final_message_start..].join("\n\n");
+                        (
+                            ev.agent_texts.join("\n\n"),
+                            Some(final_reply),
+                            sess.or(harness_session),
+                            error,
+                        )
+                    }
+                    "agy" => {
+                        let mut ev = connectors::parse_agy_jsonl(&out.stdout);
+                        usage = std::mem::take(&mut ev.usage);
+                        let error = ev.error.or_else(|| {
+                            ((out.success || !ev.agent_texts.is_empty()) && !ev.result_received)
+                                .then(|| "Antigravity stream ended before result".to_owned())
+                        });
+                        let sess = ev
+                            .session_id
+                            .map(|conversation_id| SessionRef::Agy { conversation_id });
+                        let reply = ev
+                            .result
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
+                        (reply, None, sess.or(harness_session), error)
+                    }
+                    _ => (out.stdout.clone(), None, harness_session, None),
                 }
-            }
-            "claude" => {
-                let mut ev = connectors::parse_claude_jsonl(&out.stdout);
-                usage = std::mem::take(&mut ev.usage);
-                let error = ev.error.or_else(|| {
-                    ((out.success || !ev.agent_texts.is_empty()) && ev.result.is_none())
-                        .then(|| "Claude Code stream ended before result".to_owned())
-                });
-                let session = ev
-                    .session_id
-                    .map(|session_id| SessionRef::Claude { session_id });
-                let reply = ev
-                    .result
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
-                (reply, None, session.or(harness_session), error)
-            }
-            "pi" => {
-                let mut ev = connectors::parse_pi_jsonl(&out.stdout);
-                usage = std::mem::take(&mut ev.usage);
-                let error = ev.error.or_else(|| {
-                    if !out.success {
-                        return None; // Preserve pi startup errors and the exit status.
-                    }
-                    if !ev.completed {
-                        return Some("pi stream ended before agent_settled".to_owned());
-                    }
-                    let expected = match &harness_session {
-                        Some(SessionRef::Pi { session_id, .. }) => Some(session_id.as_str()),
-                        _ => None,
-                    };
-                    if ev.session_id.is_none() || ev.session_id.as_deref() != expected {
-                        return Some(
-                            "pi stream did not confirm the requested session id".to_owned(),
-                        );
-                    }
-                    ev.final_text
-                        .is_none()
-                        .then(|| "pi stream has no final assistant message".to_owned())
-                });
-                let reply = if error.is_some() || !out.success {
-                    ev.agent_texts.join("\n\n")
-                } else {
-                    ev.final_text.clone().unwrap_or_default()
-                };
-                (reply, ev.final_text, harness_session, error)
-            }
-            "qwen" => {
-                let mut ev = connectors::parse_qwen_jsonl(&out.stdout);
-                usage = std::mem::take(&mut ev.usage);
-                let error = ev.error.or_else(|| {
-                    (!ev.result_received && out.success)
-                        .then(|| "Qwen Code stream ended before its result".to_owned())
-                });
-                let sess = ev
-                    .session_id
-                    .map(|session_id| SessionRef::Qwen { session_id });
-                if ev.agent_texts.is_empty() {
-                    ev.agent_texts.extend(ev.result_text);
-                }
-                let final_reply = ev.agent_texts[ev.final_message_start..].join("\n\n");
-                (
-                    ev.agent_texts.join("\n\n"),
-                    Some(final_reply),
-                    sess.or(harness_session),
-                    error,
-                )
-            }
-            "agy" => {
-                let mut ev = connectors::parse_agy_jsonl(&out.stdout);
-                usage = std::mem::take(&mut ev.usage);
-                let error = ev.error.or_else(|| {
-                    ((out.success || !ev.agent_texts.is_empty()) && !ev.result_received)
-                        .then(|| "Antigravity stream ended before result".to_owned())
-                });
-                let sess = ev
-                    .session_id
-                    .map(|conversation_id| SessionRef::Agy { conversation_id });
-                let reply = ev
-                    .result
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
-                (reply, None, sess.or(harness_session), error)
-            }
-            _ => (out.stdout.clone(), None, harness_session, None),
-        };
+            };
         let facts = Attempt {
             reply: final_reply.as_deref().unwrap_or(&agent_reply),
             success: (out.success || accepted_warning.is_some()) && !out.timed_out,
@@ -2629,25 +2673,13 @@ impl TrackedRun {
             _ if !out.timed_out => stream_error.clone().map(Verdict::Retry),
             _ => None,
         };
-        let mut verdict = harness_verdict.unwrap_or_else(|| {
+        let verdict = harness_verdict.unwrap_or_else(|| {
             attempt_verdict(
                 &facts,
                 supervision.filter(|_| supervise_failures),
                 resumable(&resolved_session),
             )
         });
-        if conn.id == "devin" && conn.transcript_chat && facts.success && verdict == Verdict::Ok {
-            if let Some(settings) = supervision.filter(|s| s.ask) {
-                if let Some(text) =
-                    crate::watchdog::devin_access_question(&agent_reply, &out.stderr)
-                {
-                    if !settings.unattended {
-                        publish_questions(emitter, &task.id, &format!("ASK: {text}"), &mut None);
-                    }
-                    verdict = Verdict::Ask(text.to_owned());
-                }
-            }
-        }
         let verdict = question_verdict(
             emitter,
             &task.id,
@@ -2714,7 +2746,8 @@ impl TrackedRun {
         };
 
         let stderr_final = paths::workspace_stderr(stderr_final, fallback.as_deref());
-        let unattended_asks = unattended_asks(supervision, &verdict, facts.reply);
+        let unattended_asks =
+            unattended_asks(supervision, &verdict, facts.reply).saturating_add(acp_unattended_asks);
         // Persist the full captured text, including on timeout:
         // one directory per attempt under the task's subtree, plus the
         // manifest record with the session handle a fork would need to resume.
@@ -2773,7 +2806,23 @@ impl TrackedRun {
                 if resolved_session.is_some() {
                     n.session = resolved_session.clone();
                 }
-                n.turns.push(crate::state::Turn { role: Role::Agent, text: agent_reply.clone(), ts: now_secs() });
+                if streamed_turn {
+                    if let Some(last) = n.turns.iter_mut().rev().find(|t| t.role == Role::Agent) {
+                        last.text = agent_reply.clone();
+                    } else {
+                        n.turns.push(crate::state::Turn {
+                            role: Role::Agent,
+                            text: agent_reply.clone(),
+                            ts: now_secs(),
+                        });
+                    }
+                } else {
+                    n.turns.push(crate::state::Turn {
+                        role: Role::Agent,
+                        text: agent_reply.clone(),
+                        ts: now_secs(),
+                    });
+                }
                 if let Some(warning) = &accepted_warning {
                     n.turns.push(crate::state::Turn { role: Role::System,
                         text: format!("[watchdog] Final answer accepted. OpenCode reported after the step finished: {warning}"),
@@ -2787,7 +2836,13 @@ impl TrackedRun {
                 metrics.asks = metrics.asks.saturating_add(unattended_asks);
                 metrics.timeouts += u32::from(out.timed_out);
                 metrics.record_usage(
-                    if conn.id == "codex" { "codex" } else { "best-effort" },
+                    if conn.acp {
+                        "acp"
+                    } else if conn.id == "codex" {
+                        "codex"
+                    } else {
+                        "best-effort"
+                    },
                     usage.tokens,
                     usage.cost_usd,
                 );

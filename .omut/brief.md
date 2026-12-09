@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-12-08
+updated: 2026-12-09
 verified: 2026-12-08
 dreamed: 2026-12-08
 by: agy/gemini-4-neon-medium
@@ -23,6 +23,7 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - **Worktrees by default & Derby (v0.5.4, D16):** pinned-base Git worktrees with patch chaining, in-worktree `check:` runs, deterministic blind dossier with verbatim-quote anchors, bounded repair gate, and six-tab Derby dashboard on desktop and phone. [Thread](threads/derby.md)
 - **Console redesign, Huskies & Compare (v0.5.0–v0.5.3):** phone layout, reusable Fleet **Huskies**, built-in **compare** husky with quote-anchored analysis, one-click console self-update, redesigned node transcript and planner chat. [Console redesign](threads/console-ui-redesign.md) · [Compare](threads/husky-compare.md)
 - **Pre-launch README & repo metadata (2026-12-08):** updated [README](../README.md), [Cargo.toml](../Cargo.toml), and GitHub description/topics ahead of social launch (`docs/img/console.png` still awaits a fresh screenshot).
+- **Devin over ACP (`devin-2dacp`, 2026-12-09):** built-in `devin` ACP connector (`devin acp [--model M] --process-model in-process`) wired on top of [src/runner/acp.rs](../src/runner/acp.rs) via [src/runner/acp_exec.rs](../src/runner/acp_exec.rs) with live streaming, thoughts/tool-calls, native permission ASK (`ask_timeout_secs`, dead-agent EOF detection), `session/set_mode` + unattended Bypass/reject handling, `SessionRef::Devin` (`session/load` resume with fallback), flushed `session/cancel` → SIGTERM, and `usage_source: "acp"`; removed legacy `src/watchdog/activity/devin.rs` / `CHISEL_PURE_ACP_STDERR` / `devin_access_question`. Review fixes applied (366 lib + 7 ACP + 5 CLI tests green).
 
 CI gates every push/PR (`cargo fmt --check`, `clippy -D warnings`, Rust + web suites). Full release history is in [log.md](log.md) and [log-archive/2026-11.md](log-archive/2026-11.md).
 
