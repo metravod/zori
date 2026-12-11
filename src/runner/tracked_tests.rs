@@ -274,19 +274,6 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             false,
         ),
         (
-            "opencode",
-            r#"{"type":"step_start","sessionID":"sid"}
-{"type":"text","part":{"type":"text","text":"Partial result"}}"#,
-            "before step_finish",
-            false,
-        ),
-        (
-            "opencode",
-            r#"{"type":"error","error":{"data":{"message":"connection lost"}}}"#,
-            "connection lost",
-            false,
-        ),
-        (
             "claude",
             r#"{"type":"system","subtype":"init","session_id":"claude-id"}
 {"type":"assistant","message":{"content":[{"type":"text","text":"Partial result"}]}}"#,
@@ -631,51 +618,6 @@ tasks:
 }
 
 #[tokio::test]
-async fn finished_opencode_report_reaches_the_join_on_first_attempt() {
-    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-opencode-report"));
-    let flow: Flow = serde_yaml::from_str(r#"
-name: report
-harnesses:
-  opencode:
-    command:
-      - /bin/sh
-      - -c
-      - |
-        cat <<'EVENTS'
-        {"type":"step_start","sessionID":"sid"}
-        {"type":"text","part":{"type":"text","text":"Getting started"}}
-        {"type":"step_finish","part":{"reason":"tool-calls"}}
-        {"type":"step_start","sessionID":"sid"}
-        {"type":"text","part":{"type":"text","text":"Final research report"}}
-        {"type":"step_finish","part":{"reason":"stop"}}
-        {"type":"error","error":{"message":"Cancelled a request for input this run cannot answer: Web Search"}}
-        EVENTS
-        exit 1
-tasks:
-  - { id: science, harness: opencode, in: Research }
-  - { id: summary, harness: echo, in: Summarize, depends_on: [science] }
-"#).unwrap();
-    let (tr, em) = supervised_fixture(&dir, flow).await;
-    tr.run_all(&em).await;
-    let state = em.snapshot();
-    let science = &state.nodes["science"];
-    assert_eq!(science.status, TaskStatus::Done);
-    assert_eq!(science.exit_code, Some(1));
-    assert_eq!(science.output, "Final research report");
-    assert!(science.stderr.contains("Web Search"));
-    assert_eq!(state.nodes["summary"].status, TaskStatus::Done);
-    assert!(state.nodes["summary"].output.contains(&science.output));
-    let manifest: artifacts::Manifest =
-        serde_json::from_slice(&std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
-    let attempts = &manifest.tasks["science"].attempts;
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts["r0"].status, "done");
-    assert_eq!(attempts["r0"].exit_code, Some(1));
-    assert!(dir.join("run/tasks/science/r0/stdout.log").is_file());
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
 async fn text_cli_waits_for_operator_then_releases_review_and_recovers_old_turn() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("transcript-review"));
     let flow: Flow = serde_yaml::from_str(
@@ -819,7 +761,7 @@ tasks:
     let tokens = metrics.tokens.as_ref().expect("tokens recorded");
     assert!(tokens.input > 0 && tokens.output > 0);
     assert!(
-        matches!(&node.session, Some(SessionRef::Devin { id }) if id == "showy-redcurrant"),
+        matches!(&node.session, Some(SessionRef::Acp { harness, id }) if harness == "devin" && id == "showy-redcurrant"),
         "ACP sessionId persisted: {:?}",
         node.session
     );
@@ -831,8 +773,376 @@ tasks:
     assert_eq!(after.nodes["swe"].status, TaskStatus::Done);
     assert_eq!(after.nodes["swe"].output, "ZORI-PROBE-CONTENT-7");
     assert!(
-        matches!(&after.nodes["swe"].session, Some(SessionRef::Devin { id }) if id == "showy-redcurrant")
+        matches!(&after.nodes["swe"].session, Some(SessionRef::Acp { harness, id }) if harness == "devin" && id == "showy-redcurrant")
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_skips_redundant_config_setters() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("opencode-acp-noop-config"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: opencode-acp-noop-config
+watchdog:
+  unattended: true
+harnesses:
+  opencode:
+    command: [python3, "{}", --mode, opencode]
+tasks:
+  - {{id: current_model, harness: opencode, model: opencode/big-pickle, in: first turn}}
+  - {{id: current_effort, harness: opencode, model: zai-coding-plan/glm-5.4#medium, in: first turn}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["current_model"].status, TaskStatus::Done);
+    assert_eq!(snap.nodes["current_effort"].status, TaskStatus::Done);
+    assert_eq!(
+        snap.nodes["current_model"].output,
+        "OC model=opencode/big-pickle effort=medium mode=build dash=no prompt=1"
+    );
+    assert_eq!(
+        snap.nodes["current_effort"].output,
+        "OC model=zai-coding-plan/glm-5.4 effort=medium mode=build dash=no prompt=1"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_selects_config_streams_snapshots_and_accounts_cost_deltas() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("opencode-acp-full"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: opencode-acp-full
+watchdog:
+  unattended: true
+harnesses:
+  opencode:
+    command: [python3, "{}", --mode, opencode]
+tasks:
+  - {{id: swe, harness: opencode, model: zai-coding-plan/glm-5.4#high, in: "- first dash-leading turn"}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    let node = &snap.nodes["swe"];
+    assert_eq!(node.status, TaskStatus::Done);
+    assert_eq!(
+        node.output,
+        "OC model=zai-coding-plan/glm-5.4 effort=high mode=build dash=yes prompt=1"
+    );
+    assert_eq!(
+        node.turns.iter().filter(|t| t.role == Role::Agent).count(),
+        1,
+        "interleaved chunks must coalesce into exactly one agent turn"
+    );
+    assert!(
+        node.thoughts
+            .iter()
+            .any(|t| t.text.contains("opencode thought")),
+        "agent_thought_chunk is visible in thoughts, not downstream output"
+    );
+    assert_eq!(node.tool_calls.len(), 1);
+    assert_eq!(
+        node.tool_calls[0].output, "snapshot-1\nsnapshot-2\n",
+        "OpenCode shell output is cumulative; newer snapshots replace older ones"
+    );
+    assert_eq!(node.tool_calls[0].status.as_deref(), Some("completed"));
+    assert_eq!(node.tool_calls[0].exit_code, Some(0));
+
+    let sid = match &node.session {
+        Some(SessionRef::Acp { harness, id }) if harness == "opencode" => id.clone(),
+        other => panic!("expected canonical OpenCode ACP session, got {other:?}"),
+    };
+    let metrics = node.metrics.as_ref().expect("metrics after first turn");
+    assert_eq!(metrics.usage_source, "acp");
+    let tokens = metrics.tokens.as_ref().expect("tokens after first turn");
+    assert_eq!(tokens.input, 10);
+    assert_eq!(tokens.output, 5);
+    assert_eq!(tokens.cached, Some(4));
+    assert_eq!(tokens.reasoning, Some(2));
+    assert!(
+        (metrics.cost_usd.expect("first turn cost") - 0.12).abs() < 1e-9,
+        "first cumulative total is charged from a zero baseline"
+    );
+    assert!(
+        (snap.acp_session_costs["opencode"][&sid] - 0.12).abs() < 1e-9,
+        "raw cumulative cost baseline persisted: {:?}",
+        snap.acp_session_costs
+    );
+
+    tr.steer(&em, "swe", "second turn after restart", None)
+        .await
+        .unwrap();
+    let after = em.snapshot();
+    let node = &after.nodes["swe"];
+    assert_eq!(node.status, TaskStatus::Done);
+    assert_eq!(
+        node.output, "OC model=zai-coding-plan/glm-5.4 effort=high mode=build dash=no prompt=2",
+        "load replay must not contaminate the live reply"
+    );
+    assert!(!node.output.contains("Remember codeword"));
+    let metrics = node.metrics.as_ref().expect("metrics after restart");
+    assert!(
+        (metrics.cost_usd.expect("cost after restart") - 0.17).abs() < 1e-9,
+        "cumulative OpenCode cost must be committed by delta (0.12 then +0.05), got {:?}",
+        metrics.cost_usd
+    );
+    assert!(
+        (after.acp_session_costs["opencode"][&sid] - 0.17).abs() < 1e-9,
+        "new cumulative baseline persisted"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_legacy_resume_establishes_cost_baseline_without_charging_history() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("opencode-acp-legacy-cost"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: opencode-acp-legacy-cost
+watchdog:
+  unattended: true
+harnesses:
+  opencode:
+    command: [python3, "{}", --mode, opencode]
+tasks:
+  - {{id: swe, harness: opencode, in: first turn}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let before = em.snapshot();
+    let sid = match &before.nodes["swe"].session {
+        Some(SessionRef::Acp { harness, id }) if harness == "opencode" => id.clone(),
+        other => panic!("expected OpenCode ACP session, got {other:?}"),
+    };
+
+    // Simulate a state.json written by one-shot opencode: the session handle
+    // survives migration, but no ACP cumulative-cost baseline exists yet.
+    em.mutate(|st| {
+        st.acp_session_costs
+            .get_mut("opencode")
+            .and_then(|sessions| sessions.remove(&sid));
+    });
+    tr.steer(&em, "swe", "second turn after legacy migration", None)
+        .await
+        .unwrap();
+    let after = em.snapshot();
+    let metrics = after.nodes["swe"].metrics.as_ref().expect("metrics");
+    assert!(
+        (metrics.cost_usd.expect("cost after legacy resume") - 0.12).abs() < 1e-9,
+        "first cumulative total establishes a baseline but is not charged as new work: {:?}",
+        metrics.cost_usd
+    );
+    assert!(
+        (after.acp_session_costs["opencode"][&sid] - 0.17).abs() < 1e-9,
+        "latest cumulative total is still persisted for the next restart"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_missing_session_falls_back_to_new_session() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("opencode-acp-load-fallback"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: opencode-acp-load-fallback
+watchdog:
+  unattended: true
+harnesses:
+  opencode:
+    command: [python3, "{}", --mode, opencode_load_fail]
+tasks:
+  - {{id: swe, harness: opencode, in: first turn}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    assert_eq!(em.snapshot().nodes["swe"].status, TaskStatus::Done);
+    tr.steer(&em, "swe", "second turn after expired session", None)
+        .await
+        .unwrap();
+    let after = em.snapshot();
+    assert_eq!(after.nodes["swe"].status, TaskStatus::Done);
+    assert!(
+        after.nodes["swe"].output.contains("prompt=2"),
+        "fallback session completes the live prompt: {:?}",
+        after.nodes["swe"].output
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_model_and_plan_selection_fail_before_prompt() {
+    let agent = fake_acp_agent_path();
+    for (name, mode, permission) in [
+        ("opencode-acp-bad-model", "opencode_reject_model", ""),
+        (
+            "opencode-acp-bad-plan",
+            "opencode_reject_mode",
+            "permission_mode: plan,",
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(artifacts::new_run_id(name));
+        let flow: Flow = serde_yaml::from_str(&format!(
+            r#"
+name: {name}
+watchdog:
+  unattended: true
+  retry: 0
+  nudges: 0
+harnesses:
+  opencode:
+    command: [python3, "{}", --mode, {mode}]
+tasks:
+  - {{id: swe, harness: opencode, model: zai-coding-plan/glm-5.4, {permission} in: must not run}}
+"#,
+            agent.display()
+        ))
+        .unwrap();
+        let (tr, em) = supervised_fixture(&dir, flow).await;
+        tr.run_all(&em).await;
+        let node = &em.snapshot().nodes["swe"];
+        assert_eq!(node.status, TaskStatus::Failed, "{name}");
+        assert!(
+            node.output.is_empty(),
+            "selection failure must happen before session/prompt: {:?}",
+            node.output
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_permission_modes_are_client_approval_policy() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("opencode-acp-permission"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: opencode-acp-permission
+watchdog:
+  unattended: true
+  ask: true
+  nudges: 0
+  retry: 0
+harnesses:
+  opencode:
+    command: [python3, "{}", --mode, opencode_permission]
+tasks:
+  - {{id: bypass_task, harness: opencode, in: write file}}
+  - {{id: default_task, harness: opencode, args: [--auto=false], in: write file}}
+  - {{id: explicit_bypass, harness: opencode, permission_mode: bypass, args: [--auto=false], in: write file}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["bypass_task"].status, TaskStatus::Done);
+    assert_eq!(
+        snap.nodes["bypass_task"].output, "opencode-permission:allow_once",
+        "Bypass auto-approves even when OpenCode still raises a permission request"
+    );
+    assert_eq!(snap.nodes["default_task"].status, TaskStatus::Done);
+    assert_eq!(
+        snap.nodes["default_task"].output, "opencode-permission:reject_once",
+        "legacy --auto=false translates to unattended Default rejection"
+    );
+    assert_eq!(
+        snap.nodes["explicit_bypass"].output, "opencode-permission:allow_once",
+        "an explicit task permission_mode wins over legacy args"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_acp_interactive_bypass_autoapproves_and_default_waits_for_answer() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("opencode-acp-interactive-perm"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: opencode-acp-interactive-perm
+harnesses:
+  opencode:
+    command: [python3, "{}", --mode, opencode_permission]
+tasks:
+  - {{id: bypass_task, harness: opencode, permission_mode: bypass, in: write file}}
+  - {{id: default_task, harness: opencode, permission_mode: default, in: write file}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let worker = tokio::spawn({
+        let tr = tr.clone();
+        let em = em.clone();
+        async move { tr.run_all(&em).await }
+    });
+
+    let qid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let s = em.snapshot();
+            let bypass = &s.nodes["bypass_task"];
+            let default = &s.nodes["default_task"];
+            if bypass.status == TaskStatus::Done
+                && default.status == TaskStatus::Waiting
+                && !default.questions.is_empty()
+            {
+                return default.questions[0].id;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("interactive Default parked while Bypass completed");
+
+    tr.answer_question(&em, "default_task", Some(qid), "reject_once", None)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let snap = em.snapshot();
+    assert_eq!(
+        snap.nodes["bypass_task"].output, "opencode-permission:allow_once",
+        "OpenCode Bypass is a client-side auto-approval policy even interactively"
+    );
+    assert_eq!(snap.nodes["default_task"].status, TaskStatus::Done);
+    assert_eq!(
+        snap.nodes["default_task"].output,
+        "opencode-permission:reject_once"
+    );
+    assert!(snap.nodes["default_task"]
+        .questions
+        .iter()
+        .all(|q| q.closed));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use zori::runner::acp::{
-    AcpClient, AcpError, PermissionOptionKind, PermissionOutcome, SessionEvent, SessionUpdate,
-    StopReason, ToolCallStatus,
+    config_option, config_option_current, AcpClient, AcpError, PermissionOptionKind,
+    PermissionOutcome, SessionEvent, SessionUpdate, StopReason, ToolCallStatus,
 };
 
 fn fake_agent_script() -> PathBuf {
@@ -409,6 +409,88 @@ async fn load_session_replays_history_and_continues_turn() {
 }
 
 #[tokio::test]
+async fn opencode_config_options_select_model_effort_and_mode_before_prompt() {
+    let (client, mut events, mut child) = spawn_fake("opencode");
+    client.initialize().await.expect("initialize");
+    let session = client
+        .new_session(Path::new("/tmp"))
+        .await
+        .expect("session/new");
+    assert!(
+        session.modes.is_none(),
+        "OpenCode exposes mode as config, not session modes"
+    );
+    let mut options = session.config_options;
+    assert_eq!(
+        config_option_current(config_option(&options, "model").expect("model option")),
+        Some("opencode/big-pickle")
+    );
+
+    let refreshed = client
+        .set_config_option(&session.session_id, "model", "zai-coding-plan/glm-5.4")
+        .await
+        .expect("set model")
+        .expect("OpenCode returns refreshed configOptions");
+    options = refreshed;
+    assert_eq!(
+        config_option_current(config_option(&options, "model").expect("model option")),
+        Some("zai-coding-plan/glm-5.4")
+    );
+    assert!(config_option(&options, "effort").is_some());
+
+    let refreshed = client
+        .set_config_option(&session.session_id, "effort", "high")
+        .await
+        .expect("set effort")
+        .expect("refreshed options");
+    options = refreshed;
+    assert_eq!(
+        config_option_current(config_option(&options, "effort").expect("effort option")),
+        Some("high")
+    );
+    let refreshed = client
+        .set_config_option(&session.session_id, "mode", "plan")
+        .await
+        .expect("set mode")
+        .expect("refreshed options");
+    options = refreshed;
+    assert_eq!(
+        config_option_current(config_option(&options, "mode").expect("mode option")),
+        Some("plan")
+    );
+
+    let res = client
+        .prompt(&session.session_id, "first turn")
+        .await
+        .expect("prompt");
+    assert_eq!(res.stop_reason, StopReason::EndTurn);
+    let usage = res.usage.expect("usage");
+    assert_eq!(usage.thought_tokens, Some(2));
+    assert_eq!(usage.cached_read_tokens, Some(3));
+    assert_eq!(usage.cached_write_tokens, Some(1));
+
+    let received = drain_available(&mut events.updates);
+    let message: String = received
+        .iter()
+        .filter_map(|e| match &e.update {
+            SessionUpdate::AgentMessageChunk { content, .. } => content.text(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        message,
+        "OC model=zai-coding-plan/glm-5.4 effort=high mode=plan dash=no prompt=1"
+    );
+    assert!(received.iter().any(|e| matches!(
+        &e.update,
+        SessionUpdate::Other { kind, .. } if kind == "opencode_future_unknown"
+    )));
+
+    client.close();
+    let _ = child.wait().await;
+}
+
+#[tokio::test]
 async fn eof_without_prompt_response_returns_unexpected_eof_error() {
     let (client, mut events, mut child) = spawn_fake("eof_on_prompt");
 
@@ -546,8 +628,8 @@ tasks:
     );
     assert_eq!(n1.status, TaskStatus::Done);
     let sid1 = match &n1.session {
-        Some(SessionRef::Devin { id }) if !id.is_empty() => id.clone(),
-        other => panic!("expected SessionRef::Devin, got {other:?}"),
+        Some(SessionRef::Acp { harness, id }) if harness == "devin" && !id.is_empty() => id.clone(),
+        other => panic!("expected canonical ACP session, got {other:?}"),
     };
     let m1 = n1.metrics.as_ref().expect("metrics after turn 1");
     assert_eq!(m1.usage_source, "acp");
@@ -586,6 +668,8 @@ tasks:
         "expected resumed session to remember mango-73, got: {:?}",
         n2.output
     );
-    assert!(matches!(&n2.session, Some(SessionRef::Devin { id }) if id == &sid1));
+    assert!(
+        matches!(&n2.session, Some(SessionRef::Acp { harness, id }) if harness == "devin" && id == &sid1)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

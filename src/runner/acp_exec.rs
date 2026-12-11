@@ -18,6 +18,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 
 use super::acp::{
+    config_option, config_option_by_id_or_category, config_option_current, config_option_values,
     AcpClient, AcpError, AcpEvents, IncomingPermission, PermissionOption, PermissionOptionKind,
     PermissionOutcome, PromptResult, SessionEvent, SessionModes, SessionUpdate, StopReason,
     ToolCall, ToolCallStatus, ToolCallUpdate, Usage as AcpUsage, UsageUpdate, ACP_PROTOCOL_VERSION,
@@ -45,6 +46,35 @@ const CANCEL_SIGTERM_GRACE: Duration = Duration::from_millis(3500);
 const CANCEL_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 /// Grace period to wait for the child process to exit cleanly after closing stdin.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Connector-specific ACP behavior. The transport itself is generic; these
+/// flags capture the small amount of harness semantics the wire protocol does
+/// not negotiate (where model selection lives and whether cost is cumulative).
+#[derive(Debug, Clone)]
+pub(super) struct AcpHarnessSpec {
+    pub harness: String,
+    /// Select `model` through `session/set_config_option` rather than a CLI flag.
+    pub model_via_config: bool,
+    /// The agent reports cumulative session cost in `usage_update.cost`.
+    pub cumulative_cost: bool,
+    /// Last persisted cumulative cost for this session, when known.
+    pub cost_baseline: Option<f64>,
+}
+
+impl AcpHarnessSpec {
+    pub(super) fn new(harness: &str, model_via_config: bool, cost_baseline: Option<f64>) -> Self {
+        Self {
+            harness: harness.to_owned(),
+            model_via_config,
+            cumulative_cost: harness == "opencode",
+            cost_baseline,
+        }
+    }
+
+    fn is_opencode(&self) -> bool {
+        self.harness == "opencode"
+    }
+}
 
 /// Result of running one ACP turn.
 pub(super) struct AcpOutcome {
@@ -80,12 +110,13 @@ struct AcpStreamState {
     ask_buf: String,
     ask_fence: Option<char>,
     ask_enabled: bool,
+    cumulative_tool_output: bool,
     fallback_usage: Option<TokenUsage>,
     reported_cost: Option<f64>,
 }
 
 impl AcpStreamState {
-    fn new(ask_enabled: bool) -> Self {
+    fn new(ask_enabled: bool, cumulative_tool_output: bool) -> Self {
         Self {
             reply: String::new(),
             stream_turn_idx: None,
@@ -95,6 +126,7 @@ impl AcpStreamState {
             ask_buf: String::new(),
             ask_fence: None,
             ask_enabled,
+            cumulative_tool_output,
             fallback_usage: None,
             reported_cost: None,
         }
@@ -182,7 +214,7 @@ impl AcpStreamState {
             }
             SessionUpdate::ToolCallUpdate(tcu) => {
                 self.in_thought = false;
-                apply_tool_call_update(emitter, node_id, tcu);
+                apply_tool_call_update(emitter, node_id, tcu, self.cumulative_tool_output);
             }
             SessionUpdate::UsageUpdate(u) => {
                 self.record_usage_update(&u);
@@ -232,7 +264,7 @@ impl AcpStreamState {
                 if let Some(amount) = cost_val
                     .get("amount")
                     .and_then(serde_json::Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
                 {
                     self.reported_cost = Some(amount);
                 }
@@ -240,19 +272,39 @@ impl AcpStreamState {
         }
     }
 
-    fn finalize_usage(&self, prompt_usage: Option<&AcpUsage>, model: Option<&str>) -> CliUsage {
+    fn finalize_usage(
+        &self,
+        prompt_usage: Option<&AcpUsage>,
+        model: Option<&str>,
+        cumulative_cost: bool,
+        cost_baseline: Option<f64>,
+    ) -> CliUsage {
         let tokens = prompt_usage
             .and_then(acp_usage_to_tokens)
             .or_else(|| self.fallback_usage.clone());
-        let cost_usd = self
-            .reported_cost
-            .or_else(|| tokens.as_ref().and_then(|t| estimate_cost_usd(model, t)));
+        let estimated = || tokens.as_ref().and_then(|t| estimate_cost_usd(model, t));
+        let cost_usd = if cumulative_cost {
+            match (self.reported_cost, cost_baseline) {
+                // A resumed legacy session has no trustworthy starting point:
+                // the first cumulative total establishes the baseline but is
+                // not itself charged as work performed by this turn.
+                (Some(_), None) => None,
+                (Some(total), Some(baseline)) => Some((total - baseline).max(0.0)),
+                (None, _) => estimated(),
+            }
+        } else {
+            self.reported_cost.or_else(estimated)
+        };
         CliUsage { tokens, cost_usd }
     }
 }
 
 fn acp_usage_to_tokens(u: &AcpUsage) -> Option<TokenUsage> {
-    if u.input_tokens.is_none() && u.output_tokens.is_none() && u.total_tokens.is_none() {
+    if u.input_tokens.is_none()
+        && u.output_tokens.is_none()
+        && u.total_tokens.is_none()
+        && u.thought_tokens.is_none()
+    {
         return None;
     }
     let input = u.input_tokens.unwrap_or_else(|| {
@@ -271,7 +323,7 @@ fn acp_usage_to_tokens(u: &AcpUsage) -> Option<TokenUsage> {
         input,
         output,
         cached,
-        reasoning: None,
+        reasoning: u.thought_tokens,
     })
 }
 
@@ -391,7 +443,12 @@ fn apply_tool_call(emitter: &Emitter, node_id: &str, tc: ToolCall) {
     });
 }
 
-fn apply_tool_call_update(emitter: &Emitter, node_id: &str, tcu: ToolCallUpdate) {
+fn apply_tool_call_update(
+    emitter: &Emitter,
+    node_id: &str,
+    tcu: ToolCallUpdate,
+    cumulative_output: bool,
+) {
     let text_out = tcu.text_output();
     let exit_code = tcu.terminal_exit.as_ref().and_then(|e| e.exit_code);
     emitter.mutate(|st| {
@@ -426,7 +483,14 @@ fn apply_tool_call_update(emitter: &Emitter, node_id: &str, tcu: ToolCallUpdate)
             node.exit_code = exit_code;
         }
         if !text_out.is_empty() {
-            node.output.push_str(&text_out);
+            if cumulative_output {
+                // OpenCode emits cumulative terminal-output snapshots: the
+                // newest non-empty payload replaces the prior snapshot rather
+                // than appending a duplicate of the bytes it already contains.
+                node.output = text_out.clone();
+            } else {
+                node.output.push_str(&text_out);
+            }
         }
         n.progress.activity = format_last_tool(
             node.title.as_deref(),
@@ -582,6 +646,134 @@ fn select_acp_mode_id(mode: PermissionMode, modes: &SessionModes) -> Option<&str
     Some(target)
 }
 
+fn config_selection_error(detail: String) -> AcpError {
+    AcpError::Protocol {
+        method: "session/set_config_option".into(),
+        detail,
+    }
+}
+
+/// Validate and apply one advertised select config option. When the option
+/// exposes a finite choice list, an absent value is rejected locally instead
+/// of being allowed to become the agent's silent default. The refreshed
+/// options replace the prior vector wholesale, preserving every unknown field
+/// and unrelated option exactly as the agent returned them.
+async fn set_config_option_checked(
+    client: &AcpClient,
+    session_id: &str,
+    options: &mut Vec<serde_json::Value>,
+    config_id: &str,
+    value: &str,
+) -> Result<(), AcpError> {
+    let offered = match config_option(options, config_id) {
+        Some(option) => config_option_values(option),
+        None => {
+            return Err(config_selection_error(format!(
+                "agent did not advertise a '{config_id}' session config option"
+            )));
+        }
+    };
+    if !offered.is_empty() && !offered.iter().any(|v| v == value) {
+        return Err(config_selection_error(format!(
+            "'{value}' is not an advertised value for session config option '{config_id}'"
+        )));
+    }
+    if config_option(options, config_id).and_then(config_option_current) == Some(value) {
+        return Ok(());
+    }
+    if let Some(refreshed) = client
+        .set_config_option(session_id, config_id, value)
+        .await?
+    {
+        *options = refreshed;
+    }
+    Ok(())
+}
+
+/// Apply OpenCode's advertised config-option surface: `model` (with zori's
+/// `provider/model#variant` suffix mapped onto the `effort`/`thought_level`
+/// option) and `mode` (`build` or `plan`). Failures are fatal for the turn:
+/// silently prompting with the default model or with edit tools enabled in a
+/// requested Plan session would misrepresent the operator's intent.
+async fn apply_opencode_session_config(
+    client: &AcpClient,
+    session_id: &str,
+    options: &mut Vec<serde_json::Value>,
+    model: Option<&str>,
+    effective_mode: PermissionMode,
+) -> Result<(), AcpError> {
+    if let Some(requested) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let (base_model, variant) = requested
+            .split_once('#')
+            .map_or((requested, None), |(base, variant)| (base, Some(variant)));
+        if base_model.trim().is_empty() {
+            return Err(config_selection_error(format!(
+                "OpenCode model '{requested}' has an empty provider/model part"
+            )));
+        }
+        set_config_option_checked(client, session_id, options, "model", base_model).await?;
+
+        if let Some(effort) = variant.map(str::trim).filter(|v| !v.is_empty()) {
+            let Some(effort_option) =
+                config_option_by_id_or_category(options, "effort", "thought_level")
+            else {
+                return Err(config_selection_error(format!(
+                    "OpenCode model '{base_model}' does not advertise an effort/thought_level option for variant '#{effort}'"
+                )));
+            };
+            let effort_id = effort_option
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("effort")
+                .to_owned();
+            let offered = config_option_values(effort_option);
+            if !offered.is_empty() && !offered.iter().any(|v| v == effort) {
+                return Err(config_selection_error(format!(
+                    "'{effort}' is not an advertised effort for OpenCode model '{base_model}'"
+                )));
+            }
+            set_config_option_checked(client, session_id, options, &effort_id, effort).await?;
+        } else if variant == Some("") {
+            return Err(config_selection_error(format!(
+                "OpenCode model '{requested}' has an empty #variant"
+            )));
+        }
+    }
+
+    // OpenCode 1.19.x advertises only `build` and `plan`. Bypass/default are
+    // client approval policies in zori; both execute in `build`. If a loaded
+    // session is still in `plan`, switching back to `build` is required even
+    // when the new turn uses the implicit Bypass default.
+    let target_mode = if effective_mode == PermissionMode::Plan {
+        "plan"
+    } else {
+        "build"
+    };
+    match config_option(options, "mode") {
+        Some(mode_option) => {
+            let current = config_option_current(mode_option);
+            // Plan must be explicit and verified. For execution modes, the
+            // default is already `build` on a new OpenCode session; the only
+            // correction required is leaving a loaded session's Plan mode.
+            let needs_set = if target_mode == "plan" {
+                current != Some("plan")
+            } else {
+                current == Some("plan")
+            };
+            if needs_set {
+                set_config_option_checked(client, session_id, options, "mode", target_mode).await?;
+            }
+        }
+        None if effective_mode == PermissionMode::Plan => {
+            return Err(config_selection_error(
+                "agent did not advertise the OpenCode 'mode' session config option required for Plan".into(),
+            ));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_permission_request<F>(
     incoming: IncomingPermission,
@@ -589,6 +781,7 @@ async fn handle_permission_request<F>(
     node_id: &str,
     ask_enabled: bool,
     effective_mode: PermissionMode,
+    interactive_bypass_autoapprove: bool,
     ask_timeout_secs: u64,
     answers: &Arc<Notify>,
     stop: &StopSet,
@@ -601,6 +794,22 @@ where
     F: Future<Output = std::result::Result<PromptResult, AcpError>>,
 {
     let question_text = format_permission_question(&incoming.request.tool_call);
+
+    // OpenCode has no bypass agent mode (only build/plan), so zori must
+    // implement its Bypass approval policy client-side even when the operator
+    // is interactive. Devin keeps its historical behavior: its server-side
+    // bypass mode normally prevents these requests, and a request that still
+    // arrives follows the ordinary interactive permission prompt.
+    if interactive_bypass_autoapprove && effective_mode == PermissionMode::Bypass {
+        let (outcome, approved) =
+            default_unattended_permission(&incoming.request.options, effective_mode);
+        if approved {
+            let note = format!("[acp] bypass: auto-approved permission request ({question_text})");
+            emitter.emit(RunEvent::Notice(node_id, &note));
+        }
+        let _ = incoming.respond(outcome);
+        return PermissionWaitOutcome::Answered;
+    }
 
     if !ask_enabled {
         let (outcome, approved) =
@@ -737,6 +946,7 @@ pub(super) async fn spawn_acp(
     prompt: &str,
     cwd: &Path,
     env: &[(String, String)],
+    spec: AcpHarnessSpec,
     timeout: Duration,
     node_id: &str,
     emitter: &Emitter,
@@ -831,14 +1041,24 @@ pub(super) async fn spawn_acp(
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     live.tick().await;
 
-    let mut stream_state = AcpStreamState::new(ask_enabled);
+    let mut stream_state = AcpStreamState::new(ask_enabled, spec.is_opencode());
     let mut session_id: Option<String> = resume_session_id.map(str::to_owned);
     let mut session_modes: Option<SessionModes> = None;
+    let mut session_config_options: Vec<serde_json::Value> = Vec::new();
+    // A brand-new ACP session starts with zero cumulative cost. A loaded
+    // session uses the persisted baseline when available; `None` means the
+    // first reported total only establishes that baseline (legacy resume).
+    let mut cost_baseline = if resume_session_id.is_some() {
+        spec.cost_baseline
+    } else {
+        Some(0.0)
+    };
     let mut prompt_result: Option<std::result::Result<PromptResult, AcpError>> = None;
     let mut handshake_error: Option<AcpError> = None;
     let mut unattended_asks: u32 = 0;
 
-    // 1. Handshake: initialize → session/new or session/load (with fallback) → session/set_mode.
+    // 1. Handshake: initialize → session/new or session/load (with fallback) →
+    // harness-specific mode/config selection. Every setter finishes before prompt.
     let init_res = tokio::select! {
         biased;
         r = client.initialize() => Some(r),
@@ -887,6 +1107,7 @@ pub(super) async fn spawn_acp(
                 match load_res {
                     Some(Ok(ls)) => {
                         session_modes = ls.modes;
+                        session_config_options = ls.config_options;
                         // Discard history replay notifications emitted during `session/load`
                         // so they do not duplicate prior turns into this turn's reply.
                         while events.updates.try_recv().is_ok() {}
@@ -925,7 +1146,12 @@ pub(super) async fn spawn_acp(
                 Some(Ok(ns)) => {
                     session_id = Some(ns.session_id.clone());
                     session_modes = ns.modes;
-                    let sess = SessionRef::Devin { id: ns.session_id };
+                    session_config_options = ns.config_options;
+                    cost_baseline = Some(0.0);
+                    let sess = SessionRef::Acp {
+                        harness: spec.harness.clone(),
+                        id: ns.session_id,
+                    };
                     emitter.mutate(|st| {
                         if let Some(n) = st.nodes.get_mut(node_id) {
                             n.session = Some(sess);
@@ -938,7 +1164,33 @@ pub(super) async fn spawn_acp(
         }
 
         if !stopped && !timed_out && handshake_error.is_none() {
-            if let (Some(sid), Some(target_mode)) = (
+            if spec.is_opencode() {
+                if let Some(sid) = session_id.as_deref() {
+                    let config_model = model.filter(|_| spec.model_via_config);
+                    let config_res = tokio::select! {
+                        biased;
+                        r = apply_opencode_session_config(
+                            &client,
+                            sid,
+                            &mut session_config_options,
+                            config_model,
+                            effective_mode,
+                        ) => Some(r),
+                        _ = stop.fired() => {
+                            stopped = true;
+                            shutdown = stop.is_shutdown();
+                            None
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            timed_out = true;
+                            None
+                        }
+                    };
+                    if let Some(Err(e)) = config_res {
+                        handshake_error = Some(e);
+                    }
+                }
+            } else if let (Some(sid), Some(target_mode)) = (
                 session_id.as_deref(),
                 session_modes
                     .as_ref()
@@ -999,6 +1251,7 @@ pub(super) async fn spawn_acp(
                             node_id,
                             ask_enabled,
                             effective_mode,
+                            spec.is_opencode(),
                             ask_timeout_secs,
                             answers,
                             stop,
@@ -1241,7 +1494,32 @@ pub(super) async fn spawn_acp(
         }
     };
 
-    let usage = stream_state.finalize_usage(prompt_usage.as_ref(), model);
+    let usage = stream_state.finalize_usage(
+        prompt_usage.as_ref(),
+        model,
+        spec.cumulative_cost,
+        cost_baseline,
+    );
+    if spec.cumulative_cost {
+        // Persist raw reported totals, never estimates. A brand-new session's
+        // zero baseline is durable even if the agent omitted cost on a turn;
+        // otherwise a later cumulative total would be mistaken for pre-existing
+        // legacy history. A legacy resume with no baseline still inserts nothing
+        // until the agent reports its first total.
+        let persist_total = stream_state
+            .reported_cost
+            .or_else(|| (cost_baseline == Some(0.0)).then_some(0.0));
+        if let (Some(total), Some(sid)) = (persist_total, session_id.as_deref()) {
+            let harness = spec.harness.clone();
+            let sid = sid.to_owned();
+            emitter.mutate(|st| {
+                st.acp_session_costs
+                    .entry(harness)
+                    .or_default()
+                    .insert(sid, total);
+            });
+        }
+    }
     let success = acp_ok && !timed_out && !stopped;
 
     let tracked = TrackedOutcome {
@@ -1290,6 +1568,62 @@ mod tests {
 
         assert!(estimate_cost_usd(Some("swe-2-1-medium"), &usage).is_none());
         assert!(estimate_cost_usd(None, &usage).is_none());
+    }
+
+    #[test]
+    fn cumulative_cost_finalize_commits_deltas_and_preserves_zero() {
+        let usage = AcpUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            total_tokens: Some(15),
+            thought_tokens: Some(2),
+            cached_read_tokens: Some(3),
+            cached_write_tokens: Some(1),
+        };
+
+        let mut state = AcpStreamState::new(false, true);
+        state.reported_cost = Some(0.12);
+        let first = state.finalize_usage(Some(&usage), Some("unknown-model"), true, Some(0.0));
+        assert_eq!(first.cost_usd, Some(0.12));
+        let tokens = first.tokens.expect("prompt usage converted");
+        assert_eq!(tokens.input, 10);
+        assert_eq!(tokens.output, 5);
+        assert_eq!(tokens.cached, Some(4));
+        assert_eq!(tokens.reasoning, Some(2));
+
+        state.reported_cost = Some(0.17);
+        let second = state.finalize_usage(Some(&usage), Some("unknown-model"), true, Some(0.12));
+        assert!((second.cost_usd.expect("delta cost") - 0.05).abs() < 1e-9);
+
+        // A legacy resumed session has no trustworthy baseline: the first
+        // cumulative total is retained as the baseline but not charged.
+        let legacy = state.finalize_usage(Some(&usage), Some("unknown-model"), true, None);
+        assert_eq!(legacy.cost_usd, None);
+
+        state.reported_cost = Some(0.0);
+        let zero = state.finalize_usage(Some(&usage), Some("unknown-model"), true, Some(0.0));
+        assert_eq!(
+            zero.cost_usd,
+            Some(0.0),
+            "reported zero must not become an estimate"
+        );
+    }
+
+    #[test]
+    fn usage_update_cost_accepts_zero_usd_and_ignores_non_usd() {
+        let mut state = AcpStreamState::new(false, true);
+        state.record_usage_update(&UsageUpdate {
+            cost: Some(serde_json::json!({"amount": 0.0, "currency": "USD"})),
+            ..Default::default()
+        });
+        assert_eq!(state.reported_cost, Some(0.0));
+
+        state.reported_cost = None;
+        state.record_usage_update(&UsageUpdate {
+            cost: Some(serde_json::json!({"amount": 3.5, "currency": "EUR"})),
+            ..Default::default()
+        });
+        assert_eq!(state.reported_cost, None);
     }
 
     #[test]

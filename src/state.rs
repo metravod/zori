@@ -155,7 +155,13 @@ pub struct ToolCallNode {
 }
 
 /// How to resume this node's agent session, per harness family.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// ACP harnesses share one canonical handle (`kind: "acp"`). The custom
+/// deserializer below keeps the pre-generalization wire shapes readable:
+/// legacy `devin` handles become `Acp { harness: "devin" }`, and legacy
+/// one-shot `opencode` handles become `Acp { harness: "opencode" }` so they
+/// can be continued through `opencode acp`'s `session/load`.
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum SessionRef {
     /// coddy: a print-run under an isolated sessions dir, reopened by id.
@@ -167,9 +173,6 @@ pub enum SessionRef {
     },
     /// codex: a thread captured from `codex exec --json`'s `thread.started`.
     Codex { thread_id: String },
-    /// opencode: the `ses_…` id captured from `opencode run --format json`'s
-    /// `sessionID`; `opencode run -s <id>` continues it with full context.
-    Opencode { session_id: String },
     /// Claude Code: the `session_id` from its print-mode JSONL stream.
     Claude { session_id: String },
     /// pi: a session created under an isolated `--session-dir` with a fixed
@@ -184,8 +187,8 @@ pub enum SessionRef {
     Qwen { session_id: String },
     /// Antigravity resumes the `conversation_id` from stream-json via `--resume`.
     Agy { conversation_id: String },
-    /// Devin (ACP) resumes via `session/load` with the ACP `sessionId`.
-    Devin { id: String },
+    /// An Agent Client Protocol session resumed via `session/load`.
+    Acp { harness: String, id: String },
     /// The `echo` harness: a scripted fake session, keyed by task id. Steering
     /// it just appends turns and replies with a canned echo — no model, which
     /// is what lets the whole steering path be tested in CI.
@@ -194,6 +197,92 @@ pub enum SessionRef {
     Transcript { attempt: String },
     /// A harness zori does not know how to resume; steering is disabled.
     Opaque { detail: String },
+}
+
+impl<'de> Deserialize<'de> for SessionRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "kebab-case")]
+        enum SessionRefWire {
+            Coddy {
+                sessions_dir: PathBuf,
+                session_id: String,
+            },
+            Codex {
+                thread_id: String,
+            },
+            /// Pre-ACP one-shot OpenCode wire format. OpenCode stores the
+            /// backing session under the same id, so new binaries resume it
+            /// through ACP `session/load` instead of the removed `run -s` path.
+            Opencode {
+                session_id: String,
+            },
+            Claude {
+                session_id: String,
+            },
+            Pi {
+                sessions_dir: PathBuf,
+                session_id: String,
+            },
+            Qwen {
+                session_id: String,
+            },
+            Agy {
+                conversation_id: String,
+            },
+            /// Pre-generalization Devin ACP wire format.
+            Devin {
+                id: String,
+            },
+            Acp {
+                harness: String,
+                id: String,
+            },
+            Echo,
+            Transcript {
+                attempt: String,
+            },
+            Opaque {
+                detail: String,
+            },
+        }
+
+        Ok(match SessionRefWire::deserialize(deserializer)? {
+            SessionRefWire::Coddy {
+                sessions_dir,
+                session_id,
+            } => SessionRef::Coddy {
+                sessions_dir,
+                session_id,
+            },
+            SessionRefWire::Codex { thread_id } => SessionRef::Codex { thread_id },
+            SessionRefWire::Opencode { session_id } => SessionRef::Acp {
+                harness: "opencode".into(),
+                id: session_id,
+            },
+            SessionRefWire::Claude { session_id } => SessionRef::Claude { session_id },
+            SessionRefWire::Pi {
+                sessions_dir,
+                session_id,
+            } => SessionRef::Pi {
+                sessions_dir,
+                session_id,
+            },
+            SessionRefWire::Qwen { session_id } => SessionRef::Qwen { session_id },
+            SessionRefWire::Agy { conversation_id } => SessionRef::Agy { conversation_id },
+            SessionRefWire::Devin { id } => SessionRef::Acp {
+                harness: "devin".into(),
+                id,
+            },
+            SessionRefWire::Acp { harness, id } => SessionRef::Acp { harness, id },
+            SessionRefWire::Echo => SessionRef::Echo,
+            SessionRefWire::Transcript { attempt } => SessionRef::Transcript { attempt },
+            SessionRefWire::Opaque { detail } => SessionRef::Opaque { detail },
+        })
+    }
 }
 
 /// Progress counters for a node, surfaced as the card's progress bar. Bytes/
@@ -615,6 +704,13 @@ pub struct RunState {
     pub levels: Vec<Vec<String>>,
     /// Nodes keyed by id (BTreeMap so JSON order is deterministic).
     pub nodes: BTreeMap<String, TaskNode>,
+    /// Latest cumulative USD cost reported by an ACP session, keyed first by
+    /// harness and then by session id. Agents such as OpenCode report a
+    /// session total rather than a per-turn amount; keeping the baseline here
+    /// lets task metrics add only the delta of each new turn, including after
+    /// a process restart or a zori reload.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_session_costs: BTreeMap<String, BTreeMap<String, f64>>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -650,6 +746,7 @@ impl RunState {
             status: RunStatus::Created,
             levels,
             nodes,
+            acp_session_costs: BTreeMap::new(),
             created_at: now,
             updated_at: now,
         }
@@ -1084,5 +1181,76 @@ mod tests {
             SessionRef::Codex { thread_id } => assert_eq!(thread_id, "tid-1"),
             other => panic!("wrong session kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn legacy_devin_and_opencode_sessions_decode_to_canonical_acp() {
+        let devin: SessionRef = serde_json::from_value(serde_json::json!({
+            "kind": "devin",
+            "id": "showy-redcurrant"
+        }))
+        .unwrap();
+        assert!(matches!(
+            devin,
+            SessionRef::Acp { ref harness, ref id }
+                if harness == "devin" && id == "showy-redcurrant"
+        ));
+
+        let opencode: SessionRef = serde_json::from_value(serde_json::json!({
+            "kind": "opencode",
+            "session_id": "ses_legacy"
+        }))
+        .unwrap();
+        assert!(matches!(
+            opencode,
+            SessionRef::Acp { ref harness, ref id }
+                if harness == "opencode" && id == "ses_legacy"
+        ));
+
+        let canonical = serde_json::to_value(&opencode).unwrap();
+        assert_eq!(
+            canonical,
+            serde_json::json!({
+                "kind": "acp",
+                "harness": "opencode",
+                "id": "ses_legacy"
+            })
+        );
+    }
+
+    #[test]
+    fn full_state_json_accepts_legacy_acp_session_shapes() {
+        let mut st = state();
+        st.nodes.get_mut("a").unwrap().session = Some(SessionRef::Acp {
+            harness: "devin".into(),
+            id: "d1".into(),
+        });
+        st.nodes.get_mut("b").unwrap().session = Some(SessionRef::Acp {
+            harness: "opencode".into(),
+            id: "ses_1".into(),
+        });
+        let mut json = serde_json::to_value(&st).unwrap();
+        json["nodes"]["a"]["session"] = serde_json::json!({"kind":"devin","id":"d1"});
+        json["nodes"]["b"]["session"] = serde_json::json!({"kind":"opencode","session_id":"ses_1"});
+
+        let back: RunState = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            back.nodes["a"].session,
+            Some(SessionRef::Acp { ref harness, ref id }) if harness == "devin" && id == "d1"
+        ));
+        assert!(matches!(
+            back.nodes["b"].session,
+            Some(SessionRef::Acp { ref harness, ref id }) if harness == "opencode" && id == "ses_1"
+        ));
+
+        // Blank ids are tolerated while loading old state, but connector
+        // resume planning rejects them before a process is spawned.
+        let blank: SessionRef = serde_json::from_value(serde_json::json!({
+            "kind": "acp",
+            "harness": "opencode",
+            "id": ""
+        }))
+        .unwrap();
+        assert!(matches!(blank, SessionRef::Acp { ref id, .. } if id.is_empty()));
     }
 }

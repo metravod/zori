@@ -104,6 +104,8 @@ async fn ui_sigterm_mid_attempt_settles_then_reloads() {
     let fixture = RunFixture::new();
     let runs_root = fixture.root.join("ui-runs");
     let flows_root = fixture.root.join("ui-flows");
+    let home = fixture.root.join("home");
+    std::fs::create_dir(&home).unwrap();
     let pid_file = fixture.root.join("sleeper.pid");
     let flow = fixture.root.join("ui-flow.yml");
     std::fs::write(
@@ -132,6 +134,11 @@ tasks:
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
     command
         .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .env_remove("ZORI_AUTH_PASSWORD")
+        .env_remove("ZORI_AUTH_PASSWORD_HASH")
+        .env_remove("ZORI_AUTH_TOKEN")
+        .env_remove("ZORI_AUTH_SESSION_SECRET")
         .arg("ui")
         .arg(&flow)
         .arg("--bind")
@@ -243,6 +250,11 @@ tasks:
     let mut reload = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
     reload
         .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .env_remove("ZORI_AUTH_PASSWORD")
+        .env_remove("ZORI_AUTH_PASSWORD_HASH")
+        .env_remove("ZORI_AUTH_TOKEN")
+        .env_remove("ZORI_AUTH_SESSION_SECRET")
         .arg("ui")
         .arg("--bind")
         .arg(format!("127.0.0.1:{reload_port}"))

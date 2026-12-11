@@ -80,12 +80,11 @@ pub(super) fn resumable(session: &Option<SessionRef>) -> bool {
         Some(
             SessionRef::Coddy { .. }
                 | SessionRef::Codex { .. }
-                | SessionRef::Opencode { .. }
                 | SessionRef::Claude { .. }
                 | SessionRef::Pi { .. }
                 | SessionRef::Qwen { .. }
                 | SessionRef::Agy { .. }
-                | SessionRef::Devin { .. }
+                | SessionRef::Acp { .. }
                 | SessionRef::Echo
                 | SessionRef::Transcript { .. }
         )

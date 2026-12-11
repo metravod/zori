@@ -184,6 +184,9 @@ const QWEN_SESSION_FLAGS: &[&str] = &[
 const AGY_PERMISSION_FLAGS: &[&str] = &["--dangerously-skip-permissions", "--mode"];
 const AGY_OUTPUT_FLAGS: &[&str] = &["--output-format"];
 const AGY_SESSION_FLAGS: &[&str] = &["--resume", "-r", "--conversation", "--continue", "-c"];
+const OPENCODE_LEGACY_AUTO_FLAG: &str = "--auto";
+const OPENCODE_ONESHOT_ONLY_FLAGS: &[&str] =
+    &["--format", "-s", "--session", "--session-id", "--model"];
 
 /// Built-in connector ids in stable display order. `zori harnesses` and the
 /// console's `/api/harnesses` iterate this instead of re-listing ids (the UI
@@ -375,49 +378,37 @@ fn builtin(id: &str) -> Option<Connector> {
             is_agent: true,
             acp: false,
         },
-        // OpenCode: `opencode run` is a one-shot non-interactive driver. The
-        // prompt is a trailing positional; stdout carries exactly the agent's
-        // reply in the default format (spinner/tool noise goes to stderr), so
-        // `${steps.<id>.output}` stays clean without any parsing. Models are
-        // per-run as `provider/model[#variant]` (`opencode models` lists them);
-        // an unknown id fails loudly (`Model unavailable`, exit 1) rather than
-        // silently falling back. No cwd flag exists — the runner sets the
-        // child's working directory, which OpenCode resolves as the project.
-        // Verified live on this box: v2.3.0, `run --help` + a PONG round-trip
-        // + session resume by `-s <id>` (see the opencode connector thread).
+        // OpenCode over ACP (`opencode acp`): a bidirectional JSON-RPC server
+        // in the task's cwd. Prompts travel through `session/prompt`, resume
+        // through `session/load`, and model/mode selection through the session
+        // config options advertised by `session/new` (`model`, `mode`, and
+        // optionally `effort`) because `opencode acp` has no `--model` flag.
+        // `opencode models` remains the catalog source. OpenCode 1.19.x
+        // advertises the agent modes `build` and `plan`; Bypass is zori's
+        // client-side auto-approval policy for permission requests, while
+        // Default asks the operator (or rejects unattended).
         "opencode" => Connector {
             transcript_chat: false,
             id: id.into(),
-            command: vec!["opencode".into(), "run".into()],
-            model_flag: Some("--model".into()),
+            command: vec!["opencode".into(), "acp".into()],
+            model_flag: None,
             cwd_flag: None,
-            prompt_via: PromptVia::Arg,
-            // `opencode run [<message...>]` takes the prompt positionally.
+            prompt_via: PromptVia::Stdin,
             prompt_arg: None,
             prompt_file_flag: None,
             prompt_file_args: vec![],
             supports_model: true,
-            // A non-interactive run rejects every permission the operator's
-            // config sets to `ask` (it cannot prompt), so bypass by default
-            // (D15): `--auto` approves all that is not explicitly denied. A
-            // task narrows it with args: ["--auto=false"]. `--auto` takes no
-            // value; it is safe in replaceable_flags only while it is the
-            // last built-in arg, since stripping a bare flag also drops the
-            // token after it.
-            extra_args: vec!["--auto".into()],
-            replaceable_flags: vec!["--auto".into()],
+            extra_args: vec![],
+            replaceable_flags: vec![],
             permission_modes: vec![
-                mode_spec(PermissionMode::Bypass, "Bypass (--auto)", &["--auto"]),
-                mode_spec(
-                    PermissionMode::Default,
-                    "Default (no bypass)",
-                    &["--auto=false"],
-                ),
+                mode_spec(PermissionMode::Bypass, "Bypass (auto-approve)", &[]),
+                mode_spec(PermissionMode::Plan, "Plan (read-only)", &[]),
+                mode_spec(PermissionMode::Default, "Default (approval)", &[]),
             ],
-            permission_flags: vec!["--auto".into()],
+            permission_flags: vec![],
             env: BTreeMap::new(),
             is_agent: true,
-            acp: false,
+            acp: true,
         },
         "claude" => Connector {
             transcript_chat: false,
@@ -1018,6 +1009,14 @@ fn plan_with_model(
             model.unwrap_or("")
         );
     }
+    validate_opencode_acp_args(conn, task_args)?;
+    let opencode_acp = conn.id == "opencode" && conn.acp;
+    if opencode_acp && permission_mode == Some(PermissionMode::AcceptEdits) {
+        bail!(
+            "harness 'opencode' ACP exposes only 'build' and 'plan' modes; \
+             permission_mode: accept-edits has no OpenCode equivalent (use bypass, default, or plan)"
+        );
+    }
 
     let mut argv = Vec::new();
     if let (Some(flag), Some(model)) = (&conn.model_flag, model) {
@@ -1101,8 +1100,14 @@ fn plan_with_model(
         }
         extra.extend(margs.iter().cloned());
     }
-    argv.extend(extra);
-    argv.extend(task_args.iter().cloned());
+    if opencode_acp {
+        extra = without_opencode_legacy_auto(&extra);
+        argv.extend(extra);
+        argv.extend(without_opencode_legacy_auto(task_args));
+    } else {
+        argv.extend(extra);
+        argv.extend(task_args.iter().cloned());
+    }
 
     // A prompt that starts with '-' went out of the normal position above;
     // send it last after `--` so no CLI parses it as a flag. Task args are
@@ -1173,6 +1178,54 @@ fn flag_in_group(tok: &str, group: &[impl AsRef<str>]) -> bool {
     group.iter().any(|member| member.as_ref() == flag)
 }
 
+/// Translate the legacy one-shot OpenCode `--auto` boolean into zori's
+/// semantic approval policy. The last occurrence wins, matching normal CLI
+/// flag semantics. `--auto`/`--auto=true` means Bypass; `--auto=false` means
+/// Default. These tokens are removed from ACP argv by planning and never reach
+/// `opencode acp` (whose permission requests are answered by the client).
+pub(crate) fn opencode_legacy_auto_mode(args: &[String]) -> Option<PermissionMode> {
+    let mut mode = None;
+    for tok in args.iter().take_while(|arg| arg.as_str() != "--") {
+        if tok == OPENCODE_LEGACY_AUTO_FLAG || tok == "--auto=true" {
+            mode = Some(PermissionMode::Bypass);
+        } else if tok == "--auto=false" {
+            mode = Some(PermissionMode::Default);
+        }
+    }
+    mode
+}
+
+fn without_opencode_legacy_auto(args: &[String]) -> Vec<String> {
+    args.iter()
+        .filter(|tok| !flag_in_group(tok, &[OPENCODE_LEGACY_AUTO_FLAG]))
+        .cloned()
+        .collect()
+}
+
+/// Reject flags that belonged to the removed one-shot `opencode run` transport.
+/// Model, session and output-format selection are all ACP operations now;
+/// passing them through to `opencode acp` would either fail with an opaque CLI
+/// parse error or silently change the transport contract.
+fn validate_opencode_acp_args(conn: &Connector, task_args: &[String]) -> Result<()> {
+    if conn.id != "opencode" || !conn.acp {
+        return Ok(());
+    }
+    for (origin, args) in [("harness", conn.extra_args.as_slice()), ("task", task_args)] {
+        if let Some(tok) = args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .find(|arg| flag_in_group(arg, OPENCODE_ONESHOT_ONLY_FLAGS))
+        {
+            bail!(
+                "harness 'opencode' uses ACP (`opencode acp`); {origin} arg '{tok}' belongs to \
+                 the removed one-shot `opencode run` transport. Use `model:` for model selection \
+                 and zori session steering for resume."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Drop every occurrence of a single-value flag group from `base`, along with
 /// the value that follows it, so a task's own occurrence is the only one the
 /// CLI sees. A bare match (`-s`) consumes the next token if it is a value; an
@@ -1230,6 +1283,9 @@ pub fn track_args(
     session_id: &str,
     sessions_dir: &std::path::Path,
 ) -> Vec<String> {
+    if conn.acp {
+        return vec![];
+    }
     match conn.id.as_str() {
         // Coddy stores the run as a print-run we can reopen by id; isolate it so
         // a sibling task in the same cwd can never be the "most recent".
@@ -1415,57 +1471,6 @@ pub(crate) fn resume_plan_with_options(
                 file_prompt: None,
             })
         }
-        crate::state::SessionRef::Opencode { session_id } => {
-            // Review (minor): same blank-key guard as codex. `opencode run -s ""`
-            // would open a fresh session — steering that silently forgets.
-            if session_id.trim().is_empty() {
-                bail!("opencode session id is blank; this session cannot be resumed");
-            }
-            // `opencode run --format json -s <id> <prompt>` continues the
-            // session with full context (proven live: a resumed session
-            // recalled a turn-1 secret word). No `--model` on resume — the
-            // session keeps its model, matching codex's resume semantics.
-            // cwd rides on the child's working directory (no flag exists).
-            let mut full = conn.command.clone(); // ["opencode","run"] or env override
-            full.push("--format".into());
-            full.push("json".into());
-            full.push("-s".into());
-            full.push(session_id.clone());
-            // Permissions are per process, not stored in the session: carry
-            // the first run's effective `--auto` (the task's own, else the
-            // built-in) or a follow-up could not run a single `ask` tool.
-            let own: Vec<String> = task_args
-                .iter()
-                .filter(|a| flag_in_group(a, &conn.replaceable_flags))
-                .cloned()
-                .collect();
-            if own.is_empty() {
-                if let Some(margs) = permission_mode.and_then(|m| conn.permission_mode_args(m)) {
-                    full.extend(margs.iter().cloned());
-                } else {
-                    full.extend(
-                        conn.extra_args
-                            .iter()
-                            .filter(|a| flag_in_group(a, &conn.replaceable_flags))
-                            .cloned(),
-                    );
-                }
-            } else {
-                full.extend(own);
-            }
-            // The prompt is a trailing positional argument.
-            full.push(prompt.to_string());
-            Ok(SpawnPlan {
-                program: conn
-                    .command
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "opencode".into()),
-                argv: full,
-                stdin_prompt: None,
-                file_prompt: None,
-            })
-        }
         crate::state::SessionRef::Claude { session_id } => {
             if session_id.trim().is_empty() {
                 bail!("claude session id is blank; this session cannot be resumed");
@@ -1566,12 +1571,25 @@ pub(crate) fn resume_plan_with_options(
             insert_track_args(&mut sp.argv, track);
             Ok(sp)
         }
-        crate::state::SessionRef::Devin { id } => {
-            if id.trim().is_empty() {
-                bail!("devin session id is blank; this session cannot be resumed");
+        crate::state::SessionRef::Acp { harness, id } => {
+            if harness != &conn.id {
+                bail!(
+                    "ACP session belongs to harness '{harness}', not '{}'; refusing to resume it with the wrong connector",
+                    conn.id
+                );
             }
-            // ACP resume spawns a fresh `devin acp` server; the runner issues
-            // `session/load` with `id` before `session/prompt`.
+            if !conn.acp {
+                bail!(
+                    "harness '{}' is not configured for ACP; refusing to resume ACP session '{id}'",
+                    conn.id
+                );
+            }
+            if harness.trim().is_empty() || id.trim().is_empty() {
+                bail!("ACP session harness or id is blank; this session cannot be resumed");
+            }
+            // ACP resume spawns a fresh server process; the runner issues
+            // `session/load` with `id` before `session/prompt`. The prompt
+            // itself never appears in argv on this transport.
             plan_with_model(
                 conn,
                 &conn.id,
@@ -2762,9 +2780,10 @@ warning
         assert!(track_args(&echo, "x", sd).is_empty());
 
         let oc = builtin("opencode").unwrap();
-        let to = track_args(&oc, "ignored", sd);
-        assert!(to.contains(&"--format".to_string()));
-        assert!(to.contains(&"json".to_string()));
+        assert!(
+            track_args(&oc, "ignored", sd).is_empty(),
+            "ACP opencode needs no one-shot JSONL tracking flags"
+        );
     }
 
     #[test]
@@ -2855,8 +2874,9 @@ warning
         let conn = builtin("opencode").unwrap();
         let e = resume_plan(
             &conn,
-            &SessionRef::Opencode {
-                session_id: "".into(),
+            &SessionRef::Acp {
+                harness: "opencode".into(),
+                id: "".into(),
             },
             "x",
             None,
@@ -2888,24 +2908,16 @@ warning
     }
 
     #[test]
-    fn opencode_plan_puts_model_flag_before_positional_prompt() {
+    fn opencode_plan_is_acp_without_prompt_or_model_cli_flags() {
         let c = builtin("opencode").unwrap();
+        assert!(c.acp);
+        assert!(c.supports_model);
+        assert_eq!(c.model_flag, None);
         let mut t = plain_task("oc", "opencode");
-        t.model = Some("zai-coding-plan/glm-5.3".into());
+        t.model = Some("zai-coding-plan/glm-5.4#high".into());
         let p = plan(&c, &t, "say PONG", None).unwrap();
         assert_eq!(p.program, "opencode");
-        // command base + model + positional prompt + built-in `--auto`.
-        assert_eq!(
-            p.argv,
-            vec![
-                "opencode".to_string(),
-                "run".to_string(),
-                "--model".to_string(),
-                "zai-coding-plan/glm-5.3".to_string(),
-                "say PONG".to_string(),
-                "--auto".to_string(),
-            ]
-        );
+        assert_eq!(p.argv, vec!["opencode".to_string(), "acp".to_string()]);
         assert!(p.stdin_prompt.is_none() && p.file_prompt.is_none());
     }
 
@@ -3021,22 +3033,21 @@ warning
     }
 
     #[test]
-    fn opencode_resume_is_by_session_id_with_json() {
+    fn opencode_resume_spawns_acp_server_for_session_load() {
         let conn = builtin("opencode").unwrap();
-        let sess = SessionRef::Opencode {
-            session_id: "ses_abc123".into(),
+        let sess = SessionRef::Acp {
+            harness: "opencode".into(),
+            id: "ses_abc123".into(),
         };
         let p = resume_plan(&conn, &sess, "and now shorter", None, &[]).unwrap();
-        let a = argv_str(&p);
-        assert!(a.contains("run"), "keeps the run subcommand: {a}");
-        assert!(a.contains("--format json"), "{a}");
-        assert!(a.contains("-s ses_abc123"), "{a}");
+        assert_eq!(p.argv, vec!["opencode".to_string(), "acp".to_string()]);
         assert!(
-            a.ends_with("and now shorter"),
-            "prompt is the positional: {a}"
+            !p.argv
+                .iter()
+                .any(|a| a == "ses_abc123" || a == "and now shorter"),
+            "session id and prompt travel over JSON-RPC, not argv: {:?}",
+            p.argv
         );
-        // The session carries its model; resume must not re-specify --model.
-        assert!(!a.contains("--model"), "no model flag on resume: {a}");
         assert_eq!(p.program, "opencode");
     }
 
@@ -3602,38 +3613,58 @@ mod tests {
         assert_eq!(count_flag(&p.argv, &["-s", "--sandbox"]), 1, "{:?}", p.argv);
     }
 
-    // A non-interactive opencode run rejects every `ask` permission, and
-    // permissions do not live in the session: the first run and every resume
-    // carry `--auto`, unless the task narrowed it.
+    // Legacy one-shot `--auto` booleans become ACP client approval policy.
+    // They never reach `opencode acp`; explicit permission_mode resolution is
+    // tested in the runner, while planning is responsible for clean argv.
     #[test]
-    fn opencode_auto_approves_on_first_run_and_resume_unless_narrowed() {
+    fn opencode_legacy_auto_is_translated_and_stripped_from_acp_argv() {
         let conn = builtin("opencode").unwrap();
         let p = plan(&conn, &task("t", "opencode", &[]), "hi", None).unwrap();
-        assert_eq!(count_flag(&p.argv, &["--auto"]), 1, "{:?}", p.argv);
-        let sess = crate::state::SessionRef::Opencode {
-            session_id: "ses_1".into(),
-        };
-        let r = resume_plan(&conn, &sess, "more", None, &[]).unwrap();
-        assert_eq!(count_flag(&r.argv, &["--auto"]), 1, "{:?}", r.argv);
+        assert_eq!(p.argv, vec!["opencode".to_string(), "acp".to_string()]);
+
+        let args = g(&["--auto=false"]);
         assert_eq!(
-            r.argv.last().map(String::as_str),
-            Some("more"),
-            "prompt stays last: {:?}",
-            r.argv
+            opencode_legacy_auto_mode(&args),
+            Some(PermissionMode::Default)
         );
-        let narrowed = g(&["--auto=false"]);
         let p = plan(&conn, &task("t", "opencode", &["--auto=false"]), "hi", None).unwrap();
-        assert_eq!(count_flag(&p.argv, &["--auto"]), 1, "{:?}", p.argv);
-        assert!(
-            p.argv.contains(&"--auto=false".to_string()) && !p.argv.contains(&"--auto".to_string()),
-            "{:?}",
-            p.argv
+        assert_eq!(p.argv, vec!["opencode".to_string(), "acp".to_string()]);
+        assert!(!p.argv.iter().any(|a| a.starts_with("--auto")));
+
+        assert_eq!(
+            opencode_legacy_auto_mode(&g(&["--auto=false", "--auto"])),
+            Some(PermissionMode::Bypass),
+            "last legacy boolean wins"
         );
-        let r = resume_plan(&conn, &sess, "more", None, &narrowed).unwrap();
+        let sess = crate::state::SessionRef::Acp {
+            harness: "opencode".into(),
+            id: "ses_1".into(),
+        };
+        let r = resume_plan(&conn, &sess, "more", None, &args).unwrap();
+        assert_eq!(r.argv, vec!["opencode".to_string(), "acp".to_string()]);
+
+        for bad in ["--format", "--format=json", "-s", "--model"] {
+            let err = plan(&conn, &task("t", "opencode", &[bad]), "hi", None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("removed one-shot"),
+                "{bad} must be rejected before spawn: {err}"
+            );
+        }
+
+        let err = plan_with_mode(
+            &conn,
+            &task("t", "opencode", &[]),
+            "hi",
+            None,
+            Some(PermissionMode::AcceptEdits),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            r.argv.contains(&"--auto=false".to_string()) && !r.argv.contains(&"--auto".to_string()),
-            "{:?}",
-            r.argv
+            err.contains("accept-edits has no OpenCode equivalent"),
+            "unsupported accept-edits must be explicit: {err}"
         );
     }
 
@@ -3677,9 +3708,9 @@ mod tests {
     }
 
     // Review F02: `ZORI_*_BIN` replaced the ENTIRE argv, so codex lost `exec`
-    // and opencode lost `run` — the override opened an interactive TUI instead
-    // of a one-shot run (which then hung until its timeout and reported Done).
-    // The env override swaps argv[0] only; the subcommand contract survives.
+    // and opencode lost its transport subcommand — the override opened an
+    // interactive TUI instead of the noninteractive contract. The env override
+    // swaps argv[0] only; the subcommand contract survives.
     #[test]
     fn env_bin_keeps_the_cli_subcommand_contract() {
         let mut c = builtin("codex").unwrap();
@@ -3690,7 +3721,7 @@ mod tests {
         apply_env_bin(&mut c, "/opt/dev/opencode".into());
         assert_eq!(
             c.command,
-            g(&["/opt/dev/opencode", "run"]),
+            g(&["/opt/dev/opencode", "acp"]),
             "{:?}",
             c.command
         );
@@ -3724,7 +3755,7 @@ mod tests {
     // the node reported Done. That combination must be a validation error.
     #[test]
     fn file_prompt_without_a_flag_is_rejected() {
-        let mut c = builtin("opencode").unwrap(); // its prompt_file_flag is None
+        let mut c = builtin("agy").unwrap(); // its prompt_file_flag is None
         c.prompt_via = PromptVia::File;
         let err = plan(&c, &task("t", "opencode", &[]), "hi", None).unwrap_err();
         let msg = err.to_string();
@@ -3742,7 +3773,7 @@ mod tests {
     // is handed to the CLI via that flag.
     #[test]
     fn file_prompt_is_passed_via_the_declared_flag() {
-        let mut c = builtin("opencode").unwrap();
+        let mut c = builtin("agy").unwrap();
         c.prompt_via = PromptVia::File;
         c.prompt_file_flag = Some("--prompt-file".into());
         let p = plan(&c, &task("t", "opencode", &[]), "hello", None).unwrap();
@@ -4115,13 +4146,12 @@ mod tests {
         assert!(sp.argv.windows(2).any(|w| w == ["-s", "workspace-write"]));
         assert!(!sp.argv.contains(&"read-only".to_string()));
 
-        // opencode: any non-bypass mode emits --auto=false
+        // opencode ACP keeps argv clean; Plan is selected over JSON-RPC later.
         let opencode = resolve_with("opencode", None, &empty).unwrap();
         let mut t = task("c", "opencode", &[]);
         t.permission_mode = Some(PermissionMode::Plan);
         let sp = plan(&opencode, &t, "hi", None).unwrap();
-        assert!(sp.argv.contains(&"--auto=false".to_string()));
-        assert!(!sp.argv.contains(&"--auto".to_string()));
+        assert_eq!(sp.argv, vec!["opencode".to_string(), "acp".to_string()]);
 
         // claude: default is manual rather than bypass
         let claude = resolve_with("claude", None, &empty).unwrap();
@@ -4288,7 +4318,8 @@ mod tests {
 
         let resume = resume_plan_with_model(
             &devin,
-            &crate::state::SessionRef::Devin {
+            &crate::state::SessionRef::Acp {
+                harness: "devin".into(),
                 id: "showy-redcurrant".into(),
             },
             "follow up",
@@ -4310,12 +4341,48 @@ mod tests {
         );
         assert!(resume_plan(
             &devin,
-            &crate::state::SessionRef::Devin { id: "  ".into() },
+            &crate::state::SessionRef::Acp {
+                harness: "devin".into(),
+                id: "  ".into(),
+            },
             "follow up",
             None,
             &[],
         )
         .is_err());
+    }
+
+    #[test]
+    fn acp_resume_rejects_blank_cross_harness_and_non_acp_connector() {
+        let opencode = builtin("opencode").unwrap();
+        let cross = crate::state::SessionRef::Acp {
+            harness: "devin".into(),
+            id: "sid".into(),
+        };
+        let err = resume_plan(&opencode, &cross, "next", None, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wrong connector"), "{err}");
+
+        let blank = crate::state::SessionRef::Acp {
+            harness: "opencode".into(),
+            id: "  ".into(),
+        };
+        let err = resume_plan(&opencode, &blank, "next", None, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("blank"), "{err}");
+
+        let mut non_acp = opencode.clone();
+        non_acp.acp = false;
+        let mine = crate::state::SessionRef::Acp {
+            harness: "opencode".into(),
+            id: "sid".into(),
+        };
+        let err = resume_plan(&non_acp, &mine, "next", None, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not configured for ACP"), "{err}");
     }
 
     #[test]
@@ -4396,8 +4463,9 @@ mod tests {
         let opencode = resolve_with("opencode", None, &empty).unwrap();
         let sp = resume_plan_with_options(
             &opencode,
-            &crate::state::SessionRef::Opencode {
-                session_id: "ses_1".into(),
+            &crate::state::SessionRef::Acp {
+                harness: "opencode".into(),
+                id: "ses_1".into(),
             },
             "next",
             None,
@@ -4406,8 +4474,7 @@ mod tests {
             Some(PermissionMode::Default),
         )
         .unwrap();
-        assert!(sp.argv.contains(&"--auto=false".to_string()));
-        assert!(!sp.argv.contains(&"--auto".to_string()));
+        assert_eq!(sp.argv, vec!["opencode".to_string(), "acp".to_string()]);
 
         let agy = resolve_with("agy", None, &empty).unwrap();
         let sp = resume_plan_with_options(

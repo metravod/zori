@@ -1,7 +1,7 @@
 ---
-status: active
-updated: 2026-12-11
-by: agy/gemini-4-neon-high
+status: done
+updated: 2026-12-12
+by: devin/swe-2.1-medium
 ---
 # Console authentication and remote HTTPS exposure
 
@@ -24,4 +24,4 @@ by: agy/gemini-4-neon-high
 5. Refused plain-HTTP authenticated exposure on non-loopback `--bind` or non-loopback `http://` `--public-url` unless explicit `--allow-insecure-http` (`ZORI_ALLOW_INSECURE_HTTP=1`) is passed; updated [docs/guide.md](../../docs/guide.md#console-authentication-and-remote-access) and [README.md](../../README.md).
 Gate: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (379 lib + 7 ACP + 7 CLI), `node --check web/*.js`, 12/12 web suites green.
 
-**Next step:** re-review if desired, merge `feature/ui-auth` into `main` (and release), then run a live browser + phone pass behind Caddy or Cloudflare Tunnel (`zori auth set-password` + `zori ui --public-url https://... --trust-proxy`).
+**Done 2026-12-12:** merged into `main` and released as `v0.6.1` (`595afbc`). The installed console was updated and exposed through Cloudflare Tunnel with password auth; unauthenticated external `/api/runs` returned `401`, authenticated `/api/runs` returned `200`, and headless Chromium loaded desktop and phone-width shells through the public HTTPS URL with authenticated SSE streaming. A real-device phone pass remains tracked in [mobile-console](mobile-console.md), not here.

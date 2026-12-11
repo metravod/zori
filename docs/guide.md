@@ -403,7 +403,7 @@ pos: {id: {x, y}}}` and applies it atomically.
 |---|---|---|
 | coddy | ✅ | `coddy -p <prompt> --model <id> --cwd <dir>` (models in `~/.coddy/config.yaml`) |
 | codex | ✅ | `codex exec -m <id> -C <dir>` (default in `~/.codex/config.toml`) |
-| opencode | ✅ | `opencode run --model <id> "<prompt>"` — ids are `provider/model[#variant]` (`opencode models` lists yours); unknown ids fail loudly |
+| opencode | ✅ | `opencode acp` — ids are `provider/model[#variant]` (`opencode models` lists yours); zori selects the model (and any `#variant` effort) through ACP session config, and unknown ids fail before the prompt |
 | claude | ✅ | `claude -p --model <alias-or-id>` reads the prompt from stdin. `zori models claude` lists models reported by Claude Code. |
 | pi | ✅ | `pi -p --provider <p> --model <m>`, prompt on stdin — `model: <p>/<m>` splits at the first `/` (`pi --list-models` lists yours); a bare id or `id:<thinking>` goes to `--model` alone |
 | qwen | ✅ | `printf '%s' "<prompt>" \| qwen --model <id> --output-format stream-json` · resume with `--resume <id>` in the same project |
@@ -413,7 +413,16 @@ Coddy runs with `--permission-mode bypass` on first runs and follow-up turns. A 
 
 Codex runs with `-s danger-full-access`. Its `workspace-write` sandbox keeps `.git` read-only and the network off, so a headless agent can neither fetch nor commit. A task narrows it with its own `args`, e.g. a reviewer with `args: ["-s", "read-only"]`; the task's `-s` replaces the built-in one.
 
-OpenCode runs with `--auto`: a non-interactive run rejects every permission your `opencode.json` sets to `ask`, since it cannot prompt. A task turns it off with `args: ["--auto=false"]`.
+OpenCode uses the ACP transport (`opencode acp`). Prompts, streaming, and
+`session/load` resume travel over JSON-RPC rather than positional argv. Its
+`build`/`plan` session modes are selected through ACP config; `permission_mode:
+plan` is read-only, while Bypass/Default are zori's client-side answers to
+`session/request_permission` (Bypass auto-approves, Default asks an interactive
+operator or rejects unattended). OpenCode has no accept-edits mode, so
+`permission_mode: accept-edits` is rejected explicitly. Legacy flow args
+`--auto` and `--auto=false` are still understood as Bypass/Default for
+migration, but are not passed to `opencode acp`; removed one-shot flags such
+as `--format`, `--model`, and `-s` fail with a migration error.
 
 Claude Code runs with `--permission-mode bypassPermissions` on first runs and
 follow-ups. Choose a different mode with task `args`, for example

@@ -206,6 +206,74 @@ pub struct LoadSessionResult {
     pub meta: Option<Value>,
 }
 
+/// Finds a session config option by id in the loose `configOptions` shape
+/// used by ACP agents. The option objects are intentionally kept as values:
+/// the surface is still evolving, and unknown fields must round-trip untouched.
+pub fn config_option<'a>(options: &'a [Value], id: &str) -> Option<&'a Value> {
+    options
+        .iter()
+        .find(|opt| opt.get("id").and_then(Value::as_str) == Some(id))
+}
+
+/// Finds a config option either by exact id or by category (used for
+/// OpenCode's `effort`/`thought_level` reasoning option).
+pub fn config_option_by_id_or_category<'a>(
+    options: &'a [Value],
+    id: &str,
+    category: &str,
+) -> Option<&'a Value> {
+    config_option(options, id).or_else(|| {
+        options
+            .iter()
+            .find(|opt| opt.get("category").and_then(Value::as_str) == Some(category))
+    })
+}
+
+/// Current scalar value of a select config option.
+pub fn config_option_current(option: &Value) -> Option<&str> {
+    option
+        .get("currentValue")
+        .or_else(|| option.get("current_value"))
+        .or_else(|| option.get("value"))
+        .and_then(Value::as_str)
+}
+
+/// Values advertised by a select config option. ACP implementations have
+/// used `options`, `values`, and `choices`, with entries either objects
+/// carrying `value` or plain strings; accept all three representations.
+pub fn config_option_values(option: &Value) -> Vec<String> {
+    let Some(items) = option
+        .get("options")
+        .or_else(|| option.get("values"))
+        .or_else(|| option.get("choices"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .or_else(|| item.get("value").and_then(Value::as_str).map(str::to_owned))
+        })
+        .collect()
+}
+
+/// Parses the `configOptions` array returned by `session/set_config_option`.
+/// The common shape is an object wrapper, but accepting a bare array costs
+/// nothing and makes the client tolerant of closely-related ACP implementations.
+pub fn config_options_from_value(value: &Value) -> Option<Vec<Value>> {
+    if let Some(items) = value.as_array() {
+        return Some(items.clone());
+    }
+    value
+        .get("configOptions")
+        .or_else(|| value.get("config_options"))
+        .and_then(Value::as_array)
+        .cloned()
+}
+
 /// Why a `session/prompt` turn terminated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
@@ -260,6 +328,8 @@ pub struct Usage {
     pub input_tokens: Option<u64>,
     #[serde(default)]
     pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub thought_tokens: Option<u64>,
     #[serde(default)]
     pub cached_read_tokens: Option<u64>,
     #[serde(default)]
@@ -1131,6 +1201,23 @@ impl AcpClient {
         });
         let _ = self.request("session/set_mode", params).await?;
         Ok(())
+    }
+
+    /// Sends `session/set_config_option` and returns the refreshed
+    /// `configOptions` array when the agent includes one in its result.
+    pub async fn set_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Option<Vec<Value>>, AcpError> {
+        let params = json!({
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        });
+        let val = self.request("session/set_config_option", params).await?;
+        Ok(config_options_from_value(&val))
     }
 
     /// Sends `session/prompt` with a single text block and awaits the turn result.

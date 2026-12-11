@@ -2146,7 +2146,20 @@ impl TrackedRun {
         // Build the argv: first-run via plan()+track_args, resume via resume_plan.
         // The ask-protocol preamble rides on first-run prompts of real agents
         // only (echo/prompt are handled above).
-        let effective_mode = task.permission_mode.or(self.flow.permission_mode);
+        // Legacy one-shot OpenCode flows may still carry `args: [--auto]` or
+        // `--auto=false`. On the ACP transport those booleans are approval
+        // policy, not argv: an explicit task `permission_mode` wins, then the
+        // task's legacy args, then the flow default.
+        let legacy_opencode_mode = (conn.id == "opencode" && conn.acp)
+            .then(|| {
+                connectors::opencode_legacy_auto_mode(&task.args)
+                    .or_else(|| connectors::opencode_legacy_auto_mode(&conn.extra_args))
+            })
+            .flatten();
+        let effective_mode = task
+            .permission_mode
+            .or(legacy_opencode_mode)
+            .or(self.flow.permission_mode);
         let (mut sp, harness_session, prompt) = match &mode {
             ExecMode::FirstRun {
                 outputs,
@@ -2402,15 +2415,27 @@ impl TrackedRun {
         let ask_timeout_secs = supervision.map_or(0, |s| s.ask_timeout_secs);
         let (out_res, acp_result) = if conn.acp {
             let resume_sid = match &harness_session {
-                Some(SessionRef::Devin { id }) => Some(id.as_str()),
+                Some(SessionRef::Acp { harness, id }) if harness == &conn.id => Some(id.as_str()),
                 _ => None,
             };
+            let cost_baseline = match &harness_session {
+                Some(SessionRef::Acp { harness, id }) if harness == &conn.id => emitter
+                    .snapshot()
+                    .acp_session_costs
+                    .get(&conn.id)
+                    .and_then(|by_session| by_session.get(id))
+                    .copied(),
+                _ => None,
+            };
+            let acp_spec =
+                acp_exec::AcpHarnessSpec::new(&conn.id, conn.model_flag.is_none(), cost_baseline);
             match acp_exec::spawn_acp(
                 &sp.program,
                 &sp.argv,
                 &prompt,
                 &cwd,
                 &env,
+                acp_spec,
                 timeout,
                 &task.id,
                 emitter,
@@ -2514,7 +2539,10 @@ impl TrackedRun {
                 usage = acp_usage;
                 streamed_turn = did_stream;
                 acp_unattended_asks = perm_asks;
-                let sess = acp_sid.map(|id| SessionRef::Devin { id });
+                let sess = acp_sid.map(|id| SessionRef::Acp {
+                    harness: conn.id.clone(),
+                    id,
+                });
                 (reply, None, sess.or(harness_session), acp_err)
             } else {
                 match conn.id.as_str() {
@@ -2548,9 +2576,10 @@ impl TrackedRun {
                         let accept = supervision
                             .is_some_and(|s| s.ask || s.retry > 0 || s.nudges > 0)
                             && crate::watchdog::accept_opencode_report(&facts, &ev);
-                        let sess = ev
-                            .session_id
-                            .map(|session_id| SessionRef::Opencode { session_id });
+                        let sess = ev.session_id.map(|session_id| SessionRef::Acp {
+                            harness: "opencode".into(),
+                            id: session_id,
+                        });
                         if accept {
                             accepted_warning = ev.late_input_error;
                             (
