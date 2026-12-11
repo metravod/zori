@@ -1360,13 +1360,16 @@ async fn inline_questions_arrive_live_and_resume_with_every_answer() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-inline"));
     let gate = dir.join("finish-turn");
     let script = r#"
+# codex delivers its prompt on stdin now, so the fake reads it there too —
+# this fake must keep matching the real CLI's contract, not the old argv one.
+prompt=$(cat)
+resumed=no
 for arg do
     if [ "$arg" = resume ]; then resumed=yes; fi
-    last=$arg
 done
 echo '{"type":"thread.started","thread_id":"my-session"}'
 if [ "$resumed" = yes ]; then
-    case "$last" in
+    case "$prompt" in
         *"Format? — CSV"*"Version? — second"*) ;;
         *) exit 4 ;;
     esac

@@ -403,8 +403,16 @@ fn builtin(id: &str) -> Option<Connector> {
             command: vec!["opencode".into(), "run".into()],
             model_flag: Some("--model".into()),
             cwd_flag: None,
-            prompt_via: PromptVia::Arg,
-            // `opencode run [<message...>]` takes the prompt positionally.
+            // Same E2BIG class as `codex`: `opencode run [<message...>]` reads
+            // the message positionally, so a long prompt becomes one oversized
+            // argv string and `execve` refuses it (Linux caps a *single* argv
+            // entry at 32 * PAGE_SIZE = 128 KiB, whatever `ARG_MAX` says). A
+            // Derby dossier prompt of 778 KiB died exactly this way before the
+            // CLI started, reporting only "spawning 'opencode' ...". `opencode
+            // run` with no positional message reads the message from stdin
+            // (verified live on opencode 1.19.6, first run and `-s <id>`
+            // resume), so the prompt never touches argv.
+            prompt_via: PromptVia::Stdin,
             prompt_arg: None,
             prompt_file_flag: None,
             prompt_file_args: vec![],
@@ -1469,8 +1477,13 @@ pub(crate) fn resume_plan_with_options(
             } else {
                 full.extend(own);
             }
-            // The prompt is a trailing positional argument.
-            full.push(prompt.to_string());
+            // The prompt rides on stdin like the first run. Unlike `codex
+            // exec`, `opencode run` documents no `-` token for stdin (its
+            // message positional defaults to `[]`), so nothing is appended:
+            // with no message at all the CLI reads it from stdin, proven live
+            // on a resumed `opencode run --format json -s <id> --auto` that
+            // recalled the previous turn. Passing `-` would risk the CLI
+            // treating it as the literal message.
             Ok(SpawnPlan {
                 program: conn
                     .command
@@ -1478,7 +1491,7 @@ pub(crate) fn resume_plan_with_options(
                     .cloned()
                     .unwrap_or_else(|| "opencode".into()),
                 argv: full,
-                stdin_prompt: None,
+                stdin_prompt: Some(prompt.to_string()),
                 file_prompt: None,
             })
         }
@@ -2913,13 +2926,13 @@ warning
     }
 
     #[test]
-    fn opencode_plan_puts_model_flag_before_positional_prompt() {
+    fn opencode_plan_puts_model_flag_in_argv_and_prompt_on_stdin() {
         let c = builtin("opencode").unwrap();
         let mut t = plain_task("oc", "opencode");
         t.model = Some("zai-coding-plan/glm-5.3".into());
         let p = plan(&c, &t, "say PONG", None).unwrap();
         assert_eq!(p.program, "opencode");
-        // command base + model + positional prompt + built-in `--auto`.
+        // command base + model + built-in `--auto`; the prompt is nowhere in it.
         assert_eq!(
             p.argv,
             vec![
@@ -2927,11 +2940,11 @@ warning
                 "run".to_string(),
                 "--model".to_string(),
                 "zai-coding-plan/glm-5.3".to_string(),
-                "say PONG".to_string(),
                 "--auto".to_string(),
             ]
         );
-        assert!(p.stdin_prompt.is_none() && p.file_prompt.is_none());
+        assert_eq!(p.stdin_prompt.as_deref(), Some("say PONG"));
+        assert!(p.file_prompt.is_none());
     }
 
     #[test]
@@ -3056,9 +3069,14 @@ warning
         assert!(a.contains("run"), "keeps the run subcommand: {a}");
         assert!(a.contains("--format json"), "{a}");
         assert!(a.contains("-s ses_abc123"), "{a}");
+        assert_eq!(
+            p.stdin_prompt.as_deref(),
+            Some("and now shorter"),
+            "prompt rides on stdin: {a}"
+        );
         assert!(
-            a.ends_with("and now shorter"),
-            "prompt is the positional: {a}"
+            !a.contains("and now shorter"),
+            "prompt stays out of argv: {a}"
         );
         // The session carries its model; resume must not re-specify --model.
         assert!(!a.contains("--model"), "no model flag on resume: {a}");
@@ -3641,11 +3659,12 @@ mod tests {
         let r = resume_plan(&conn, &sess, "more", None, &[]).unwrap();
         assert_eq!(count_flag(&r.argv, &["--auto"]), 1, "{:?}", r.argv);
         assert_eq!(
-            r.argv.last().map(String::as_str),
+            r.stdin_prompt.as_deref(),
             Some("more"),
-            "prompt stays last: {:?}",
+            "prompt rides on stdin, not argv: {:?}",
             r.argv
         );
+        assert!(!r.argv.iter().any(|a| a == "more"), "{:?}", r.argv);
         let narrowed = g(&["--auto=false"]);
         let p = plan(&conn, &task("t", "opencode", &["--auto=false"]), "hi", None).unwrap();
         assert_eq!(count_flag(&p.argv, &["--auto"]), 1, "{:?}", p.argv);
@@ -3739,6 +3758,38 @@ mod tests {
             r.argv.iter().map(String::len).collect::<Vec<_>>()
         );
         assert_eq!(r.argv.last().map(String::as_str), Some("-"));
+        assert_eq!(r.stdin_prompt.as_deref(), Some(huge.as_str()));
+    }
+
+    // Same cap, same class of failure, different CLI: the derby node died this
+    // way twice — first on `codex exec`, then on `opencode run` — both times
+    // with a 778 KiB dossier prompt and `exit_code: null`, because the process
+    // never started. `opencode run` takes the message as a variadic positional,
+    // so its prompt is one argv string. `execve` answers a single argv entry
+    // over 32 * PAGE_SIZE with E2BIG regardless of `ARG_MAX`.
+    #[test]
+    fn opencode_prompt_stays_out_of_argv_past_the_argv_string_cap() {
+        const CAP: usize = 128 * 1024;
+        let c = builtin("opencode").unwrap();
+        let huge = "x".repeat(CAP + 1);
+        let p = plan(&c, &task("t", "opencode", &[]), &huge, None).unwrap();
+        assert!(
+            p.argv.iter().all(|a| a.len() <= CAP),
+            "no argv token may reach the single-arg cap: {:?}",
+            p.argv.iter().map(String::len).collect::<Vec<_>>()
+        );
+        assert_eq!(p.stdin_prompt.as_deref(), Some(huge.as_str()));
+        assert!(p.file_prompt.is_none());
+
+        let sess = crate::state::SessionRef::Opencode {
+            session_id: "ses_huge".into(),
+        };
+        let r = resume_plan(&c, &sess, &huge, None, &[]).unwrap();
+        assert!(
+            r.argv.iter().all(|a| a.len() <= CAP),
+            "resume argv must stay spawnable: {:?}",
+            r.argv.iter().map(String::len).collect::<Vec<_>>()
+        );
         assert_eq!(r.stdin_prompt.as_deref(), Some(huge.as_str()));
     }
 
@@ -3862,13 +3913,17 @@ mod tests {
     // through, so a prompt like `-r` became a CLI flag (prompt injection into
     // argv). It must travel last, after a `--` terminator, with the task's own
     // args BEFORE the terminator so they cannot be swallowed into the prompt.
-    // Probed on a positional harness (`opencode run`); the stdin harnesses
-    // (`codex exec`, claude, pi, qwen, agy, devin) are immune by construction —
-    // their prompt never reaches argv.
+    // Probed on `echo`, the one built-in still shaped as a bare positional
+    // (`prompt_via: Arg`, no `prompt_arg`, no flags of its own). `codex exec`
+    // and `opencode run` used to belong here and moved to the stdin list
+    // below: their prompts are far too large for argv to begin with, so
+    // pinning their argv shape would only re-lock the E2BIG bug. The stdin
+    // harnesses (codex, opencode, claude, pi, qwen, agy, devin) are immune by
+    // construction — their prompt never reaches argv.
     #[test]
     fn dash_prompt_cannot_masquerade_as_a_flag() {
-        let c = builtin("opencode").unwrap(); // prompt_arg None => positional
-        let p = plan(&c, &task("t", "opencode", &["--json"]), "-rm", None).unwrap();
+        let c = builtin("echo").unwrap(); // prompt_arg None => positional
+        let p = plan(&c, &task("t", "echo", &["--json"]), "-rm", None).unwrap();
         let dash = p
             .argv
             .iter()
@@ -3889,25 +3944,21 @@ mod tests {
         assert!(json < dash, "task args stay before --: {:?}", p.argv);
         // A normal prompt keeps the old, terminator-free shape: positional,
         // followed by the built-in flags exactly where they always were.
-        let plain = plan(&c, &task("t", "opencode", &[]), "hello", None).unwrap();
+        let plain = plan(&c, &task("t", "echo", &[]), "hello", None).unwrap();
         assert!(!plain.argv.iter().any(|t| t == "--"), "{:?}", plain.argv);
-        assert_eq!(
-            plain.argv,
-            g(&["opencode", "run", "hello", "--auto"]),
-            "{:?}",
-            plain.argv
-        );
+        assert_eq!(plain.argv, g(&["echo", "hello"]), "{:?}", plain.argv);
     }
 
     // Review M5: the tracked executor appended track_args blindly, so on a
     // dash-first prompt (`--json` etc.) landed *behind* the F02 terminator and
     // the CLI read it as positional text — tracked capture silently died.
     // insert_track_args must splice them on the flags side of `--`. Probed on a
-    // positional harness; a stdin harness never builds a terminator at all.
+    // positional harness (`echo`); a stdin harness never builds a terminator at
+    // all.
     #[test]
     fn track_args_merge_before_the_terminator() {
-        let c = builtin("opencode").unwrap();
-        let mut p = plan(&c, &task("t", "opencode", &[]), "-rm", None).unwrap();
+        let c = builtin("echo").unwrap();
+        let mut p = plan(&c, &task("t", "echo", &[]), "-rm", None).unwrap();
         let dash_before = p
             .argv
             .iter()
