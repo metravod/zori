@@ -1516,21 +1516,30 @@ async fn harnesses_endpoint_advertises_permission_modes() {
 }
 
 #[test]
-fn exposure_policy_blocks_naked_public_or_non_loopback_binds() {
+fn exposure_policy_blocks_naked_and_insecure_http_exposures() {
     let lo: SocketAddr = "127.0.0.1:8787".parse().unwrap();
     let lan: SocketAddr = "0.0.0.0:8787".parse().unwrap();
-    let pub_urls = vec![crate::auth::PublicUrl::parse("https://zori.example.com").unwrap()];
+    let https_pub = vec![crate::auth::PublicUrl::parse("https://zori.example.com").unwrap()];
+    let http_pub = vec![crate::auth::PublicUrl::parse("http://zori.example.com").unwrap()];
+    let http_lo_pub = vec![crate::auth::PublicUrl::parse("http://localhost:8787").unwrap()];
 
     // Loopback without public_url and without auth stays friction-free.
-    assert!(validate_exposure_policy(lo, &[], false, false).is_ok());
+    assert!(validate_exposure_policy(lo, &[], false, false, false).is_ok());
     // Non-loopback or --public-url without auth is refused by default.
-    assert!(validate_exposure_policy(lan, &[], false, false).is_err());
-    assert!(validate_exposure_policy(lo, &pub_urls, false, false).is_err());
-    // Explicit --no-auth escape hatch or enabled auth passes.
-    assert!(validate_exposure_policy(lan, &[], false, true).is_ok());
-    assert!(validate_exposure_policy(lo, &pub_urls, false, true).is_ok());
-    assert!(validate_exposure_policy(lo, &pub_urls, true, false).is_ok());
-    assert!(validate_exposure_policy(lan, &[], true, false).is_ok());
+    assert!(validate_exposure_policy(lan, &[], false, false, false).is_err());
+    assert!(validate_exposure_policy(lo, &https_pub, false, false, false).is_err());
+    // Explicit --no-auth escape hatch passes without auth.
+    assert!(validate_exposure_policy(lan, &[], false, true, false).is_ok());
+    assert!(validate_exposure_policy(lo, &https_pub, false, true, false).is_ok());
+    // Recommended setup: loopback bind + auth + https:// --public-url passes.
+    assert!(validate_exposure_policy(lo, &https_pub, true, false, false).is_ok());
+    assert!(validate_exposure_policy(lo, &http_lo_pub, true, false, false).is_ok());
+    // Plain-HTTP authenticated exposure on non-loopback bind or http:// public URL
+    // is refused unless --allow-insecure-http is explicitly passed.
+    assert!(validate_exposure_policy(lan, &[], true, false, false).is_err());
+    assert!(validate_exposure_policy(lo, &http_pub, true, false, false).is_err());
+    assert!(validate_exposure_policy(lan, &[], true, false, true).is_ok());
+    assert!(validate_exposure_policy(lo, &http_pub, true, false, true).is_ok());
 }
 
 #[test]
@@ -1566,10 +1575,11 @@ fn allowed_hosts_with_public_url_enforces_origin_scheme_and_ignores_wildcard_bin
 }
 
 #[test]
-fn client_ip_respects_trust_proxy_and_prevents_left_side_xff_spoofing() {
+fn client_ip_respects_trust_proxy_and_ignores_spoofable_headers() {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("x-forwarded-for", "1.1.1.1, 203.0.113.9".parse().unwrap());
     headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+    headers.insert("cf-connecting-ip", "192.0.2.42".parse().unwrap());
     let mut ext = axum::http::Extensions::new();
     ext.insert(axum::extract::ConnectInfo::<SocketAddr>(
         "127.0.0.1:54321".parse().unwrap(),
@@ -1577,11 +1587,12 @@ fn client_ip_respects_trust_proxy_and_prevents_left_side_xff_spoofing() {
 
     // Without --trust-proxy, forwarded headers are ignored completely.
     assert_eq!(auth::client_ip(&headers, &ext, false), "127.0.0.1");
-    // With --trust-proxy, right-most X-Forwarded-For entry wins over attacker's left-side spoof.
+    // With --trust-proxy, ONLY the right-most X-Forwarded-For IP is used:
+    // CF-Connecting-IP and X-Real-IP cannot spoof per-IP buckets behind Caddy/nginx.
     assert_eq!(auth::client_ip(&headers, &ext, true), "203.0.113.9");
-    // CF-Connecting-IP wins when Cloudflare Tunnel sets it.
-    headers.insert("cf-connecting-ip", "192.0.2.42".parse().unwrap());
-    assert_eq!(auth::client_ip(&headers, &ext, true), "192.0.2.42");
+    // Without X-Forwarded-For, falls back directly to TCP peer IP (still ignoring CF/X-Real-IP).
+    headers.remove("x-forwarded-for");
+    assert_eq!(auth::client_ip(&headers, &ext, true), "127.0.0.1");
 }
 
 async fn spawn_test_server(state: Arc<AppState>) -> SocketAddr {
@@ -1634,7 +1645,7 @@ async fn router_auth_enforces_cookie_bearer_logout_security_headers_and_rate_lim
     let addr = spawn_test_server(state).await;
     let base = format!("http://{addr}");
 
-    tokio::task::spawn_blocking(move || {
+    let revoked_cookie = tokio::task::spawn_blocking(move || {
         let agent = test_http_agent();
 
         // 1. Static UI shell and /api/auth/status remain public; protected API returns 401.
@@ -1770,6 +1781,109 @@ async fn router_auth_enforces_cookie_bearer_logout_security_headers_and_rate_lim
             .unwrap();
         assert_eq!(throttled.status(), 429);
         assert!(throttled.headers().get("retry-after").is_some());
+
+        cookie_pair
+    })
+    .await
+    .unwrap();
+
+    // 8. Simulated server restart reloading the same auth store: logged-out cookie MUST stay 401.
+    let reloaded_auth =
+        crate::auth::RuntimeAuth::load(&auth_path, &crate::auth::AuthEnv::default(), true, true)
+            .unwrap();
+    let restarted_state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind_and_public(
+            "127.0.0.1:8787".parse().unwrap(),
+            &pub_urls,
+        ),
+        auth: reloaded_auth,
+        update: Default::default(),
+    });
+    let restarted_addr = spawn_test_server(restarted_state).await;
+    let restarted_base = format!("http://{restarted_addr}");
+    tokio::task::spawn_blocking(move || {
+        let agent = test_http_agent();
+        let after_restart = agent
+            .get(&format!("{restarted_base}/api/runs"))
+            .header("Cookie", &revoked_cookie)
+            .call()
+            .unwrap();
+        assert_eq!(
+            after_restart.status(),
+            401,
+            "logged-out cookie must remain revoked after server restart"
+        );
+    })
+    .await
+    .unwrap();
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn router_aborted_login_connections_still_trigger_rate_limit() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-ui-auth-abort"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth_path = dir.join("auth.json");
+    crate::auth::set_password(&auth_path, "correct-horse-99").unwrap();
+    let runtime_auth =
+        crate::auth::RuntimeAuth::load(&auth_path, &crate::auth::AuthEnv::default(), false, true)
+            .unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: runtime_auth,
+        update: Default::default(),
+    });
+    let addr = spawn_test_server(state).await;
+
+    // Send 5 wrong-password requests sequentially and abort each TCP socket
+    // before Argon2 finishes. Because attempts are charged up front before
+    // spawning Argon2id, the 6th request (even with the correct password) must
+    // be rejected with 429 Too Many Requests.
+    for _ in 0..5 {
+        use tokio::io::AsyncWriteExt;
+        let body = r#"{"password":"wrong-password"}"#;
+        let req = format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Forwarded-For: 198.51.100.88\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr.port(),
+            body.len(),
+            body
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        // Give Axum a moment to parse the request and enter auth_login, then drop mid-Argon2.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        drop(stream);
+        // Let the slot finish before next sequential aborted connection if concurrency saturated.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+
+    let base = format!("http://{addr}");
+    tokio::task::spawn_blocking(move || {
+        let agent = test_http_agent();
+        let next = agent
+            .post(&format!("{base}/api/auth/login"))
+            .header("X-Forwarded-For", "198.51.100.88")
+            .header("Content-Type", "application/json")
+            .send(json!({"password": "correct-horse-99"}).to_string())
+            .unwrap();
+        assert_eq!(
+            next.status(),
+            429,
+            "aborted login connections must still trigger rate limiting"
+        );
     })
     .await
     .unwrap();

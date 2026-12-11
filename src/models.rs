@@ -561,6 +561,7 @@ async fn run_capture(
     };
     let mut cmd = Command::new(prog);
     cmd.args(args).envs(env);
+    crate::auth::scrub_tokio_command(&mut cmd);
     cmd.kill_on_drop(true);
     cmd.stdin(if input.is_some() {
         Stdio::piped()

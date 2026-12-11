@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 
 use super::*;
 use crate::auth::{
-    extract_bearer, extract_cookie, now_secs, RuntimeAuth, VerifyBusy, SESSION_COOKIE_NAME,
+    extract_bearer, extract_cookie, now_secs, LoginThrottle, RuntimeAuth, SESSION_COOKIE_NAME,
 };
 
 #[derive(Serialize)]
@@ -91,8 +91,9 @@ pub(super) async fn auth_status(
     })
 }
 
-/// `POST /api/auth/login`: verifies the password with Argon2id (bounded
-/// concurrency + per-IP/global rate limit) and sets an HttpOnly session cookie.
+/// `POST /api/auth/login`: checks rate limits and charges the attempt UP FRONT
+/// before running Argon2id (so aborting TCP connections mid-hash cannot evade
+/// throttling or exhaust CPU), then sets an HttpOnly session cookie on match.
 pub(super) async fn auth_login(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -116,59 +117,61 @@ pub(super) async fn auth_login(
 
     let now = now_secs();
     let client = client_ip(&headers, &extensions, state.auth.trust_proxy());
-    if let Err(retry_after) = state.auth.check_login_rate(&client, now) {
-        return rate_limited(retry_after);
+    let slot = match state.auth.begin_login_attempt(&client, now) {
+        Ok(slot) => slot,
+        Err(LoginThrottle::Busy) => return rate_limited(2),
+        Err(LoginThrottle::RateLimited(retry_after)) => return rate_limited(retry_after),
+    };
+    let cooldown = slot.cooldown_if_failed;
+
+    if !state
+        .auth
+        .verify_password_with_slot(body.password, slot)
+        .await
+    {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some(wait) = cooldown {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    RETRY_AFTER,
+                    HeaderValue::from_str(&wait.to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("15")),
+                )],
+                Json(json!({
+                    "error": format!("invalid password — too many attempts, try again in {wait}s"),
+                    "retry_after": wait,
+                })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid password" })),
+        )
+            .into_response();
     }
 
-    match state.auth.verify_password_async(body.password).await {
-        Err(VerifyBusy) => rate_limited(2),
-        Ok(false) => {
-            let cooldown = state.auth.record_login_failure(&client, now);
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if let Some(wait) = cooldown {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(
-                        RETRY_AFTER,
-                        HeaderValue::from_str(&wait.to_string())
-                            .unwrap_or_else(|_| HeaderValue::from_static("15")),
-                    )],
-                    Json(json!({
-                        "error": format!("invalid password — too many attempts, try again in {wait}s"),
-                        "retry_after": wait,
-                    })),
-                )
-                    .into_response();
-            }
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "invalid password" })),
-            )
-                .into_response()
+    state.auth.record_login_success(&client);
+    let token = match state.auth.issue_session(now) {
+        Ok(t) => t,
+        Err(e) => {
+            return ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
         }
-        Ok(true) => {
-            state.auth.record_login_success(&client);
-            let token = match state.auth.issue_session(now) {
-                Ok(t) => t,
-                Err(e) => {
-                    return ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
-                        .into_response();
-                }
-            };
-            let cookie = state
-                .auth
-                .set_cookie_header(&token, request_is_https(&headers, state.auth.trust_proxy()));
-            let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
-            if let Ok(val) = HeaderValue::from_str(&cookie) {
-                resp.headers_mut().append(SET_COOKIE, val);
-            }
-            resp
-        }
+    };
+    let cookie = state
+        .auth
+        .set_cookie_header(&token, request_is_https(&headers, state.auth.trust_proxy()));
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(SET_COOKIE, val);
     }
+    resp
 }
 
-/// `POST /api/auth/logout`: revokes the caller's current session cookie in
-/// memory and clears it in the browser.
+/// `POST /api/auth/logout`: revokes the caller's current session cookie (both
+/// in memory and persisted to `~/.zori/auth-revoked.json` so restarts cannot
+/// resurrect it) and clears the cookie in the browser.
 pub(super) async fn auth_logout(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -177,7 +180,9 @@ pub(super) async fn auth_logout(
     for raw in headers.get_all(COOKIE) {
         if let Ok(text) = raw.to_str() {
             if let Some(val) = extract_cookie(text, SESSION_COOKIE_NAME) {
-                state.auth.revoke_session_cookie(val, now);
+                if let Err(e) = state.auth.revoke_session_cookie(val, now) {
+                    eprintln!("warning: could not persist session revocation: {e:#}");
+                }
             }
         }
     }
@@ -227,35 +232,23 @@ fn request_is_https(headers: &HeaderMap, trust_proxy: bool) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.rsplit(',').next())
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
 /// Resolve the client key for login rate limiting.
 /// Without `--trust-proxy`, always uses the TCP peer IP (never spoofable
-/// headers). With `--trust-proxy`, prefers `CF-Connecting-IP`, then the
-/// right-most valid IP in `X-Forwarded-For` (appended by the immediate trusted
-/// proxy, preventing left-side spoofing), then `X-Real-IP`.
+/// headers). With `--trust-proxy`, reads ONLY the right-most valid IP in
+/// `X-Forwarded-For` (appended by the immediate trusted proxy: Caddy, nginx,
+/// or Cloudflare Tunnel) and falls back to the TCP peer IP. Non-standard
+/// headers like `CF-Connecting-IP` and `X-Real-IP` are ignored so clients
+/// behind Caddy or nginx cannot spoof arbitrary per-IP buckets.
 pub(super) fn client_ip(headers: &HeaderMap, extensions: &Extensions, trust_proxy: bool) -> String {
     if trust_proxy {
-        if let Some(ip) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_ip)
-        {
-            return ip.to_string();
-        }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(ip) = xff.rsplit(',').find_map(parse_ip) {
                 return ip.to_string();
             }
-        }
-        if let Some(ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_ip)
-        {
-            return ip.to_string();
         }
     }
     extensions
@@ -268,24 +261,45 @@ fn parse_ip(raw: &str) -> Option<IpAddr> {
     raw.trim().parse::<IpAddr>().ok()
 }
 
-/// Fail-safe startup policy: refuse to expose `zori ui` beyond loopback
-/// (`--public-url` or non-loopback `--bind`) unless authentication is active or
-/// `--no-auth` was passed explicitly.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Fail-safe startup policy:
+/// 1. Refuse to expose `zori ui` beyond loopback (`--public-url` or
+///    non-loopback `--bind`) unless authentication is active or `--no-auth`
+///    was passed explicitly.
+/// 2. Refuse to serve authenticated credentials over plain HTTP on a
+///    non-loopback interface or non-loopback `http://` `--public-url` unless
+///    `--allow-insecure-http` was passed explicitly (e.g. Tailscale/WireGuard).
 pub(super) fn validate_exposure_policy(
     bind: SocketAddr,
     public_urls: &[crate::auth::PublicUrl],
     auth_enabled: bool,
     no_auth: bool,
+    allow_insecure_http: bool,
 ) -> anyhow::Result<()> {
-    if auth_enabled || no_auth {
-        return Ok(());
-    }
-    if !public_urls.is_empty() || !bind.ip().is_loopback() {
+    if !auth_enabled && !no_auth && (!public_urls.is_empty() || !bind.ip().is_loopback()) {
         anyhow::bail!(
             "refusing to expose zori ui without authentication.\n\
              Set a console password first:\n  zori auth set-password\n\
              Or set ZORI_AUTH_PASSWORD / ZORI_AUTH_TOKEN, or pass --no-auth if you are on a private network (LAN/Tailscale)."
         );
+    }
+    if auth_enabled && !allow_insecure_http {
+        let non_loopback_bind = !bind.ip().is_loopback();
+        let plain_http_public = public_urls
+            .iter()
+            .any(|u| !u.is_https() && !is_loopback_host(u.host()));
+        if non_loopback_bind || plain_http_public {
+            anyhow::bail!(
+                "refusing to serve authenticated console over plain HTTP on a non-loopback interface or http:// --public-url.\n\
+                 Bind to loopback behind an HTTPS reverse proxy or tunnel instead:\n  \
+                 zori ui --bind 127.0.0.1:8787 --public-url https://zori.example.com --trust-proxy\n\
+                 Or pass --allow-insecure-http if the transport itself is encrypted (e.g. Tailscale / WireGuard / private network)."
+            );
+        }
     }
     Ok(())
 }

@@ -11,6 +11,7 @@ pub(crate) async fn run_check_command(
 ) -> CheckResult {
     let started = Instant::now();
     let mut cmd = Command::new("sh");
+    crate::auth::scrub_tokio_command(&mut cmd);
     cmd.args(["-c", &format!("exec 2>&1\n{command}")])
         .current_dir(cwd)
         .stdin(Stdio::null())

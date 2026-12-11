@@ -53,6 +53,37 @@ pub fn store_path() -> PathBuf {
     crate::skills::personal_dir().join("auth.json")
 }
 
+/// Companion revocation file (`~/.zori/auth-revoked.json`) derived from the
+/// auth store path so logout revocations survive server restarts and work in
+/// env-only deployments too.
+pub fn revoked_path_for(auth_path: &Path) -> PathBuf {
+    auth_path.with_file_name("auth-revoked.json")
+}
+
+/// Auth secret environment variables that must never be inherited by spawned
+/// agents, `check:` shell commands, or helper CLIs (while remaining available
+/// to `exec()` self-update restarts).
+pub const AUTH_SECRET_ENV_VARS: &[&str] = &[
+    "ZORI_AUTH_PASSWORD",
+    "ZORI_AUTH_PASSWORD_HASH",
+    "ZORI_AUTH_TOKEN",
+    "ZORI_AUTH_SESSION_SECRET",
+];
+
+/// Strip Zori auth secrets from a `tokio::process::Command` before spawn.
+pub fn scrub_tokio_command(cmd: &mut tokio::process::Command) {
+    for var in AUTH_SECRET_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+/// Strip Zori auth secrets from a `std::process::Command` before spawn.
+pub fn scrub_std_command(cmd: &mut std::process::Command) {
+    for var in AUTH_SECRET_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
 /// On-disk representation of `~/.zori/auth.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AuthStore {
@@ -242,12 +273,16 @@ pub fn load_store(path: &Path) -> Result<Option<AuthStore>> {
 /// Atomically persist `AuthStore` with `0o600` permissions on Unix.
 pub fn save_store(path: &Path, store: &AuthStore) -> Result<()> {
     let body = serde_json::to_vec_pretty(store)?;
+    write_atomic_0600(path, &body, ".auth")
+}
+
+fn write_atomic_0600(path: &Path, body: &[u8], prefix: &str) -> Result<()> {
     let parent = path
         .parent()
         .context("auth store path has no parent directory")?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let tmp = parent.join(format!(
-        ".auth-{}-{}.tmp",
+        "{prefix}-{}-{}.tmp",
         std::process::id(),
         crate::artifacts::next_millis()
     ));
@@ -261,7 +296,7 @@ pub fn save_store(path: &Path, store: &AuthStore) -> Result<()> {
     let mut pending = options
         .open(&tmp)
         .with_context(|| format!("opening {} for writing", tmp.display()))?;
-    let result = pending.write_all(&body).and_then(|()| pending.sync_all());
+    let result = pending.write_all(body).and_then(|()| pending.sync_all());
     drop(pending);
     let result = result
         .with_context(|| format!("writing {}", tmp.display()))
@@ -272,6 +307,38 @@ pub fn save_store(path: &Path, store: &AuthStore) -> Result<()> {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+/// Load persisted logged-out session nonces (`auth-revoked.json`). Returns an
+/// empty map when missing; fails CLOSED on unreadable or malformed files so a
+/// damaged file cannot resurrect revoked cookies after a restart.
+fn load_revoked(path: &Path, now: u64) -> Result<HashMap<String, u64>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut map: HashMap<String, u64> = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "parsing {} (remove it and run `zori auth revoke` if damaged)",
+            path.display()
+        )
+    })?;
+    map.retain(|_, &mut exp| exp >= now);
+    Ok(map)
+}
+
+fn save_revoked(path: &Path, entries: &HashMap<String, u64>) -> Result<()> {
+    let body = serde_json::to_vec_pretty(entries)?;
+    write_atomic_0600(path, &body, ".auth-revoked")
+}
+
+fn remove_if_exists(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
 }
 
 /// Set (or replace) the console password, rotating `session_secret` so all
@@ -285,7 +352,9 @@ pub fn set_password(path: &Path, password: &str) -> Result<()> {
     let mut store = load_store(path)?.unwrap_or_default();
     store.password_hash = Some(hash);
     store.session_secret = Some(secret);
-    save_store(path, &store)
+    save_store(path, &store)?;
+    let _ = remove_if_exists(&revoked_path_for(path));
+    Ok(())
 }
 
 /// Rotate `session_secret` to invalidate all active browser sessions without
@@ -299,19 +368,18 @@ pub fn revoke_sessions(path: &Path) -> Result<bool> {
     };
     store.session_secret = Some(generate_session_secret()?);
     save_store(path, &store)?;
+    let _ = remove_if_exists(&revoked_path_for(path));
     Ok(true)
 }
 
-/// Remove `~/.zori/auth.json` entirely. Returns `true` if a file was removed.
+/// Remove `~/.zori/auth.json` (and any companion revocation store) entirely.
+/// Returns `true` if `auth.json` was removed.
 pub fn disable_auth(path: &Path) -> Result<bool> {
     let _guard = AUTH_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
-    }
+    let _ = remove_if_exists(&revoked_path_for(path));
+    remove_if_exists(path)
 }
 
 /// Create a named Bearer token and persist only its SHA-256 hash.
@@ -519,15 +587,28 @@ pub struct RuntimeAuth {
     session_key: Option<hmac::Key>,
     token_hashes: Vec<[u8; 32]>,
     revoked_sessions: Mutex<HashMap<String, u64>>,
+    revoked_path: Option<PathBuf>,
     login_limiter: LoginRateLimiter,
     verify_semaphore: Arc<tokio::sync::Semaphore>,
     secure_cookie: bool,
     trust_proxy: bool,
 }
 
-/// Returned when too many password verifications are in flight simultaneously.
+/// Outcome of acquiring a login verification slot before running Argon2id.
+pub struct LoginSlot {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    /// Cooldown seconds activated by this attempt if it does not succeed.
+    pub cooldown_if_failed: Option<u64>,
+}
+
+/// Reason a login attempt was rejected before running Argon2id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VerifyBusy;
+pub enum LoginThrottle {
+    /// Rate limit exceeded; retry after this many seconds.
+    RateLimited(u64),
+    /// Concurrent Argon2id worker cap reached.
+    Busy,
+}
 
 impl Default for RuntimeAuth {
     fn default() -> Self {
@@ -543,6 +624,7 @@ impl RuntimeAuth {
             session_key: None,
             token_hashes: Vec::new(),
             revoked_sessions: Mutex::new(HashMap::new()),
+            revoked_path: None,
             login_limiter: LoginRateLimiter::default(),
             verify_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES)),
             secure_cookie: false,
@@ -604,11 +686,19 @@ impl RuntimeAuth {
             None
         };
 
+        let revoked_path = revoked_path_for(path);
+        let revoked_sessions = if session_key.is_some() {
+            load_revoked(&revoked_path, now_secs())?
+        } else {
+            HashMap::new()
+        };
+
         Ok(Self {
             password_hash,
             session_key,
             token_hashes,
-            revoked_sessions: Mutex::new(HashMap::new()),
+            revoked_sessions: Mutex::new(revoked_sessions),
+            revoked_path: Some(revoked_path),
             login_limiter: LoginRateLimiter::default(),
             verify_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES)),
             secure_cookie,
@@ -662,27 +752,37 @@ impl RuntimeAuth {
     }
 
     /// Mark an active session cookie as logged out so replaying it fails
-    /// immediately even before `exp`. Ignores invalid cookies so unauthenticated
-    /// callers cannot fill the revocation map.
-    pub fn revoke_session_cookie(&self, value: &str, now: u64) {
+    /// immediately and across server restarts. Ignores invalid cookies so
+    /// unauthenticated callers cannot fill or write the revocation store.
+    pub fn revoke_session_cookie(&self, value: &str, now: u64) -> Result<()> {
         let Some((nonce, exp)) = self.parse_and_verify_session(value, now) else {
-            return;
+            return Ok(());
         };
-        let mut revoked = self
-            .revoked_sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        revoked.retain(|_, &mut e| e >= now);
-        if revoked.len() >= MAX_REVOKED_SESSIONS {
-            if let Some(oldest_key) = revoked
-                .iter()
-                .min_by_key(|(_, &e)| e)
-                .map(|(k, _)| k.clone())
-            {
-                revoked.remove(&oldest_key);
+        let snapshot = {
+            let mut revoked = self
+                .revoked_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            revoked.retain(|_, &mut e| e >= now);
+            if revoked.len() >= MAX_REVOKED_SESSIONS {
+                if let Some(oldest_key) = revoked
+                    .iter()
+                    .min_by_key(|(_, &e)| e)
+                    .map(|(k, _)| k.clone())
+                {
+                    revoked.remove(&oldest_key);
+                }
             }
+            revoked.insert(nonce.to_string(), exp);
+            revoked.clone()
+        };
+        if let Some(ref path) = self.revoked_path {
+            let _guard = AUTH_WRITE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            save_revoked(path, &snapshot)?;
         }
-        revoked.insert(nonce.to_string(), exp);
+        Ok(())
     }
 
     fn parse_and_verify_session<'a>(&self, value: &'a str, now: u64) -> Option<(&'a str, u64)> {
@@ -719,32 +819,45 @@ impl RuntimeAuth {
         matched
     }
 
-    /// Verify a login password off the async runtime, bounded by concurrency
-    /// semaphore.
-    pub async fn verify_password_async(&self, password: String) -> Result<bool, VerifyBusy> {
-        let Some(hash) = self.password_hash.clone() else {
-            return Ok(false);
-        };
+    /// Check rate limits, acquire an Argon2id concurrency permit, and charge
+    /// the attempt UP FRONT before spawning Argon2id. Charging before `.await`
+    /// ensures clients cannot evade rate limiting or burn unbounded CPU by
+    /// aborting TCP connections mid-verification; a valid password refunds the
+    /// charge via [`Self::record_login_success`].
+    pub fn begin_login_attempt(
+        &self,
+        client_key: &str,
+        now: u64,
+    ) -> std::result::Result<LoginSlot, LoginThrottle> {
         let permit = self
             .verify_semaphore
             .clone()
             .try_acquire_owned()
-            .map_err(|_| VerifyBusy)?;
-        let res = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            .map_err(|_| LoginThrottle::Busy)?;
+        let cooldown_if_failed = self
+            .login_limiter
+            .begin_attempt(client_key, now)
+            .map_err(LoginThrottle::RateLimited)?;
+        Ok(LoginSlot {
+            permit,
+            cooldown_if_failed,
+        })
+    }
+
+    /// Verify a login password off the async runtime using a pre-charged
+    /// [`LoginSlot`]. The semaphore permit moves into the blocking task so it
+    /// remains held until Argon2id completes even if the HTTP request is
+    /// cancelled.
+    pub async fn verify_password_with_slot(&self, password: String, slot: LoginSlot) -> bool {
+        let Some(hash) = self.password_hash.clone() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = slot.permit;
             verify_password(&password, &hash)
         })
         .await
-        .unwrap_or(false);
-        Ok(res)
-    }
-
-    pub fn check_login_rate(&self, client_key: &str, now: u64) -> std::result::Result<(), u64> {
-        self.login_limiter.check(client_key, now)
-    }
-
-    pub fn record_login_failure(&self, client_key: &str, now: u64) -> Option<u64> {
-        self.login_limiter.record_failure(client_key, now)
+        .unwrap_or(false)
     }
 
     pub fn record_login_success(&self, client_key: &str) {
@@ -792,7 +905,14 @@ struct ClientBucket {
 }
 
 impl LoginRateLimiter {
-    pub fn check(&self, client_key: &str, now: u64) -> std::result::Result<(), u64> {
+    /// Atomically verify rate limits and record this attempt up front.
+    /// Returns `Err(retry_after)` when already throttled, or `Ok(cooldown)`
+    /// where `Some(secs)` is the cooldown activated by this attempt if it fails.
+    pub fn begin_attempt(
+        &self,
+        client_key: &str,
+        now: u64,
+    ) -> std::result::Result<Option<u64>, u64> {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         prune_deque(&mut st.global_failures, now, GLOBAL_RATE_WINDOW_SECS);
         if st.global_failures.len() >= GLOBAL_RATE_LIMIT {
@@ -809,14 +929,9 @@ impl LoginRateLimiter {
                 return Err(bucket.blocked_until - now);
             }
         }
-        Ok(())
-    }
 
-    pub fn record_failure(&self, client_key: &str, now: u64) -> Option<u64> {
-        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        prune_deque(&mut st.global_failures, now, GLOBAL_RATE_WINDOW_SECS);
+        // Charge upfront before expensive password hashing begins.
         st.global_failures.push_back(now);
-
         if !st.buckets.contains_key(client_key) && st.buckets.len() >= MAX_RATE_BUCKETS {
             // Evict expired buckets first; if still full, drop the least-recently seen.
             st.buckets.retain(|_, b| {
@@ -844,14 +959,15 @@ impl LoginRateLimiter {
             let over = (count - RATE_FREE_ATTEMPTS).min(5) as u32;
             let cooldown = (15u64.saturating_mul(1u64 << over)).min(300);
             bucket.blocked_until = now.saturating_add(cooldown);
-            return Some(cooldown);
+            return Ok(Some(cooldown));
         }
-        None
+        Ok(None)
     }
 
     pub fn record_success(&self, client_key: &str) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         st.buckets.remove(client_key);
+        let _ = st.global_failures.pop_back();
     }
 }
 
@@ -946,11 +1062,28 @@ mod tests {
         tampered.push('x');
         assert!(!auth.verify_session(&tampered, t0));
 
-        // Explicit logout revokes the cookie immediately.
-        auth.revoke_session_cookie(&cookie, t0 + 10);
-        assert!(!auth.verify_session(&cookie, t0 + 10));
+        // Explicit logout revokes the cookie immediately AND persists across restarts.
+        let t0 = now_secs();
+        let live_cookie = auth.issue_session(t0).unwrap();
+        let other_device = auth.issue_session(t0).unwrap();
+        auth.revoke_session_cookie(&live_cookie, t0).unwrap();
+        assert!(!auth.verify_session(&live_cookie, t0));
+        assert!(auth.verify_session(&other_device, t0));
 
-        // Rotating session_secret invalidates sessions across restarts.
+        // Simulate server restart: logged-out cookie stays revoked, other device stays valid.
+        let restarted = RuntimeAuth::load(&path, &AuthEnv::default(), true, false).unwrap();
+        assert!(
+            !restarted.verify_session(&live_cookie, t0),
+            "logout revocation must survive a server restart"
+        );
+        assert!(restarted.verify_session(&other_device, t0));
+
+        // Corrupt auth-revoked.json fails closed on startup.
+        fs::write(revoked_path_for(&path), b"{ broken").unwrap();
+        assert!(RuntimeAuth::load(&path, &AuthEnv::default(), true, false).is_err());
+        fs::remove_file(revoked_path_for(&path)).unwrap();
+
+        // Rotating session_secret invalidates all sessions across restarts.
         let fresh = auth.issue_session(t0).unwrap();
         revoke_sessions(&path).unwrap();
         let reloaded = RuntimeAuth::load(&path, &AuthEnv::default(), true, false).unwrap();
@@ -1040,22 +1173,21 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_throttles_after_free_attempts_and_resets_on_success() {
+    fn rate_limiter_charges_upfront_throttles_and_refunds_on_success() {
         let limiter = LoginRateLimiter::default();
         let t0 = 1_000u64;
         for i in 0..4 {
-            assert!(limiter.check("1.2.3.4", t0 + i).is_ok());
-            assert_eq!(limiter.record_failure("1.2.3.4", t0 + i), None);
+            assert_eq!(limiter.begin_attempt("1.2.3.4", t0 + i), Ok(None));
         }
-        // 5th failure triggers initial 15s cooldown.
-        assert_eq!(limiter.record_failure("1.2.3.4", t0 + 4), Some(15));
-        assert!(limiter.check("1.2.3.4", t0 + 10).is_err());
+        // 5th attempt triggers initial 15s cooldown up front.
+        assert_eq!(limiter.begin_attempt("1.2.3.4", t0 + 4), Ok(Some(15)));
+        assert!(limiter.begin_attempt("1.2.3.4", t0 + 10).is_err());
         // Different IP is unaffected.
-        assert!(limiter.check("5.6.7.8", t0 + 10).is_ok());
-        // After cooldown elapses, allowed again; success clears history.
-        assert!(limiter.check("1.2.3.4", t0 + 20).is_ok());
+        assert_eq!(limiter.begin_attempt("5.6.7.8", t0 + 10), Ok(None));
+        // After cooldown elapses, allowed again; success clears history and refunds global count.
+        assert!(limiter.begin_attempt("1.2.3.4", t0 + 20).is_ok());
         limiter.record_success("1.2.3.4");
-        assert_eq!(limiter.record_failure("1.2.3.4", t0 + 21), None);
+        assert_eq!(limiter.begin_attempt("1.2.3.4", t0 + 21), Ok(None));
     }
 
     #[test]

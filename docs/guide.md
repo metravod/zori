@@ -115,9 +115,20 @@ zori ui --public-url https://zori.example.com --trust-proxy
 Once auth is configured (in `~/.zori/auth.json` or via env), **every** `/api/*`
 endpoint — including SSE streams (`/api/runs/:id/events`) and loopback calls
 from a local reverse proxy — requires either a signed `HttpOnly; SameSite=Lax`
-session cookie (valid 30 days, survives restarts and one-click updates) or an
-`Authorization: Bearer <token>` header. Login attempts are protected by
-bounded Argon2id concurrency and progressive per-IP + global rate limiting.
+session cookie (valid 30 days, survives restarts and one-click updates; explicit
+logout revocations are persisted in `~/.zori/auth-revoked.json`) or an
+`Authorization: Bearer <token>` header. Login attempts are charged up front
+before Argon2id verification runs, bounded by concurrency and progressive
+per-IP + global rate limiting. `ZORI_AUTH_*` secret env vars are scrubbed from
+all spawned agents, `check:` commands and helper CLIs.
+
+Serving authenticated credentials over plain HTTP on a non-loopback `--bind` or
+non-loopback `http://` `--public-url` is refused by default; keep `--bind` on
+`127.0.0.1` behind HTTPS, or pass `--allow-insecure-http`
+(`ZORI_ALLOW_INSECURE_HTTP=1`) when the link itself is encrypted (e.g.
+Tailscale/WireGuard). `--trust-proxy` reads only the right-most
+`X-Forwarded-For` address appended by your reverse proxy (ignoring client-set
+`CF-Connecting-IP` / `X-Real-IP`).
 
 **Auth CLI & environment overrides:**
 

@@ -39,6 +39,7 @@ pub struct UiOptions {
     pub public_urls: Vec<crate::auth::PublicUrl>,
     pub trust_proxy: bool,
     pub no_auth: bool,
+    pub allow_insecure_http: bool,
 }
 
 /// Bind a console server and serve it. `initial_flow`, when given, is booted as
@@ -55,6 +56,7 @@ pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
         public_urls,
         trust_proxy,
         no_auth,
+        allow_insecure_http,
     } = opts;
 
     let any_https_public = public_urls.iter().any(crate::auth::PublicUrl::is_https);
@@ -70,12 +72,23 @@ pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
             trust_proxy,
         )?
     };
-    validate_exposure_policy(bind, &public_urls, auth.is_enabled(), no_auth)?;
+    validate_exposure_policy(
+        bind,
+        &public_urls,
+        auth.is_enabled(),
+        no_auth,
+        allow_insecure_http,
+    )?;
 
+    if allow_insecure_http && auth.is_enabled() && !bind.ip().is_loopback() {
+        eprintln!(
+            "warning: serving authenticated console over plain HTTP on {bind} (--allow-insecure-http); ensure transport encryption (e.g. Tailscale/WireGuard)"
+        );
+    }
     for url in &public_urls {
         if !url.is_https() && !matches!(url.host(), "localhost" | "127.0.0.1" | "::1") {
             eprintln!(
-                "warning: --public-url {} uses plain http://; terminate HTTPS (Caddy, Cloudflare Tunnel, or nginx) before exposing over the internet",
+                "warning: --public-url {} uses plain http:// (--allow-insecure-http); terminate HTTPS before exposing over untrusted networks",
                 url.origin()
             );
         }

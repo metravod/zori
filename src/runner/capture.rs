@@ -98,6 +98,7 @@ pub(super) async fn spawn_captured(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    crate::auth::scrub_tokio_command(&mut cmd);
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());

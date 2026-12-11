@@ -235,7 +235,9 @@ async fn rpc_result(
 }
 
 async fn codex_quota(bin: &str) -> Result<AccountQuota> {
-    let mut child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    crate::auth::scrub_tokio_command(&mut cmd);
+    let mut child = cmd
         .args(["app-server", "--listen", "stdio://"])
         .kill_on_drop(true)
         .stdin(Stdio::piped())

@@ -279,7 +279,9 @@ fn install(exe: &Path, binary: &[u8], tag: &str) -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))?;
         }
-        let out = std::process::Command::new(staged)
+        let mut probe = std::process::Command::new(staged);
+        crate::auth::scrub_std_command(&mut probe);
+        let out = probe
             .arg("--version")
             .output()
             .context("smoke-testing the staged binary")?;

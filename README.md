@@ -84,7 +84,7 @@ For coding tasks, wire the competing arms to a **derby** husky and give it a tes
 
 Below 768px the console switches to a phone layout. **Inbox** collects the open run's questions, failures and stale nodes as cards you can answer or rerun with one tap. **Runs** shows a run as a vertical graph, one row per level, with **Stop run** at the top. Nodes, Compare analyses and Derby dashboards all open full screen with transcripts, outputs, briefs and a follow-up composer. **Launch**, **Planner** and **Fleet** work there as well. Editing the canvas is still a desktop job.
 
-To reach the console from a phone without a VPN, set a console password (`zori auth set-password`) and put `zori ui --public-url https://zori.example.com --trust-proxy` behind Caddy, Cloudflare Tunnel, or nginx — see [Console authentication & HTTPS](docs/guide.md#console-authentication-and-remote-access). On a private network (LAN / Tailscale), you can also bind directly with `zori ui --bind 100.x.y.z:8787` (with auth enabled, or `--no-auth` to opt out).
+To reach the console from a phone without a VPN, set a console password (`zori auth set-password`) and put `zori ui --public-url https://zori.example.com --trust-proxy` behind Caddy, Cloudflare Tunnel, or nginx — see [Console authentication & HTTPS](docs/guide.md#console-authentication-and-remote-access). On a private encrypted network (Tailscale / WireGuard), bind directly with `zori ui --bind 100.x.y.z:8787 --allow-insecure-http` (with auth enabled, or `--no-auth` to opt out).
 
 ## Before you point it at real work
 

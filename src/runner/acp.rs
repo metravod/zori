@@ -1045,6 +1045,7 @@ impl AcpClient {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        crate::auth::scrub_tokio_command(&mut cmd);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::inherit());

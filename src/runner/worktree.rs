@@ -656,6 +656,7 @@ fn git(cwd: &Path) -> Command {
     ] {
         cmd.env_remove(key);
     }
+    crate::auth::scrub_std_command(&mut cmd);
     cmd.arg("-C").arg(cwd).env("LC_ALL", "C");
     cmd
 }

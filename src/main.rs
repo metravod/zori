@@ -99,8 +99,8 @@ enum Command {
         /// `https://`, and requires authentication.
         #[arg(long = "public-url")]
         public_urls: Vec<String>,
-        /// Trust `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP` and
-        /// `X-Forwarded-Proto` from a reverse proxy in front of `zori ui`
+        /// Trust the right-most `X-Forwarded-For` IP and `X-Forwarded-Proto`
+        /// header from a reverse proxy in front of `zori ui`
         /// (also reads `ZORI_TRUST_PROXY=1`).
         #[arg(long)]
         trust_proxy: bool,
@@ -108,6 +108,12 @@ enum Command {
         /// networks such as LAN/Tailscale).
         #[arg(long)]
         no_auth: bool,
+        /// Explicitly allow serving authenticated credentials over plain HTTP
+        /// on a non-loopback `--bind` or `http://` `--public-url` (e.g. over
+        /// an encrypted Tailscale/WireGuard link; also reads
+        /// `ZORI_ALLOW_INSECURE_HTTP=1`).
+        #[arg(long)]
+        allow_insecure_http: bool,
         /// Directory holding each run's state.json, artifacts and sessions.
         #[arg(long, default_value = "zori-runs")]
         runs_root: PathBuf,
@@ -336,6 +342,7 @@ async fn real() -> Result<()> {
             public_urls,
             trust_proxy,
             no_auth,
+            allow_insecure_http,
             runs_root,
             flows_root,
         } => {
@@ -358,6 +365,11 @@ async fn real() -> Result<()> {
             let env_trust_proxy = std::env::var("ZORI_TRUST_PROXY").ok().is_some_and(|v| {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
+            let env_allow_insecure_http = std::env::var("ZORI_ALLOW_INSECURE_HTTP")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
             zori::ui::start(zori::ui::UiOptions {
                 bind: addr,
                 runs_root,
@@ -367,6 +379,7 @@ async fn real() -> Result<()> {
                 public_urls: parsed_public,
                 trust_proxy: trust_proxy || env_trust_proxy,
                 no_auth,
+                allow_insecure_http: allow_insecure_http || env_allow_insecure_http,
             })
             .await
         }

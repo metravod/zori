@@ -505,6 +505,17 @@ async fn auth_cli_lifecycle_and_public_url_exposure_guard() {
         "{}",
         String::from_utf8_lossy(&set_pw.stderr)
     );
+    // 2a. Authenticated non-loopback bind without --allow-insecure-http is refused.
+    let refused_http = run_zori(&["ui", "--bind", &format!("0.0.0.0:{port}")], None);
+    assert!(
+        !refused_http.status.success(),
+        "must refuse plain-HTTP non-loopback bind with auth unless --allow-insecure-http"
+    );
+    let refused_http_err = String::from_utf8(refused_http.stderr).unwrap();
+    assert!(
+        refused_http_err.contains("--allow-insecure-http"),
+        "{refused_http_err}"
+    );
     let status = run_zori(&["auth", "status"], None);
     let status_out = String::from_utf8(status.stdout).unwrap();
     assert!(status_out.contains("auth:     enabled"), "{status_out}");
@@ -533,4 +544,63 @@ async fn auth_cli_lifecycle_and_public_url_exposure_guard() {
     let after = run_zori(&["auth", "status"], None);
     let after_out = String::from_utf8(after.stdout).unwrap();
     assert!(after_out.contains("auth:     disabled"), "{after_out}");
+}
+
+#[tokio::test]
+async fn spawned_tasks_do_not_inherit_zori_auth_secret_env_vars() {
+    let fixture = RunFixture::new();
+    let flow = fixture.root.join("env-leak.yml");
+    std::fs::write(
+        &flow,
+        r#"
+name: env-scrub
+harnesses:
+  envcheck:
+    command: ["sh", "-c", "env"]
+    prompt_via: stdin
+tasks:
+  - {id: dump, harness: envcheck, in: check}
+"#,
+    )
+    .unwrap();
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+        .current_dir(&fixture.root)
+        .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
+        .env("ZORI_AUTH_PASSWORD", "super-secret-pw")
+        .env(
+            "ZORI_AUTH_PASSWORD_HASH",
+            "$argon2id$v=19$m=19456,t=2,p=1$fake$fake",
+        )
+        .env("ZORI_AUTH_TOKEN", "zori_secret_bearer_token")
+        .env("ZORI_AUTH_SESSION_SECRET", "super-secret-hmac-key")
+        .args(["run", flow.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let task_out =
+        std::fs::read_to_string(fixture.run_dir().join("tasks/dump/r0/out.txt")).unwrap();
+    for secret in [
+        "ZORI_AUTH_PASSWORD=",
+        "ZORI_AUTH_PASSWORD_HASH=",
+        "ZORI_AUTH_TOKEN=",
+        "ZORI_AUTH_SESSION_SECRET=",
+        "super-secret-pw",
+        "zori_secret_bearer_token",
+        "super-secret-hmac-key",
+    ] {
+        assert!(
+            !task_out.contains(secret),
+            "spawned task environment leaked {secret}:\n{task_out}"
+        );
+    }
 }
