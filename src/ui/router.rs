@@ -6,6 +6,7 @@ use super::*;
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const WEB_FILES: &[(&str, &str)] = &[
     ("app.js", include_str!("../../web/app.js")),
+    ("auth.js", include_str!("../../web/auth.js")),
     ("canvas.js", include_str!("../../web/canvas.js")),
     ("compare.js", include_str!("../../web/compare.js")),
     ("derby.js", include_str!("../../web/derby.js")),
@@ -28,22 +29,64 @@ const WEB_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Options for [`start`], parsed from `zori ui` flags and environment.
+pub struct UiOptions {
+    pub bind: SocketAddr,
+    pub runs_root: PathBuf,
+    pub flows_root: PathBuf,
+    pub initial_flow: Option<PathBuf>,
+    pub initial_inputs: Vec<(String, String)>,
+    pub public_urls: Vec<crate::auth::PublicUrl>,
+    pub trust_proxy: bool,
+    pub no_auth: bool,
+}
+
 /// Bind a console server and serve it. `initial_flow`, when given, is booted as
 /// the first run so the browser has something to show immediately. Prints the
 /// URL (and the first run id) to stdout. `flows_root` is the directory the
 /// flow builder saves its YAML to (created if missing).
-pub async fn start(
-    bind: SocketAddr,
-    runs_root: PathBuf,
-    flows_root: PathBuf,
-    initial_flow: Option<PathBuf>,
-    initial_inputs: Vec<(String, String)>,
-) -> anyhow::Result<()> {
+pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
+    let UiOptions {
+        bind,
+        runs_root,
+        flows_root,
+        initial_flow,
+        initial_inputs,
+        public_urls,
+        trust_proxy,
+        no_auth,
+    } = opts;
+
+    let any_https_public = public_urls.iter().any(crate::auth::PublicUrl::is_https);
+    let auth = if no_auth {
+        eprintln!("warning: authentication explicitly disabled via --no-auth");
+        crate::auth::RuntimeAuth::disabled()
+    } else {
+        let env = crate::auth::AuthEnv::from_process();
+        crate::auth::RuntimeAuth::load(
+            &crate::auth::store_path(),
+            &env,
+            any_https_public,
+            trust_proxy,
+        )?
+    };
+    validate_exposure_policy(bind, &public_urls, auth.is_enabled(), no_auth)?;
+
+    for url in &public_urls {
+        if !url.is_https() && !matches!(url.host(), "localhost" | "127.0.0.1" | "::1") {
+            eprintln!(
+                "warning: --public-url {} uses plain http://; terminate HTTPS (Caddy, Cloudflare Tunnel, or nginx) before exposing over the internet",
+                url.origin()
+            );
+        }
+    }
+
     std::fs::create_dir_all(&runs_root)
         .with_context(|| format!("creating runs root {}", runs_root.display()))?;
     std::fs::create_dir_all(&flows_root)
         .with_context(|| format!("creating flows root {}", flows_root.display()))?;
 
+    let auth_enabled = auth.is_enabled();
     let state = std::sync::Arc::new(AppState {
         runs: Mutex::new(HashMap::new()),
         drivers: Default::default(),
@@ -51,7 +94,8 @@ pub async fn start(
         runs_root: runs_root.clone(),
         flows_root: flows_root.clone(),
         models_cache: Mutex::new(HashMap::new()),
-        allowed_hosts: AllowedHosts::for_bind(bind),
+        allowed_hosts: AllowedHosts::for_bind_and_public(bind, &public_urls),
+        auth,
         update: Default::default(),
     });
 
@@ -74,15 +118,26 @@ pub async fn start(
     }
 
     let app = build_router(state.clone());
+    let auth_label = if auth_enabled {
+        "auth: on"
+    } else {
+        "auth: off"
+    };
     println!(
-        "zori ui on http://{bind}  (runs under {})",
+        "zori ui on http://{bind}  ({auth_label}, runs under {})",
         runs_root.display()
     );
+    for url in &public_urls {
+        println!("public url: {}", url.origin());
+    }
     use std::future::IntoFuture;
     let stop = state.shutdown.clone();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async move { stop.fired().await })
-        .into_future();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move { stop.fired().await })
+    .into_future();
     tokio::pin!(server);
     let mut stopped = false;
     let code = tokio::select! {
@@ -149,10 +204,13 @@ async fn load_console_runs(
     Ok(())
 }
 
-fn build_router(state: std::sync::Arc<AppState>) -> Router {
+pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/web/*file", get(web_file))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
         .route("/api/settings", get(settings::get).patch(settings::patch))
         .route("/api/version", get(version_get))
         .route("/api/update", post(version_post))
@@ -184,10 +242,15 @@ fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/flows/save", post(save_flow))
         .route("/api/flows/boot", post(boot_spec))
         .with_state(state.clone())
-        // Review F10: the console has no auth and binds loopback by default,
-        // so the Host/Origin boundary check runs on *every* route — inside
-        // the router's own state so it can read the allow-set — as the outer
-        // layer, before any handler sees the request.
+        // Auth layer runs inside `boundary_guard`: when configured, every
+        // `/api/*` endpoint (except `/api/auth/{status,login,logout}`) requires
+        // a valid session cookie or Bearer token.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_guard,
+        ))
+        // Review F10: Host/Origin/Sec-Fetch-Site boundary check and security
+        // headers run on *every* route as the outer layer.
         .layer(axum::middleware::from_fn_with_state(state, boundary_guard))
 }
 

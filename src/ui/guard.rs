@@ -1,55 +1,91 @@
-use super::*;
+use axum::http::header::{HeaderName, HeaderValue, CACHE_CONTROL};
 
-/// Review F10: the `Host`/`Origin` values this console accepts. The server
-/// has no auth and its endpoints are powerful (`POST /api/runs/:id/rerun`
-/// runs arbitrary CLIs, `POST /api/flows/save` writes YAML), and it binds
-/// loopback by default — a malicious local page could DNS-rebind
-/// `attacker.com` to 127.0.0.1 and drive the console from the victim's
-/// browser. Browsers send `Host` and `Origin` faithfully, so checking both
-/// closes that hole without introducing a CORS requirement: absent `Origin`
-/// (curl, CLI, same-origin navigations) keeps working; only clearly foreign
-/// origins on POST and PATCH requests are rejected.
+use super::*;
+use crate::auth::PublicUrl;
+
+/// Review F10: the `Host`/`Origin` values this console accepts. Even when
+/// authentication is configured, checking `Host`, `Origin`, and
+/// `Sec-Fetch-Site` prevents DNS rebinding and cross-site state changes
+/// without breaking non-browser clients (curl, CLI) that omit `Origin`.
 ///
-/// Built once from the bound [`SocketAddr`]: a loopback bind accepts the
-/// loopback names (with any port); an explicit non-loopback bind *additionally*
-/// accepts exactly that address (any port). An arbitrary `Host` is never
-/// accepted — in particular a `--bind 0.0.0.0` wildcard does not become a
-/// wildcard Host; bind a concrete address to serve a LAN.
+/// Built once from the bound [`SocketAddr`] and any configured `--public-url`
+/// origins: a loopback bind accepts loopback names (any port); a concrete
+/// non-loopback bind adds that IP; each `--public-url` adds its host (for
+/// `Host`) and exact scheme+host+port origin (for `Origin`). An unspecified
+/// wildcard bind (`0.0.0.0`, `::`) never widens `Host`.
 #[derive(Clone, Debug)]
 pub(super) struct AllowedHosts {
-    /// Lowercased host names, port already stripped, that may appear in
-    /// `Host` (and, on POST or PATCH, in `Origin`).
-    names: Vec<String>,
+    /// Lowercased local host names (loopback + concrete bound IP), port stripped.
+    local_names: Vec<String>,
+    /// Explicitly configured public origins (`--public-url` / `ZORI_PUBLIC_URL`).
+    public_urls: Vec<PublicUrl>,
 }
 
 const LOOPBACK_NAMES: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
+const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
+const X_FRAME_OPTIONS: HeaderName = HeaderName::from_static("x-frame-options");
+const REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
 impl AllowedHosts {
     /// Derive the allow-set from what the server actually bound. Loopback
-    /// names are always in the set (even a LAN bind should still answer to
-    /// `localhost` on the same machine); a non-loopback bind adds exactly
-    /// its own address.
+    /// names are always in the set; a concrete non-loopback bind adds its own
+    /// address.
+    #[cfg(test)]
     pub(super) fn for_bind(bind: SocketAddr) -> Self {
-        let mut names: Vec<String> = LOOPBACK_NAMES.iter().map(|s| s.to_string()).collect();
-        names.push(bind.ip().to_string());
-        names.sort();
-        names.dedup();
-        AllowedHosts { names }
+        Self::for_bind_and_public(bind, &[])
     }
 
-    /// Test a raw `Host` header value ("127.0.0.1:8787", "[::1]:9000", …).
+    /// Derive the allow-set from the bound socket plus any configured
+    /// `--public-url` origins.
+    pub(super) fn for_bind_and_public(bind: SocketAddr, public_urls: &[PublicUrl]) -> Self {
+        let mut local_names: Vec<String> = LOOPBACK_NAMES.iter().map(|s| s.to_string()).collect();
+        if !bind.ip().is_unspecified() {
+            local_names.push(bind.ip().to_string());
+        }
+        local_names.sort();
+        local_names.dedup();
+        AllowedHosts {
+            local_names,
+            public_urls: public_urls.to_vec(),
+        }
+    }
+
+    /// Test a raw `Host` header value ("127.0.0.1:8787", "[::1]:9000", "zori.example.com", …).
     pub(super) fn allows_host(&self, host: &str) -> bool {
-        self.names.iter().any(|n| n == &normalize_host(host))
+        let norm = normalize_host(host);
+        if norm.is_empty() {
+            return false;
+        }
+        self.local_names.iter().any(|n| n == &norm)
+            || self.public_urls.iter().any(|u| u.host() == norm)
     }
 
-    /// Test a raw `Origin` header value ("http://127.0.0.1:8787"). Only ever
-    /// called on POST or PATCH; `null` (sandboxed/file contexts) is foreign and fails.
+    /// Test a raw `Origin` header value ("http://127.0.0.1:8787", "https://zori.example.com").
+    /// Called on state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`).
+    /// `null` (sandboxed/file contexts) is foreign and fails. Public URLs match
+    /// scheme + host + canonical port so an `https://` public origin rejects
+    /// downgraded `http://` origins.
     pub(super) fn allows_origin(&self, origin: &str) -> bool {
-        let Some(rest) = origin.split_once("://").map(|(_, r)| r) else {
+        let Some((scheme, rest)) = origin.split_once("://") else {
             return false;
         };
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return false;
+        }
         let authority = rest.split('/').next().unwrap_or("");
-        self.names.iter().any(|n| n == &normalize_host(authority))
+        let host = normalize_host(authority);
+        if self.local_names.iter().any(|n| n == &host) {
+            return true;
+        }
+        if let Ok(parsed) = PublicUrl::parse(origin) {
+            return self
+                .public_urls
+                .iter()
+                .any(|u| u.origin() == parsed.origin());
+        }
+        false
     }
 }
 
@@ -77,15 +113,17 @@ pub(super) fn normalize_host(value: &str) -> String {
 }
 
 /// Review F10: outermost layer on every route. A `Host` we did not derive
-/// from the bind is a 400 (the request is not addressed to us at all —
-/// typically a rebinding attempt); a foreign `Origin` on a state-changing
-/// POST or PATCH is a 403. Reads are never Origin-checked, so the SSE event stream
-/// (`GET /api/runs/:id/events`) and normal navigation are unaffected.
+/// from the bind or `--public-url` is a 400 (rebinding / misconfigured proxy);
+/// a foreign `Origin` or `Sec-Fetch-Site: cross-site` on a state-changing
+/// request (`POST`, `PUT`, `PATCH`, `DELETE`) is a 403. Reads are never
+/// Origin-checked, so SSE (`GET /api/runs/:id/events`) and normal navigation
+/// are unaffected. Also stamps baseline security headers on every response.
 pub(super) async fn boundary_guard(
     State(state): State<std::sync::Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    let is_api = req.uri().path().starts_with("/api/");
     let host = req
         .headers()
         .get(HOST)
@@ -93,21 +131,69 @@ pub(super) async fn boundary_guard(
         .map(str::to_string);
     match host {
         Some(h) if state.allowed_hosts.allows_host(&h) => {}
-        Some(_) => return deny(StatusCode::BAD_REQUEST, "Host not allowed"),
-        None => return deny(StatusCode::BAD_REQUEST, "missing Host header"),
+        Some(_) => {
+            return with_security_headers(deny(StatusCode::BAD_REQUEST, "Host not allowed"), is_api)
+        }
+        None => {
+            return with_security_headers(
+                deny(StatusCode::BAD_REQUEST, "missing Host header"),
+                is_api,
+            )
+        }
     }
-    if matches!(*req.method(), Method::POST | Method::PATCH) {
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
         if let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
             if !state.allowed_hosts.allows_origin(origin) {
-                return deny(StatusCode::FORBIDDEN, "Origin not allowed");
+                return with_security_headers(
+                    deny(StatusCode::FORBIDDEN, "Origin not allowed"),
+                    is_api,
+                );
+            }
+        }
+        if let Some(site) = req
+            .headers()
+            .get(&SEC_FETCH_SITE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if site.trim().eq_ignore_ascii_case("cross-site") {
+                return with_security_headers(
+                    deny(StatusCode::FORBIDDEN, "Cross-site request not allowed"),
+                    is_api,
+                );
             }
         }
     }
-    tokio::select! {
+    let response = tokio::select! {
         biased;
         _ = state.shutdown.fired() => deny(StatusCode::SERVICE_UNAVAILABLE, "console is shutting down"),
         response = next.run(req) => response,
+    };
+    with_security_headers(response, is_api)
+}
+
+fn with_security_headers(
+    mut resp: axum::response::Response,
+    is_api: bool,
+) -> axum::response::Response {
+    let headers = resp.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    if is_api {
+        headers
+            .entry(CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
     }
+    resp
 }
 
 /// Plain-text rejection with a short reason, per the review: the body must

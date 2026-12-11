@@ -14,6 +14,7 @@ export let S = {
   hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
   huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null, fleetTab: 'models',
   settings: null, settingsLoading: false, settingsError: null,
+  auth: { checked: false, enabled: false, authenticated: true, has_password: true, reason: null },
   version: null, updating: false,
   chat: null, chatSnap: null, plannerPick: null,
   sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
@@ -34,13 +35,106 @@ export function useStore() {
 }
 
 // ── api ────────────────────────────────────────────────────────────────────
+function parseApiError(text, status, statusText) {
+  if (text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.error === 'string' && parsed.error) return parsed.error;
+    } catch { /* plain text response */ }
+    return text.replace(/^"|"$/g, '');
+  }
+  return `${status} ${statusText}`;
+}
+let runsTimer = null, versionTimer = null;
+function stopBackground() {
+  closeStream();
+  if (chatEs) { chatEs.close(); chatEs = null; }
+  if (runsTimer != null) { clearInterval(runsTimer); runsTimer = null; }
+  if (versionTimer != null) { clearInterval(versionTimer); versionTimer = null; }
+}
+export function handleUnauthorized(reason = 'Session expired — sign in again.') {
+  stopBackground();
+  set({
+    conn: 'idle',
+    auth: {
+      checked: true,
+      enabled: true,
+      authenticated: false,
+      has_password: S.auth?.has_password !== false,
+      reason,
+    },
+  });
+}
 export async function api(path, body, method) {
   const r = await fetch(path, body === undefined && !method ? undefined : {
     method: method || 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}),
   });
   const text = await r.text();
-  if (!r.ok) throw new Error(text.replace(/^"|"$/g, '') || `${r.status} ${r.statusText}`);
+  if (r.status === 401 && path !== '/api/auth/login') {
+    handleUnauthorized('Session expired — sign in again.');
+  }
+  if (!r.ok) throw new Error(parseApiError(text, r.status, r.statusText));
   return text ? JSON.parse(text) : null;
+}
+export async function checkAuth() {
+  try {
+    const r = await fetch('/api/auth/status', { cache: 'no-store' });
+    if (!r.ok) {
+      const fallback = { checked: true, enabled: false, authenticated: true, has_password: true, reason: null };
+      set({ auth: fallback });
+      return fallback;
+    }
+    const data = await r.json();
+    const next = {
+      checked: true,
+      enabled: !!data.enabled,
+      authenticated: !data.enabled || !!data.authenticated,
+      has_password: data.has_password !== false,
+      reason: S.auth?.reason || null,
+    };
+    set({ auth: next });
+    return next;
+  } catch {
+    const fallback = { checked: true, enabled: false, authenticated: true, has_password: true, reason: null };
+    set({ auth: fallback });
+    return fallback;
+  }
+}
+export async function login(password) {
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(parseApiError(text, r.status, r.statusText));
+  set({
+    auth: { checked: true, enabled: true, authenticated: true, has_password: true, reason: null },
+  });
+  await boot({ skipAuthCheck: true });
+  return true;
+}
+export async function logout() {
+  stopBackground();
+  try { await fetch('/api/auth/logout', { method: 'POST' }); } catch { /* clear client state anyway */ }
+  set({
+    runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
+    drafts: {}, pos: {}, spark: {}, logs: [],
+    hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, pipelines: [],
+    huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null,
+    settings: null, settingsLoading: false, settingsError: null,
+    chat: null, chatSnap: null, sel: [], selEdge: null,
+    analysis: null, analysisData: null, analysisError: null,
+    derby: null, derbyData: null, derbyError: null, derbyPatches: {},
+    palette: null, quick: null, inbox: false,
+    auth: {
+      checked: true,
+      enabled: true,
+      authenticated: false,
+      has_password: S.auth?.has_password !== false,
+      reason: 'Signed out.',
+    },
+  });
 }
 let toastT;
 export function toast(text, kind = 'info') {
@@ -115,19 +209,26 @@ export const proposalStatus = (p) => (p.valid ? 'ready' : 'needs a fix');
 export const urgent = () => attention().filter((a) => a.kind === 'question' || (a.kind === 'failed' && !a.node.optional)).length;
 
 // ── bootstrapping ──────────────────────────────────────────────────────────
-export async function boot() {
+export async function boot({ skipAuthCheck = false } = {}) {
+  if (!skipAuthCheck) {
+    const auth = await checkAuth();
+    if (auth.enabled && !auth.authenticated) return;
+  }
   const [harnesses, fleet, settings] = await Promise.all([
     api('/api/harnesses').catch((e) => (fail(e), [])),
     api('/api/fleet').catch((e) => (fail(e), { models: [] })),
     api('/api/settings').catch((e) => { set({ settingsError: e.message }); fail(e); return null; }),
   ]);
+  if (S.auth?.enabled && !S.auth.authenticated) return;
   set({ harnesses, ...fleetState(fleet), settings, hostLoaded: true });
   await refreshRuns();
   refreshPipelines();
   watchVersion();
-  setInterval(refreshRuns, 5000);
-  setInterval(watchVersion, 10 * 60 * 1000);
-  const want = new URLSearchParams(location.hash.slice(1)).get('run');
+  if (runsTimer != null) clearInterval(runsTimer);
+  if (versionTimer != null) clearInterval(versionTimer);
+  runsTimer = setInterval(refreshRuns, 5000);
+  versionTimer = setInterval(watchVersion, 10 * 60 * 1000);
+  const want = typeof location !== 'undefined' ? new URLSearchParams(location.hash.slice(1)).get('run') : null;
   const runs = S.runs.filter((r) => !r.chat_title);
   if (want) openRun(want);
   else if (runs[0]?.status === 'running') openRun(runs[0].run_id);
@@ -272,7 +373,14 @@ export async function openRun(id) {
   es = new EventSource(`/api/runs/${enc(id)}/events`);
   es.addEventListener('state', (ev) => onSnapshot(id, JSON.parse(ev.data)));
   es.onopen = () => set({ conn: 'live' });
-  es.onerror = () => set({ conn: 'reconnecting' });
+  es.onerror = () => {
+    set({ conn: 'reconnecting' });
+    if (S.auth?.enabled) {
+      checkAuth().then((st) => {
+        if (st.enabled && !st.authenticated) handleUnauthorized('Session expired — sign in again.');
+      });
+    }
+  };
 }
 async function onSnapshot(id, snap) {
   if (S.runId !== id) return;
@@ -373,7 +481,8 @@ export function fetchPatch(node, arm) {
   if (patchRequests.has(url)) return patchRequests.get(url);
   const request = fetch(url).then(async (response) => {
     const text = await response.text();
-    if (!response.ok) throw new Error(text || response.statusText);
+    if (response.status === 401) handleUnauthorized('Session expired — sign in again.');
+    if (!response.ok) throw new Error(parseApiError(text, response.status, response.statusText));
     return { text };
   }).catch((error) => ({ error: error.message })).then((patch) => {
     if (patchRequests.get(url) === request) {
@@ -638,6 +747,13 @@ export function openChat(id) {
   if (!id) return;
   chatEs = new EventSource(`/api/runs/${enc(id)}/events`);
   chatEs.addEventListener('state', (ev) => S.chat === id && set({ chatSnap: JSON.parse(ev.data) }));
+  chatEs.onerror = () => {
+    if (S.auth?.enabled) {
+      checkAuth().then((st) => {
+        if (st.enabled && !st.authenticated) handleUnauthorized('Session expired — sign in again.');
+      });
+    }
+  };
 }
 function patchLocalProposal(p, patch) {
   const chat = S.chatSnap?.nodes?.chat;

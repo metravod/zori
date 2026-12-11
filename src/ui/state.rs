@@ -54,8 +54,11 @@ pub struct AppState {
     /// id with different listing commands share a stale cached list.
     pub(super) models_cache: Mutex<HashMap<ModelsCacheKey, (u64, crate::models::ModelList)>>,
     /// Review F10: the Host/Origin allow-set derived from the bound address
-    /// at startup; see [`boundary_guard`].
+    /// and any `--public-url` origins at startup; see [`boundary_guard`].
     pub(super) allowed_hosts: AllowedHosts,
+    /// Optional console authentication (Argon2id password + HMAC session
+    /// cookies + SHA-256 Bearer tokens); see [`crate::auth`] and [`super::auth`].
+    pub(super) auth: crate::auth::RuntimeAuth,
     /// The console's own release state and the restart an update asks for;
     /// see [`super::version`].
     pub(super) update: super::version::Updater,

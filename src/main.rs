@@ -74,6 +74,12 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Configure console authentication (password, sessions, Bearer tokens)
+    /// stored in ~/.zori/auth.json.
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
     /// Serve the interactive console: run a flow (or none) and steer its
     /// agents live from a browser at the printed URL.
     Ui {
@@ -83,15 +89,70 @@ enum Command {
         /// Override/add a flow input for the initial flow, e.g. --input prompt="…".
         #[arg(long = "input", value_parser = parse_kv)]
         inputs: Vec<(String, String)>,
-        /// Address:port to bind. Local only by default; the console has no auth.
+        /// Address:port to bind. Loopback only by default; non-loopback binds
+        /// require configured auth (`zori auth set-password`) unless `--no-auth`.
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
+        /// Public origin served by a reverse proxy or tunnel, e.g.
+        /// `https://zori.example.com` (repeatable; also reads `ZORI_PUBLIC_URL`).
+        /// Adds the host/origin to the allowlist, marks cookies `Secure` for
+        /// `https://`, and requires authentication.
+        #[arg(long = "public-url")]
+        public_urls: Vec<String>,
+        /// Trust `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP` and
+        /// `X-Forwarded-Proto` from a reverse proxy in front of `zori ui`
+        /// (also reads `ZORI_TRUST_PROXY=1`).
+        #[arg(long)]
+        trust_proxy: bool,
+        /// Explicitly disable console authentication (escape hatch for private
+        /// networks such as LAN/Tailscale).
+        #[arg(long)]
+        no_auth: bool,
         /// Directory holding each run's state.json, artifacts and sessions.
         #[arg(long, default_value = "zori-runs")]
         runs_root: PathBuf,
         /// Directory the flow builder saves its YAML to (created if missing).
         #[arg(long, default_value = "zori-flows")]
         flows_root: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Set or replace the console sign-in password (stored as an Argon2id hash
+    /// in ~/.zori/auth.json) and revoke existing browser sessions.
+    SetPassword {
+        /// Read the password from a single line of stdin instead of prompting
+        /// interactively.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Show whether console authentication is configured and active.
+    Status,
+    /// Rotate the session signing key, signing out all active browser sessions.
+    Revoke,
+    /// Remove ~/.zori/auth.json, disabling file-backed console authentication.
+    Disable,
+    /// Manage API / Bearer tokens (`Authorization: Bearer <token>`).
+    Token {
+        #[command(subcommand)]
+        action: AuthTokenCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthTokenCommand {
+    /// Create a named Bearer token and print it once.
+    Create {
+        /// Short label for this token (e.g. `cli`, `ci`, `phone`).
+        name: String,
+    },
+    /// List configured Bearer tokens (ids, names, creation times).
+    List,
+    /// Revoke a Bearer token by id or unique name.
+    Revoke {
+        /// Token id (`tok_...`) or unique name.
+        target: String,
     },
 }
 
@@ -267,17 +328,47 @@ async fn real() -> Result<()> {
             run_in_terminal(flow, plan, path, &inputs, interactive).await
         }
         Command::Update { check, force } => zori::update::run(check, force),
+        Command::Auth { action } => run_auth(action),
         Command::Ui {
             flow,
             inputs,
             bind,
+            public_urls,
+            trust_proxy,
+            no_auth,
             runs_root,
             flows_root,
         } => {
             let addr: SocketAddr = bind.parse().with_context(|| {
                 format!("invalid --bind '{bind}' (want ADDR:PORT, e.g. 127.0.0.1:8787)")
             })?;
-            zori::ui::start(addr, runs_root, flows_root, flow, inputs).await
+            let mut raw_public = public_urls;
+            if let Ok(env_urls) = std::env::var("ZORI_PUBLIC_URL") {
+                for entry in env_urls.split(',') {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() {
+                        raw_public.push(trimmed.to_string());
+                    }
+                }
+            }
+            let parsed_public = raw_public
+                .iter()
+                .map(|raw| zori::auth::PublicUrl::parse(raw))
+                .collect::<Result<Vec<_>>>()?;
+            let env_trust_proxy = std::env::var("ZORI_TRUST_PROXY").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+            zori::ui::start(zori::ui::UiOptions {
+                bind: addr,
+                runs_root,
+                flows_root,
+                initial_flow: flow,
+                initial_inputs: inputs,
+                public_urls: parsed_public,
+                trust_proxy: trust_proxy || env_trust_proxy,
+                no_auth,
+            })
+            .await
         }
     }
 }
@@ -523,4 +614,192 @@ fn read_terminal_line(
         input.read_line(&mut line)?;
     }
     Ok(line)
+}
+
+fn run_auth(action: AuthCommand) -> Result<()> {
+    let path = zori::auth::store_path();
+    match action {
+        AuthCommand::SetPassword { password_stdin } => {
+            let password = if password_stdin {
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                line.trim_end_matches(['\r', '\n']).to_string()
+            } else {
+                if !io::stdin().is_terminal() {
+                    anyhow::bail!(
+                        "stdin is not a terminal; pass --password-stdin to set the password non-interactively"
+                    );
+                }
+                let first = read_secret_line(&format!(
+                    "New console password (min {} chars): ",
+                    zori::auth::MIN_PASSWORD_LEN
+                ))?;
+                let second = read_secret_line("Confirm password: ")?;
+                if first != second {
+                    anyhow::bail!("passwords do not match");
+                }
+                first
+            };
+            zori::auth::set_password(&path, &password)?;
+            println!("saved console password to {}", path.display());
+            println!("all existing browser sessions were revoked; restart `zori ui` if it is already running.");
+            Ok(())
+        }
+        AuthCommand::Status => {
+            let file = zori::auth::load_store(&path)?;
+            let env = zori::auth::AuthEnv::from_process();
+            let file_pw = file
+                .as_ref()
+                .and_then(|s| s.password_hash.as_ref())
+                .is_some();
+            let env_pw = env.password_hash.is_some() || env.password.is_some();
+            let file_tokens = file.as_ref().map(|s| s.tokens.len()).unwrap_or(0);
+            let env_tokens = usize::from(env.token.is_some());
+            let active = file_pw || env_pw || file_tokens > 0 || env_tokens > 0;
+
+            println!("auth:     {}", if active { "enabled" } else { "disabled" });
+            println!(
+                "store:    {} ({})",
+                path.display(),
+                if file.is_some() {
+                    "present"
+                } else {
+                    "not found"
+                }
+            );
+            let pw_desc = match (env_pw, file_pw) {
+                (true, _) => "configured (env override)",
+                (false, true) => "configured (file)",
+                (false, false) => "not set",
+            };
+            println!("password: {pw_desc}");
+            println!(
+                "tokens:   {} total ({file_tokens} in file, {env_tokens} via ZORI_AUTH_TOKEN)",
+                file_tokens + env_tokens
+            );
+            Ok(())
+        }
+        AuthCommand::Revoke => {
+            if zori::auth::revoke_sessions(&path)? {
+                println!("rotated session signing key in {}", path.display());
+                println!("all existing browser sessions are invalidated once `zori ui` restarts.");
+            } else {
+                println!(
+                    "no auth file found at {} — nothing to revoke.",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        AuthCommand::Disable => {
+            if zori::auth::disable_auth(&path)? {
+                println!("removed {}", path.display());
+            } else {
+                println!(
+                    "no auth file found at {} — already disabled.",
+                    path.display()
+                );
+            }
+            let env = zori::auth::AuthEnv::from_process();
+            if env.password_hash.is_some() || env.password.is_some() || env.token.is_some() {
+                eprintln!(
+                    "note: ZORI_AUTH_* environment variables are still set in this shell and will keep auth active."
+                );
+            }
+            Ok(())
+        }
+        AuthCommand::Token { action } => match action {
+            AuthTokenCommand::Create { name } => {
+                let (raw, rec) = zori::auth::add_token(&path, &name)?;
+                println!("created token '{}' ({})", rec.name, rec.id);
+                println!("secret (shown once — store it now):\n  {raw}");
+                println!(
+                    "\nuse with:\n  curl -H \"Authorization: Bearer {raw}\" http://127.0.0.1:8787/api/runs"
+                );
+                println!("restart `zori ui` if it is already running.");
+                Ok(())
+            }
+            AuthTokenCommand::List => {
+                let Some(store) = zori::auth::load_store(&path)? else {
+                    println!("no tokens configured ({} not found).", path.display());
+                    return Ok(());
+                };
+                if store.tokens.is_empty() {
+                    println!("no API tokens in {}.", path.display());
+                    return Ok(());
+                }
+                for tok in &store.tokens {
+                    println!(
+                        "  {:<14} {:<24} created={}",
+                        tok.id, tok.name, tok.created_at
+                    );
+                }
+                Ok(())
+            }
+            AuthTokenCommand::Revoke { target } => {
+                if let Some(removed) = zori::auth::revoke_token(&path, &target)? {
+                    println!("revoked token '{}' ({})", removed.name, removed.id);
+                    println!("restart `zori ui` if it is already running.");
+                } else {
+                    anyhow::bail!("no token matching '{target}' found in {}", path.display());
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+#[cfg(unix)]
+fn read_secret_line(prompt: &str) -> Result<String> {
+    use std::os::fd::AsRawFd;
+    let stdin = io::stdin();
+    let fd = stdin.as_raw_fd();
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+        anyhow::bail!(
+            "could not read terminal attributes (pass --password-stdin for non-interactive use)"
+        );
+    }
+    struct Restore(i32, libc::termios);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                libc::tcsetattr(self.0, libc::TCSANOW, &self.1);
+            }
+        }
+    }
+    let mut no_echo = orig;
+    no_echo.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        anyhow::bail!("could not disable terminal echo");
+    }
+    let _restore = Restore(fd, orig);
+
+    {
+        let mut stderr = io::stderr().lock();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+    }
+    let mut line = String::new();
+    let n = stdin.read_line(&mut line)?;
+    eprintln!();
+    if n == 0 {
+        anyhow::bail!("aborted (EOF)");
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+#[cfg(not(unix))]
+fn read_secret_line(prompt: &str) -> Result<String> {
+    {
+        let mut stderr = io::stderr().lock();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+    }
+    let mut line = String::new();
+    let n = io::stdin().read_line(&mut line)?;
+    if n == 0 {
+        anyhow::bail!("aborted (EOF)");
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }

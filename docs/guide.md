@@ -94,9 +94,77 @@ zori ui --bind 127.0.0.1:9000 --runs-root zori-runs --flows-root zori-flows
 
 `zori ui` takes no flow and still works — it opens an empty canvas and reloads
 every prior run under `--runs-root` (`zori-runs`). It binds local-only by
-default and has **no auth**, so keep `--bind` on `127.0.0.1` unless you front it
-yourself. `--flows-root` (`zori-flows`, created if missing) is where saved
-pipelines live.
+default; exposing it via `--public-url` or a non-loopback `--bind` requires
+configured authentication (`zori auth set-password`, env credentials, or an
+explicit `--no-auth` escape hatch for private networks). `--flows-root`
+(`zori-flows`, created if missing) is where saved pipelines live.
+
+### Console authentication and remote access
+
+Because the console can launch local CLI agents, keep it on `127.0.0.1` without
+auth, or enable built-in authentication and terminate HTTPS in front of it:
+
+```bash
+# 1. Store an Argon2id password hash + session signing key in ~/.zori/auth.json (0600)
+zori auth set-password
+
+# 2. Start the console on loopback, allowing your HTTPS public origin
+zori ui --public-url https://zori.example.com --trust-proxy
+```
+
+Once auth is configured (in `~/.zori/auth.json` or via env), **every** `/api/*`
+endpoint — including SSE streams (`/api/runs/:id/events`) and loopback calls
+from a local reverse proxy — requires either a signed `HttpOnly; SameSite=Lax`
+session cookie (valid 30 days, survives restarts and one-click updates) or an
+`Authorization: Bearer <token>` header. Login attempts are protected by
+bounded Argon2id concurrency and progressive per-IP + global rate limiting.
+
+**Auth CLI & environment overrides:**
+
+```bash
+zori auth set-password [--password-stdin]   # set/change password & revoke browser sessions
+zori auth status                            # show active auth state (never prints secrets)
+zori auth revoke                            # rotate session key (sign out all browsers)
+zori auth disable                           # remove ~/.zori/auth.json
+zori auth token create <name>               # generate a Bearer token (printed once)
+zori auth token list                        # list token ids, names, timestamps
+zori auth token revoke <id-or-name>         # revoke a Bearer token
+```
+
+For headless or systemd deployments, environment variables override the file:
+`ZORI_AUTH_PASSWORD_HASH` (Argon2id PHC string), `ZORI_AUTH_PASSWORD`,
+`ZORI_AUTH_TOKEN`, `ZORI_AUTH_SESSION_SECRET`, `ZORI_PUBLIC_URL`
+(comma-separated), and `ZORI_TRUST_PROXY=1`.
+
+**HTTPS reverse proxy / tunnel recipes:**
+
+- **Caddy** (VPS + domain — automatic Let's Encrypt HTTPS, SSE streaming works out of the box):
+  ```caddyfile
+  zori.example.com {
+      reverse_proxy 127.0.0.1:8787 {
+          flush_interval -1
+      }
+  }
+  ```
+- **Cloudflare Tunnel** (home server / behind NAT — no open ports, instant HTTPS):
+  ```bash
+  # Point your tunnel hostname (e.g. zori.example.com) to http://127.0.0.1:8787
+  cloudflared tunnel run <tunnel-name>
+  zori ui --public-url https://zori.example.com --trust-proxy
+  ```
+- **nginx** (disable buffering so live SSE snapshots stream immediately):
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:8787;
+      proxy_http_version 1.1;
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_buffering off;
+      proxy_cache off;
+      proxy_read_timeout 3600s;
+  }
+  ```
 
 The console is laid out like an IDE: the graph canvas sits in the middle and
 tool-window buttons on the edges open panels (click again to close, drag a

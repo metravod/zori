@@ -443,3 +443,94 @@ tasks:
     assert!(stdout.contains("1 done, 0 failed, 0 skipped"), "{stdout}");
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
 }
+
+#[tokio::test]
+async fn auth_cli_lifecycle_and_public_url_exposure_guard() {
+    let fixture = RunFixture::new();
+    let home = fixture.root.join("home");
+    std::fs::create_dir(&home).unwrap();
+
+    let run_zori = |args: &[&str], stdin_data: Option<&str>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+        cmd.current_dir(&fixture.root)
+            .env("HOME", &home)
+            .env_remove("ZORI_AUTH_PASSWORD")
+            .env_remove("ZORI_AUTH_PASSWORD_HASH")
+            .env_remove("ZORI_AUTH_TOKEN")
+            .env_remove("ZORI_PUBLIC_URL")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(input) = stdin_data {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+        }
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Without auth configured, exposing --public-url refuses to start.
+    let port = free_port();
+    let refused = run_zori(
+        &[
+            "ui",
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--public-url",
+            "https://zori.example.com",
+        ],
+        None,
+    );
+    assert!(!refused.status.success(), "must refuse naked --public-url");
+    let refused_err = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        refused_err.contains("zori auth set-password"),
+        "{refused_err}"
+    );
+
+    // 2. Set password via --password-stdin, verify status, create/list/revoke token, revoke, disable.
+    let set_pw = run_zori(
+        &["auth", "set-password", "--password-stdin"],
+        Some("horse-battery-staple\n"),
+    );
+    assert!(
+        set_pw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_pw.stderr)
+    );
+    let status = run_zori(&["auth", "status"], None);
+    let status_out = String::from_utf8(status.stdout).unwrap();
+    assert!(status_out.contains("auth:     enabled"), "{status_out}");
+    assert!(
+        status_out.contains("password: configured (file)"),
+        "{status_out}"
+    );
+
+    let created = run_zori(&["auth", "token", "create", "phone"], None);
+    assert!(created.status.success());
+    let created_out = String::from_utf8(created.stdout).unwrap();
+    assert!(created_out.contains("zori_"), "{created_out}");
+
+    let listed = run_zori(&["auth", "token", "list"], None);
+    let listed_out = String::from_utf8(listed.stdout).unwrap();
+    assert!(listed_out.contains("phone"), "{listed_out}");
+
+    let revoked_tok = run_zori(&["auth", "token", "revoke", "phone"], None);
+    assert!(revoked_tok.status.success());
+
+    let revoked_sess = run_zori(&["auth", "revoke"], None);
+    assert!(revoked_sess.status.success());
+
+    let disabled = run_zori(&["auth", "disable"], None);
+    assert!(disabled.status.success());
+    let after = run_zori(&["auth", "status"], None);
+    let after_out = String::from_utf8(after.stdout).unwrap();
+    assert!(after_out.contains("auth:     disabled"), "{after_out}");
+}

@@ -63,6 +63,7 @@ use crate::config::{Flow, Task};
 use crate::runner::{plan, TrackedRun};
 use crate::state::{Emitter, RunState, TaskStatus};
 
+mod auth;
 mod catalog;
 mod chat;
 mod compare;
@@ -77,6 +78,7 @@ mod spec;
 mod state;
 mod version;
 
+use auth::{auth_guard, auth_login, auth_logout, auth_status, validate_exposure_policy};
 use catalog::{
     get_fleet, harness_models, harnesses, list_flows, list_skills, open_flow, planner_catalog,
     put_fleet,
@@ -100,7 +102,7 @@ use derby::get_derby;
 use guard::normalize_host;
 use guard::{boundary_guard, AllowedHosts};
 use proposal::{place_proposal, reject_proposal, run_proposal};
-pub use router::start;
+pub use router::{start, UiOptions};
 use runs::{boot, events, get_run, list_runs, load_existing_runs, spawn_persister, transcript};
 #[cfg(test)]
 use runs::{load_run, manifest_run_inputs};

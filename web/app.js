@@ -1,7 +1,8 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
+import { Login, authGateState } from './auth.js';
 import { Analysis } from './compare.js';
 import { Derby } from './derby.js';
-import { S, set, closeAnalysis, closeDerby, useStore, boot, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { S, set, closeAnalysis, closeDerby, useStore, boot, logout, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
 import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, clock } from './icons.js';
@@ -94,6 +95,7 @@ function Top({ s }) {
     <span class="menu-wrap"><button class=${'btn need' + (q ? ' hot' : '')} onClick=${() => set({ inbox: !s.inbox })}><${Icon} n="user" s=${13} /> ${u} need you <${Icon} n="chevD" s=${11} /></button>
       ${s.inbox && html`<div class="dropdown" onPointerLeave=${() => set({ inbox: false })}><div class="dd-h"><${Icon} n="inbox" s=${13} /> Attention inbox (${u})</div><${InboxList} s=${s} /></div>`}</span>
     <button class="btn kbd-btn" onClick=${() => set({ palette: '' })}><kbd>⌘K</kbd> Commands</button>
+    ${s.auth?.enabled && s.auth.authenticated && html`<button class="btn" title="Sign out" onClick=${logout}><${Icon} n="logout" s=${12} /> Sign out</button>`}
     ${showPicker && html`<${FolderPicker} cwd=${cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setShowPicker(false)} />`}
   </header>`;
 }
@@ -148,6 +150,7 @@ function Palette({ s }) {
     { label: 'Rerun stale', icon: 'refresh', run: rerunStale },
     { label: 'Fit graph to view', icon: 'fit', hint: 'F', run: fitView },
     { label: 'Undo', icon: 'undo', hint: '⌘Z', run: undoLast },
+    ...(s.auth?.enabled && s.auth.authenticated ? [{ label: 'Sign out', icon: 'logout', run: logout }] : []),
     ...ALL.map((t) => ({ label: `Toggle ${t.title}`, icon: t.id, hint: `⌥${t.k}`, run: () => toggle(t.side, t.id) })),
     ...nodes().map((n) => ({ label: `Go to node: ${n.id}`, icon: 'node', run: () => focusNode(n.id) })),
     ...s.runs.filter((r) => !r.chat_title).slice(0, 20).map((r) => ({ label: `Open run: ${r.flow_name} (${r.status})`, icon: 'runs', run: () => import('./store.js').then((m) => m.openRun(r.run_id)) })),
@@ -170,6 +173,9 @@ function App() {
   useEffect(() => { const u = urgent(); const name = s.snap?.flow_name || s.flow.name; document.title = u ? `(${u}) zori · ${name}` : `zori · ${name}`; });
   useEffect(() => { const t = setInterval(() => S.snap?.status === 'running' && set({}), 1000); return () => clearInterval(t); }, []);
   useEffect(() => { if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true); }, [s.settings?.default_cwd]);
+  const gate = authGateState(s.auth);
+  if (gate === 'checking') return html`<div class="auth-screen"><div class="logo">ZORI<i /></div></div>`;
+  if (gate === 'login') return html`<${Login} s=${s} />`;
   if (s.narrow) return html`<${Phone} s=${s} parts=${PHONE_PARTS} />`;
   return html`<div class=${'app' + (s.drag ? ' dragging' : '')}>
     <${Top} s=${s} />
@@ -195,6 +201,7 @@ function App() {
 }
 
 addEventListener('keydown', (e) => {
+  if (authGateState(S.auth) !== 'ready') return;
   if (S.analysis && (!S.narrow || phoneTop(S.m)?.v === 'analysis')) {
     if (e.key === 'Escape') { e.preventDefault(); S.narrow ? phoneBack() : closeAnalysis(); }
     return;

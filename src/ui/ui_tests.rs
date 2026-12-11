@@ -557,6 +557,7 @@ async fn corrected_model_rejoins_the_active_level_before_the_join() {
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
         update: Default::default(),
     });
     let mut flow = spec(
@@ -643,6 +644,7 @@ async fn manual_reruns_overlap_and_live_nodes_use_the_same_slots() {
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
         update: Default::default(),
     });
     let mut flow = spec(
@@ -790,6 +792,7 @@ tasks:
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
         update: Default::default(),
     });
     let id = load_run(state.clone(), &run_dir).await.unwrap();
@@ -862,6 +865,7 @@ tasks:
         flows_root: dir.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
         update: Default::default(),
     });
 
@@ -1160,6 +1164,7 @@ async fn live_patch_adds_wires_and_removes_nodes() {
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
         update: Default::default(),
     });
     let mut flow = spec(
@@ -1334,6 +1339,7 @@ async fn rerun_fix_persists_to_the_run_owned_flow_file_across_a_restart() {
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
         update: Default::default(),
     });
     let mut flow = spec(&format!(
@@ -1458,6 +1464,7 @@ tasks:
         flows_root: flows.clone(),
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
         update: Default::default(),
     });
     // A second console pointed at this root cannot recover a live owner's run.
@@ -1506,4 +1513,266 @@ async fn harnesses_endpoint_advertises_permission_modes() {
             "{id} should omit permission_modes"
         );
     }
+}
+
+#[test]
+fn exposure_policy_blocks_naked_public_or_non_loopback_binds() {
+    let lo: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+    let lan: SocketAddr = "0.0.0.0:8787".parse().unwrap();
+    let pub_urls = vec![crate::auth::PublicUrl::parse("https://zori.example.com").unwrap()];
+
+    // Loopback without public_url and without auth stays friction-free.
+    assert!(validate_exposure_policy(lo, &[], false, false).is_ok());
+    // Non-loopback or --public-url without auth is refused by default.
+    assert!(validate_exposure_policy(lan, &[], false, false).is_err());
+    assert!(validate_exposure_policy(lo, &pub_urls, false, false).is_err());
+    // Explicit --no-auth escape hatch or enabled auth passes.
+    assert!(validate_exposure_policy(lan, &[], false, true).is_ok());
+    assert!(validate_exposure_policy(lo, &pub_urls, false, true).is_ok());
+    assert!(validate_exposure_policy(lo, &pub_urls, true, false).is_ok());
+    assert!(validate_exposure_policy(lan, &[], true, false).is_ok());
+}
+
+#[test]
+fn allowed_hosts_with_public_url_enforces_origin_scheme_and_ignores_wildcard_bind() {
+    let pub_urls = vec![
+        crate::auth::PublicUrl::parse("https://zori.example.com").unwrap(),
+        crate::auth::PublicUrl::parse("https://alt.example.com:8443").unwrap(),
+    ];
+    let hosts = AllowedHosts::for_bind_and_public("0.0.0.0:8787".parse().unwrap(), &pub_urls);
+
+    assert!(hosts.allows_host("zori.example.com"));
+    assert!(hosts.allows_host("ZORI.EXAMPLE.COM:443"));
+    assert!(hosts.allows_host("alt.example.com:8443"));
+    assert!(hosts.allows_host("localhost:8787"));
+    assert!(
+        !hosts.allows_host("0.0.0.0:8787"),
+        "wildcard bind IP must not be added to AllowedHosts"
+    );
+    assert!(!hosts.allows_host("evil.example"));
+
+    assert!(hosts.allows_origin("https://zori.example.com"));
+    assert!(hosts.allows_origin("https://zori.example.com:443"));
+    assert!(hosts.allows_origin("https://alt.example.com:8443"));
+    assert!(
+        !hosts.allows_origin("http://zori.example.com"),
+        "downgraded http:// origin must not match https:// public URL"
+    );
+    assert!(
+        !hosts.allows_origin("https://alt.example.com"),
+        "non-default port mismatch must be rejected"
+    );
+    assert!(!hosts.allows_origin("https://evil.example"));
+}
+
+#[test]
+fn client_ip_respects_trust_proxy_and_prevents_left_side_xff_spoofing() {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-forwarded-for", "1.1.1.1, 203.0.113.9".parse().unwrap());
+    headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+    let mut ext = axum::http::Extensions::new();
+    ext.insert(axum::extract::ConnectInfo::<SocketAddr>(
+        "127.0.0.1:54321".parse().unwrap(),
+    ));
+
+    // Without --trust-proxy, forwarded headers are ignored completely.
+    assert_eq!(auth::client_ip(&headers, &ext, false), "127.0.0.1");
+    // With --trust-proxy, right-most X-Forwarded-For entry wins over attacker's left-side spoof.
+    assert_eq!(auth::client_ip(&headers, &ext, true), "203.0.113.9");
+    // CF-Connecting-IP wins when Cloudflare Tunnel sets it.
+    headers.insert("cf-connecting-ip", "192.0.2.42".parse().unwrap());
+    assert_eq!(auth::client_ip(&headers, &ext, true), "192.0.2.42");
+}
+
+async fn spawn_test_server(state: Arc<AppState>) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router::build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    addr
+}
+
+fn test_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+#[tokio::test]
+async fn router_auth_enforces_cookie_bearer_logout_security_headers_and_rate_limit() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-ui-auth-router"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth_path = dir.join("auth.json");
+    crate::auth::set_password(&auth_path, "correct-horse-99").unwrap();
+    let (raw_token, _) = crate::auth::add_token(&auth_path, "cli").unwrap();
+    let pub_urls = vec![crate::auth::PublicUrl::parse("https://zori.example.com").unwrap()];
+    let runtime_auth =
+        crate::auth::RuntimeAuth::load(&auth_path, &crate::auth::AuthEnv::default(), true, true)
+            .unwrap();
+
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind_and_public(
+            "127.0.0.1:8787".parse().unwrap(),
+            &pub_urls,
+        ),
+        auth: runtime_auth,
+        update: Default::default(),
+    });
+    let addr = spawn_test_server(state).await;
+    let base = format!("http://{addr}");
+
+    tokio::task::spawn_blocking(move || {
+        let agent = test_http_agent();
+
+        // 1. Static UI shell and /api/auth/status remain public; protected API returns 401.
+        let index = agent.get(&format!("{base}/")).call().unwrap();
+        assert_eq!(index.status(), 200);
+        assert_eq!(index.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            index.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+
+        let mut status_resp = agent
+            .get(&format!("{base}/api/auth/status"))
+            .call()
+            .unwrap();
+        assert_eq!(status_resp.status(), 200);
+        assert_eq!(
+            status_resp.headers().get("cache-control").unwrap(),
+            "no-store"
+        );
+        let status_json: serde_json::Value =
+            serde_json::from_str(&status_resp.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(status_json["enabled"], true);
+        assert_eq!(status_json["authenticated"], false);
+        assert_eq!(status_json["has_password"], true);
+
+        let unauth_runs = agent.get(&format!("{base}/api/runs")).call().unwrap();
+        assert_eq!(unauth_runs.status(), 401);
+        assert!(unauth_runs.headers().get("www-authenticate").is_some());
+
+        // 2. Boundary guard rejects foreign Origin on PUT and cross-site Sec-Fetch-Site.
+        let bad_put = agent
+            .put(&format!("{base}/api/fleet"))
+            .header("Origin", "https://evil.example")
+            .header("Authorization", &format!("Bearer {raw_token}"))
+            .header("Content-Type", "application/json")
+            .send(json!({"models": []}).to_string())
+            .unwrap();
+        assert_eq!(bad_put.status(), 403);
+
+        let cross_site = agent
+            .post(&format!("{base}/api/auth/logout"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .send_empty()
+            .unwrap();
+        assert_eq!(cross_site.status(), 403);
+
+        // 3. Bearer token grants access to protected APIs (also over configured public Host).
+        let bearer_ok = agent
+            .get(&format!("{base}/api/runs"))
+            .header("Host", "zori.example.com")
+            .header("Authorization", &format!("Bearer {raw_token}"))
+            .call()
+            .unwrap();
+        assert_eq!(bearer_ok.status(), 200);
+
+        // 4. Wrong password returns 401; correct password returns 200 + HttpOnly Secure cookie.
+        let bad_login = agent
+            .post(&format!("{base}/api/auth/login"))
+            .header("X-Forwarded-For", "198.51.100.10")
+            .header("Content-Type", "application/json")
+            .send(json!({"password": "wrong-password"}).to_string())
+            .unwrap();
+        assert_eq!(bad_login.status(), 401);
+
+        let good_login = agent
+            .post(&format!("{base}/api/auth/login"))
+            .header("Host", "zori.example.com")
+            .header("Origin", "https://zori.example.com")
+            .header("X-Forwarded-For", "198.51.100.10")
+            .header("Content-Type", "application/json")
+            .send(json!({"password": "correct-horse-99"}).to_string())
+            .unwrap();
+        assert_eq!(good_login.status(), 200);
+        let set_cookie = good_login
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("zori_session="), "{set_cookie}");
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(set_cookie.contains("SameSite=Lax"), "{set_cookie}");
+        assert!(set_cookie.contains("Secure"), "{set_cookie}");
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 5. Cookie authenticates /api/runs and /api/auth/status.
+        let authed = agent
+            .get(&format!("{base}/api/runs"))
+            .header("Cookie", &cookie_pair)
+            .call()
+            .unwrap();
+        assert_eq!(authed.status(), 200);
+
+        // 6. Logout revokes the session cookie immediately so replay fails with 401.
+        let logout = agent
+            .post(&format!("{base}/api/auth/logout"))
+            .header("Cookie", &cookie_pair)
+            .send_empty()
+            .unwrap();
+        assert_eq!(logout.status(), 200);
+        let clear_hdr = logout
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(clear_hdr.contains("Max-Age=0"), "{clear_hdr}");
+
+        let replayed = agent
+            .get(&format!("{base}/api/runs"))
+            .header("Cookie", &cookie_pair)
+            .call()
+            .unwrap();
+        assert_eq!(replayed.status(), 401);
+
+        // 7. Rate limiter locks out a brute-forcing IP after 5 failures.
+        for _ in 0..5 {
+            let r = agent
+                .post(&format!("{base}/api/auth/login"))
+                .header("X-Forwarded-For", "203.0.113.55")
+                .header("Content-Type", "application/json")
+                .send(json!({"password": "nope"}).to_string())
+                .unwrap();
+            assert_eq!(r.status(), 401);
+        }
+        let throttled = agent
+            .post(&format!("{base}/api/auth/login"))
+            .header("X-Forwarded-For", "203.0.113.55")
+            .header("Content-Type", "application/json")
+            .send(json!({"password": "correct-horse-99"}).to_string())
+            .unwrap();
+        assert_eq!(throttled.status(), 429);
+        assert!(throttled.headers().get("retry-after").is_some());
+    })
+    .await
+    .unwrap();
+
+    std::fs::remove_dir_all(dir).ok();
 }

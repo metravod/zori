@@ -84,11 +84,11 @@ For coding tasks, wire the competing arms to a **derby** husky and give it a tes
 
 Below 768px the console switches to a phone layout. **Inbox** collects the open run's questions, failures and stale nodes as cards you can answer or rerun with one tap. **Runs** shows a run as a vertical graph, one row per level, with **Stop run** at the top. Nodes, Compare analyses and Derby dashboards all open full screen with transcripts, outputs, briefs and a follow-up composer. **Launch**, **Planner** and **Fleet** work there as well. Editing the canvas is still a desktop job.
 
-To reach the console from a phone, bind it to an address the phone can reach, such as your machine's Tailscale IP: `zori ui --bind 100.x.y.z:8787`. The console has no authentication, so use a private network, not a public interface.
+To reach the console from a phone without a VPN, set a console password (`zori auth set-password`) and put `zori ui --public-url https://zori.example.com --trust-proxy` behind Caddy, Cloudflare Tunnel, or nginx — see [Console authentication & HTTPS](docs/guide.md#console-authentication-and-remote-access). On a private network (LAN / Tailscale), you can also bind directly with `zori ui --bind 100.x.y.z:8787` (with auth enabled, or `--no-auth` to opt out).
 
 ## Before you point it at real work
 
-The console binds to loopback and has **no authentication**. Keep it there, on a private network, or behind a proxy you control. Agents run with their permission prompts bypassed by default, because a headless agent cannot answer one; use `permission_mode` (`plan`, `accept-edits`, `default`) per flow or per task when you want a narrower sandbox. Run flows and skills whose commands you are willing to grant that.
+The console binds to loopback (`127.0.0.1`) with no authentication by default for local-first ergonomics, and **refuses to bind non-loopback or accept `--public-url` without auth** unless you pass `--no-auth`. Before exposing it over the internet, run `zori auth set-password` and front it with HTTPS (Caddy, Cloudflare Tunnel, or nginx) — [setup recipes](docs/guide.md#console-authentication-and-remote-access). Agents run with their permission prompts bypassed by default, because a headless agent cannot answer one; use `permission_mode` (`plan`, `accept-edits`, `default`) per flow or per task when you want a narrower sandbox. Run flows and skills whose commands you are willing to grant that.
 
 The [usage guide](docs/guide.md) covers the console in full, worktree modes, the watchdog, model discovery per CLI, skills and the personal stores. [examples/](examples/) has ready-to-run flows, including an offline fan-out.
 

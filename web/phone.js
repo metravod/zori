@@ -3,7 +3,7 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus,
-  openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet } from './store.js';
+  openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet, logout } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
 import { levels } from './graph.js';
@@ -241,6 +241,8 @@ function PhoneTop({ s, count }) {
     <div class="logo">ZORI<i /></div>
     <div class="phone-host" title=${host}><i class=${'dot st-' + phoneHostStatus(s)} /> <span>${host}</span></div>
     <${Version} s=${s} />
+    ${s.auth?.enabled && s.auth.authenticated && html`<button class="phone-bell" aria-label="Sign out" title="Sign out" onClick=${logout}>
+      <${Icon} n="logout" s=${19} w=${1.8} /></button>`}
     <button class="phone-bell" aria-label=${`${count} items need attention`} onClick=${() => openPhoneTab('inbox')}>
       <${Icon} n="bell" s=${21} w=${1.8} />${count > 0 && html`<b>${count}</b>`}</button>
   </header>`;
@@ -329,6 +331,7 @@ function RunSheet({ s, onClose, onFolder }) {
       ${stale > 0 && html`<button class="btn" onClick=${act(rerunStale)}><${Icon} n="refresh" s=${14} /> Rerun stale (${stale})</button>`}
       ${dr > 0 && html`<button class="btn" onClick=${act(() => runDrafts())}><${Icon} n="play" s=${14} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
       <button class="btn" onClick=${act(onFolder)}><${Icon} n="folder" s=${14} /> ${s.settings?.default_cwd || 'Choose project folder'}</button>
+      ${s.auth?.enabled && s.auth.authenticated && html`<button class="btn" onClick=${act(logout)}><${Icon} n="logout" s=${14} /> Sign out</button>`}
       <button class="btn" onClick=${onClose}>Cancel</button>
     </div></div>`;
 }

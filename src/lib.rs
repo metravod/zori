@@ -14,6 +14,7 @@
 //!   retry / park-a-question) and the ask-protocol preamble.
 
 pub mod artifacts;
+pub mod auth;
 pub mod catalog;
 pub mod compare;
 pub mod config;

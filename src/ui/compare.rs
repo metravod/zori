@@ -158,6 +158,7 @@ mod tests {
             flows_root: flows,
             models_cache: Mutex::new(HashMap::new()),
             allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+            auth: Default::default(),
             update: Default::default(),
         });
         let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)
@@ -274,6 +275,7 @@ REPLY
             flows_root: flows,
             models_cache: Mutex::new(HashMap::new()),
             allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+            auth: Default::default(),
             update: Default::default(),
         });
         let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)
