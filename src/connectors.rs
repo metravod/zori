@@ -341,10 +341,22 @@ fn builtin(id: &str) -> Option<Connector> {
             command: vec!["codex".into(), "exec".into()],
             model_flag: Some("-m".into()),
             cwd_flag: Some("-C".into()),
-            prompt_via: PromptVia::Arg,
-            // `codex exec [PROMPT]` takes the prompt as a positional argument.
+            // The prompt rides on stdin, not on argv. `codex exec [PROMPT]`
+            // accepts the prompt as a positional argument, but a single argv
+            // string is capped by the kernel at MAX_ARG_STRLEN (32 * PAGE_SIZE,
+            // 128 KiB on a 4 KiB page) regardless of the far larger ARG_MAX: a
+            // bigger prompt fails at execve with E2BIG, which the runner can
+            // only report as "spawning 'codex' …" — a driver error with no
+            // exit code and no output (a 778 KiB Derby dossier died exactly
+            // this way). `codex exec` with no positional prompt reads the
+            // instructions from stdin and emits the same JSONL on stdout, so
+            // the parser, the resume key and the usage accounting are
+            // untouched. Verified live on codex-cli 0.172.0.
+            prompt_via: PromptVia::Stdin,
             prompt_arg: None,
-            prompt_file_flag: Some("-".into()),
+            // No file-prompt mode: `-` is only an argv marker meaning "read the
+            // prompt from stdin" (the resume arm passes it), never a file path.
+            prompt_file_flag: None,
             prompt_file_args: vec![],
             supports_model: true,
             // Non-interactive exec needs a sandbox policy to be predictable.
@@ -1391,7 +1403,7 @@ pub(crate) fn resume_plan_with_options(
             if thread_id.trim().is_empty() {
                 bail!("codex thread id is blank; this session cannot be resumed");
             }
-            // `codex exec resume --json [--skip-git-repo-check] <id> <prompt>`.
+            // `codex exec resume --json [--skip-git-repo-check] <id> -`.
             // No `-s`/`-m` (the session already has its policy and model, and
             // `resume` rejects `-s`). Derive from conn.command = ["codex","exec"].
             let mut full = conn.command.clone();
@@ -1402,8 +1414,12 @@ pub(crate) fn resume_plan_with_options(
             full.push("--json".into());
             full.push("--skip-git-repo-check".into());
             full.push(thread_id.clone());
-            // Resume takes the prompt as a trailing positional argument.
-            full.push(prompt.to_string());
+            // The prompt rides on stdin (same MAX_ARG_STRLEN reason as the
+            // first-run connector above); `-` tells `resume` to read it there
+            // instead of taking it as a positional argument. A steering prompt
+            // carries the whole prior prompt plus the previous reply, so this
+            // is the path that hits the 128 KiB argv cap soonest.
+            full.push("-".into());
             Ok(SpawnPlan {
                 program: conn
                     .command
@@ -1411,7 +1427,7 @@ pub(crate) fn resume_plan_with_options(
                     .cloned()
                     .unwrap_or_else(|| "codex".into()),
                 argv: full,
-                stdin_prompt: None,
+                stdin_prompt: Some(prompt.to_string()),
                 file_prompt: None,
             })
         }
@@ -2807,7 +2823,16 @@ warning
         assert!(a.contains("--json"), "{a}");
         assert!(a.contains("--skip-git-repo-check"), "{a}");
         assert!(a.contains("tid-123"), "{a}");
-        assert!(a.ends_with("clarify please"), "{a}");
+        // The prompt rides on stdin; argv carries only the `-` marker that
+        // tells `codex exec resume` to read it there. A steering prompt embeds
+        // the whole prior prompt and reply, so it is the first to hit the
+        // 128 KiB MAX_ARG_STRLEN cap when passed positionally.
+        assert!(
+            a.ends_with(" -"),
+            "prompt replaced by the stdin marker: {a}"
+        );
+        assert_eq!(p.stdin_prompt.as_deref(), Some("clarify please"));
+        assert!(p.file_prompt.is_none(), "{p:?}");
         // The two footguns proven by the spike: resume must NOT carry -s or -m.
         assert!(!a.contains(" -s "), "resume must not carry -s: {a}");
         assert!(
@@ -3639,11 +3664,13 @@ mod tests {
 
     // Contract (review minor): resume is pinned by `codex_resume_is_by_id_…`
     // but the FIRST-run argv was never asserted. This is the whole shape a
-    // first codex turn must have: `exec`, model before cwd, the prompt as a
-    // POSITIONAL (after -C <cwd>, before the built-in sandbox), and exactly the
-    // one `-s danger-full-access`. Exact equality — a reorder (e.g. the prompt
-    // landing before `-C /work`, where codex would read it as the directory) is
-    // a live regression the resume test cannot catch.
+    // first codex turn must have: `exec`, model before cwd, then exactly the
+    // one `-s danger-full-access` — and NO prompt in argv: it rides on stdin
+    // (`codex exec` with no positional prompt reads stdin and prints the same
+    // JSONL). Exact equality catches the live regressions the resume test
+    // cannot: a dropped `-C <cwd>` value (codex then reads the next token as
+    // the directory), a duplicated sandbox policy, or a prompt that crept back
+    // into argv — where a >128 KiB one dies at execve with E2BIG.
     #[test]
     fn codex_first_run_argv_shape() {
         let mut t = task("r", "codex", &[]);
@@ -3664,7 +3691,6 @@ mod tests {
                 "gpt-5-codex",
                 "-C",
                 "/work",
-                "do the thing",
                 "-s",
                 "danger-full-access"
             ]),
@@ -3672,8 +3698,48 @@ mod tests {
             p.argv
         );
         assert_eq!(p.program, "codex");
-        // The prompt went positionally, not via stdin or a file flag.
-        assert!(p.stdin_prompt.is_none() && p.file_prompt.is_none(), "{p:?}");
+        // The prompt went to stdin, not to argv or a file flag.
+        assert_eq!(p.stdin_prompt.as_deref(), Some("do the thing"));
+        assert!(p.file_prompt.is_none(), "{p:?}");
+    }
+
+    // The root cause of the failed Derby node: the driver died at execve with
+    // E2BIG (`driver error: spawning 'codex': …`) on a 778 KiB dossier, with
+    // no exit code and no output to report. The kernel caps a SINGLE argv
+    // string at MAX_ARG_STRLEN (32 * PAGE_SIZE = 128 KiB on a 4 KiB page)
+    // whatever the far larger ARG_MAX allows in total, so no `codex` plan may
+    // put the prompt in argv — first run or resume. Pins the fix directly: a
+    // prompt past the cap still yields a spawnable argv and the full text on
+    // stdin.
+    #[test]
+    fn codex_prompt_stays_out_of_argv_past_the_argv_string_cap() {
+        // 32 * PAGE_SIZE, the per-argument kernel cap on a 4 KiB page.
+        const CAP: usize = 128 * 1024;
+        let huge = "x".repeat(CAP + 1);
+        let c = builtin("codex").unwrap();
+
+        let p = plan(&c, &task("r", "codex", &[]), &huge, None).unwrap();
+        assert!(
+            p.argv.iter().all(|a| a.len() <= CAP),
+            "no argv token may reach the per-argument cap: {:?}",
+            p.argv.iter().map(String::len).collect::<Vec<_>>()
+        );
+        assert_eq!(p.stdin_prompt.as_deref(), Some(huge.as_str()));
+        assert!(p.file_prompt.is_none(), "{p:?}");
+
+        // Steering a stored session carries the whole prior prompt plus the
+        // previous reply, so it is the path that hits the cap soonest.
+        let sess = crate::state::SessionRef::Codex {
+            thread_id: "tid-1".into(),
+        };
+        let r = resume_plan(&c, &sess, &huge, None, &[]).unwrap();
+        assert!(
+            r.argv.iter().all(|a| a.len() <= CAP),
+            "resume argv must stay spawnable: {:?}",
+            r.argv.iter().map(String::len).collect::<Vec<_>>()
+        );
+        assert_eq!(r.argv.last().map(String::as_str), Some("-"));
+        assert_eq!(r.stdin_prompt.as_deref(), Some(huge.as_str()));
     }
 
     // Review F02: `ZORI_*_BIN` replaced the ENTIRE argv, so codex lost `exec`
@@ -3796,10 +3862,13 @@ mod tests {
     // through, so a prompt like `-r` became a CLI flag (prompt injection into
     // argv). It must travel last, after a `--` terminator, with the task's own
     // args BEFORE the terminator so they cannot be swallowed into the prompt.
+    // Probed on a positional harness (`opencode run`); the stdin harnesses
+    // (`codex exec`, claude, pi, qwen, agy, devin) are immune by construction —
+    // their prompt never reaches argv.
     #[test]
     fn dash_prompt_cannot_masquerade_as_a_flag() {
-        let c = builtin("codex").unwrap(); // prompt_arg None => positional
-        let p = plan(&c, &task("t", "coddy", &["--json"]), "-rm", None).unwrap();
+        let c = builtin("opencode").unwrap(); // prompt_arg None => positional
+        let p = plan(&c, &task("t", "opencode", &["--json"]), "-rm", None).unwrap();
         let dash = p
             .argv
             .iter()
@@ -3820,11 +3889,11 @@ mod tests {
         assert!(json < dash, "task args stay before --: {:?}", p.argv);
         // A normal prompt keeps the old, terminator-free shape: positional,
         // followed by the built-in flags exactly where they always were.
-        let plain = plan(&c, &task("t", "codex", &[]), "hello", None).unwrap();
+        let plain = plan(&c, &task("t", "opencode", &[]), "hello", None).unwrap();
         assert!(!plain.argv.iter().any(|t| t == "--"), "{:?}", plain.argv);
         assert_eq!(
             plain.argv,
-            g(&["codex", "exec", "hello", "-s", "danger-full-access"]),
+            g(&["opencode", "run", "hello", "--auto"]),
             "{:?}",
             plain.argv
         );
@@ -3833,11 +3902,12 @@ mod tests {
     // Review M5: the tracked executor appended track_args blindly, so on a
     // dash-first prompt (`--json` etc.) landed *behind* the F02 terminator and
     // the CLI read it as positional text — tracked capture silently died.
-    // insert_track_args must splice them on the flags side of `--`.
+    // insert_track_args must splice them on the flags side of `--`. Probed on a
+    // positional harness; a stdin harness never builds a terminator at all.
     #[test]
     fn track_args_merge_before_the_terminator() {
-        let c = builtin("codex").unwrap();
-        let mut p = plan(&c, &task("t", "codex", &[]), "-rm", None).unwrap();
+        let c = builtin("opencode").unwrap();
+        let mut p = plan(&c, &task("t", "opencode", &[]), "-rm", None).unwrap();
         let dash_before = p
             .argv
             .iter()
@@ -3866,11 +3936,11 @@ mod tests {
         );
         assert_eq!(p.argv.len(), dash_before + 3); // +flag, prompt still last
                                                    // No terminator: plain append, same shape as before the fix.
-        let mut q = plan(&c, &task("t", "codex", &[]), "hello", None).unwrap();
+        let mut q = plan(&c, &task("t", "opencode", &[]), "hello", None).unwrap();
         insert_track_args(&mut q.argv, vec!["--json".into()]);
         assert_eq!(q.argv.last().map(String::as_str), Some("--json"));
         // Empty track list (untracked harness) changes nothing.
-        let mut r = plan(&c, &task("t", "codex", &[]), "-rm", None).unwrap();
+        let mut r = plan(&c, &task("t", "opencode", &[]), "-rm", None).unwrap();
         let before = r.argv.clone();
         insert_track_args(&mut r.argv, vec![]);
         assert_eq!(r.argv, before);
