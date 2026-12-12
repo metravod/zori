@@ -13,12 +13,12 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-08
-- [Release v0.6.2](https://github.com/metravod/zori/releases/tag/v0.6.2), four native archives and SHA256SUMS · how: gh release view v0.6.2 --repo metravod/zori · seen 2026-12-12
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.6.2 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-12
+- [Release v0.6.3](https://github.com/metravod/zori/releases/tag/v0.6.3), four native archives and SHA256SUMS · how: gh release view v0.6.2 --repo metravod/zori · seen 2026-12-12
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.6.3 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-12
 
 ## Now
-**Latest release: v0.6.2** on `main` (`f714298`, tag `v0.6.2`, GitHub release + Homebrew tap visible). Recent shipped capabilities:
-- **Console re-render fix (unreleased):** live elapsed clocks tick locally instead of re-rendering the whole console every second, SSE frames coalesce, and the node model picker keeps what is typed while a run streams. See [log](log.md).
+**Latest release: v0.6.3** on `main` (`951bea5`, tag `v0.6.3`, CI + 4 native targets + GitHub release + Homebrew tap green). Recent shipped capabilities:
+- **Console re-render fix (v0.6.3):** live elapsed clocks tick locally instead of re-rendering the whole console every second, SSE frames coalesce, and the node model picker keeps what is typed while a run streams. See [log](log.md).
 - **Console authentication & HTTPS exposure (v0.6.1):** password/session/Bearer auth, reverse-proxy `Host`/`Origin` guard, secure exposure defaults, logout revocation persistence, and secret scrubbing for spawned agents. [Thread](threads/ui-auth.md)
 - **Per-node permission modes (v0.5.6, D15):** semantic `permission_mode` (`bypass`, `accept-edits`, `plan`, `default`) on flows and tasks, Brief-tab **Agent mode** selector, non-bypass card tag, and harness-specific CLI mapping. [Thread](threads/agent-mode-toggle.md)
 - **Antigravity (`agy`) harness (v0.5.5):** stdin prompt delivery, `stream-json` parsing with per-turn usage and `ASK:` buffering, `--resume`, and `agy models` discovery. [Thread](threads/agy-harness.md)
