@@ -558,6 +558,8 @@ async fn corrected_model_rejoins_the_active_level_before_the_join() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let mut flow = spec(
@@ -645,6 +647,8 @@ async fn manual_reruns_overlap_and_live_nodes_use_the_same_slots() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let mut flow = spec(
@@ -793,6 +797,8 @@ tasks:
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let id = load_run(state.clone(), &run_dir).await.unwrap();
@@ -866,6 +872,8 @@ tasks:
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
 
@@ -1165,6 +1173,8 @@ async fn live_patch_adds_wires_and_removes_nodes() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let mut flow = spec(
@@ -1340,6 +1350,8 @@ async fn rerun_fix_persists_to_the_run_owned_flow_file_across_a_restart() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let mut flow = spec(&format!(
@@ -1465,6 +1477,8 @@ tasks:
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     // A second console pointed at this root cannot recover a live owner's run.
@@ -1640,6 +1654,8 @@ async fn router_auth_enforces_cookie_bearer_logout_security_headers_and_rate_lim
             &pub_urls,
         ),
         auth: runtime_auth,
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let addr = spawn_test_server(state).await;
@@ -1803,6 +1819,8 @@ async fn router_auth_enforces_cookie_bearer_logout_security_headers_and_rate_lim
             &pub_urls,
         ),
         auth: reloaded_auth,
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let restarted_addr = spawn_test_server(restarted_state).await;
@@ -1844,6 +1862,8 @@ async fn router_aborted_login_connections_still_trigger_rate_limit() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: runtime_auth,
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let addr = spawn_test_server(state).await;
@@ -1909,6 +1929,8 @@ async fn router_logout_returns_500_when_revocation_cannot_persist() {
         models_cache: Mutex::default(),
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: runtime_auth,
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
         update: Default::default(),
     });
     let addr = spawn_test_server(state).await;
@@ -1977,6 +1999,158 @@ async fn router_logout_returns_500_when_revocation_cannot_persist() {
             .call()
             .unwrap();
         assert_eq!(replayed.status(), 401);
+    })
+    .await
+    .unwrap();
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn agent_token_enforces_run_scope_and_revokes_on_drop() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-agent-tok"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tokens = crate::control::AgentTokenStore::new();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: tokens.clone(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+    std::fs::create_dir_all(&state.runs_root).unwrap();
+    std::fs::create_dir_all(&state.flows_root).unwrap();
+    let run_a = boot_flow(
+        state.clone(),
+        "name: run-a\ntasks:\n  - {id: a, harness: echo, workspace: task, in: hi}\n",
+        Some(dir.join("run-a.yml")),
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
+    let run_b = boot_flow(
+        state.clone(),
+        "name: run-b\ntasks:\n  - {id: b, harness: echo, workspace: task, in: bye}\n",
+        Some(dir.join("run-b.yml")),
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let addr = spawn_test_server(state).await;
+    let base = format!("http://{addr}");
+
+    let issued = tokens
+        .issue(crate::control::AgentClaims {
+            run_id: run_a.clone(),
+            node_id: "a".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+    let bearer = format!("Bearer {}", issued.token());
+
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run_a = run_a.clone();
+        let run_b = run_b.clone();
+        let bearer = bearer.clone();
+        move || {
+            let agent = test_http_agent();
+            // Permitted: own whoami, own run, own flow, fleet, skills.
+            let mut who = agent
+                .get(&format!("{base}/api/agent/whoami"))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(who.status(), 200);
+            let who_json: serde_json::Value =
+                serde_json::from_str(&who.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(who_json["kind"], "agent");
+            assert_eq!(who_json["run_id"], run_a);
+            assert_eq!(who_json["node_id"], "a");
+
+            assert_eq!(
+                agent
+                    .get(&format!("{base}/api/runs/{run_a}"))
+                    .header("Authorization", &bearer)
+                    .call()
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(
+                agent
+                    .get(&format!("{base}/api/runs/{run_a}/flow"))
+                    .header("Authorization", &bearer)
+                    .call()
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(
+                agent
+                    .get(&format!("{base}/api/fleet"))
+                    .header("Authorization", &bearer)
+                    .call()
+                    .unwrap()
+                    .status(),
+                200
+            );
+
+            // Forbidden: listing all runs, reading another run, mutating own run, admin endpoints.
+            for path in [
+                "/api/runs".to_string(),
+                format!("/api/runs/{run_b}"),
+                "/api/settings".to_string(),
+            ] {
+                assert_eq!(
+                    agent
+                        .get(&format!("{base}{path}"))
+                        .header("Authorization", &bearer)
+                        .call()
+                        .unwrap()
+                        .status(),
+                    403,
+                    "expected 403 for GET {path}"
+                );
+            }
+            assert_eq!(
+                agent
+                    .post(&format!("{base}/api/runs/{run_a}/stop"))
+                    .header("Authorization", &bearer)
+                    .header("Content-Type", "application/json")
+                    .send("{}")
+                    .unwrap()
+                    .status(),
+                403
+            );
+        }
+    })
+    .await
+    .unwrap();
+
+    // Dropping the handle revokes the token immediately (401 even with console auth off).
+    drop(issued);
+    tokio::task::spawn_blocking(move || {
+        let agent = test_http_agent();
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/runs/{run_a}"))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap()
+                .status(),
+            401
+        );
     })
     .await
     .unwrap();

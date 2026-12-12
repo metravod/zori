@@ -38,6 +38,7 @@ harnesses:                    # overrides/custom harnesses (usually empty)
     prompt_via: arg           # arg | stdin | file
 watchdog:                     # the supervisor (see below), usually not needed
   nudges: 1
+team_context: true            # optional: inject live "# Zori team context" into every task
 tasks:                        # required, the list of nodes
   - id: ...                   # see Task
 ```
@@ -60,7 +61,8 @@ tasks:                        # required, the list of nodes
   timeout_secs: 900           # overrides default_timeout_secs
   args: ["--flag"]            # trailing harness arguments (escape hatch)
   env: { K: V }               # task environment variables
-  skills: [code-review]       # skills from the store, reach the agent as "# Skill:" sections
+  skills: [code-review]       # skills from the store, reach the agent as "# Skill:" sections (built-in: zori-team)
+  team_context: true          # optional per-task override for live "# Zori team context"
   watchdog: { retry: 2 }      # local watchdog knobs
   pos: { x: 120, y: 40 }      # block coordinates on the canvas (UI; the runner ignores them)
 ```

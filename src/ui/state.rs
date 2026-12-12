@@ -59,12 +59,27 @@ pub struct AppState {
     /// Optional console authentication (Argon2id password + HMAC session
     /// cookies + SHA-256 Bearer tokens); see [`crate::auth`] and [`super::auth`].
     pub(super) auth: crate::auth::RuntimeAuth,
+    /// Ephemeral per-node scoped Bearer tokens issued to running agents.
+    pub(super) agent_tokens: crate::control::AgentTokenStore,
+    /// Local HTTP endpoint advertised to spawned agents via `ZORI_ENDPOINT`.
+    /// Empty in unit tests that do not bind a listener.
+    pub(super) local_endpoint: String,
     /// The console's own release state and the restart an update asks for;
     /// see [`super::version`].
     pub(super) update: super::version::Updater,
 }
 
 impl AppState {
+    pub(super) fn run_control(&self) -> Option<crate::control::RunControl> {
+        if self.local_endpoint.is_empty() {
+            return None;
+        }
+        Some(crate::control::RunControl::new(
+            self.local_endpoint.clone(),
+            self.agent_tokens.clone(),
+        ))
+    }
+
     pub(super) fn spawn_driver(
         &self,
         work: impl std::future::Future<Output = ()> + Send + 'static,

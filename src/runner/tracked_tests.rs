@@ -25,6 +25,7 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         permission_mode: None,
         check: None,
         chat: None,
+        team_context: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         permission_mode: None,
         check: None,
         chat: None,
+        team_context: None,
     }
 }
 
@@ -57,6 +59,7 @@ fn preview_flow(task: Task) -> Flow {
     Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "preview".into(),
         harnesses: BTreeMap::new(),
@@ -135,6 +138,7 @@ async fn tracked_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "tracked".into(),
         harnesses: BTreeMap::new(),
@@ -348,6 +352,7 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
         let flow = Flow {
             skills: vec![],
             skills_dirs: vec![],
+            team_context: None,
             name: "stream".into(),
             inputs: BTreeMap::new(),
             cwd: None,
@@ -1702,6 +1707,7 @@ echo '{"type":"turn.completed"}'
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         name: "inline".into(),
         inputs: BTreeMap::new(),
         cwd: None,
@@ -1769,6 +1775,7 @@ async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         name: "questions".into(),
         harnesses: BTreeMap::new(),
         inputs: BTreeMap::new(),
@@ -1822,6 +1829,7 @@ async fn watchdog_nudges_a_clipped_reply() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         name: "clipped".into(),
         harnesses: BTreeMap::new(),
         inputs: BTreeMap::new(),
@@ -1887,6 +1895,7 @@ async fn watchdog_parks_ask_and_answer_resumes() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         name: "asks".into(),
         harnesses: BTreeMap::new(),
         inputs: BTreeMap::new(),
@@ -1969,6 +1978,7 @@ async fn watchdog_unattended_auto_answers() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         name: "night".into(),
         harnesses: BTreeMap::new(),
         inputs: BTreeMap::new(),
@@ -2199,6 +2209,7 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         name: "retry".into(),
         harnesses,
         inputs: BTreeMap::new(),
@@ -2354,6 +2365,7 @@ async fn tracked_failed_attempt_records_the_reason() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             nudges: Some(0),
             retry: Some(0),
@@ -2417,6 +2429,7 @@ async fn tracked_timeout_records_the_reason() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             nudges: Some(0),
             retry: Some(0),
@@ -2479,6 +2492,7 @@ async fn watchdog_ask_timeout_fails_the_node() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         name: "tmo".into(),
         harnesses: BTreeMap::new(),
         inputs: BTreeMap::new(),
@@ -2532,6 +2546,7 @@ async fn prompt_block_runs_scripted_and_feeds_dependents() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "prompted".into(),
         harnesses: BTreeMap::new(),
@@ -2637,6 +2652,7 @@ async fn sleeper_fixture(
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "sleepers".into(),
         harnesses,
@@ -2882,6 +2898,7 @@ async fn rerun_refuses_unfinished_deps_before_wiping_the_node() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "rdep".into(),
         harnesses: BTreeMap::new(),
@@ -2948,6 +2965,7 @@ async fn rerun_stale_holds_back_nodes_with_unfinished_deps() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "sdep".into(),
         harnesses: BTreeMap::new(),
@@ -3002,6 +3020,7 @@ async fn optional_failed_dep_does_not_block_join() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "opt".into(),
         harnesses: BTreeMap::new(),
@@ -3093,6 +3112,7 @@ async fn chat_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter, Task)
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "chat".into(),
         harnesses: BTreeMap::new(),
@@ -3361,6 +3381,7 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             retry: Some(0),
             nudges: Some(0),
@@ -3562,6 +3583,7 @@ async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             retry: Some(2),
             nudges: Some(0),
@@ -3736,6 +3758,7 @@ async fn stop_node_settles_node_and_skips_dependents() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             retry: Some(0),
             nudges: Some(0),
@@ -3848,6 +3871,7 @@ async fn compare_gate_fixture(
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             retry: Some(0),
             nudges: Some(0),
@@ -4108,6 +4132,7 @@ async fn derby_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             retry: Some(0),
             nudges: Some(0),
@@ -4149,6 +4174,7 @@ async fn derby_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             retry: Some(0),
             nudges: Some(0),

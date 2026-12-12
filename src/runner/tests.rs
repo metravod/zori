@@ -70,6 +70,7 @@ fn plain_task(id: &str) -> Task {
         permission_mode: None,
         check: None,
         chat: None,
+        team_context: None,
     }
 }
 
@@ -87,6 +88,7 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
     Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: name.to_string(),
         cwd: None,
@@ -116,6 +118,7 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
             timeout_secs: None,
             args: vec![],
             env: BTreeMap::new(),
+            team_context: None,
         }],
     }
 }
@@ -492,6 +495,7 @@ async fn prompt_block_feeds_a_child_process() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "prompt-block".into(),
         cwd: None,
@@ -559,6 +563,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "steps-dir-test".to_string(),
         cwd: None,
@@ -589,6 +594,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
             Task {
                 husky: None,
@@ -611,6 +617,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
         ],
     };
@@ -677,6 +684,7 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
     Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: Some(crate::config::Watchdog {
             retry: Some(0),
             ..Default::default()
@@ -709,6 +717,7 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
             timeout_secs: Some(timeout_secs),
             args: vec![],
             env: BTreeMap::new(),
+            team_context: None,
         }],
     }
 }
@@ -1061,6 +1070,7 @@ async fn happy_path_captures_output_for_downstream() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "echo-test".to_string(),
         cwd: None,
@@ -1091,6 +1101,7 @@ async fn happy_path_captures_output_for_downstream() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
             Task {
                 husky: None,
@@ -1113,6 +1124,7 @@ async fn happy_path_captures_output_for_downstream() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
         ],
     };
@@ -1162,6 +1174,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "optional-test".to_string(),
         cwd: None,
@@ -1192,6 +1205,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
             Task {
                 husky: None,
@@ -1214,6 +1228,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
         ],
     };
@@ -1299,6 +1314,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
     let flow = Flow {
         skills: vec![],
         skills_dirs: vec![],
+        team_context: None,
         watchdog: None,
         name: "skip-record-test".to_string(),
         cwd: None,
@@ -1329,6 +1345,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
             Task {
                 husky: None,
@@ -1351,6 +1368,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 timeout_secs: None,
                 args: vec![],
                 env: BTreeMap::new(),
+                team_context: None,
             },
         ],
     };
@@ -1832,4 +1850,116 @@ tasks:
     assert!(std::fs::read_to_string(backup)
         .unwrap()
         .contains("+after last capture"));
+}
+
+#[tokio::test]
+async fn diamond_dag_read_only_reviewers_and_branch_edits_join_without_conflict() {
+    let test = WorktreeFixture::new();
+    let mut flow = git_flow(
+        &test.repo,
+        r#"set -eu
+case "$ARM" in
+  impl) printf 'impl-v1\n' > base.txt ;;
+  review) grep -qx 'impl-v1' base.txt ;;
+  fix) grep -qx 'impl-v1' base.txt; printf 'impl-v2\n' >> base.txt ;;
+  branch_a) grep -qx 'impl-v1' base.txt; printf 'from-a\n' > a.txt ;;
+  branch_b) grep -qx 'impl-v1' base.txt; printf 'from-b\n' > b.txt ;;
+  join)
+    grep -qx 'impl-v1' base.txt
+    grep -qx 'from-a' a.txt
+    grep -qx 'from-b' b.txt
+    printf 'joined\n' > joined.txt
+    ;;
+esac
+"#,
+    );
+    let base_task = flow.tasks[0].clone();
+    let worker = |id: &str, arm: &str, deps: &[&str]| Task {
+        id: id.into(),
+        depends_on: deps.iter().map(|dep| (*dep).into()).collect(),
+        env: BTreeMap::from([("ARM".into(), arm.into())]),
+        ..base_task.clone()
+    };
+    flow.tasks = vec![
+        worker("impl", "impl", &[]),
+        worker("review-a", "review", &["impl"]),
+        worker("review-b", "review", &["impl"]),
+        worker("fix", "fix", &["impl", "review-a", "review-b"]),
+        worker("branch-a", "branch_a", &["impl"]),
+        worker("branch-b", "branch_b", &["impl"]),
+        // Depends only on the two parallel branches (not directly on `impl`).
+        worker("join", "join", &["branch-a", "branch-b"]),
+    ];
+    let state = run_fixture(&flow, &test.root).await;
+    for id in [
+        "impl", "review-a", "review-b", "fix", "branch-a", "branch-b", "join",
+    ] {
+        assert_eq!(
+            state.nodes[id].status,
+            TaskStatus::Done,
+            "{id}: {}",
+            state.nodes[id].stderr
+        );
+    }
+    let dirs = RunDirs::open(state.out_dir.unwrap());
+    // Read-only reviewers emit empty delta.patch while preserving cumulative result.patch.
+    assert!(std::fs::read(dirs.task_dir("review-a").join("delta.patch"))
+        .unwrap()
+        .is_empty());
+    assert!(std::fs::read(dirs.task_dir("review-b").join("delta.patch"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dirs.worktree_dir("fix").join("base.txt")).unwrap(),
+        "impl-v1\nimpl-v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dirs.worktree_dir("join").join("joined.txt")).unwrap(),
+        "joined\n"
+    );
+}
+
+#[tokio::test]
+async fn team_context_and_zori_team_skill_inject_live_colleagues() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-team-ctx-test"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: team-demo
+team_context: true
+inputs:
+  goal: Ship runtime CLI and team context
+tasks:
+  - id: architect
+    harness: echo
+    workspace: task
+    in: Decide architecture
+    out: Architecture notes
+  - id: backend
+    harness: echo
+    workspace: task
+    depends_on: [architect]
+    skills: [zori-team]
+    in: Build the runtime client
+    out: Working client
+  - id: reviewer
+    harness: echo
+    workspace: task
+    depends_on: [backend]
+    in: Review implementation
+"#,
+    )
+    .unwrap();
+    let state = run_fixture(&flow, &dir).await;
+    assert_eq!(state.nodes["backend"].status, TaskStatus::Done);
+    let out = &state.nodes["backend"].output;
+    assert!(out.contains("# Zori team context"), "{out}");
+    assert!(
+        out.contains("Goal: Ship runtime CLI and team context"),
+        "{out}"
+    );
+    assert!(out.contains("- architect: done, upstream"), "{out}");
+    assert!(out.contains("- reviewer: pending, downstream"), "{out}");
+    assert!(out.contains("# Skill: zori-team"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -99,7 +99,19 @@ pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
     std::fs::create_dir_all(&flows_root)
         .with_context(|| format!("creating flows root {}", flows_root.display()))?;
 
+    // Bind before constructing AppState or booting runs so we know the exact
+    // socket address (including ephemeral port 0) for local agent callbacks
+    // and `.zori-control.json`. A port conflict must never leave an initial
+    // flow running without its console.
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let actual_bind = listener.local_addr().unwrap_or(bind);
+    let local_endpoint = crate::control::local_endpoint_for(actual_bind);
+
     let auth_enabled = auth.is_enabled();
+    let control_guard =
+        crate::control::ControlFileGuard::write(&runs_root, local_endpoint.clone(), auth_enabled)
+            .with_context(|| format!("writing control metadata under {}", runs_root.display()))?;
+
     let state = std::sync::Arc::new(AppState {
         runs: Mutex::new(HashMap::new()),
         drivers: Default::default(),
@@ -107,14 +119,13 @@ pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
         runs_root: runs_root.clone(),
         flows_root: flows_root.clone(),
         models_cache: Mutex::new(HashMap::new()),
-        allowed_hosts: AllowedHosts::for_bind_and_public(bind, &public_urls),
+        allowed_hosts: AllowedHosts::for_bind_and_public(actual_bind, &public_urls),
         auth,
+        agent_tokens: crate::control::AgentTokenStore::new(),
+        local_endpoint,
         update: Default::default(),
     });
 
-    // Bind and subscribe before any child can start. In particular, a port
-    // conflict must never leave an initial flow running without its console.
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     let signal = crate::runner::shutdown_signal()?;
 
     // Recovery and reading the initial flow may block on storage. Poll the
@@ -125,6 +136,7 @@ pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
         code = &mut signal => {
             interrupt_runs(&state);
             settle_shutdown(&state).await;
+            drop(control_guard);
             std::process::exit(code);
         }
         ready = load_console_runs(&state, initial_flow, initial_inputs) => ready?,
@@ -137,7 +149,7 @@ pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
         "auth: off"
     };
     println!(
-        "zori ui on http://{bind}  ({auth_label}, runs under {})",
+        "zori ui on http://{actual_bind}  ({auth_label}, runs under {})",
         runs_root.display()
     );
     for url in &public_urls {
@@ -173,6 +185,7 @@ pub async fn start(opts: UiOptions) -> anyhow::Result<()> {
         eprintln!("warning: timed out draining console connections");
     }
     settle_shutdown(&state).await;
+    drop(control_guard);
     // An update that swapped the binary starts the new one here instead of
     // letting the console end — unless the operator interrupted the drain.
     if code.is_none() {
@@ -224,6 +237,7 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
+        .route("/api/agent/whoami", get(agent_whoami))
         .route("/api/settings", get(settings::get).patch(settings::patch))
         .route("/api/version", get(version_get))
         .route("/api/update", post(version_post))

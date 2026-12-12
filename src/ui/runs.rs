@@ -323,7 +323,8 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
         sessions_dir,
     )
     .with_context(|| format!("reinitialising run '{}'", snap.run_id))?
-    .with_external_shutdown();
+    .with_external_shutdown()
+    .with_control(state.run_control());
 
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);

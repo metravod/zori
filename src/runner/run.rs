@@ -60,6 +60,9 @@ pub struct TrackedRun {
     /// admission checks its flag (see [`Self::admit`]). The driver clears the
     /// flag before it releases ownership.
     stop_nodes: Arc<StdMutex<HashMap<String, StopFlag>>>,
+    /// Optional live control-plane wiring (attached when hosted by `zori ui`)
+    /// for issuing ephemeral per-node scoped tokens (`ZORI_ENDPOINT`/`ZORI_TOKEN`).
+    control: Option<crate::control::RunControl>,
     /// Test-only probe fired once an attempt is fully prepared, immediately
     /// before the OS spawn — the one admission window the public stop APIs
     /// cannot reach from outside.
@@ -102,6 +105,39 @@ fn blocker_names<'a>(state: &crate::state::RunState, deps: &'a [String]) -> Vec<
         })
         .map(String::as_str)
         .collect()
+}
+
+/// Collect the transitive upstream `Done` ancestors of `task` in topological
+/// post-order (preserving each node's declared `depends_on` order and emitting
+/// every ancestor at most once), so diamond DAGs apply each ancestor's
+/// incremental `delta.patch` exactly once without conflicts.
+fn collect_patch_deps(snap: &crate::state::RunState, task: &Task) -> Vec<(String, bool)> {
+    fn visit(
+        snap: &crate::state::RunState,
+        id: &str,
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<(String, bool)>,
+    ) {
+        if !visited.insert(id.to_string()) {
+            return;
+        }
+        let Some(node) = snap.nodes.get(id) else {
+            return;
+        };
+        if node.status != TaskStatus::Done {
+            return;
+        }
+        for parent in &node.depends_on {
+            visit(snap, parent, visited, out);
+        }
+        out.push((id.to_string(), node.optional));
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dep in &task.depends_on {
+        visit(snap, dep, &mut visited, &mut out);
+    }
+    out
 }
 
 fn upstream_ids<'a>(
@@ -269,6 +305,7 @@ impl TrackedRun {
             shutdown: StopFlag::default(),
             death_handlers: true,
             stop_nodes: Arc::new(StdMutex::new(HashMap::new())),
+            control: None,
             #[cfg(test)]
             pre_spawn_probe: None,
         })
@@ -277,6 +314,13 @@ impl TrackedRun {
     /// Let the caller handle signals and call `shutdown` before exiting.
     pub fn with_external_shutdown(mut self) -> Self {
         self.death_handlers = false;
+        self
+    }
+
+    /// Attach a live control-plane handle (`zori ui`) so spawned nodes receive
+    /// `ZORI_ENDPOINT` and ephemeral scoped `ZORI_TOKEN` credentials.
+    pub fn with_control(mut self, control: Option<crate::control::RunControl>) -> Self {
+        self.control = control;
         self
     }
 
@@ -446,6 +490,44 @@ impl TrackedRun {
         let mut f = self.flow.clone();
         f.tasks = self.tasks();
         f
+    }
+
+    /// Combine the live `# Zori team context` block (when enabled for this
+    /// task) with its resolved `# Skill:` sections. Skipped for raw `prompt`
+    /// data nodes and blind Derby judges.
+    fn team_context_and_skills(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        has_worktree: bool,
+        harness_id: &str,
+        is_derby: bool,
+    ) -> Result<Option<String>> {
+        let skills = skill_block(&self.flow, task)?;
+        if harness_id == "prompt" || is_derby {
+            return Ok(skills);
+        }
+        let effective_skills = crate::skills::effective(&self.flow, task);
+        if !crate::team::should_inject_team_context(&self.flow, task, &effective_skills) {
+            return Ok(skills);
+        }
+        let ws_label = if has_worktree {
+            "isolated git worktree"
+        } else if task.workspace == Some(Workspace::Flow) {
+            "shared flow workspace"
+        } else {
+            "isolated task directory"
+        };
+        let snap = emitter.snapshot();
+        let effective_flow = self.effective_flow();
+        let team_md =
+            crate::team::build_team_context(&snap, &effective_flow, &task.id, Some(ws_label))
+                .map(|ctx| ctx.to_markdown());
+        match (team_md, skills) {
+            (Some(team), Some(sk)) => Ok(Some(format!("{team}\n{sk}"))),
+            (Some(team), None) => Ok(Some(team)),
+            (None, sk) => Ok(sk),
+        }
     }
 
     /// The outputs map used to render a node's `in`/`out`: completed nodes give
@@ -1883,15 +1965,7 @@ impl TrackedRun {
         let fresh = matches!(mode, ExecMode::FirstRun { .. });
         let deps = if fresh && paths::inherits_patches(task) {
             let snap = emitter.snapshot();
-            task.depends_on
-                .iter()
-                .filter_map(|id| {
-                    snap.nodes
-                        .get(id)
-                        .filter(|node| node.status == TaskStatus::Done)
-                        .map(|node| (id.clone(), node.optional))
-                })
-                .collect()
+            collect_patch_deps(&snap, task)
         } else {
             Vec::new()
         };
@@ -2039,7 +2113,13 @@ impl TrackedRun {
             // `prompt` node is the rendered prompt as data, so an attached
             // skill is exactly what should materialise there. No-skill tasks
             // render None, so echo's byte-exact test outputs are unaffected.
-            let skills = skill_block(&self.flow, task)?;
+            let skills = self.team_context_and_skills(
+                emitter,
+                task,
+                checkout.is_some(),
+                &conn.id,
+                derby_dossier.is_some(),
+            )?;
             let reply = match mode {
                 ExecMode::FirstRun {
                     outputs,
@@ -2178,7 +2258,13 @@ impl TrackedRun {
                     (None, Some(protocol)) => Some(protocol.to_string()),
                     (None, None) => None,
                 };
-                let skills = skill_block(&self.flow, task)?;
+                let skills = self.team_context_and_skills(
+                    emitter,
+                    task,
+                    checkout.is_some(),
+                    &conn.id,
+                    derby_dossier.is_some(),
+                )?;
                 let prompt = match &derby_dossier {
                     Some(dossier) => self.render_derby_prompt(
                         task,
@@ -2391,7 +2477,10 @@ impl TrackedRun {
             });
         }
 
-        // ZORI_* context first, connector/task env can override.
+        // ZORI_* context first, connector/task env can override, then runtime
+        // identity/control vars (which belong to zori and cannot be spoofed by
+        // task env).
+        let run_id = emitter.snapshot().run_id.clone();
         let mut env = artifacts::task_env(
             self.art.dirs.root(),
             &task_dir,
@@ -2399,6 +2488,30 @@ impl TrackedRun {
             self.art.project_dir.as_deref(),
         );
         env.extend(env_pairs(&conn, task));
+        env.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                crate::control::ENV_RUN_ID
+                    | crate::control::ENV_NODE_ID
+                    | crate::control::ENV_ENDPOINT
+                    | crate::control::ENV_TOKEN
+            )
+        });
+        env.push((crate::control::ENV_RUN_ID.into(), run_id.clone()));
+        env.push((crate::control::ENV_NODE_ID.into(), task.id.clone()));
+        let agent_token = if let Some(ctrl) = &self.control {
+            let issued = ctrl.tokens.issue(crate::control::AgentClaims {
+                run_id,
+                node_id: task.id.clone(),
+                scopes: ctrl.scopes.clone(),
+                depth: 0,
+            })?;
+            env.push((crate::control::ENV_ENDPOINT.into(), ctrl.endpoint.clone()));
+            env.push((crate::control::ENV_TOKEN.into(), issued.token().to_string()));
+            Some(issued)
+        } else {
+            None
+        };
 
         let summarizing = matches!(mode, ExecMode::CoddySummary { .. });
         // Print-mode activity feeds the card independently of deadline policy.
@@ -2482,6 +2595,7 @@ impl TrackedRun {
             (out, None)
         };
 
+        drop(agent_token);
         drop(permit);
 
         let env_keys = env_keys(&conn, task);

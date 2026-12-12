@@ -547,7 +547,8 @@ pub(super) async fn boot_flow(
         sessions_dir,
     )
     .with_context(|| format!("initialising run '{run_id}'"))?
-    .with_external_shutdown();
+    .with_external_shutdown()
+    .with_control(state.run_control());
 
     let tasks_meta: Vec<crate::state::TaskMeta> = flow
         .tasks

@@ -123,6 +123,7 @@ mod tests {
             permission_mode: None,
             check: None,
             chat: None,
+            team_context: None,
         }
     }
 
@@ -131,6 +132,7 @@ mod tests {
         let flow = Flow {
             skills: vec![],
             skills_dirs: vec![],
+            team_context: None,
             watchdog: None,
             name: "compare-api".into(),
             harnesses: BTreeMap::new(),
@@ -159,6 +161,8 @@ mod tests {
             models_cache: Mutex::new(HashMap::new()),
             allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
             auth: Default::default(),
+            agent_tokens: Default::default(),
+            local_endpoint: String::new(),
             update: Default::default(),
         });
         let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)
@@ -244,6 +248,7 @@ REPLY
         Flow {
             skills: vec![],
             skills_dirs: vec![],
+            team_context: None,
             watchdog: None,
             name: "compare-api-ok".into(),
             harnesses,
@@ -276,6 +281,8 @@ REPLY
             models_cache: Mutex::new(HashMap::new()),
             allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
             auth: Default::default(),
+            agent_tokens: Default::default(),
+            local_endpoint: String::new(),
             update: Default::default(),
         });
         let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)

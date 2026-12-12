@@ -12,8 +12,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
+use zori::cli_runtime::{self, NodeAddArgs, RuntimeOpts};
 use zori::config::Flow;
 use zori::runner;
 use zori::state::{Emitter, RunEvent, RunState, RunStatus, TaskStatus};
@@ -120,6 +121,228 @@ enum Command {
         /// Directory the flow builder saves its YAML to (created if missing).
         #[arg(long, default_value = "zori-flows")]
         flows_root: PathBuf,
+    },
+    /// Inspect, watch, or stop live and completed runs. With no subcommand, lists runs.
+    Runs {
+        #[command(flatten)]
+        conn: ConnArgs,
+        #[command(subcommand)]
+        action: Option<RunsCommand>,
+    },
+    /// Wait for a run (or one node) to reach a terminal state via SSE.
+    Wait {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Run id to wait on.
+        run_id: String,
+        /// Optional node id; omit to wait for the entire run.
+        node: Option<String>,
+        /// Maximum seconds to wait before exiting with code 124.
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Inspect and control individual nodes in a run.
+    Node {
+        #[command(flatten)]
+        conn: ConnArgs,
+        #[command(subcommand)]
+        action: NodeCommand,
+    },
+    /// Show the current agent node's identity and runtime context (uses ZORI_RUN_ID / ZORI_NODE_ID).
+    Whoami {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+        /// Override ZORI_NODE_ID.
+        #[arg(long = "node")]
+        node_id: Option<String>,
+    },
+    /// Show all nodes in the current run and their live statuses (uses ZORI_RUN_ID).
+    Team {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+        /// Override ZORI_NODE_ID (highlighted with `*`).
+        #[arg(long = "node")]
+        node_id: Option<String>,
+    },
+    /// Show configured Fleet models and available Huskies.
+    Fleet {
+        #[command(flatten)]
+        conn: ConnArgs,
+    },
+    /// Render the live situational team context for the current node (uses ZORI_RUN_ID / ZORI_NODE_ID).
+    Context {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+        /// Override ZORI_NODE_ID.
+        #[arg(long = "node")]
+        node_id: Option<String>,
+    },
+    /// Read another node's output in the current run (uses ZORI_RUN_ID).
+    Output {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Target node id in the run.
+        node: String,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+}
+
+#[derive(Args, Clone, Default)]
+struct ConnArgs {
+    /// Live `zori ui` base URL (defaults to ZORI_ENDPOINT or `<runs_root>/.zori-control.json`).
+    #[arg(long, global = true)]
+    endpoint: Option<String>,
+    /// Bearer token (defaults to ZORI_TOKEN, then ZORI_AUTH_TOKEN).
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// Runs directory for discovery and offline disk fallback (defaults to ZORI_RUNS_ROOT or `zori-runs`).
+    #[arg(long, global = true)]
+    runs_root: Option<PathBuf>,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+impl From<ConnArgs> for RuntimeOpts {
+    fn from(c: ConnArgs) -> Self {
+        RuntimeOpts {
+            endpoint: c.endpoint,
+            token: c.token,
+            runs_root: c.runs_root,
+            json: c.json,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum RunsCommand {
+    /// List known runs (live console first, falling back to runs on disk).
+    List,
+    /// Show detailed status and nodes for one run.
+    Show {
+        /// Run id.
+        run_id: String,
+    },
+    /// Stream live status transitions for a run until it settles.
+    Watch {
+        /// Run id.
+        run_id: String,
+        /// Optional timeout in seconds (exits 124 on timeout).
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Stop all active work in a live run.
+    Stop {
+        /// Run id.
+        run_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCommand {
+    /// List all nodes in a run.
+    List {
+        /// Run id.
+        run_id: String,
+    },
+    /// Inspect metadata, status, activity, and output of one node.
+    Inspect {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+    },
+    /// Print a node's output text.
+    Output {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+    },
+    /// Print a node's transcript turns (or stderr with --stderr).
+    Logs {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+        /// Show stderr instead of transcript/stdout.
+        #[arg(long)]
+        stderr: bool,
+    },
+    /// Stop a single active or pending node in a live run.
+    Stop {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+    },
+    /// Resume a finished or stopped node's session with a follow-up message.
+    Steer {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+        /// Follow-up instruction.
+        message: String,
+    },
+    /// Re-run a settled node from scratch.
+    Rerun {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+    },
+    /// Answer a parked node's `ASK:` question.
+    Answer {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+        /// Answer text.
+        text: String,
+        /// Specific question id when multiple questions exist.
+        #[arg(long)]
+        question_id: Option<usize>,
+    },
+    /// Add a new node to a live run via atomic GraphPatch.
+    Add {
+        /// Run id.
+        run_id: String,
+        /// Explicit node id (auto-generated from husky/harness if omitted).
+        #[arg(long)]
+        id: Option<String>,
+        /// Fleet Husky preset name.
+        #[arg(long)]
+        husky: Option<String>,
+        /// Harness id (optional when --husky provides one).
+        #[arg(long)]
+        harness: Option<String>,
+        /// Per-run model override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Upstream dependency node id (repeatable).
+        #[arg(long = "after")]
+        after: Vec<String>,
+        /// Attach a skill by name (repeatable).
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        /// Task prompt (`in`).
+        #[arg(long)]
+        prompt: String,
+        /// Expected deliverable description (`out`).
+        #[arg(long)]
+        out: Option<String>,
     },
 }
 
@@ -382,6 +605,124 @@ async fn real() -> Result<()> {
                 allow_insecure_http: allow_insecure_http || env_allow_insecure_http,
             })
             .await
+        }
+        Command::Runs { conn, action } => {
+            let opts: RuntimeOpts = conn.into();
+            match action.unwrap_or(RunsCommand::List) {
+                RunsCommand::List => cli_runtime::cmd_runs_list(&opts),
+                RunsCommand::Show { run_id } => cli_runtime::cmd_runs_show(&opts, &run_id),
+                RunsCommand::Watch { run_id, timeout } => {
+                    let code = cli_runtime::cmd_runs_watch(&opts, &run_id, timeout)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    Ok(())
+                }
+                RunsCommand::Stop { run_id } => cli_runtime::cmd_runs_stop(&opts, &run_id),
+            }
+        }
+        Command::Wait {
+            conn,
+            run_id,
+            node,
+            timeout,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            let code = cli_runtime::cmd_wait(&opts, &run_id, node.as_deref(), timeout)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::Node { conn, action } => {
+            let opts: RuntimeOpts = conn.into();
+            match action {
+                NodeCommand::List { run_id } => cli_runtime::cmd_node_list(&opts, &run_id),
+                NodeCommand::Inspect { run_id, node } => {
+                    cli_runtime::cmd_node_inspect(&opts, &run_id, &node)
+                }
+                NodeCommand::Output { run_id, node } => {
+                    cli_runtime::cmd_node_output(&opts, &run_id, &node)
+                }
+                NodeCommand::Logs {
+                    run_id,
+                    node,
+                    stderr,
+                } => cli_runtime::cmd_node_logs(&opts, &run_id, &node, stderr),
+                NodeCommand::Stop { run_id, node } => {
+                    cli_runtime::cmd_node_stop(&opts, &run_id, &node)
+                }
+                NodeCommand::Steer {
+                    run_id,
+                    node,
+                    message,
+                } => cli_runtime::cmd_node_steer(&opts, &run_id, &node, &message),
+                NodeCommand::Rerun { run_id, node } => {
+                    cli_runtime::cmd_node_rerun(&opts, &run_id, &node)
+                }
+                NodeCommand::Answer {
+                    run_id,
+                    node,
+                    text,
+                    question_id,
+                } => cli_runtime::cmd_node_answer(&opts, &run_id, &node, &text, question_id),
+                NodeCommand::Add {
+                    run_id,
+                    id,
+                    husky,
+                    harness,
+                    model,
+                    after,
+                    skills,
+                    prompt,
+                    out,
+                } => cli_runtime::cmd_node_add(
+                    &opts,
+                    NodeAddArgs {
+                        run_id,
+                        id,
+                        husky,
+                        harness,
+                        model,
+                        after,
+                        skills,
+                        prompt,
+                        out,
+                    },
+                ),
+            }
+        }
+        Command::Whoami {
+            conn,
+            run_id,
+            node_id,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_whoami(&opts, run_id.as_deref(), node_id.as_deref())
+        }
+        Command::Team {
+            conn,
+            run_id,
+            node_id,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_team(&opts, run_id.as_deref(), node_id.as_deref())
+        }
+        Command::Fleet { conn } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_fleet(&opts)
+        }
+        Command::Context {
+            conn,
+            run_id,
+            node_id,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_context(&opts, run_id.as_deref(), node_id.as_deref())
+        }
+        Command::Output { conn, node, run_id } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_agent_output(&opts, &node, run_id.as_deref())
         }
     }
 }

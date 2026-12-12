@@ -190,9 +190,9 @@ impl RunArtifacts {
                 Err(error) => Err(error),
             };
             match checkout {
-                Ok(Some(checkout)) => {
+                Ok(Some(mut checkout)) => {
                     let skipped_patches = if fresh {
-                        checkout.apply_dependencies(&self.dirs, deps)?
+                        checkout.apply_dependencies(&self.dirs, &task_dir, deps)?
                     } else {
                         Vec::new()
                     };
@@ -228,7 +228,12 @@ impl RunArtifacts {
         if fresh {
             worktree::record_legacy(&task_dir, mode, fallback.as_deref())?;
             // The previous result still exists under its attempt directory.
-            for name in ["result.patch", "result.json"] {
+            for name in [
+                "result.patch",
+                "result.json",
+                "delta.patch",
+                "post-deps.tree",
+            ] {
                 match std::fs::remove_file(task_dir.join(name)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

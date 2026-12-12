@@ -67,8 +67,18 @@ pub const BUILTIN_COMPARE: &str = include_str!("../skills/zori-compare.md");
 /// checks and server metrics, with every score tied to resolvable evidence.
 pub const BUILTIN_DERBY: &str = include_str!("../skills/zori-derby.md");
 
+/// Teamwork discipline and Zori runtime CLI reference for agents operating
+/// inside a multi-agent workflow.
+pub const BUILTIN_TEAM: &str = include_str!("../skills/zori-team.md");
+
 /// Names of the built-in skills, in the order they are listed.
-pub const BUILTINS: &[&str] = &["zori-config", "zori-planner", "zori-compare", "zori-derby"];
+pub const BUILTINS: &[&str] = &[
+    "zori-config",
+    "zori-planner",
+    "zori-compare",
+    "zori-derby",
+    "zori-team",
+];
 
 /// Where a skill came from — shown so an operator can tell a store file from
 /// a built-in one at a glance.
@@ -290,6 +300,11 @@ fn builtin_skill(name: &str) -> Option<Skill> {
             BUILTIN_DERBY,
             SkillSource::BuiltIn,
         )),
+        "zori-team" => Some(from_markdown(
+            "zori-team".to_string(),
+            BUILTIN_TEAM,
+            SkillSource::BuiltIn,
+        )),
         _ => None,
     }
 }
@@ -380,6 +395,7 @@ mod tests {
             watchdog: None,
             chat: None,
             skills: skills.iter().map(|s| s.to_string()).collect(),
+            team_context: None,
         }
     }
 
@@ -396,6 +412,7 @@ mod tests {
             tasks: vec![task_with(&[])],
             skills: skills.iter().map(|s| s.to_string()).collect(),
             skills_dirs: vec![],
+            team_context: None,
         }
     }
 

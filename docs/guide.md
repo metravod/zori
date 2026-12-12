@@ -711,3 +711,45 @@ The planner receives the selected skills, the installed harness inventory and a 
    different one — a fresh block carries a fresh hash and is refused), applies the
    missing-inputs gate, writes the flow to `--flows-root`, and boots it as an
    ordinary run. **Reject** drops the proposal.
+
+## Runtime CLI & Team Context
+
+Every live `zori ui` run — and every completed run on disk — can be inspected and controlled from the terminal (and from inside running agent nodes) with `--json` on every command.
+
+### Operator commands
+
+`zori ui` writes `<runs_root>/.zori-control.json` (mode `0600`, cleaned up on graceful shutdown) so CLI commands discover the running console automatically. You can also point at a specific server with `--endpoint` / `ZORI_ENDPOINT` and `--token` / `ZORI_TOKEN` (or `ZORI_AUTH_TOKEN`). Read-only commands fall back to `<runs_root>/<id>/state.json` (or `manifest.json`) when no console is running.
+
+```bash
+zori runs [--json]                          # list live or on-disk runs
+zori runs show <run_id> [--json]            # run summary and node table
+zori runs watch <run_id> [--json]           # stream live transitions over SSE
+zori runs stop <run_id> [--json]            # stop a live run
+zori wait <run_id> [node] [--timeout S]     # block via SSE until settled
+
+zori node list <run_id> [--json]
+zori node inspect <run_id> <node> [--json]
+zori node output <run_id> <node> [--json]
+zori node logs <run_id> <node> [--stderr] [--json]
+zori node stop <run_id> <node> [--json]
+zori node steer <run_id> <node> "follow-up" [--json]
+zori node rerun <run_id> <node> [--json]
+zori node answer <run_id> <node> "answer" [--question-id N] [--json]
+zori node add <run_id> --husky reviewer --after impl --prompt "Review changes" [--json]
+```
+
+### Agent commands & scoped tokens
+
+Spawned nodes always receive `ZORI_RUN_ID` and `ZORI_NODE_ID`. Under `zori ui`, each live attempt also receives `ZORI_ENDPOINT` and an ephemeral per-node scoped Bearer token (`ZORI_TOKEN`, prefix `zori_node_`) that is revoked automatically as soon as the attempt finishes or stops. Agent tokens are restricted to their own run's read endpoints (`/api/agent/whoami`, `/api/runs/:id`, `/api/runs/:id/flow`, `/api/runs/:id/events`, `/api/runs/:id/transcript/:node`) and read-only catalog endpoints (`/api/fleet`, `/api/skills`, `/api/harnesses`, `/api/catalog`), and are refused (`403`) on console-admin or other-run endpoints even when console auth is off.
+
+```bash
+zori whoami [--json]        # current node identity, workspace, deps, live token claims
+zori team [--json]          # all nodes in the current run and their live statuses
+zori context [--json]       # live "# Zori team context" snapshot
+zori output <node> [--json] # read a colleague node's output in the current run
+zori fleet [--json]         # configured Fleet models and available Huskies
+```
+
+### Situational Team Context & `zori-team` skill
+
+Set `team_context: true` on a flow or task — or attach the built-in `zori-team` skill (`skills: [zori-team]`) — to inject a live `# Zori team context` section (goal, identity, colleagues with `upstream`/`peer`/`downstream` relations and live statuses, responsibilities, and available CLI commands) into each node's starting prompt. Set `team_context: false` on a task to opt out. Blind Derby judges and raw `prompt` nodes never receive colleague metadata.

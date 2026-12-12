@@ -13,6 +13,8 @@ pub(super) fn env_keys(conn: &Connector, task: &Task) -> Vec<String> {
         "ZORI_TASK_DIR",
         "ZORI_TASK_WORK",
         "ZORI_PROJECT_DIR",
+        crate::control::ENV_RUN_ID,
+        crate::control::ENV_NODE_ID,
     ] {
         if !keys.iter().any(|e| e == k) {
             keys.push(k.to_string());

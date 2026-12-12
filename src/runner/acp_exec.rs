@@ -963,6 +963,8 @@ pub(super) async fn spawn_acp(
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..]); // argv[0] is the program
     cmd.current_dir(cwd);
+    cmd.env_remove(crate::control::ENV_TOKEN);
+    cmd.env_remove(crate::control::ENV_ENDPOINT);
     for (k, v) in env {
         cmd.env(k, v);
     }

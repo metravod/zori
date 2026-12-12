@@ -24,23 +24,56 @@ pub(super) struct LoginReq {
     password: String,
 }
 
+/// Authenticated caller identity attached to request extensions.
+#[derive(Debug, Clone)]
+pub(super) enum CallerIdentity {
+    Operator,
+    Agent(crate::control::AgentClaims),
+}
+
 /// Auth enforcement middleware: runs inside `boundary_guard`, before every
-/// handler. When auth is disabled (loopback local-first default), passes every
-/// request straight through. When enabled, keeps only static UI assets and
-/// `/api/auth/{status,login,logout}` public, and requires a valid session
-/// cookie or Bearer token on every other route (including SSE streams).
+/// handler. Ephemeral per-node agent tokens (`zori_node_*`) are always
+/// verified and strictly scoped to their own run and permitted endpoints — even
+/// when console auth is disabled — so agents never silently inherit admin
+/// access. For human callers, when auth is disabled (loopback local-first
+/// default), passes every request straight through; when enabled, keeps only
+/// static UI assets and `/api/auth/{status,login,logout}` public, and requires
+/// a valid session cookie or operator Bearer token on every other route.
 pub(super) async fn auth_guard(
     State(state): State<Arc<AppState>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    if let Some(token) = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_bearer)
+    {
+        if crate::control::is_agent_token(token) {
+            let Some(claims) = state.agent_tokens.verify(token) else {
+                return unauthorized("invalid or expired agent token");
+            };
+            if !crate::control::agent_route_allowed(
+                req.method().as_str(),
+                req.uri().path(),
+                &claims,
+            ) {
+                return forbidden("agent token is not permitted to access this endpoint");
+            }
+            req.extensions_mut().insert(CallerIdentity::Agent(claims));
+            return next.run(req).await;
+        }
+    }
     if !state.auth.is_enabled() {
+        req.extensions_mut().insert(CallerIdentity::Operator);
         return next.run(req).await;
     }
     if is_public_route(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
     if is_authenticated(&state.auth, req.headers()) {
+        req.extensions_mut().insert(CallerIdentity::Operator);
         return next.run(req).await;
     }
     unauthorized("authentication required")
@@ -75,6 +108,26 @@ pub(super) fn is_authenticated(auth: &RuntimeAuth, headers: &HeaderMap) -> bool 
         }
     }
     false
+}
+
+/// `GET /api/agent/whoami`: returns the authenticated caller's live identity
+/// and scoped capabilities (for agents running inside a node).
+pub(super) async fn agent_whoami(extensions: Extensions) -> axum::response::Response {
+    match extensions.get::<CallerIdentity>() {
+        Some(CallerIdentity::Agent(claims)) => Json(json!({
+            "kind": "agent",
+            "run_id": claims.run_id,
+            "node_id": claims.node_id,
+            "scopes": claims.scopes,
+            "depth": claims.depth,
+        }))
+        .into_response(),
+        Some(CallerIdentity::Operator) => Json(json!({
+            "kind": "operator",
+        }))
+        .into_response(),
+        None => unauthorized("authentication required"),
+    }
 }
 
 /// `GET /api/auth/status`: reports whether auth is enabled, whether this
@@ -211,6 +264,10 @@ fn unauthorized(msg: &str) -> axum::response::Response {
         Json(json!({ "error": msg })),
     )
         .into_response()
+}
+
+fn forbidden(msg: &str) -> axum::response::Response {
+    (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
 }
 
 fn rate_limited(retry_after: u64) -> axum::response::Response {

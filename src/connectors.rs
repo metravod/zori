@@ -2342,6 +2342,7 @@ mod resume_tests {
             args: vec![],
             env: BTreeMap::new(),
             chat: None,
+            team_context: None,
         }
     }
 
@@ -3518,6 +3519,7 @@ mod tests {
             args: args.iter().map(|s| s.to_string()).collect(),
             env: BTreeMap::new(),
             chat: None,
+            team_context: None,
         }
     }
 

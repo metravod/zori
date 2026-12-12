@@ -58,6 +58,11 @@ pub struct Flow {
     /// to zori's cwd. Empty just means "only the project and global stores".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills_dirs: Vec<PathBuf>,
+    /// Inject a live `# Zori team context` situational-awareness section into
+    /// each task's starting prompt. When `None`, enabled automatically for any
+    /// task that attaches the `zori-team` skill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_context: Option<bool>,
     pub tasks: Vec<Task>,
 }
 
@@ -148,6 +153,9 @@ pub struct Task {
     /// `in` by hand. An unresolvable name fails the run at plan time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// Per-task override for injecting `# Zori team context` at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_context: Option<bool>,
 }
 
 /// Canvas coordinates of a task's block in the visual builder.
@@ -398,6 +406,7 @@ mod tests {
             watchdog: None,
             skills: vec![],
             skills_dirs: vec![],
+            team_context: None,
             tasks: vec![flow.tasks[1].clone()],
         };
         let out = serde_yaml::to_string(&bare).unwrap();

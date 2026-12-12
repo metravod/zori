@@ -616,3 +616,196 @@ tasks:
         );
     }
 }
+
+#[tokio::test]
+async fn runtime_cli_live_agent_and_operator_commands_and_disk_fallback() {
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("ui-runs");
+    let flows_root = fixture.root.join("ui-flows");
+    let home = fixture.root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let port = free_port();
+    let zori_bin = env!("CARGO_BIN_EXE_zori");
+
+    let script = format!(
+        r#"set -eu
+cat >/dev/null
+echo "WHOAMI=$("{zori_bin}" whoami --json)"
+echo "TEAM=$("{zori_bin}" team --json)"
+echo "CONTEXT=$("{zori_bin}" context --json)"
+echo "FIRST_OUT=$("{zori_bin}" output first --json)"
+echo "FLEET=$("{zori_bin}" fleet --json)"
+"#
+    );
+    let flow = fixture.root.join("cli-live.yml");
+    std::fs::write(
+        &flow,
+        format!(
+            r#"
+name: cli-live
+team_context: true
+inputs:
+  goal: Verify live runtime CLI
+harnesses:
+  agent_sh:
+    command: ["sh", "-c", {script:?}]
+    prompt_via: stdin
+tasks:
+  - id: first
+    harness: echo
+    in: hello from first
+  - id: second
+    harness: agent_sh
+    depends_on: [first]
+    in: inspect live runtime via zori cli
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut ui = tokio::process::Command::new(zori_bin)
+        .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .args([
+            "ui",
+            flow.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--runs-root",
+            runs_root.to_str().unwrap(),
+            "--flows-root",
+            flows_root.to_str().unwrap(),
+            "--no-auth",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    // Wait for `.zori-control.json` to appear and server to be reachable.
+    let control_file = runs_root.join(".zori-control.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if control_file.is_file() && http_get(port, "/api/runs").is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(control_file.is_file(), "control file was not written");
+
+    let run_cli = |args: &[&str]| -> Output {
+        std::process::Command::new(zori_bin)
+            .current_dir(&fixture.root)
+            .env("HOME", &home)
+            .env(artifacts::RUNS_ROOT_ENV, &runs_root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Auto-discovered `zori runs --json` lists the booted run.
+    let runs_out = run_cli(&["runs", "--json"]);
+    assert!(
+        runs_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&runs_out.stderr)
+    );
+    let runs: serde_json::Value = serde_json::from_slice(&runs_out.stdout).unwrap();
+    let run_id = runs[0]["run_id"].as_str().unwrap().to_string();
+    assert_eq!(runs[0]["source"], "live");
+
+    // 2. `zori wait <run_id> --json` waits via SSE until the run completes.
+    let wait_out = run_cli(&["wait", &run_id, "--timeout", "15", "--json"]);
+    assert!(
+        wait_out.status.success(),
+        "wait failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&wait_out.stdout),
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+    let wait_json: serde_json::Value = serde_json::from_slice(&wait_out.stdout).unwrap();
+    assert_eq!(wait_json["status"], "completed");
+
+    // 3. Verify the in-node agent successfully called `whoami`, `team`, `context`, `output`, `fleet`
+    //    using its ephemeral scoped ZORI_TOKEN + ZORI_ENDPOINT!
+    let second_out = run_cli(&["node", "output", &run_id, "second", "--json"]);
+    assert!(second_out.status.success());
+    let second_json: serde_json::Value = serde_json::from_slice(&second_out.stdout).unwrap();
+    let body = second_json["output"].as_str().unwrap();
+    assert!(body.contains(r#""kind": "agent""#), "{body}");
+    assert!(body.contains(r#""node": "second""#), "{body}");
+    assert!(body.contains("hello from first"), "{body}");
+    assert!(body.contains("Verify live runtime CLI"), "{body}");
+    assert!(body.contains(r#""huskies""#), "{body}");
+
+    // 4. Operator dynamically adds a node via `zori node add`, waits for it, then steers it!
+    let add_out = run_cli(&[
+        "node",
+        "add",
+        &run_id,
+        "--id",
+        "extra",
+        "--harness",
+        "echo",
+        "--after",
+        "second",
+        "--prompt",
+        "added from cli",
+        "--json",
+    ]);
+    assert!(
+        add_out.status.success(),
+        "node add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let wait_extra = run_cli(&["wait", &run_id, "extra", "--timeout", "10", "--json"]);
+    assert!(wait_extra.status.success());
+    let extra_json: serde_json::Value = serde_json::from_slice(&wait_extra.stdout).unwrap();
+    assert_eq!(extra_json["status"], "done");
+    assert!(extra_json["output"]
+        .as_str()
+        .unwrap()
+        .contains("added from cli"));
+
+    let steer_out = run_cli(&[
+        "node",
+        "steer",
+        &run_id,
+        "extra",
+        "follow up turn",
+        "--json",
+    ]);
+    assert!(
+        steer_out.status.success(),
+        "steer failed: {}",
+        String::from_utf8_lossy(&steer_out.stderr)
+    );
+    let wait_steer = run_cli(&["wait", &run_id, "extra", "--timeout", "10", "--json"]);
+    assert!(wait_steer.status.success());
+    let steer_json: serde_json::Value = serde_json::from_slice(&wait_steer.stdout).unwrap();
+    assert_eq!(steer_json["output"], "follow up turn");
+
+    // 5. Gracefully stop `zori ui`, verify `.zori-control.json` is removed, and verify disk fallback!
+    signal(ui.id().unwrap(), "-TERM");
+    let exit = tokio::time::timeout(Duration::from_secs(10), ui.wait())
+        .await
+        .expect("zori ui should exit on SIGTERM")
+        .unwrap();
+    assert!(!exit.success() || exit.code() == Some(143) || exit.code() == Some(0));
+    assert!(
+        !control_file.exists(),
+        ".zori-control.json should be cleaned up on graceful shutdown"
+    );
+
+    let offline_runs = run_cli(&["runs", "--json"]);
+    assert!(offline_runs.status.success());
+    let offline_json: serde_json::Value = serde_json::from_slice(&offline_runs.stdout).unwrap();
+    assert_eq!(offline_json[0]["run_id"], run_id);
+    assert_eq!(offline_json[0]["source"], "disk");
+
+    let offline_out = run_cli(&["node", "output", &run_id, "extra", "--json"]);
+    assert!(offline_out.status.success());
+    let offline_node: serde_json::Value = serde_json::from_slice(&offline_out.stdout).unwrap();
+    assert_eq!(offline_node["output"], "follow up turn");
+}

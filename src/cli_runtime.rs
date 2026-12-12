@@ -1,0 +1,1385 @@
+//! Runtime CLI client for controlling live runs (`zori ui`) and inspecting
+//! runs on disk. Serves both human operators (`zori runs`, `zori node`,
+//! `zori wait`) and agents running inside a node (`zori whoami`, `zori team`,
+//! `zori context`, `zori output`, `zori fleet`).
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::artifacts;
+use crate::config::{Flow, Task};
+use crate::control::{self, ENV_ENDPOINT, ENV_NODE_ID, ENV_RUN_ID, ENV_TOKEN};
+use crate::fleet::FleetEntry;
+use crate::husky::Husky;
+use crate::state::{RunState, RunStatus, TaskNode, TaskStatus};
+use crate::team::{self, TeamContext, TeamMember};
+
+/// Shared connection/output options for runtime CLI commands.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeOpts {
+    pub endpoint: Option<String>,
+    pub token: Option<String>,
+    pub runs_root: Option<PathBuf>,
+    pub json: bool,
+}
+
+impl RuntimeOpts {
+    pub fn runs_root(&self) -> PathBuf {
+        self.runs_root
+            .clone()
+            .or_else(|| std::env::var_os(artifacts::RUNS_ROOT_ENV).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("zori-runs"))
+    }
+
+    pub fn resolved_token(&self) -> Option<String> {
+        self.token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| non_empty_env(ENV_TOKEN))
+            .or_else(|| non_empty_env("ZORI_AUTH_TOKEN"))
+    }
+
+    pub fn resolved_endpoint(&self) -> Option<String> {
+        if let Some(ep) = self
+            .endpoint
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| non_empty_env(ENV_ENDPOINT))
+        {
+            return Some(ep.trim_end_matches('/').to_string());
+        }
+        control::discover_control(&self.runs_root())
+            .map(|meta| meta.endpoint.trim_end_matches('/').to_string())
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Summary row for `zori runs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunListItem {
+    pub run_id: String,
+    pub flow_name: String,
+    pub status: String,
+    pub updated_at: u64,
+    pub nodes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Thin HTTP + disk-fallback client for runtime CLI commands.
+pub struct RuntimeClient {
+    endpoint: Option<String>,
+    token: Option<String>,
+    runs_root: PathBuf,
+    agent: ureq::Agent,
+}
+
+impl RuntimeClient {
+    pub fn new(opts: &RuntimeOpts) -> Self {
+        let cfg = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            endpoint: opts.resolved_endpoint(),
+            token: opts.resolved_token(),
+            runs_root: opts.runs_root(),
+            agent: cfg.into(),
+        }
+    }
+
+    fn streaming_agent(timeout: Option<Duration>) -> ureq::Agent {
+        let cfg = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(timeout)
+            .http_status_as_error(false)
+            .build();
+        cfg.into()
+    }
+
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+
+    fn require_endpoint(&self) -> Result<&str> {
+        self.endpoint.as_deref().ok_or_else(|| {
+            anyhow!(
+                "no live zori console found (checked --endpoint, {ENV_ENDPOINT}, and {})",
+                control::control_file_path(&self.runs_root).display()
+            )
+        })
+    }
+
+    fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        let base = self.require_endpoint()?;
+        let url = format!("{base}{path}");
+        let mut req = self.agent.get(&url);
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .with_context(|| format!("reading response from GET {url}"))?;
+        if !(200..300).contains(&status) {
+            bail!("{}", format_http_error(status, &text));
+        }
+        serde_json::from_str(&text).with_context(|| format!("parsing JSON from GET {url}"))
+    }
+
+    fn post_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        let base = self.require_endpoint()?;
+        let url = format!("{base}{path}");
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json");
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let payload = serde_json::to_string(body).context("encoding request JSON")?;
+        let mut resp = req.send(payload).with_context(|| format!("POST {url}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .with_context(|| format!("reading response from POST {url}"))?;
+        if !(200..300).contains(&status) {
+            bail!("{}", format_http_error(status, &text));
+        }
+        serde_json::from_str(&text).with_context(|| format!("parsing JSON from POST {url}"))
+    }
+
+    /// List runs: prefers live server, falls back to scanning `runs_root/*/state.json`.
+    pub fn list_runs(&self) -> Result<Vec<RunListItem>> {
+        if self.endpoint.is_some() {
+            match self.get_json::<Vec<RunListItem>>("/api/runs") {
+                Ok(mut items) => {
+                    for item in &mut items {
+                        item.source = Some("live".into());
+                    }
+                    return Ok(items);
+                }
+                Err(e) if self.explicit_endpoint_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        list_runs_from_disk(&self.runs_root)
+    }
+
+    /// Load a run's `RunState`: prefers live server, falls back to disk.
+    pub fn get_run(&self, run_id: &str) -> Result<RunState> {
+        validate_path_segment("run id", run_id)?;
+        if self.endpoint.is_some() {
+            match self.get_json::<RunState>(&format!("/api/runs/{run_id}")) {
+                Ok(state) => return Ok(state),
+                Err(e) if self.explicit_endpoint_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        load_run_from_disk(&self.runs_root, run_id)
+    }
+
+    /// Load a run's effective `Flow`: prefers live server, falls back to disk.
+    pub fn get_flow(&self, run_id: &str, state: &RunState) -> Option<Flow> {
+        if validate_path_segment("run id", run_id).is_ok() && self.endpoint.is_some() {
+            if let Ok(flow) = self.get_json::<Flow>(&format!("/api/runs/{run_id}/flow")) {
+                return Some(flow);
+            }
+        }
+        load_flow_from_disk(state)
+    }
+
+    /// Fetch the node transcript from the live server (if available).
+    pub fn get_transcript(&self, run_id: &str, node: &str) -> Result<serde_json::Value> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("node id", node)?;
+        self.get_json(&format!("/api/runs/{run_id}/transcript/{node}"))
+    }
+
+    /// Fetch fleet models + huskies: prefers live server, falls back to `~/.zori/fleet.json`.
+    pub fn get_fleet(&self) -> Result<serde_json::Value> {
+        if self.endpoint.is_some() {
+            if let Ok(v) = self.get_json::<serde_json::Value>("/api/fleet") {
+                return Ok(v);
+            }
+        }
+        let shape = crate::fleet::load_all();
+        let builtins = crate::husky::builtins();
+        let mut all_huskies: Vec<Husky> = builtins.into_iter().collect();
+        for h in shape.huskies {
+            if let Some(pos) = all_huskies.iter().position(|b| b.name == h.name) {
+                all_huskies[pos] = h;
+            } else {
+                all_huskies.push(h);
+            }
+        }
+        Ok(json!({
+            "models": shape.models,
+            "huskies": all_huskies,
+        }))
+    }
+
+    pub fn stop_run(&self, run_id: &str, node: Option<&str>) -> Result<RunState> {
+        validate_path_segment("run id", run_id)?;
+        let body = match node {
+            Some(n) => {
+                validate_path_segment("node id", n)?;
+                json!({ "node": n })
+            }
+            None => json!({}),
+        };
+        self.post_json(&format!("/api/runs/{run_id}/stop"), &body)
+    }
+
+    pub fn steer_node(&self, run_id: &str, node: &str, text: &str) -> Result<RunState> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("node id", node)?;
+        self.post_json(
+            &format!("/api/runs/{run_id}/steer"),
+            &json!({ "node": node, "text": text }),
+        )
+    }
+
+    pub fn rerun_node(&self, run_id: &str, node: &str) -> Result<RunState> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("node id", node)?;
+        self.post_json(
+            &format!("/api/runs/{run_id}/rerun"),
+            &json!({ "node": node }),
+        )
+    }
+
+    pub fn answer_node(
+        &self,
+        run_id: &str,
+        node: &str,
+        text: &str,
+        question_id: Option<usize>,
+    ) -> Result<RunState> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("node id", node)?;
+        let mut body = json!({ "node": node, "text": text });
+        if let Some(qid) = question_id {
+            body["question_id"] = json!(qid);
+        }
+        self.post_json(&format!("/api/runs/{run_id}/answer"), &body)
+    }
+
+    pub fn patch_graph(&self, run_id: &str, patch: &serde_json::Value) -> Result<RunState> {
+        validate_path_segment("run id", run_id)?;
+        self.post_json(&format!("/api/runs/{run_id}/patch"), patch)
+    }
+
+    pub fn agent_whoami(&self) -> Option<serde_json::Value> {
+        self.endpoint.as_ref()?;
+        self.get_json::<serde_json::Value>("/api/agent/whoami").ok()
+    }
+
+    /// Subscribe to `/api/runs/:id/events` SSE stream and invoke `on_state`
+    /// for each snapshot until `on_state` returns `Ok(true)` (stop) or the
+    /// stream/timeout ends. Returns `Ok(true)` if the predicate fired,
+    /// `Ok(false)` if the stream ended or timed out first.
+    pub fn stream_events<F>(
+        &self,
+        run_id: &str,
+        timeout: Option<Duration>,
+        mut on_state: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(RunState) -> Result<bool>,
+    {
+        validate_path_segment("run id", run_id)?;
+        let base = self.require_endpoint()?;
+        let url = format!("{base}/api/runs/{run_id}/events");
+        let agent = Self::streaming_agent(timeout);
+        let mut req = agent.get(&url).header("Accept", "text/event-stream");
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Timeout(_)) => return Ok(false),
+            Err(e) => return Err(anyhow!("GET {url}: {e}")),
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.into_body().read_to_string().unwrap_or_default();
+            bail!("{}", format_http_error(status, &text));
+        }
+
+        let started = Instant::now();
+        let mut reader = BufReader::new(resp.into_body().into_reader());
+        let mut line = String::new();
+        let mut data_buf = String::new();
+        loop {
+            if let Some(limit) = timeout {
+                if started.elapsed() >= limit {
+                    return Ok(false);
+                }
+            }
+            line.clear();
+            let n = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e).with_context(|| format!("reading SSE stream {url}")),
+            };
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                if !data_buf.is_empty() {
+                    let snap: RunState = serde_json::from_str(&data_buf)
+                        .with_context(|| format!("parsing SSE snapshot from {url}"))?;
+                    data_buf.clear();
+                    if on_state(snap)? {
+                        return Ok(true);
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                if !data_buf.is_empty() {
+                    data_buf.push('\n');
+                }
+                data_buf.push_str(rest.trim_start());
+            }
+        }
+        Ok(false)
+    }
+
+    fn explicit_endpoint_error(&self, err: &anyhow::Error) -> bool {
+        let msg = format!("{err:#}");
+        msg.contains("HTTP 401") || msg.contains("HTTP 403")
+    }
+}
+
+fn validate_path_segment(label: &str, value: &str) -> Result<()> {
+    let valid = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    anyhow::ensure!(
+        valid,
+        "invalid {label} '{value}' (expected letters, digits, '-', '_' or '.')"
+    );
+    Ok(())
+}
+
+fn format_http_error(status: u16, body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(msg) = val.get("error").and_then(|e| e.as_str()) {
+            return format!("HTTP {status}: {msg}");
+        }
+    }
+    let brief = body.trim();
+    if brief.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {brief}")
+    }
+}
+
+// --------------------------------------------------------------------------
+// Disk fallback helpers (for read-only commands when zori ui is not running)
+// --------------------------------------------------------------------------
+
+fn list_runs_from_disk(runs_root: &Path) -> Result<Vec<RunListItem>> {
+    let mut items = Vec::new();
+    let entries = match std::fs::read_dir(runs_root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(items),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading runs dir {}", runs_root.display()))
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let state_path = path.join("state.json");
+        if !state_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&state_path) else {
+            continue;
+        };
+        let Ok(s) = serde_json::from_str::<RunState>(&raw) else {
+            continue;
+        };
+        items.push(RunListItem {
+            run_id: s.run_id,
+            flow_name: s.flow_name,
+            status: format!("{:?}", s.status).to_lowercase(),
+            updated_at: s.updated_at,
+            nodes: s.nodes.len(),
+            source: Some("disk".into()),
+        });
+    }
+    items.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+    Ok(items)
+}
+
+fn resolve_run_dir(runs_root: &Path, run_id: &str) -> Option<PathBuf> {
+    if let Some(env_dir) = non_empty_env("ZORI_RUN_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.file_name().and_then(|n| n.to_str()) == Some(run_id) && p.is_dir() {
+            return Some(p);
+        }
+    }
+    let candidate = runs_root.join(run_id);
+    if candidate.is_dir() {
+        return Some(candidate);
+    }
+    None
+}
+
+fn load_run_from_disk(runs_root: &Path, run_id: &str) -> Result<RunState> {
+    let dir = resolve_run_dir(runs_root, run_id).ok_or_else(|| {
+        anyhow!(
+            "run '{run_id}' not found on live server or under {}",
+            runs_root.display()
+        )
+    })?;
+    let state_path = dir.join("state.json");
+    if state_path.is_file() {
+        let raw = std::fs::read_to_string(&state_path)
+            .with_context(|| format!("reading {}", state_path.display()))?;
+        return serde_json::from_str(&raw)
+            .with_context(|| format!("parsing {}", state_path.display()));
+    }
+    // Headless `zori run` writes `manifest.json` without `state.json`.
+    let manifest_path = dir.join("manifest.json");
+    if manifest_path.is_file() {
+        let raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?;
+        let manifest: artifacts::Manifest = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        return Ok(run_state_from_manifest(&dir, &manifest));
+    }
+    bail!(
+        "run dir {} has neither state.json nor manifest.json",
+        dir.display()
+    )
+}
+
+fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
+    let mut nodes: BTreeMap<String, TaskNode> = BTreeMap::new();
+    for (id, entry) in &m.tasks {
+        let mut node = TaskNode::new(
+            id,
+            &entry.harness,
+            entry.model.clone(),
+            entry.optional,
+            vec![],
+        );
+        if let Some((nonce, attempt)) = entry.attempts.iter().next_back() {
+            node.status = match attempt.status.as_str() {
+                "done" => TaskStatus::Done,
+                "failed" => TaskStatus::Failed,
+                "skipped" => TaskStatus::Skipped,
+                "stopped" => TaskStatus::Stopped,
+                "running" => TaskStatus::Running,
+                _ => TaskStatus::Pending,
+            };
+            node.exit_code = attempt.exit_code;
+            node.started_at = attempt.started_at;
+            node.finished_at = attempt.ended_at;
+            let attempt_dir = dir
+                .join("tasks")
+                .join(artifacts::sanitize_component(id))
+                .join(nonce);
+            if let Ok(out) = std::fs::read_to_string(attempt_dir.join("out.txt")) {
+                node.output = out;
+            }
+            if let Ok(err) = std::fs::read_to_string(attempt_dir.join("err.txt")) {
+                node.stderr = err;
+            }
+        }
+        nodes.insert(id.clone(), node);
+    }
+    let mut state = RunState {
+        run_id: m.run_id.clone(),
+        flow_name: m.flow_name.clone(),
+        flow_path: dir.join("flow.yml"),
+        out_dir: Some(dir.to_path_buf()),
+        status: RunStatus::Running,
+        levels: m.levels.clone(),
+        nodes,
+        is_chat: false,
+        acp_session_costs: BTreeMap::new(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    state.recompute_status();
+    state
+}
+
+fn load_flow_from_disk(state: &RunState) -> Option<Flow> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = &state.out_dir {
+        candidates.push(dir.join("flow.yml"));
+    }
+    candidates.push(state.flow_path.clone());
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(mut flow) = serde_yaml::from_str::<Flow>(&text) {
+                if !text.starts_with(crate::husky::SNAPSHOT_HEADER) {
+                    let _ = crate::husky::expand(&mut flow);
+                }
+                return Some(flow);
+            }
+        }
+    }
+    None
+}
+
+// --------------------------------------------------------------------------
+// Command handlers
+// --------------------------------------------------------------------------
+
+pub fn cmd_runs_list(opts: &RuntimeOpts) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let runs = client.list_runs()?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&runs)?);
+        return Ok(());
+    }
+    if runs.is_empty() {
+        println!("(no runs found)");
+        return Ok(());
+    }
+    println!(
+        "{:<34} {:<10} {:>5}  {:<24} SOURCE",
+        "RUN ID", "STATUS", "NODES", "FLOW"
+    );
+    for r in &runs {
+        println!(
+            "{:<34} {:<10} {:>5}  {:<24} {}",
+            r.run_id,
+            r.status,
+            r.nodes,
+            r.flow_name,
+            r.source.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_runs_show(opts: &RuntimeOpts, run_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.get_run(run_id)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+        return Ok(());
+    }
+    println!(
+        "run: {}  flow: {}  status: {}",
+        state.run_id,
+        state.flow_name,
+        run_status_label(state.status)
+    );
+    if let Some(dir) = &state.out_dir {
+        println!("dir: {}", dir.display());
+    }
+    println!();
+    print_nodes_table(&state);
+    Ok(())
+}
+
+pub fn cmd_runs_watch(opts: &RuntimeOpts, run_id: &str, timeout_secs: Option<u64>) -> Result<i32> {
+    let client = RuntimeClient::new(opts);
+    let timeout = timeout_secs.map(Duration::from_secs);
+    let mut prev_statuses: BTreeMap<String, TaskStatus> = BTreeMap::new();
+    let mut prev_run_status: Option<RunStatus> = None;
+    let mut final_status = None;
+
+    let finished = client.stream_events(run_id, timeout, |snap| {
+        if opts.json {
+            println!("{}", serde_json::to_string(&snap)?);
+        } else {
+            if prev_run_status != Some(snap.status) {
+                println!("[run] {} -> {}", snap.run_id, run_status_label(snap.status));
+                prev_run_status = Some(snap.status);
+            }
+            for id in team::ordered_node_ids(&snap) {
+                let Some(node) = snap.nodes.get(&id) else {
+                    continue;
+                };
+                if prev_statuses.get(&id) != Some(&node.status) {
+                    let extra = if !node.progress.activity.is_empty() {
+                        format!(" — {}", node.progress.activity)
+                    } else if let Some(ask) = &node.ask {
+                        format!(" — ASK: {ask}")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  {:<22} {:<10} ({}){}",
+                        id,
+                        node.status.label(),
+                        node.harness,
+                        extra
+                    );
+                    prev_statuses.insert(id, node.status);
+                }
+            }
+        }
+        let done = is_run_terminal(snap.status);
+        if done {
+            final_status = Some(snap.status);
+        }
+        Ok(done)
+    })?;
+
+    if !finished {
+        return Ok(124);
+    }
+    Ok(if final_status == Some(RunStatus::Completed) {
+        0
+    } else {
+        1
+    })
+}
+
+pub fn cmd_runs_stop(opts: &RuntimeOpts, run_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.stop_run(run_id, None)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+    } else {
+        println!(
+            "stop requested for run '{}' (status: {})",
+            state.run_id,
+            run_status_label(state.status)
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_wait(
+    opts: &RuntimeOpts,
+    run_id: &str,
+    node: Option<&str>,
+    timeout_secs: Option<u64>,
+) -> Result<i32> {
+    let client = RuntimeClient::new(opts);
+    // Check current state first (supports disk fallback for already-finished runs).
+    if client.endpoint().is_none() {
+        let state = client.get_run(run_id)?;
+        return finish_wait_result(opts, &state, node);
+    }
+    let timeout = timeout_secs.map(Duration::from_secs);
+    let mut final_state: Option<RunState> = None;
+    let settled = client.stream_events(run_id, timeout, |snap| {
+        let done = match node {
+            Some(target) => match snap.nodes.get(target) {
+                Some(n) => n.status.is_terminal(),
+                None => bail!("no node '{target}' in run '{run_id}'"),
+            },
+            None => is_run_terminal(snap.status),
+        };
+        if done {
+            final_state = Some(snap);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })?;
+
+    if !settled {
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "run_id": run_id,
+                    "node": node,
+                    "timed_out": true,
+                }))?
+            );
+        } else {
+            eprintln!("timed out waiting for '{run_id}'");
+        }
+        return Ok(124);
+    }
+    let state = final_state.expect("settled wait captured state");
+    finish_wait_result(opts, &state, node)
+}
+
+fn finish_wait_result(opts: &RuntimeOpts, state: &RunState, node: Option<&str>) -> Result<i32> {
+    match node {
+        Some(target) => {
+            let n = state
+                .nodes
+                .get(target)
+                .ok_or_else(|| anyhow!("no node '{target}' in run '{}'", state.run_id))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "run_id": state.run_id,
+                        "node": target,
+                        "status": n.status.label(),
+                        "exit_code": n.exit_code,
+                        "output": n.output,
+                    }))?
+                );
+            } else {
+                println!(
+                    "node '{}' settled with status: {}",
+                    target,
+                    n.status.label()
+                );
+            }
+            Ok(if n.status == TaskStatus::Done { 0 } else { 1 })
+        }
+        None => {
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "run_id": state.run_id,
+                        "status": run_status_label(state.status),
+                    }))?
+                );
+            } else {
+                println!(
+                    "run '{}' settled with status: {}",
+                    state.run_id,
+                    run_status_label(state.status)
+                );
+            }
+            Ok(if state.status == RunStatus::Completed {
+                0
+            } else {
+                1
+            })
+        }
+    }
+}
+
+pub fn cmd_node_list(opts: &RuntimeOpts, run_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.get_run(run_id)?;
+    let flow = client.get_flow(run_id, &state);
+    let roster = team::build_team_roster(&state, flow.as_ref(), None);
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&roster)?);
+        return Ok(());
+    }
+    print_nodes_table(&state);
+    Ok(())
+}
+
+pub fn cmd_node_inspect(opts: &RuntimeOpts, run_id: &str, node_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.get_run(run_id)?;
+    let flow = client.get_flow(run_id, &state);
+    let node = state
+        .nodes
+        .get(node_id)
+        .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?;
+    let task = flow
+        .as_ref()
+        .and_then(|f| f.tasks.iter().find(|t| t.id == node_id));
+    let payload = json!({
+        "run_id": state.run_id,
+        "node": node,
+        "task": task,
+    });
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+    println!("node: {}  (run: {})", node.id, state.run_id);
+    println!("status: {}", node.status.label());
+    println!(
+        "harness: {}{}",
+        node.harness,
+        node.model
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default()
+    );
+    if let Some(husky) = task.and_then(|t| t.husky.as_deref()) {
+        println!("husky: {husky}");
+    }
+    if !node.depends_on.is_empty() {
+        println!("depends_on: {}", node.depends_on.join(", "));
+    }
+    if let Some(code) = node.exit_code {
+        println!("exit_code: {code}");
+    }
+    if let Some(ask) = &node.ask {
+        println!("pending_ask: {ask}");
+    }
+    if !node.progress.activity.is_empty() {
+        println!("activity: {}", node.progress.activity);
+    }
+    if !node.output.trim().is_empty() {
+        println!("\n--- output ---\n{}", node.output.trim_end());
+    }
+    if !node.stderr.trim().is_empty() {
+        println!("\n--- stderr ---\n{}", node.stderr.trim_end());
+    }
+    Ok(())
+}
+
+pub fn cmd_node_output(opts: &RuntimeOpts, run_id: &str, node_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.get_run(run_id)?;
+    let node = state
+        .nodes
+        .get(node_id)
+        .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "run_id": state.run_id,
+                "node": node.id,
+                "status": node.status.label(),
+                "output": node.output,
+            }))?
+        );
+        return Ok(());
+    }
+    print!("{}", node.output);
+    if !node.output.is_empty() && !node.output.ends_with('\n') {
+        println!();
+    }
+    Ok(())
+}
+
+pub fn cmd_node_logs(opts: &RuntimeOpts, run_id: &str, node_id: &str, stderr: bool) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    if !stderr && client.endpoint().is_some() {
+        if let Ok(tr) = client.get_transcript(run_id, node_id) {
+            if opts.json {
+                println!("{}", serde_json::to_string_pretty(&tr)?);
+                return Ok(());
+            }
+            if let Some(turns) = tr.get("turns").and_then(|v| v.as_array()) {
+                for t in turns {
+                    let role = t.get("role").and_then(|v| v.as_str()).unwrap_or("?");
+                    let text = t.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("[{role}]\n{}\n", text.trim_end());
+                }
+                return Ok(());
+            }
+        }
+    }
+    let state = client.get_run(run_id)?;
+    let node = state
+        .nodes
+        .get(node_id)
+        .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "run_id": state.run_id,
+                "node": node.id,
+                "status": node.status.label(),
+                "turns": node.turns,
+                "stderr": node.stderr,
+                "output": node.output,
+            }))?
+        );
+        return Ok(());
+    }
+    if stderr {
+        print!("{}", node.stderr);
+        if !node.stderr.is_empty() && !node.stderr.ends_with('\n') {
+            println!();
+        }
+    } else if !node.turns.is_empty() {
+        for t in &node.turns {
+            println!("[{:?}]\n{}\n", t.role, t.text.trim_end());
+        }
+    } else {
+        print!("{}", node.output);
+        if !node.output.is_empty() && !node.output.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_node_stop(opts: &RuntimeOpts, run_id: &str, node_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.stop_run(run_id, Some(node_id))?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+    } else {
+        let status = state
+            .nodes
+            .get(node_id)
+            .map(|n| n.status.label())
+            .unwrap_or("unknown");
+        println!("stop requested for node '{node_id}' (status: {status})");
+    }
+    Ok(())
+}
+
+pub fn cmd_node_steer(
+    opts: &RuntimeOpts,
+    run_id: &str,
+    node_id: &str,
+    message: &str,
+) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.steer_node(run_id, node_id, message)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+    } else {
+        println!("steered node '{node_id}' in run '{run_id}'");
+    }
+    Ok(())
+}
+
+pub fn cmd_node_rerun(opts: &RuntimeOpts, run_id: &str, node_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.rerun_node(run_id, node_id)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+    } else {
+        println!("rerun queued for node '{node_id}' in run '{run_id}'");
+    }
+    Ok(())
+}
+
+pub fn cmd_node_answer(
+    opts: &RuntimeOpts,
+    run_id: &str,
+    node_id: &str,
+    text: &str,
+    question_id: Option<usize>,
+) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let state = client.answer_node(run_id, node_id, text, question_id)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+    } else {
+        println!("answered node '{node_id}' in run '{run_id}'");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeAddArgs {
+    pub run_id: String,
+    pub id: Option<String>,
+    pub husky: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub after: Vec<String>,
+    pub skills: Vec<String>,
+    pub prompt: String,
+    pub out: Option<String>,
+}
+
+pub fn cmd_node_add(opts: &RuntimeOpts, args: NodeAddArgs) -> Result<()> {
+    if args.husky.is_none() && args.harness.is_none() {
+        bail!("provide either --husky <name> or --harness <id>");
+    }
+    let client = RuntimeClient::new(opts);
+    let current = client.get_run(&args.run_id)?;
+    let node_id = match args.id {
+        Some(id) => id,
+        None => {
+            let base = args
+                .husky
+                .as_deref()
+                .or(args.harness.as_deref())
+                .unwrap_or("node");
+            unique_node_id(&current, base)
+        }
+    };
+
+    let mut task_obj = serde_json::Map::new();
+    task_obj.insert("id".into(), json!(node_id));
+    task_obj.insert("in".into(), json!(args.prompt));
+    if let Some(h) = &args.harness {
+        task_obj.insert("harness".into(), json!(h));
+    }
+    if let Some(husky) = &args.husky {
+        task_obj.insert("husky".into(), json!(husky));
+    }
+    if let Some(model) = &args.model {
+        task_obj.insert("model".into(), json!(model));
+    }
+    if !args.after.is_empty() {
+        task_obj.insert("depends_on".into(), json!(args.after));
+    }
+    if !args.skills.is_empty() {
+        task_obj.insert("skills".into(), json!(args.skills));
+    }
+    if let Some(out) = &args.out {
+        task_obj.insert("out".into(), json!(out));
+    }
+
+    let patch = json!({ "add": [serde_json::Value::Object(task_obj)] });
+    let updated = client.patch_graph(&args.run_id, &patch)?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "run_id": updated.run_id,
+                "added": node_id,
+                "state": updated,
+            }))?
+        );
+    } else {
+        println!("added node '{node_id}' to run '{}'", updated.run_id);
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------------------
+// Agent-inside-node commands
+// --------------------------------------------------------------------------
+
+fn resolve_agent_run_id(explicit: Option<&str>) -> Result<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| non_empty_env(ENV_RUN_ID))
+        .ok_or_else(|| {
+            anyhow!(
+                "no run id specified (pass --run <id> or run inside a zori node with {ENV_RUN_ID})"
+            )
+        })
+}
+
+fn resolve_agent_node_id(explicit: Option<&str>) -> Result<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| non_empty_env(ENV_NODE_ID))
+        .ok_or_else(|| {
+            anyhow!("no node id specified (pass --node <id> or run inside a zori node with {ENV_NODE_ID})")
+        })
+}
+
+pub fn cmd_whoami(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&str>) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    let node_id = resolve_agent_node_id(node_id)?;
+    let client = RuntimeClient::new(opts);
+    let state = client.get_run(&run_id)?;
+    let flow = client.get_flow(&run_id, &state);
+    let node = state
+        .nodes
+        .get(&node_id)
+        .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?;
+    let task: Option<&Task> = flow
+        .as_ref()
+        .and_then(|f| f.tasks.iter().find(|t| t.id == node_id));
+    let auth_claims = client.agent_whoami();
+    let payload = json!({
+        "run_id": state.run_id,
+        "flow_name": state.flow_name,
+        "node": node.id,
+        "status": node.status.label(),
+        "harness": node.harness,
+        "model": node.model,
+        "role": task.and_then(|t| t.husky.clone()),
+        "depends_on": node.depends_on,
+        "skills": task.zip(flow.as_ref()).map(|(t, f)| crate::skills::effective(f, t)).unwrap_or_default(),
+        "run_dir": non_empty_env("ZORI_RUN_DIR").or_else(|| state.out_dir.as_ref().map(|p| p.display().to_string())),
+        "task_dir": non_empty_env("ZORI_TASK_DIR"),
+        "work_dir": non_empty_env("ZORI_TASK_WORK"),
+        "project_dir": non_empty_env("ZORI_PROJECT_DIR"),
+        "endpoint": client.endpoint(),
+        "auth": auth_claims,
+    });
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+    println!("run:     {} ({})", state.run_id, state.flow_name);
+    println!("node:    {}", node.id);
+    println!("status:  {}", node.status.label());
+    println!(
+        "harness: {}{}",
+        node.harness,
+        node.model
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default()
+    );
+    if let Some(role) = task.and_then(|t| t.husky.as_deref()) {
+        println!("role:    {role}");
+    }
+    if !node.depends_on.is_empty() {
+        println!("deps:    {}", node.depends_on.join(", "));
+    }
+    if let Some(ep) = client.endpoint() {
+        println!("server:  {ep}");
+    }
+    Ok(())
+}
+
+pub fn cmd_team(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&str>) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    let self_node = node_id
+        .map(str::to_string)
+        .or_else(|| non_empty_env(ENV_NODE_ID));
+    let client = RuntimeClient::new(opts);
+    let state = client.get_run(&run_id)?;
+    let flow = client.get_flow(&run_id, &state);
+    let members: Vec<TeamMember> =
+        team::build_team_roster(&state, flow.as_ref(), self_node.as_deref());
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "run_id": state.run_id,
+                "flow_name": state.flow_name,
+                "status": run_status_label(state.status),
+                "members": members,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "team for {} ({}, status: {}):",
+        state.run_id,
+        state.flow_name,
+        run_status_label(state.status)
+    );
+    for m in &members {
+        let marker = if m.is_self { "*" } else { " " };
+        let role = m
+            .role
+            .as_deref()
+            .map(|r| format!(" [{r}]"))
+            .unwrap_or_default();
+        let summary = m
+            .summary
+            .as_deref()
+            .map(|s| format!(" — {s}"))
+            .unwrap_or_default();
+        println!(
+            "{marker} {:<20} {:<9} {:<10}{}{}",
+            m.node, m.status, m.harness, role, summary
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_context(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&str>) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    let node_id = resolve_agent_node_id(node_id)?;
+    let client = RuntimeClient::new(opts);
+    let state = client.get_run(&run_id)?;
+    let flow = client.get_flow(&run_id, &state).unwrap_or_else(|| Flow {
+        name: state.flow_name.clone(),
+        cwd: None,
+        permission_mode: None,
+        default_timeout_secs: None,
+        max_parallel: None,
+        inputs: BTreeMap::new(),
+        harnesses: BTreeMap::new(),
+        watchdog: None,
+        skills: Vec::new(),
+        skills_dirs: Vec::new(),
+        team_context: None,
+        tasks: Vec::new(),
+    });
+    let ctx: TeamContext = team::build_team_context(&state, &flow, &node_id, None)
+        .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&ctx)?);
+    } else {
+        print!("{}", ctx.to_markdown());
+    }
+    Ok(())
+}
+
+pub fn cmd_fleet(opts: &RuntimeOpts) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let fleet = client.get_fleet()?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&fleet)?);
+        return Ok(());
+    }
+    let models: Vec<FleetEntry> = fleet
+        .get("models")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let huskies: Vec<Husky> = fleet
+        .get("huskies")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    println!("Fleet models ({}):", models.len());
+    for m in &models {
+        println!("  {:<12} {}", m.harness, m.model);
+    }
+    println!("\nHuskies ({}):", huskies.len());
+    for h in &huskies {
+        let target = match (&h.harness, &h.model) {
+            (Some(hr), Some(m)) => format!("{hr}/{m}"),
+            (Some(hr), None) => hr.clone(),
+            _ => "-".into(),
+        };
+        let desc = h.description.as_deref().unwrap_or("");
+        println!("  {:<16} {:<24} {desc}", h.name, target);
+    }
+    Ok(())
+}
+
+pub fn cmd_agent_output(opts: &RuntimeOpts, node_id: &str, run_id: Option<&str>) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    cmd_node_output(opts, &run_id, node_id)
+}
+
+// --------------------------------------------------------------------------
+// Formatting helpers
+// --------------------------------------------------------------------------
+
+fn is_run_terminal(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Completed | RunStatus::Failed | RunStatus::Stopped
+    )
+}
+
+fn run_status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Created => "created",
+        RunStatus::Running => "running",
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Stopped => "stopped",
+    }
+}
+
+fn print_nodes_table(state: &RunState) {
+    println!(
+        "{:<22} {:<10} {:<10} {:<22} DEPENDS ON",
+        "NODE", "STATUS", "HARNESS", "MODEL"
+    );
+    for id in team::ordered_node_ids(state) {
+        let Some(n) = state.nodes.get(&id) else {
+            continue;
+        };
+        let deps = if n.depends_on.is_empty() {
+            "-".to_string()
+        } else {
+            n.depends_on.join(", ")
+        };
+        println!(
+            "{:<22} {:<10} {:<10} {:<22} {}",
+            n.id,
+            n.status.label(),
+            n.harness,
+            n.model.as_deref().unwrap_or("-"),
+            deps
+        );
+    }
+}
+
+fn unique_node_id(state: &RunState, base: &str) -> String {
+    let slug: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let stem = if slug.is_empty() {
+        "node".to_string()
+    } else {
+        slug
+    };
+    if !state.nodes.contains_key(&stem) {
+        return stem;
+    }
+    for n in 2..=9999 {
+        let candidate = format!("{stem}-{n}");
+        if !state.nodes.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{stem}-{}", artifacts::next_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_node_id_increments_cleanly() {
+        let meta = vec![
+            ("reviewer".into(), "claude".into(), None, false, vec![]),
+            ("reviewer-2".into(), "claude".into(), None, false, vec![]),
+        ];
+        let state = RunState::new(
+            "r1".into(),
+            "demo".into(),
+            PathBuf::from("f.yml"),
+            None,
+            vec![vec!["reviewer".into(), "reviewer-2".into()]],
+            &meta,
+        );
+        assert_eq!(unique_node_id(&state, "reviewer"), "reviewer-3");
+        assert_eq!(unique_node_id(&state, "Researcher!"), "researcher");
+    }
+
+    #[test]
+    fn format_http_error_extracts_json_message() {
+        assert_eq!(
+            format_http_error(403, r#"{"error":"agent token forbidden"}"#),
+            "HTTP 403: agent token forbidden"
+        );
+        assert_eq!(format_http_error(500, ""), "HTTP 500");
+    }
+
+    #[test]
+    fn validate_path_segment_blocks_traversal_and_url_injection() {
+        assert!(validate_path_segment("run id", "demo-123_ok.1").is_ok());
+        for bad in ["", ".", "..", "../other", "a/b", "a?b=1", "a#frag", "a\\b"] {
+            assert!(
+                validate_path_segment("run id", bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+}

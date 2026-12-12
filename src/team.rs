@@ -1,0 +1,469 @@
+//! Runtime situational awareness for agents running inside a Zori DAG.
+//!
+//! Splits static teamwork guidance (`skills/zori-team.md`, attached as a skill)
+//! from live runtime context (`TeamContext`, assembled on demand from the
+//! current [`RunState`] and [`Flow`]). The same builder powers both prompt
+//! injection at task start and the `zori context` / `zori team` / `zori whoami`
+//! CLI commands.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Flow, Task, Workspace};
+use crate::state::{RunState, TaskNode};
+
+/// Structured situational context for one node inside a multi-agent workflow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamContext {
+    pub run_id: String,
+    pub flow_name: String,
+    pub goal: String,
+    pub identity: AgentIdentity,
+    pub colleagues: Vec<ColleagueInfo>,
+    pub responsibilities: Vec<String>,
+    pub available_actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentIdentity {
+    pub node: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub harness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub workspace: String,
+    pub status: String,
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColleagueInfo {
+    pub node: String,
+    pub status: String,
+    pub relation: String,
+    pub harness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Decide whether a task should receive the `# Zori team context` block at
+/// launch. Task-level `team_context` overrides flow-level `team_context`; when
+/// unset on both, attaching the `zori-team` skill opts the node in.
+pub fn should_inject_team_context(flow: &Flow, task: &Task, effective_skills: &[String]) -> bool {
+    if let Some(flag) = task.team_context {
+        return flag;
+    }
+    if let Some(flag) = flow.team_context {
+        return flag;
+    }
+    effective_skills.iter().any(|s| s == "zori-team")
+}
+
+/// Build the live [`TeamContext`] for `node_id` from `state` and `flow`.
+pub fn build_team_context(
+    state: &RunState,
+    flow: &Flow,
+    node_id: &str,
+    workspace_label: Option<&str>,
+) -> Option<TeamContext> {
+    let self_node = state.nodes.get(node_id)?;
+    let tasks_by_id: BTreeMap<&str, &Task> =
+        flow.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let self_task = tasks_by_id.get(node_id).copied();
+
+    let goal = derive_goal(flow);
+    let workspace = workspace_label
+        .map(str::to_string)
+        .unwrap_or_else(|| workspace_description(self_task));
+
+    let effective_skills = self_task
+        .map(|t| crate::skills::effective(flow, t))
+        .unwrap_or_default();
+
+    let identity = AgentIdentity {
+        node: node_id.to_string(),
+        role: self_task.and_then(|t| t.husky.clone()),
+        harness: self_node.harness.clone(),
+        model: self_node.model.clone(),
+        workspace,
+        status: self_node.status.label().to_string(),
+        depends_on: self_node.depends_on.clone(),
+        skills: effective_skills,
+    };
+
+    let ordered_ids = ordered_node_ids(state);
+    let upstream_set: HashSet<&str> = self_node.depends_on.iter().map(String::as_str).collect();
+    let mut colleagues = Vec::new();
+    for id in ordered_ids {
+        if id == node_id {
+            continue;
+        }
+        let Some(other_node) = state.nodes.get(&id) else {
+            continue;
+        };
+        let other_task = tasks_by_id.get(id.as_str()).copied();
+        let relation = if upstream_set.contains(id.as_str()) {
+            "upstream"
+        } else if other_node.depends_on.iter().any(|d| d == node_id) {
+            "downstream"
+        } else {
+            "peer"
+        };
+        colleagues.push(ColleagueInfo {
+            node: id,
+            status: other_node.status.label().to_string(),
+            relation: relation.to_string(),
+            harness: other_node.harness.clone(),
+            model: other_node.model.clone(),
+            role: other_task.and_then(|t| t.husky.clone()),
+            summary: other_task.and_then(task_summary),
+        });
+    }
+
+    let mut responsibilities = Vec::new();
+    if let Some(task) = self_task {
+        if let Some(out) = task
+            .out
+            .as_deref()
+            .and_then(|s| first_meaningful_line(s, 180))
+        {
+            responsibilities.push(out);
+        } else if let Some(line) = first_meaningful_line(task.in_text(), 180) {
+            responsibilities.push(line);
+        }
+    }
+    let downstream_names: Vec<&str> = colleagues
+        .iter()
+        .filter(|c| c.relation == "downstream")
+        .map(|c| c.node.as_str())
+        .collect();
+    if !downstream_names.is_empty() {
+        responsibilities.push(format!(
+            "Leave a clear, self-contained handoff for downstream node(s): {}.",
+            downstream_names.join(", ")
+        ));
+    }
+
+    let available_actions = vec![
+        "zori whoami".to_string(),
+        "zori team".to_string(),
+        "zori context".to_string(),
+        "zori output <node>".to_string(),
+        "zori fleet".to_string(),
+    ];
+
+    Some(TeamContext {
+        run_id: state.run_id.clone(),
+        flow_name: state.flow_name.clone(),
+        goal,
+        identity,
+        colleagues,
+        responsibilities,
+        available_actions,
+    })
+}
+
+impl TeamContext {
+    /// Render the `# Zori team context` markdown section injected into the
+    /// starting prompt and printed by `zori context`.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Zori team context\n\n");
+        out.push_str("You are working inside a multi-agent Zori workflow.\n\n");
+        out.push_str(&format!("Run: {}\n", self.run_id));
+        out.push_str(&format!("Goal: {}\n\n", self.goal));
+
+        out.push_str("## Your identity\n");
+        out.push_str(&format!("- Node: {}\n", self.identity.node));
+        if let Some(role) = &self.identity.role {
+            out.push_str(&format!("- Role: {role}\n"));
+        }
+        match &self.identity.model {
+            Some(model) => out.push_str(&format!(
+                "- Harness: {} ({})\n",
+                self.identity.harness, model
+            )),
+            None => out.push_str(&format!("- Harness: {}\n", self.identity.harness)),
+        }
+        out.push_str(&format!("- Workspace: {}\n", self.identity.workspace));
+        if !self.identity.depends_on.is_empty() {
+            out.push_str(&format!(
+                "- Upstream inputs: {}\n",
+                self.identity.depends_on.join(", ")
+            ));
+        }
+
+        out.push_str("\n## Your colleagues\n");
+        if self.colleagues.is_empty() {
+            out.push_str("- (you are currently the only node in this run)\n");
+        } else {
+            for c in &self.colleagues {
+                let mut meta = vec![c.status.clone(), c.relation.clone()];
+                if let Some(role) = &c.role {
+                    meta.push(format!("role={role}"));
+                }
+                match &c.summary {
+                    Some(summary) => out.push_str(&format!(
+                        "- {}: {} — {}\n",
+                        c.node,
+                        meta.join(", "),
+                        summary
+                    )),
+                    None => out.push_str(&format!("- {}: {}\n", c.node, meta.join(", "))),
+                }
+            }
+        }
+
+        if !self.responsibilities.is_empty() {
+            out.push_str("\n## Your responsibilities\n");
+            for item in &self.responsibilities {
+                out.push_str(&format!("- {item}\n"));
+            }
+        }
+
+        out.push_str("\n## Available Zori CLI actions\n");
+        for act in &self.available_actions {
+            out.push_str(&format!("- `{act}` (supports `--json`)\n"));
+        }
+        out
+    }
+}
+
+/// Ordered node ids: DAG level order first, then any extra nodes by name.
+pub fn ordered_node_ids(state: &RunState) -> Vec<String> {
+    let mut out = Vec::with_capacity(state.nodes.len());
+    let mut seen = HashSet::new();
+    for level in &state.levels {
+        for id in level {
+            if state.nodes.contains_key(id) && seen.insert(id.clone()) {
+                out.push(id.clone());
+            }
+        }
+    }
+    for id in state.nodes.keys() {
+        if seen.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// One-line summary of a task's intent for colleague listings.
+pub fn task_summary(task: &Task) -> Option<String> {
+    task.out
+        .as_deref()
+        .and_then(|s| first_meaningful_line(s, 120))
+        .or_else(|| first_meaningful_line(task.in_text(), 120))
+}
+
+fn derive_goal(flow: &Flow) -> String {
+    for key in ["goal", "task", "prompt", "objective"] {
+        if let Some(val) = flow.inputs.get(key) {
+            if let Some(line) = first_meaningful_line(val, 240) {
+                return line;
+            }
+        }
+    }
+    flow.name.clone()
+}
+
+fn workspace_description(task: Option<&Task>) -> String {
+    match task.and_then(|t| t.workspace) {
+        Some(Workspace::Worktree) => "isolated git worktree".to_string(),
+        Some(Workspace::Flow) => "shared flow workspace".to_string(),
+        Some(Workspace::Task) => "isolated task directory".to_string(),
+        None => "isolated git worktree (auto)".to_string(),
+    }
+}
+
+fn first_meaningful_line(raw: &str, max_chars: usize) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_start_matches('#').trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        // Skip pure placeholder lines like "${steps.a.output}".
+        if trimmed.starts_with("${") && trimmed.ends_with('}') && !trimmed.contains(' ') {
+            continue;
+        }
+        let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        if collapsed.chars().count() <= max_chars {
+            return Some(collapsed);
+        }
+        let truncated: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        return Some(format!("{truncated}…"));
+    }
+    None
+}
+
+/// Build a compact team roster entry for `zori team`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamMember {
+    pub node: String,
+    pub status: String,
+    pub harness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub depends_on: Vec<String>,
+    pub is_self: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+pub fn build_team_roster(
+    state: &RunState,
+    flow: Option<&Flow>,
+    self_node_id: Option<&str>,
+) -> Vec<TeamMember> {
+    let tasks_by_id: BTreeMap<&str, &Task> = flow
+        .map(|f| f.tasks.iter().map(|t| (t.id.as_str(), t)).collect())
+        .unwrap_or_default();
+    ordered_node_ids(state)
+        .into_iter()
+        .filter_map(|id| {
+            let node: &TaskNode = state.nodes.get(&id)?;
+            let task = tasks_by_id.get(id.as_str()).copied();
+            Some(TeamMember {
+                is_self: self_node_id.is_some_and(|s| s == id),
+                node: id,
+                status: node.status.label().to_string(),
+                harness: node.harness.clone(),
+                model: node.model.clone(),
+                role: task.and_then(|t| t.husky.clone()),
+                depends_on: node.depends_on.clone(),
+                summary: task.and_then(task_summary),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::TaskStatus;
+
+    fn sample_flow() -> Flow {
+        serde_yaml::from_str(
+            r#"
+name: acp-migration
+inputs:
+  goal: Migrate CLI connectors to ACP cleanly
+tasks:
+  - id: architect
+    harness: codex
+    in: Design the ACP interface
+    out: Architecture decisions and trait signatures
+  - id: backend
+    harness: coddy
+    model: glm-5
+    husky: backend
+    depends_on: [architect]
+    in: Implement OpenCode ACP integration
+    out: Working connector with unit tests
+  - id: peer
+    harness: devin
+    depends_on: [architect]
+    in: Implement Gemini ACP integration
+  - id: reviewer
+    harness: claude
+    depends_on: [backend, peer]
+    in: Review both implementations
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn builds_and_renders_team_context_with_relations() {
+        let flow = sample_flow();
+        let meta = flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut state = RunState::new(
+            "acp-1".into(),
+            flow.name.clone(),
+            std::path::PathBuf::from("flow.yml"),
+            None,
+            vec![
+                vec!["architect".into()],
+                vec!["backend".into(), "peer".into()],
+                vec!["reviewer".into()],
+            ],
+            &meta,
+        );
+        state.nodes.get_mut("architect").unwrap().status = TaskStatus::Done;
+        state.nodes.get_mut("backend").unwrap().status = TaskStatus::Running;
+        state.nodes.get_mut("peer").unwrap().status = TaskStatus::Running;
+
+        let ctx = build_team_context(&state, &flow, "backend", Some("isolated git worktree"))
+            .expect("team context");
+        assert_eq!(ctx.goal, "Migrate CLI connectors to ACP cleanly");
+        assert_eq!(ctx.identity.node, "backend");
+        assert_eq!(ctx.identity.role.as_deref(), Some("backend"));
+        assert_eq!(ctx.colleagues.len(), 3);
+        assert_eq!(ctx.colleagues[0].node, "architect");
+        assert_eq!(ctx.colleagues[0].relation, "upstream");
+        assert_eq!(ctx.colleagues[0].status, "done");
+        assert_eq!(ctx.colleagues[1].node, "peer");
+        assert_eq!(ctx.colleagues[1].relation, "peer");
+        assert_eq!(ctx.colleagues[2].node, "reviewer");
+        assert_eq!(ctx.colleagues[2].relation, "downstream");
+
+        let md = ctx.to_markdown();
+        assert!(md.contains("# Zori team context"));
+        assert!(md.contains("Goal: Migrate CLI connectors to ACP cleanly"));
+        assert!(md.contains("- Node: backend"));
+        assert!(md.contains("- architect: done, upstream"));
+        assert!(md.contains("- peer: running, peer"));
+        assert!(md.contains("- reviewer: pending, downstream"));
+        assert!(md.contains("`zori team`"));
+    }
+
+    #[test]
+    fn injection_precedence_respects_task_flow_and_skill() {
+        let mut flow = sample_flow();
+        let mut task = flow.tasks[0].clone();
+        assert!(!should_inject_team_context(&flow, &task, &[]));
+        assert!(should_inject_team_context(
+            &flow,
+            &task,
+            &["zori-team".to_string()]
+        ));
+
+        flow.team_context = Some(true);
+        assert!(should_inject_team_context(&flow, &task, &[]));
+
+        task.team_context = Some(false);
+        assert!(!should_inject_team_context(
+            &flow,
+            &task,
+            &["zori-team".to_string()]
+        ));
+    }
+}

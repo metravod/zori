@@ -78,7 +78,9 @@ mod spec;
 mod state;
 mod version;
 
-use auth::{auth_guard, auth_login, auth_logout, auth_status, validate_exposure_policy};
+use auth::{
+    agent_whoami, auth_guard, auth_login, auth_logout, auth_status, validate_exposure_policy,
+};
 use catalog::{
     get_fleet, harness_models, harnesses, list_flows, list_skills, open_flow, planner_catalog,
     put_fleet,

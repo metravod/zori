@@ -95,6 +95,10 @@ pub(super) async fn spawn_captured(
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
+    // Clear any outer zori agent-session credentials before applying this
+    // node's own env so a nested run never inherits its parent's token.
+    cmd.env_remove(crate::control::ENV_TOKEN);
+    cmd.env_remove(crate::control::ENV_ENDPOINT);
     for (k, v) in env {
         cmd.env(k, v);
     }

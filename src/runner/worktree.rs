@@ -166,12 +166,21 @@ impl Worktrees {
         drop(lock);
 
         let cwd = repo.map_cwd(&root);
+        let post_deps_tree = if fresh {
+            None
+        } else {
+            fs::read_to_string(task_dir.join("post-deps.tree"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         let mut checkout = Checkout {
             git: self.git,
             root,
             cwd,
             base,
             branch,
+            post_deps_tree,
         };
         if fresh && existing {
             checkout.preserve_before_reset(&task_dir, attempt_dir)?;
@@ -284,6 +293,9 @@ pub(in crate::runner) struct Checkout {
     pub(super) cwd: PathBuf,
     base: String,
     branch: String,
+    /// Git tree OID recorded right after applying upstream dependency patches
+    /// (so `delta.patch` captures only this node's own edits).
+    post_deps_tree: Option<String>,
 }
 
 #[derive(Debug)]
@@ -306,36 +318,72 @@ impl std::error::Error for PatchConflict {}
 
 impl Checkout {
     /// A failed Git apply is atomic (we deliberately omit --reject).
+    /// Applies each ancestor's incremental `delta.patch` when present (falling
+    /// back to cumulative `result.patch` for legacy runs) and records the
+    /// resulting post-dependency Git tree so this node's own `delta.patch`
+    /// never re-exports inherited upstream edits.
     pub(super) fn apply_dependencies(
-        &self,
+        &mut self,
         dirs: &RunDirs,
+        task_dir: &Path,
         deps: Vec<(String, bool)>,
     ) -> Result<Vec<String>> {
         let mut skipped = Vec::new();
         for (upstream, optional) in deps {
-            let patch = artifacts::absolute(&dirs.task_dir(&upstream).join("result.patch"));
-            match fs::metadata(&patch) {
+            let up_dir = dirs.task_dir(&upstream);
+            let delta = artifacts::absolute(&up_dir.join("delta.patch"));
+            let (patch, is_fallback) = match fs::metadata(&delta) {
                 Ok(meta) if meta.len() == 0 => continue,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("reading {}", patch.display())),
-                Ok(_) => {}
-            }
+                Ok(_) => (delta, false),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let legacy = artifacts::absolute(&up_dir.join("result.patch"));
+                    match fs::metadata(&legacy) {
+                        Ok(meta) if meta.len() == 0 => continue,
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| format!("reading {}", legacy.display()))
+                        }
+                        Ok(_) => (legacy, true),
+                    }
+                }
+                Err(e) => return Err(e).with_context(|| format!("reading {}", delta.display())),
+            };
             if let Err(cause) = self
                 .git
                 .run(git(&self.root).args(["apply", "--index", "--"]).arg(&patch))
             {
+                // Defense-in-depth for legacy cumulative patches: if the exact
+                // patch is already reflected in the worktree, skip it cleanly
+                // rather than failing with a false diamond conflict.
+                if is_fallback
+                    && self
+                        .git
+                        .run(
+                            git(&self.root)
+                                .args(["apply", "--reverse", "--check", "--"])
+                                .arg(&patch),
+                        )
+                        .is_ok()
+                {
+                    continue;
+                }
                 if !optional {
                     return Err(PatchConflict { upstream, cause }.into());
                 }
                 skipped.push(upstream);
             }
         }
+        let tree = text_git(self.git.run(git(&self.root).arg("write-tree"))?)?;
+        self.post_deps_tree = Some(tree.clone());
+        fs::create_dir_all(task_dir)?;
+        artifacts::write_atomic(&task_dir.join("post-deps.tree"), tree.as_bytes())?;
         Ok(skipped)
     }
 
     pub(super) fn capture(&self, attempt_dir: &Path) -> Result<()> {
         let (patch, stat) = self.capture_contents()?;
-        write_capture(attempt_dir, &patch, &stat)
+        let delta = self.capture_delta()?;
+        write_capture(attempt_dir, &patch, &delta, &stat)
     }
 
     fn preserve_before_reset(&self, task_dir: &Path, attempt_dir: &Path) -> Result<()> {
@@ -347,7 +395,27 @@ impl Checkout {
         // Archive any such work before a fresh attempt discards the tree.
         let backup = attempt_dir.join("before-reset");
         fs::create_dir_all(&backup)?;
-        write_capture(&backup, &patch, &stat)
+        write_capture(&backup, &patch, &patch, &stat)
+    }
+
+    /// Capture only this node's own changes relative to the post-dependency
+    /// tree recorded right before the agent ran. Read-only nodes (e.g. review
+    /// tasks) produce an empty delta so diamond joins never conflict.
+    fn capture_delta(&self) -> Result<Vec<u8>> {
+        let baseline = self.post_deps_tree.as_deref().unwrap_or(&self.base);
+        self.git.run(git(&self.root).args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--binary",
+            baseline,
+            "--",
+        ]))
     }
 
     fn capture_contents(&self) -> Result<(Vec<u8>, DiffStat)> {
@@ -477,12 +545,20 @@ impl Checkout {
                     .run(git(&self.root).args(["symbolic-ref", "HEAD", &branch]))?;
             }
         }
-        artifacts::write_task_result(task_dir, &patch, &stat)
+        artifacts::write_task_result(task_dir, &patch, &stat)?;
+        let delta_path = attempt_dir.join("delta.patch");
+        let delta = match fs::read(&delta_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => patch,
+            Err(e) => return Err(e.into()),
+        };
+        artifacts::write_atomic(&task_dir.join("delta.patch"), &delta)
     }
 }
 
-fn write_capture(dir: &Path, patch: &[u8], stat: &DiffStat) -> Result<()> {
+fn write_capture(dir: &Path, patch: &[u8], delta: &[u8], stat: &DiffStat) -> Result<()> {
     artifacts::write_atomic(&dir.join("changes.patch"), patch)?;
+    artifacts::write_atomic(&dir.join("delta.patch"), delta)?;
     artifacts::write_atomic(
         &dir.join("diffstat.json"),
         &serde_json::to_vec_pretty(stat)?,
