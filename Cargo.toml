@@ -1,6 +1,6 @@
 [package]
 name = "zori"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "From running agents to engineering workflows — design, execute, observe and compare AI coding workflows across local CLI agents."
 license = "MIT"
