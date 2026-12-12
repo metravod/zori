@@ -116,7 +116,7 @@ Once auth is configured (in `~/.zori/auth.json` or via env), **every** `/api/*`
 endpoint — including SSE streams (`/api/runs/:id/events`) and loopback calls
 from a local reverse proxy — requires either a signed `HttpOnly; SameSite=Lax`
 session cookie (valid 30 days, survives restarts and one-click updates; explicit
-logout revocations are persisted in `~/.zori/auth-revoked.json`) or an
+logout revocations are persisted as per-session files in `~/.zori/auth-revoked.d/`) or an
 `Authorization: Bearer <token>` header. Login attempts are charged up front
 before Argon2id verification runs, bounded by concurrency and progressive
 per-IP + global rate limiting. `ZORI_AUTH_*` secret env vars are scrubbed from

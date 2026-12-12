@@ -1890,3 +1890,96 @@ async fn router_aborted_login_connections_still_trigger_rate_limit() {
 
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test]
+async fn router_logout_returns_500_when_revocation_cannot_persist() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-ui-auth-logout-io"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth_path = dir.join("auth.json");
+    crate::auth::set_password(&auth_path, "correct-horse-99").unwrap();
+    let runtime_auth =
+        crate::auth::RuntimeAuth::load(&auth_path, &crate::auth::AuthEnv::default(), false, false)
+            .unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: runtime_auth,
+        update: Default::default(),
+    });
+    let addr = spawn_test_server(state).await;
+    let base = format!("http://{addr}");
+
+    let cookie_pair = tokio::task::spawn_blocking({
+        let base = base.clone();
+        move || {
+            let agent = test_http_agent();
+            let login = agent
+                .post(&format!("{base}/api/auth/login"))
+                .header("Content-Type", "application/json")
+                .send(json!({"password": "correct-horse-99"}).to_string())
+                .unwrap();
+            assert_eq!(login.status(), 200);
+            login
+                .headers()
+                .get("set-cookie")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        }
+    })
+    .await
+    .unwrap();
+
+    // Make the durable revocation write fail only after startup (at startup this
+    // same corruption must fail closed instead of serving).
+    std::fs::write(crate::auth::revoked_dir_for(&auth_path), b"not a directory").unwrap();
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let cookie_pair = cookie_pair.clone();
+        move || {
+            let agent = test_http_agent();
+            let logout = agent
+                .post(&format!("{base}/api/auth/logout"))
+                .header("Cookie", &cookie_pair)
+                .send_empty()
+                .unwrap();
+            assert_eq!(logout.status(), 500);
+            assert!(
+                logout.headers().get("set-cookie").is_none(),
+                "a failed durable logout must not claim success by clearing only the browser cookie"
+            );
+        }
+    })
+    .await
+    .unwrap();
+
+    std::fs::remove_file(crate::auth::revoked_dir_for(&auth_path)).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let agent = test_http_agent();
+        let retry = agent
+            .post(&format!("{base}/api/auth/logout"))
+            .header("Cookie", &cookie_pair)
+            .send_empty()
+            .unwrap();
+        assert_eq!(retry.status(), 200);
+        let replayed = agent
+            .get(&format!("{base}/api/runs"))
+            .header("Cookie", &cookie_pair)
+            .call()
+            .unwrap();
+        assert_eq!(replayed.status(), 401);
+    })
+    .await
+    .unwrap();
+
+    std::fs::remove_dir_all(dir).ok();
+}

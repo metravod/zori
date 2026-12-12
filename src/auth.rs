@@ -42,8 +42,9 @@ const GLOBAL_RATE_WINDOW_SECS: u64 = 60;
 const GLOBAL_RATE_LIMIT: usize = 40;
 /// Cap on tracked client buckets in memory.
 const MAX_RATE_BUCKETS: usize = 4096;
-/// Cap on in-memory logged-out cookie nonces.
-const MAX_REVOKED_SESSIONS: usize = 4096;
+/// Cap on the in-memory revocation cache. Durable per-nonce files remain
+/// authoritative even when cache entries are evicted.
+const MAX_REVOKED_CACHE: usize = 4096;
 
 /// Serialize on-disk read-modify-writes to `auth.json` within one process.
 static AUTH_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -53,11 +54,27 @@ pub fn store_path() -> PathBuf {
     crate::skills::personal_dir().join("auth.json")
 }
 
-/// Companion revocation file (`~/.zori/auth-revoked.json`) derived from the
-/// auth store path so logout revocations survive server restarts and work in
-/// env-only deployments too.
-pub fn revoked_path_for(auth_path: &Path) -> PathBuf {
+/// Companion revocation directory (`~/.zori/auth-revoked.d/`) derived from
+/// the auth store path. Each revoked session nonce is one small independent
+/// file, so concurrent or multiple consoles sharing the same `HOME` cannot
+/// overwrite each other's logout revocations with stale snapshots.
+pub fn revoked_dir_for(auth_path: &Path) -> PathBuf {
+    auth_path.with_file_name("auth-revoked.d")
+}
+
+/// Pre-release single-file revocation store. Read for compatibility and
+/// removed on key rotation/disable, but no longer written: replacing one JSON
+/// snapshot is inherently racy across concurrent zori instances.
+fn legacy_revoked_path_for(auth_path: &Path) -> PathBuf {
     auth_path.with_file_name("auth-revoked.json")
+}
+
+fn valid_session_nonce(nonce: &str) -> bool {
+    !nonce.is_empty()
+        && nonce.len() <= 128
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Auth secret environment variables that must never be inherited by spawned
@@ -309,10 +326,10 @@ fn write_atomic_0600(path: &Path, body: &[u8], prefix: &str) -> Result<()> {
     result
 }
 
-/// Load persisted logged-out session nonces (`auth-revoked.json`). Returns an
-/// empty map when missing; fails CLOSED on unreadable or malformed files so a
-/// damaged file cannot resurrect revoked cookies after a restart.
-fn load_revoked(path: &Path, now: u64) -> Result<HashMap<String, u64>> {
+/// Load revocations written by the pre-release single-file implementation.
+/// The file is never rewritten by this version, so reading it cannot reintroduce
+/// the stale-snapshot overwrite race.
+fn load_legacy_revoked(path: &Path, now: u64) -> Result<HashMap<String, u64>> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
@@ -328,9 +345,75 @@ fn load_revoked(path: &Path, now: u64) -> Result<HashMap<String, u64>> {
     Ok(map)
 }
 
-fn save_revoked(path: &Path, entries: &HashMap<String, u64>) -> Result<()> {
-    let body = serde_json::to_vec_pretty(entries)?;
-    write_atomic_0600(path, &body, ".auth-revoked")
+/// Load persisted logged-out session nonces from `auth-revoked.d`. Returns an
+/// empty map when missing; fails CLOSED on unreadable or malformed entries so a
+/// damaged revocation store cannot resurrect cookies after a restart.
+fn load_revoked(dir: &Path, legacy_path: &Path, now: u64) -> Result<HashMap<String, u64>> {
+    let mut map = load_legacy_revoked(legacy_path, now)?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(map),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(nonce) = name.to_str() else {
+            bail!("non-UTF-8 filename in {}", dir.display());
+        };
+        // Temp files left by an interrupted atomic write are not revocations.
+        if nonce.starts_with('.') {
+            continue;
+        }
+        if !valid_session_nonce(nonce) {
+            bail!(
+                "invalid revocation filename '{}' in {}",
+                nonce,
+                dir.display()
+            );
+        }
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("reading file type in {}", dir.display()))?;
+        if !file_type.is_file() {
+            bail!(
+                "revocation '{}' in {} is not a regular file",
+                nonce,
+                dir.display()
+            );
+        }
+        let path = entry.path();
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let text = std::str::from_utf8(&bytes).with_context(|| {
+            format!(
+                "parsing {} (expected session expiry seconds)",
+                path.display()
+            )
+        })?;
+        let exp: u64 = text.trim().parse().with_context(|| {
+            format!(
+                "parsing {} (expected session expiry seconds)",
+                path.display()
+            )
+        })?;
+        if exp >= now {
+            map.insert(nonce.to_string(), exp);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(map)
+}
+
+fn save_revoked_nonce(dir: &Path, nonce: &str, exp: u64) -> Result<()> {
+    if !valid_session_nonce(nonce) {
+        bail!("invalid session nonce shape");
+    }
+    write_atomic_0600(
+        &dir.join(nonce),
+        exp.to_string().as_bytes(),
+        ".auth-revoked",
+    )
 }
 
 fn remove_if_exists(path: &Path) -> Result<bool> {
@@ -339,6 +422,19 @@ fn remove_if_exists(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
+}
+
+fn remove_tree_if_exists(path: &Path) -> Result<bool> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+fn clear_revocation_stores(auth_path: &Path) {
+    let _ = remove_tree_if_exists(&revoked_dir_for(auth_path));
+    let _ = remove_if_exists(&legacy_revoked_path_for(auth_path));
 }
 
 /// Set (or replace) the console password, rotating `session_secret` so all
@@ -353,7 +449,7 @@ pub fn set_password(path: &Path, password: &str) -> Result<()> {
     store.password_hash = Some(hash);
     store.session_secret = Some(secret);
     save_store(path, &store)?;
-    let _ = remove_if_exists(&revoked_path_for(path));
+    clear_revocation_stores(path);
     Ok(())
 }
 
@@ -368,7 +464,7 @@ pub fn revoke_sessions(path: &Path) -> Result<bool> {
     };
     store.session_secret = Some(generate_session_secret()?);
     save_store(path, &store)?;
-    let _ = remove_if_exists(&revoked_path_for(path));
+    clear_revocation_stores(path);
     Ok(true)
 }
 
@@ -378,7 +474,7 @@ pub fn disable_auth(path: &Path) -> Result<bool> {
     let _guard = AUTH_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = remove_if_exists(&revoked_path_for(path));
+    clear_revocation_stores(path);
     remove_if_exists(path)
 }
 
@@ -587,7 +683,7 @@ pub struct RuntimeAuth {
     session_key: Option<hmac::Key>,
     token_hashes: Vec<[u8; 32]>,
     revoked_sessions: Mutex<HashMap<String, u64>>,
-    revoked_path: Option<PathBuf>,
+    revoked_dir: Option<PathBuf>,
     login_limiter: LoginRateLimiter,
     verify_semaphore: Arc<tokio::sync::Semaphore>,
     secure_cookie: bool,
@@ -624,7 +720,7 @@ impl RuntimeAuth {
             session_key: None,
             token_hashes: Vec::new(),
             revoked_sessions: Mutex::new(HashMap::new()),
-            revoked_path: None,
+            revoked_dir: None,
             login_limiter: LoginRateLimiter::default(),
             verify_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES)),
             secure_cookie: false,
@@ -686,9 +782,9 @@ impl RuntimeAuth {
             None
         };
 
-        let revoked_path = revoked_path_for(path);
+        let revoked_dir = revoked_dir_for(path);
         let revoked_sessions = if session_key.is_some() {
-            load_revoked(&revoked_path, now_secs())?
+            load_revoked(&revoked_dir, &legacy_revoked_path_for(path), now_secs())?
         } else {
             HashMap::new()
         };
@@ -698,7 +794,7 @@ impl RuntimeAuth {
             session_key,
             token_hashes,
             revoked_sessions: Mutex::new(revoked_sessions),
-            revoked_path: Some(revoked_path),
+            revoked_dir: Some(revoked_dir),
             login_limiter: LoginRateLimiter::default(),
             verify_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES)),
             secure_cookie,
@@ -740,48 +836,68 @@ impl RuntimeAuth {
     }
 
     /// Validate a session cookie value (signature, expiry, and logout revocation).
+    /// The per-nonce revocation file is checked as well as the in-memory cache:
+    /// another zori instance sharing this auth store may have logged the session
+    /// out after this process started.
     pub fn verify_session(&self, value: &str, now: u64) -> bool {
-        let Some((nonce, _exp)) = self.parse_and_verify_session(value, now) else {
+        let Some((nonce, exp)) = self.parse_and_verify_session(value, now) else {
             return false;
         };
-        let revoked = self
-            .revoked_sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        !revoked.contains_key(nonce)
+        {
+            let revoked = self
+                .revoked_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if revoked.contains_key(nonce) {
+                return false;
+            }
+        }
+        if let Some(ref dir) = self.revoked_dir {
+            match fs::metadata(dir.join(nonce)) {
+                Ok(_) => {
+                    let mut revoked = self
+                        .revoked_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    revoked.insert(nonce.to_string(), exp);
+                    return false;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                // A revocation store that cannot be inspected must fail closed.
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Mark an active session cookie as logged out so replaying it fails
-    /// immediately and across server restarts. Ignores invalid cookies so
+    /// immediately, in other zori instances, and across server restarts. The
+    /// durable per-nonce file is written before the in-memory cache is updated;
+    /// a persistence failure is returned to the caller instead of being
+    /// silently downgraded to process-local logout. Ignores invalid cookies so
     /// unauthenticated callers cannot fill or write the revocation store.
     pub fn revoke_session_cookie(&self, value: &str, now: u64) -> Result<()> {
         let Some((nonce, exp)) = self.parse_and_verify_session(value, now) else {
             return Ok(());
         };
-        let snapshot = {
-            let mut revoked = self
-                .revoked_sessions
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            revoked.retain(|_, &mut e| e >= now);
-            if revoked.len() >= MAX_REVOKED_SESSIONS {
-                if let Some(oldest_key) = revoked
-                    .iter()
-                    .min_by_key(|(_, &e)| e)
-                    .map(|(k, _)| k.clone())
-                {
-                    revoked.remove(&oldest_key);
-                }
-            }
-            revoked.insert(nonce.to_string(), exp);
-            revoked.clone()
-        };
-        if let Some(ref path) = self.revoked_path {
-            let _guard = AUTH_WRITE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            save_revoked(path, &snapshot)?;
+        if let Some(ref dir) = self.revoked_dir {
+            save_revoked_nonce(dir, nonce, exp)?;
         }
+        let mut revoked = self
+            .revoked_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        revoked.retain(|_, &mut e| e >= now);
+        if revoked.len() >= MAX_REVOKED_CACHE {
+            if let Some(oldest_key) = revoked
+                .iter()
+                .min_by_key(|(_, &e)| e)
+                .map(|(k, _)| k.clone())
+            {
+                revoked.remove(&oldest_key);
+            }
+        }
+        revoked.insert(nonce.to_string(), exp);
         Ok(())
     }
 
@@ -792,7 +908,7 @@ impl RuntimeAuth {
         let ver = parts.next()?;
         let exp_str = parts.next()?;
         let nonce = parts.next()?;
-        if ver != "v1" || parts.next().is_some() || nonce.is_empty() {
+        if ver != "v1" || parts.next().is_some() || !valid_session_nonce(nonce) {
             return None;
         }
         let exp: u64 = exp_str.parse().ok()?;
@@ -1078,10 +1194,18 @@ mod tests {
         );
         assert!(restarted.verify_session(&other_device, t0));
 
-        // Corrupt auth-revoked.json fails closed on startup.
-        fs::write(revoked_path_for(&path), b"{ broken").unwrap();
+        // Corrupt auth-revoked.d entries fail closed on startup.
+        let revoked_dir = revoked_dir_for(&path);
+        fs::create_dir_all(&revoked_dir).unwrap();
+        fs::write(revoked_dir.join("abc123"), b"broken").unwrap();
         assert!(RuntimeAuth::load(&path, &AuthEnv::default(), true, false).is_err());
-        fs::remove_file(revoked_path_for(&path)).unwrap();
+        fs::remove_dir_all(&revoked_dir).unwrap();
+
+        // The pre-release JSON revocation store is still read, and corruption
+        // there also fails closed rather than resurrecting old cookies.
+        fs::write(legacy_revoked_path_for(&path), b"{ broken").unwrap();
+        assert!(RuntimeAuth::load(&path, &AuthEnv::default(), true, false).is_err());
+        fs::remove_file(legacy_revoked_path_for(&path)).unwrap();
 
         // Rotating session_secret invalidates all sessions across restarts.
         let fresh = auth.issue_session(t0).unwrap();
@@ -1089,6 +1213,65 @@ mod tests {
         let reloaded = RuntimeAuth::load(&path, &AuthEnv::default(), true, false).unwrap();
         assert!(!reloaded.verify_session(&fresh, t0));
 
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn logout_revocations_share_across_runtime_instances_and_survive_restart() {
+        let (dir, path) = temp_auth_path("zori-auth-revocation-sharing");
+        set_password(&path, "my-strong-password").unwrap();
+        let first = RuntimeAuth::load(&path, &AuthEnv::default(), true, false).unwrap();
+        let second = RuntimeAuth::load(&path, &AuthEnv::default(), true, false).unwrap();
+        let t0 = now_secs();
+        let cookie_a = first.issue_session(t0).unwrap();
+        let cookie_b = second.issue_session(t0).unwrap();
+
+        assert!(first.verify_session(&cookie_a, t0));
+        assert!(first.verify_session(&cookie_b, t0));
+        assert!(second.verify_session(&cookie_a, t0));
+        assert!(second.verify_session(&cookie_b, t0));
+
+        // Independent files make the writes additive instead of last-write-wins,
+        // and verification checks the shared store so both running instances see
+        // both revocations without waiting for a restart.
+        first.revoke_session_cookie(&cookie_a, t0).unwrap();
+        second.revoke_session_cookie(&cookie_b, t0).unwrap();
+        assert!(!first.verify_session(&cookie_a, t0));
+        assert!(!first.verify_session(&cookie_b, t0));
+        assert!(!second.verify_session(&cookie_a, t0));
+        assert!(!second.verify_session(&cookie_b, t0));
+        assert_eq!(
+            fs::read_dir(revoked_dir_for(&path)).unwrap().count(),
+            2,
+            "both independent per-nonce revocation files must exist"
+        );
+
+        let restarted = RuntimeAuth::load(&path, &AuthEnv::default(), true, false).unwrap();
+        assert!(!restarted.verify_session(&cookie_a, t0));
+        assert!(!restarted.verify_session(&cookie_b, t0));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn logout_revocation_write_failure_is_returned_and_can_be_retried() {
+        let (dir, path) = temp_auth_path("zori-auth-revocation-write-error");
+        set_password(&path, "my-strong-password").unwrap();
+        let auth = RuntimeAuth::load(&path, &AuthEnv::default(), true, false).unwrap();
+        let t0 = now_secs();
+        let cookie = auth.issue_session(t0).unwrap();
+
+        // A regular file where the revocation directory must be makes the durable
+        // write fail portably (no dependence on chmod/root semantics).
+        fs::write(revoked_dir_for(&path), b"not a directory").unwrap();
+        assert!(auth.revoke_session_cookie(&cookie, t0).is_err());
+        assert!(
+            !auth.verify_session(&cookie, t0),
+            "an uninspectable revocation store must fail closed"
+        );
+
+        fs::remove_file(revoked_dir_for(&path)).unwrap();
+        auth.revoke_session_cookie(&cookie, t0).unwrap();
+        assert!(!auth.verify_session(&cookie, t0));
         fs::remove_dir_all(dir).ok();
     }
 

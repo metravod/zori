@@ -79,6 +79,11 @@ try {
     settings: { default_cwd: '/tmp/proj' },
     auth: { checked: true, enabled: true, authenticated: true, has_password: true, reason: null },
   });
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: 'revocation store unavailable' }), { status: 500 });
+  const failedLogout = await logout();
+  eq('failed logout reports failure to caller', failedLogout, false);
+  eq('failed logout keeps client honestly authenticated', S.auth.authenticated, true);
+
   let sawLogout = false;
   globalThis.fetch = async (path, opts) => {
     if (path === '/api/auth/logout' && opts?.method === 'POST') sawLogout = true;

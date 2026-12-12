@@ -115,8 +115,15 @@ export async function login(password) {
   return true;
 }
 export async function logout() {
+  try {
+    const r = await fetch('/api/auth/logout', { method: 'POST' });
+    const text = await r.text();
+    if (!r.ok) throw new Error(parseApiError(text, r.status, r.statusText));
+  } catch (e) {
+    toast(`Sign out failed — the server did not revoke this session: ${e.message || e}`, 'error');
+    return false;
+  }
   stopBackground();
-  try { await fetch('/api/auth/logout', { method: 'POST' }); } catch { /* clear client state anyway */ }
   set({
     runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
     drafts: {}, pos: {}, spark: {}, logs: [],
@@ -135,6 +142,7 @@ export async function logout() {
       reason: 'Signed out.',
     },
   });
+  return true;
 }
 let toastT;
 export function toast(text, kind = 'info') {

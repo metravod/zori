@@ -169,9 +169,10 @@ pub(super) async fn auth_login(
     resp
 }
 
-/// `POST /api/auth/logout`: revokes the caller's current session cookie (both
-/// in memory and persisted to `~/.zori/auth-revoked.json` so restarts cannot
-/// resurrect it) and clears the cookie in the browser.
+/// `POST /api/auth/logout`: durably revokes the caller's current session
+/// cookie (`~/.zori/auth-revoked.d/<nonce>`, visible to other zori instances
+/// and across restarts) and clears the cookie in the browser. If persistence
+/// fails, returns 500 without claiming that the session was revoked.
 pub(super) async fn auth_logout(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -181,7 +182,11 @@ pub(super) async fn auth_logout(
         if let Ok(text) = raw.to_str() {
             if let Some(val) = extract_cookie(text, SESSION_COOKIE_NAME) {
                 if let Err(e) = state.auth.revoke_session_cookie(val, now) {
-                    eprintln!("warning: could not persist session revocation: {e:#}");
+                    return ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("could not persist session revocation: {e:#}"),
+                    )
+                    .into_response();
                 }
             }
         }
