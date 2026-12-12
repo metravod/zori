@@ -18,6 +18,7 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 
 ## Now
 **Latest release: v0.6.2** on `main` (`f714298`, tag `v0.6.2`, GitHub release + Homebrew tap visible). Recent shipped capabilities:
+- **Console re-render fix (unreleased):** live elapsed clocks tick locally instead of re-rendering the whole console every second, SSE frames coalesce, and the node model picker keeps what is typed while a run streams. See [log](log.md).
 - **Console authentication & HTTPS exposure (v0.6.1):** password/session/Bearer auth, reverse-proxy `Host`/`Origin` guard, secure exposure defaults, logout revocation persistence, and secret scrubbing for spawned agents. [Thread](threads/ui-auth.md)
 - **Per-node permission modes (v0.5.6, D15):** semantic `permission_mode` (`bypass`, `accept-edits`, `plan`, `default`) on flows and tasks, Brief-tab **Agent mode** selector, non-bypass card tag, and harness-specific CLI mapping. [Thread](threads/agent-mode-toggle.md)
 - **Antigravity (`agy`) harness (v0.5.5):** stdin prompt delivery, `stream-json` parsing with per-turn usage and `ASK:` buffering, `--resume`, and `agy models` discovery. [Thread](threads/agy-harness.md)

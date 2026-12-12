@@ -49,10 +49,10 @@ export const STATUS = {
 export const liveNode = (status) => ['pending', 'queued', 'running', 'supervising', 'waiting'].includes(status);
 export const nowSecs = () => Math.floor(Date.now() / 1000);
 // Seconds a node has spent running, across all its attempts.
-export function runSecs(n) {
-  if (n.attempts?.length) return n.attempts.reduce((a, s) => a + ((s.execution_ended_at ?? s.ended_at ?? nowSecs()) - s.started_at), 0);
+export function runSecs(n, now = nowSecs()) {
+  if (n.attempts?.length) return n.attempts.reduce((a, s) => a + ((s.execution_ended_at ?? s.ended_at ?? now) - s.started_at), 0);
   if (!n.started_at) return 0;
-  return (n.finished_at && n.finished_at >= n.started_at ? n.finished_at : nowSecs()) - n.started_at;
+  return (n.finished_at && n.finished_at >= n.started_at ? n.finished_at : now) - n.started_at;
 }
 export const size = (b) => (!b ? '0 B' : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`);
 export const firstLine = (s) => (s || '').split('\n').map((l) => l.trim()).find(Boolean) || '';

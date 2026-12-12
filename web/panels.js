@@ -1,11 +1,11 @@
 import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
-  openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
+  useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
 import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
-import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, firstLine } from './icons.js';
+import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, runSecs, firstLine } from './icons.js';
 import { Transcript, Report, AskCard, useFollowTail, nodeMetrics, attemptNote, composerState } from './node-transcript.js';
 
 export { Transcript };
@@ -313,6 +313,8 @@ export function syncTimelineScroll(lanes, names) {
   return true;
 }
 export function Timeline({ s }) {
+  const tick = useNow(s.snap?.status === 'running');
+  const at = () => (tick ? Math.floor(tick / 1000) : nowSecs());
   const t = s.timeline, ns = nodes(s).filter((n) => !n.draft).sort((a, b) => a.x - b.x || a.y - b.y);
   const namesRef = useRef(), lanesRef = useRef();
   const syncNames = () => syncTimelineScroll(lanesRef.current, namesRef.current);
@@ -326,8 +328,8 @@ export function Timeline({ s }) {
     syncNames();
   };
   const starts = ns.flatMap((n) => [n.queued_at, ...(n.attempts || []).map((a) => a.queued_at ?? a.started_at)]).filter((x) => x != null);
-  const t0 = starts.length ? Math.min(...starts) : (s.snap?.created_at || nowSecs());
-  const tnow = s.snap?.status === 'running' ? nowSecs() : Math.max(t0 + 10, s.snap?.updated_at || t0);
+  const t0 = starts.length ? Math.min(...starts) : (s.snap?.created_at || at());
+  const tnow = s.snap?.status === 'running' ? at() : Math.max(t0 + 10, s.snap?.updated_at || t0);
   const win = Math.max(60, tnow - t0) * 1.04, pct = (sec) => `${(sec / win) * 100}%`;
   const step = [10, 30, 60, 120, 300, 600, 1800, 3600].find((x) => win / x <= 10 * t.zoom) || 3600;
   const opt = (k, label) => html`<label class="ck"><input type="checkbox" checked=${t[k]} onChange=${() => set({ timeline: { ...t, [k]: !t[k] } })} />${label}</label>`;
@@ -372,6 +374,11 @@ export function Logs({ s }) {
       ${!s.logs.length && html`<div class="empty">status changes of this session appear here</div>`}</div>`;
 }
 
+function Elapsed({ n }) {
+  const now = useNow(liveNode(n.status) && S.snap?.status === 'running');
+  return dur(runSecs(n, now ? Math.floor(now / 1000) : undefined));
+}
+
 // ── right: Node (inspector + chat with the node's agent) ───────────────────
 // The transcript itself (turn blocks, report and failure cards, the pinned
 // question) lives in node-transcript.js.
@@ -380,10 +387,10 @@ function ModelPicker({ harness, model, onPick }) {
   useEffect(() => { if (h?.supports_model) loadModels(harness); }, [harness]);
   const models = s.models[harness]?.models || [];
   return html`<div class="row-in">
-    <select class="inp" onChange=${(e) => onPick(e.target.value, null)}>
+    <select class="inp" aria-label="Harness" value=${harness || ''} onChange=${(e) => onPick(e.target.value, null)}>
       ${!harness && html`<option value="" disabled selected>Choose a harness</option>`}
       ${s.harnesses.filter((x) => x.is_agent || x.id === harness).map((x) => html`<option value=${x.id} selected=${x.id === harness}>${x.id}</option>`)}</select>
-    ${h?.supports_model && html`<input class="inp" list=${'models-' + harness} value=${model || ''} placeholder="default model" onChange=${(e) => onPick(harness, e.target.value || null)} />
+    ${h?.supports_model && html`<input class="inp" list=${'models-' + harness} value=${model || ''} placeholder="default model" onInput=${(e) => onPick(harness, e.target.value || null)} />
       <datalist id=${'models-' + harness}>${models.map((m) => html`<option value=${m} />`)}</datalist>`}</div>`;
 }
 function Brief({ n }) {
@@ -511,7 +518,7 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onO
         <button class="ib ph-x" title="Close" onClick=${() => set({ right: null })}><${Icon} n="x" /></button></span>`}
     </div>
     <div class="np-m">
-      <span title="Time spent across attempts"><${Icon} n="clock" s=${13} /> ${m.elapsed}</span>
+      <span title="Time spent across attempts"><${Icon} n="clock" s=${13} /> <${Elapsed} n=${n} /></span>
       <span title="Transcript turns"><${Icon} n="logs" s=${13} /> ${m.turns} turns</span>
       <span title=${live ? 'Output size · streamed so far' : 'Output size'}><${Icon} n="artifacts" s=${13} /> ${m.size}</span>
       ${note && html`<span title=${note.title}>${note.text}</span>`}</div>

@@ -2,7 +2,7 @@
 // graph: the open run's nodes (live, from the SSE snapshot) plus client-side
 // drafts. Drafts become real nodes on "Run": in a run via POST /patch, with no
 // run open (compose mode) via POST /api/flows/boot.
-import { useEffect, useReducer } from './vendor/preact-htm.js';
+import { useEffect, useReducer, useState } from './vendor/preact-htm.js';
 import { applyHusky } from './husky.js';
 import { layout, wouldCycle, uniqueId, serverTask, freeSpot, proposedTask } from './graph.js';
 
@@ -32,6 +32,19 @@ export function useStore() {
   const [, force] = useReducer((x) => x + 1, 0);
   useEffect(() => { subs.add(force); return () => subs.delete(force); }, []);
   return S;
+}
+// A clock for the live figures. Only the component that calls it re-renders
+// each second while `live`, so an open form or dropdown elsewhere is left
+// alone while a run is in flight.
+export function useNow(live, ms = 1000) {
+  const [now, setNow] = useState(live ? Date.now() : 0);
+  useEffect(() => {
+    if (!live) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), ms);
+    return () => clearInterval(t);
+  }, [live, ms]);
+  return live ? now : 0;
 }
 
 // ── api ────────────────────────────────────────────────────────────────────
@@ -174,7 +187,7 @@ export function nodes(s = S) {
   const tasks = s.flow?.tasks || [];
   for (const t of tasks) {
     const n = s.snap?.nodes?.[t.id];
-    if (s.runId && !n) continue;
+    if (s.runId && !n && s.snap) continue;
     const p = s.pos[t.id] || { x: 0, y: 0 };
     out.push({ ...(n || {}), task: t, id: t.id, harness: n?.harness || t.harness, model: n?.model ?? t.model, depends_on: n?.depends_on || t.depends_on || [],
       optional: n?.optional ?? !!t.optional, permission_mode: n?.permission_mode ?? t.permission_mode ?? s.flow?.permission_mode ?? null,
@@ -254,7 +267,11 @@ export async function saveSettings(rawPath) {
   }
 }
 export async function refreshRuns() {
-  try { set({ runs: await api('/api/runs') }); } catch { /* the next tick retries */ }
+  // An unchanged list does not re-render the console.
+  try {
+    const runs = await api('/api/runs');
+    if (JSON.stringify(runs) !== JSON.stringify(S.runs)) set({ runs });
+  } catch { /* the next tick retries */ }
 }
 export async function refreshPipelines() {
   try { set({ pipelines: await api('/api/flows') }); } catch (e) { fail(e); }
@@ -370,13 +387,17 @@ let es = null;
 function closeStream() { if (es) es.close(); es = null; }
 export async function openRun(id) {
   closeStream();
-  set({ runId: id, snap: null, drafts: {}, sel: [], selEdge: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], spark: {}, conn: 'connecting' });
+  // The same run (drafts just launched into it) keeps its snapshot, selection
+  // and positions; a new run from the draft canvas keeps its cards and
+  // positions, so the canvas is not torn down and rebuilt around the launch.
+  const same = S.runId === id, compose = !same && S.runId == null;
+  set({ runId: id, snap: same ? S.snap : null, ...(compose ? {} : { flow: blankFlow(), pos: {} }), drafts: {}, sel: same ? S.sel : [], selEdge: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], spark: {}, conn: 'connecting' });
   writeHash(`run=${enc(id)}`);
   try {
     const [snap, flow] = await Promise.all([api(`/api/runs/${enc(id)}`), api(`/api/runs/${enc(id)}/flow`)]);
     if (S.runId !== id) return;
-    set({ snap, flow, pos: layout(flow.tasks) });
-    requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
+    set({ snap, flow, pos: { ...layout(flow.tasks), ...(same || compose ? S.pos : {}) } });
+    if (!same) requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
   } catch (e) { return fail(e); }
   es = new EventSource(`/api/runs/${enc(id)}/events`);
   es.addEventListener('state', (ev) => onSnapshot(id, JSON.parse(ev.data)));
@@ -390,7 +411,17 @@ export async function openRun(id) {
     }
   };
 }
+// A streaming harness can emit many snapshots a second; the canvas needs
+// only the newest, so frames closer than FRAME_MS share one render.
+const FRAME_MS = 150;
+let pendingSnap = null, pendingT = null;
 async function onSnapshot(id, snap) {
+  if (S.runId !== id) return;
+  pendingSnap = snap;
+  if (pendingT == null) pendingT = setTimeout(() => { pendingT = null; applySnapshot(id, pendingSnap); }, FRAME_MS);
+}
+async function applySnapshot(id, snap) {
+  pendingSnap = null;
   if (S.runId !== id) return;
   const prev = S.snap, logs = [...S.logs], spark = { ...S.spark };
   for (const n of Object.values(snap.nodes)) {
@@ -405,7 +436,8 @@ async function onSnapshot(id, snap) {
     }
   }
   const known = new Set(S.flow.tasks.map((t) => t.id));
-  const changed = Object.keys(snap.nodes).some((k) => !known.has(k)) || S.flow.tasks.length !== Object.keys(snap.nodes).length;
+  // A focused run executes part of its flow, so only an unknown node means the flow grew.
+  const changed = Object.keys(snap.nodes).some((k) => !known.has(k));
   set({ snap, logs: logs.slice(-500), spark });
   if (changed) {
     const flow = await api(`/api/runs/${enc(id)}/flow`).catch(() => null);

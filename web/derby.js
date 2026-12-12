@@ -1,5 +1,5 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
-import { S, set, closeDerby, fetchDerby, fetchPatch, openDerbyCompare, focusNode } from './store.js';
+import { S, set, useNow, closeDerby,fetchDerby, fetchPatch, openDerbyCompare, focusNode } from './store.js';
 import { segments } from './compare.js';
 import { phoneBack, pushPhone, openPhoneNode } from './phone.js';
 import { Icon, STATUS, nowSecs, clock, runSecs } from './icons.js';
@@ -650,7 +650,9 @@ function ReportPane({ s, report, arm, phone, onClose }) {
 
 function Timeline({ s, report, phone }) {
   const snap = s.snap, live = snap?.status === 'running';
-  const model = timelineModel(report.arms, snap, live ? nowSecs() : snap?.updated_at ?? snap?.created_at ?? nowSecs());
+  const tick = useNow(live);
+  const nowS = () => (tick ? Math.floor(tick / 1000) : nowSecs());
+  const model = timelineModel(report.arms, snap, live ? nowS() : snap?.updated_at ?? snap?.created_at ?? nowSecs());
   const win = Math.max(60, model.t1 - model.t0) * 1.04;
   const step = TICKS.find((x) => win / x <= 10) || 3600;
   const pct = (elapsed) => `${(elapsed / win) * 100}%`;
@@ -677,7 +679,7 @@ function Timeline({ s, report, phone }) {
       <div class="tl-hd tl-ticks">${ticks.map((t) => html`<span key=${t} style=${{ left: pct(t) }}>${clock(t)}</span>`)}</div>
       ${ticks.map((t) => html`<i key=${t} class="tl-grid" style=${{ left: pct(t) }} />`)}
       ${model.lanes.map(lane)}
-      ${live && html`<i class="tl-now" style=${{ left: at(nowSecs()) }}><b>${clock(Math.max(0, nowSecs() - model.t0))}</b></i>`}
+      ${live && html`<i class="tl-now" style=${{ left: at(nowS()) }}><b>${clock(Math.max(0, nowS() - model.t0))}</b></i>`}
     </div></div>`;
   const none = !model.lanes.some((l) => l.attempts.length);
   return html`<div class="db-tl-wrap">${none ? html`<div class="empty">No attempt spans in the snapshot yet</div>` : html`<div class="db-tl">${names}${body}</div>`}${legend}</div>`;

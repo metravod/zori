@@ -2,7 +2,7 @@
 // drag cards, pull a wire from a card's ● output onto another card, drop a
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
+import { S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
 import { W, H } from './graph.js';
 
@@ -73,7 +73,8 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
     : viewIcon !== 'fleet' && html`<${Icon} n=${viewIcon} s=${12} />`;
   const mode = nonBypassMode(n.permission_mode ?? n.task?.permission_mode);
   const modeTag = mode && html`<span class="card-mode" title=${`Mode: ${mode} (bypass off)`}><${Icon} n="shield" s=${9} />${MODE_BADGE[mode] || mode}</span>`;
-  const fresh = n.born && Date.now() - n.born < 1200;
+  const now = useNow((liveNode(n.status) && S.snap?.status === 'running') || (n.born && Date.now() - n.born < 1200));
+  const fresh = n.born && now - n.born < 1200;
   const failed = n.status === 'failed';
   const ask = (n.questions || []).some((q) => !q.closed && q.answer == null);
   const liveDevin = n.harness === 'devin' && n.status === 'running';
@@ -100,7 +101,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
       ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${huskyTag}${modeTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
       : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${modeTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
     <div class="card-metrics">
-      <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n))}</span><i />
+      <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n, Math.floor(now / 1000)))}</span><i />
       <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span>
       ${liveDevin && events != null
         ? html`<i /><span title="session activity">${events} ${events === 1 ? 'event' : 'events'}</span>`

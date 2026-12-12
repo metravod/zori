@@ -3,7 +3,7 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus,
-  openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet, logout } from './store.js';
+  useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet, logout } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
 import { levels } from './graph.js';
@@ -84,10 +84,10 @@ export function phoneHostStatus(s) {
   return (s.harnesses || []).length ? 'done' : 'failed';
 }
 // Run header numbers, shared with the desktop top bar.
-export function runMeta(s) {
+export function runMeta(s, now = nowSecs()) {
   const ns = nodes(s).filter((n) => !n.draft), done = ns.filter((n) => n.status === 'done').length;
   const t0 = s.snap?.created_at, live = s.snap?.status === 'running';
-  const elapsed = t0 ? (live ? nowSecs() : s.snap.updated_at) - t0 : 0;
+  const elapsed = t0 ? (live ? Math.floor(now / 1000) : s.snap.updated_at) - t0 : 0;
   return { ns, done, total: ns.length, elapsed: Math.max(0, elapsed), live: ns.some((n) => liveNode(n.status)) };
 }
 export const runStatus = (s) => (s.runId ? ({ completed: 'done', created: 'pending' }[s.snap?.status] || s.snap?.status || 'pending') : 'draft');
@@ -389,6 +389,7 @@ function PhoneScreen({ s, nav, parts }) {
 }
 
 export function Phone({ s, parts }) {
+  useNow(s.snap?.status === 'running');
   useEffect(() => { wirePhoneHistory(); }, []);
   const nav = normalizePhoneNav(s.m), top = phoneTop(nav), count = attention().length;
   // Discard entries whose node no longer belongs to this run.

@@ -2,7 +2,7 @@ import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.j
 import { Login, authGateState } from './auth.js';
 import { Analysis } from './compare.js';
 import { Derby } from './derby.js';
-import { S, set, closeAnalysis, closeDerby, useStore, boot, logout, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { S, set, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
 import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, clock } from './icons.js';
@@ -76,7 +76,8 @@ function FolderPicker({ cwd, onSave, onClose }) {
     </div></div>`;
 }
 function Top({ s }) {
-  const { ns, done, elapsed } = runMeta(s);
+  const now = useNow(s.snap?.status === 'running');
+  const { ns, done, elapsed } = runMeta(s, now);
   const u = attention().length, q = openQuestionCount(), dr = draftCount(), stale = ns.filter((n) => n.status === 'stale').length;
   const cwd = s.settings?.default_cwd;
   const [showPicker, setShowPicker] = useState(false);
@@ -171,7 +172,6 @@ function App() {
   const s = useStore();
   const [bootPickerOpen, setBootPickerOpen] = useState(false);
   useEffect(() => { const u = urgent(); const name = s.snap?.flow_name || s.flow.name; document.title = u ? `(${u}) zori · ${name}` : `zori · ${name}`; });
-  useEffect(() => { const t = setInterval(() => S.snap?.status === 'running' && set({}), 1000); return () => clearInterval(t); }, []);
   useEffect(() => { if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true); }, [s.settings?.default_cwd]);
   const gate = authGateState(s.auth);
   if (gate === 'checking') return html`<div class="auth-screen"><div class="logo">ZORI<i /></div></div>`;
