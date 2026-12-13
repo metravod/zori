@@ -42,7 +42,7 @@ pub const ENV_TOKEN: &str = "ZORI_TOKEN";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentScope {
-    /// Read run state, flow spec, events, and node transcripts of `claims.run_id`.
+    /// Read run state, flow spec, events, node transcripts, and team context of `claims.run_id`.
     ReadRun,
     /// Read available fleet models, huskies, skills, harnesses, and catalog.
     ReadFleet,
@@ -120,6 +120,14 @@ impl AgentTokenStore {
             .cloned()
     }
 
+    /// Whether a digest admitted at connection time is still active.
+    pub fn is_digest_active(&self, digest: &[u8; 32]) -> bool {
+        self.tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(digest)
+    }
+
     fn revoke_digest(&self, digest: &[u8; 32]) {
         self.tokens
             .lock()
@@ -176,7 +184,13 @@ pub fn is_agent_token(token: &str) -> bool {
     token.starts_with(AGENT_TOKEN_PREFIX) && token.len() > AGENT_TOKEN_PREFIX.len()
 }
 
-fn token_digest(token: &str) -> [u8; 32] {
+/// Digest of the bearer credential admitted as an agent token. Auth middleware
+/// attaches this to the request so long-lived handlers (SSE) can notice a
+/// later revocation instead of trusting the one-time connection check forever.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AgentTokenDigest(pub [u8; 32]);
+
+pub(crate) fn token_digest(token: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hasher.finalize().into()
@@ -309,15 +323,19 @@ pub fn agent_route_allowed(method: &str, path: &str, claims: &AgentClaims) -> bo
         }
         (m, Some(t))
             if (m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))
-                && t.starts_with("transcript/")
-                && !t["transcript/".len()..].is_empty()
-                && !t["transcript/".len()..].contains('/') =>
+                && (single_segment_after(t, "transcript/")
+                    || single_segment_after(t, "team-context/")) =>
         {
             claims.has_scope(AgentScope::ReadRun)
         }
         ("POST", Some("patch")) => claims.has_scope(AgentScope::Spawn),
         _ => false,
     }
+}
+
+fn single_segment_after(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {

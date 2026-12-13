@@ -16,6 +16,14 @@ fn test_runs_root() -> PathBuf {
 }
 
 async fn run_fixture(flow: &Flow, root: &Path) -> crate::state::RunState {
+    run_fixture_with_inputs(flow, root, &[]).await
+}
+
+async fn run_fixture_with_inputs(
+    flow: &Flow,
+    root: &Path,
+    inputs: &[(String, String)],
+) -> crate::state::RunState {
     let plan = plan(flow).expect("plan");
     let wanted = artifacts::new_run_id(&flow.name);
     let (dir, id) = artifacts::reserve_run_dir(root, &wanted).expect("reserve run dir");
@@ -40,9 +48,15 @@ async fn run_fixture(flow: &Flow, root: &Path) -> crate::state::RunState {
         plan.levels.clone(),
         &tasks,
     ));
-    let tracked = TrackedRun::new(flow.clone(), plan, &[], dir.clone(), dir.join("sessions"))
-        .expect("tracked run")
-        .with_unattended(true);
+    let tracked = TrackedRun::new(
+        flow.clone(),
+        plan,
+        inputs,
+        dir.clone(),
+        dir.join("sessions"),
+    )
+    .expect("tracked run")
+    .with_unattended(true);
     tracked.run_all(&emitter).await;
     emitter.snapshot()
 }
@@ -1950,12 +1964,18 @@ tasks:
 "#,
     )
     .unwrap();
-    let state = run_fixture(&flow, &dir).await;
+    let state = run_fixture_with_inputs(
+        &flow,
+        &dir,
+        &[("goal".into(), "Runtime override goal".into())],
+    )
+    .await;
     assert_eq!(state.nodes["backend"].status, TaskStatus::Done);
     let out = &state.nodes["backend"].output;
     assert!(out.contains("# Zori team context"), "{out}");
+    assert!(out.contains("Goal: Runtime override goal"), "{out}");
     assert!(
-        out.contains("Goal: Ship runtime CLI and team context"),
+        !out.contains("Goal: Ship runtime CLI and team context"),
         "{out}"
     );
     assert!(out.contains("- architect: done, upstream"), "{out}");

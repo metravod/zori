@@ -370,6 +370,12 @@ pub struct TaskEntry {
     pub harness: String,
     pub model: Option<String>,
     pub optional: bool,
+    /// Dependency edges as of the latest recorded attempt. Offline runtime
+    /// inspection reconstructs team relations from these even when no
+    /// console-owned state.json exists. Missing in manifests written before
+    /// dependency metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     pub attempts: BTreeMap<String, AttemptRecord>,
 }
 
@@ -472,12 +478,14 @@ impl ManifestStore {
     /// Record one attempt under its task, creating the task entry on first
     /// sight. Best-effort at the call sites: a manifest failure must never
     /// fail a run that already produced output.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_attempt(
         &self,
         task_id: &str,
         harness: &str,
         model: Option<String>,
         optional: bool,
+        depends_on: &[String],
         nonce: &str,
         record: AttemptRecord,
     ) {
@@ -491,6 +499,7 @@ impl ManifestStore {
         entry.harness = harness.to_string();
         entry.model = model;
         entry.optional = optional;
+        entry.depends_on = depends_on.to_vec();
         entry.attempts.insert(nonce.to_string(), record);
         if let Err(e) = self.flush_locked(&guard) {
             eprintln!("  [warning] manifest write failed: {e:#}");
@@ -703,6 +712,7 @@ mod tests {
             "coddy",
             Some("m1".into()),
             false,
+            &[],
             "r0",
             AttemptRecord {
                 error: None,
@@ -726,6 +736,7 @@ mod tests {
             "coddy",
             Some("m1".into()),
             false,
+            &[],
             "t42",
             AttemptRecord {
                 error: None,
@@ -777,9 +788,25 @@ mod tests {
             out: None,
             details: AttemptDetails::default(),
         };
-        store.record_attempt("a", "coddy", Some("m1".into()), false, "r0", rec("done"));
+        store.record_attempt(
+            "a",
+            "coddy",
+            Some("m1".into()),
+            false,
+            &[],
+            "r0",
+            rec("done"),
+        );
         // A rerun under a different harness/model/optional flips the summary.
-        store.record_attempt("a", "claude", Some("opus".into()), true, "r1", rec("done"));
+        store.record_attempt(
+            "a",
+            "claude",
+            Some("opus".into()),
+            true,
+            &[],
+            "r1",
+            rec("done"),
+        );
 
         let snap = store.snapshot();
         assert_eq!(

@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::{claim_node, rerunnable, NodeAction};
 use std::sync::Arc;
+use std::time::Duration;
 
 // Review (minor): a handler panicking under the registry lock used to
 // poison the shared mutex so every later `lock().unwrap()` in every
@@ -2138,8 +2139,69 @@ async fn agent_token_enforces_run_scope_and_revokes_on_drop() {
     .await
     .unwrap();
 
+    // An SSE connection admitted while the token was valid must close after
+    // revocation rather than streaming fresh snapshots on the strength of the
+    // original middleware check.
+    let (open_tx, open_rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let base = base.clone();
+        let run_a = run_a.clone();
+        let bearer = bearer.clone();
+        move || {
+            use std::io::BufRead;
+            let agent = test_http_agent();
+            let resp = agent
+                .get(&format!("{base}/api/runs/{run_a}/events"))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = closed_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {
+                        if line.trim().is_empty() {
+                            let _ = open_tx.send(());
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            open_rx
+                .recv_timeout(Duration::from_secs(4))
+                .expect("first SSE frame")
+        }),
+    )
+    .await
+    .expect("SSE open signal")
+    .unwrap();
+
     // Dropping the handle revokes the token immediately (401 even with console auth off).
     drop(issued);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            closed_rx
+                .recv_timeout(Duration::from_secs(4))
+                .expect("SSE close after revoke")
+        }),
+    )
+    .await
+    .expect("SSE close signal")
+    .unwrap();
+
     tokio::task::spawn_blocking(move || {
         let agent = test_http_agent();
         assert_eq!(

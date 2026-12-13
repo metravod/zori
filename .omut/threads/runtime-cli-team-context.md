@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-12-12
+updated: 2026-12-13
 by: agy/gemini-4-neon-high
 ---
 # Self-organizing agent teams — Stage 1 (Runtime CLI), Stage 2 (Team Context), and diamond-DAG patch fix
@@ -26,7 +26,15 @@ by: agy/gemini-4-neon-high
   - Records post-dependency Git tree (`post-deps.tree`) right after `apply_dependencies()` and captures per-node incremental `delta.patch` alongside cumulative `result.patch`.
   - Collects transitive upstream `Done` ancestors in topological post-order (preserving declared `depends_on` order) so each ancestor's `delta.patch` applies once, read-only reviewers emit empty `delta.patch`, and legacy fallback patches already present in the tree are skipped cleanly.
 
-**Verification:** `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` green (**405 lib + 8/9 ACP + 8 CLI**).
+**Review hardening (2026-12-13, devin/swe-2.1-medium):**
+- Team Context goal now uses effective runtime inputs (`--input` overrides) in prompt injection, live `zori context`, and offline fallback; live context is served by scoped `GET /api/runs/:id/team-context/:node`.
+- Headless runs snapshot their effective `flow.yml`; manifest task entries carry `depends_on`, so offline `zori context`/`zori team` preserve upstream/downstream relations after the original flow disappears.
+- Agent-token revocation is re-checked inside long-lived SSE responses and closes those streams; regression covered in `agent_token_enforces_run_scope_and_revokes_on_drop`.
+- Live/offline `zori fleet` JSON shapes are aligned (`huskies` + `builtin_huskies`), and guide documentation now states both the credential-vs-sandbox boundary and the all-or-nothing legacy cumulative-patch fallback.
+
+**Verification:** `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` green (**405 lib + 8/9 ACP + 9 CLI**).
+
+**Next step:** start Stage 3 (`zori spawn` + explicit relationship metadata) after this branch is merged or rebased.
 
 **Next (Stages 3–4 from `plans.md`):**
 1. Stage 3: `zori spawn` + explicit relationship metadata (`spawned_by`, `reviews`, `continues`) + orchestration limits (`manual`/`assisted`/`autonomous`, `max_nodes`, `max_depth`, `allowed_huskies`) + canvas auto-layout for dynamically added nodes.

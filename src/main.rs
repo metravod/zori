@@ -751,14 +751,13 @@ async fn run_in_terminal(
             )
         })
         .collect::<Vec<_>>();
-    let path = if flow.tasks.iter().any(|task| task.husky.is_some()) {
-        let snapshot = out_dir.join("flow.yml");
-        std::fs::write(&snapshot, zori::husky::snapshot_yaml(&flow)?)
-            .with_context(|| format!("saving {}", snapshot.display()))?;
-        snapshot
-    } else {
-        path
-    };
+    // Keep the effective spec with the run even when no husky expansion is
+    // involved: after the headless process exits, runtime CLI disk fallback
+    // can no longer rely on the original flow file still existing at the same
+    // path.
+    let snapshot = out_dir.join("flow.yml");
+    std::fs::write(&snapshot, zori::husky::snapshot_yaml(&flow)?)
+        .with_context(|| format!("saving {}", snapshot.display()))?;
     let mut state = RunState::new(
         run_id.clone(),
         flow.name.clone(),

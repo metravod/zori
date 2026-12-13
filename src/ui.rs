@@ -16,6 +16,7 @@
 //!   GET  /api/runs/:id                      the full RunState snapshot
 //!   GET  /api/runs/:id/events               SSE stream of RunState snapshots
 //!   GET  /api/runs/:id/transcript/:node     a node's turn list
+//!   GET  /api/runs/:id/team-context/:node   live team context for a node
 //!   POST /api/runs/:id/steer  {node,text}   resume a Done node with a message
 //!   POST /api/runs/:id/answer {node,text}   answer a Waiting node's parked question
 //!   POST /api/runs/:id/rerun  {node}        re-run a node from scratch
@@ -97,7 +98,7 @@ use control::validate_task_edit;
 use control::RerunReq;
 use control::{
     answer, boot_flow, epoch_secs, patch_graph, rerun, rerun_stale, run_flow, slug, steer, stop,
-    BootReq,
+    team_context, BootReq,
 };
 use derby::get_derby;
 #[cfg(test)]

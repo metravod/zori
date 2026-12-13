@@ -44,14 +44,15 @@ pub(super) async fn auth_guard(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if let Some(token) = req
+    let bearer = req
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(extract_bearer)
-    {
-        if crate::control::is_agent_token(token) {
-            let Some(claims) = state.agent_tokens.verify(token) else {
+        .map(str::to_owned);
+    if let Some(token) = bearer {
+        if crate::control::is_agent_token(&token) {
+            let Some(claims) = state.agent_tokens.verify(&token) else {
                 return unauthorized("invalid or expired agent token");
             };
             if !crate::control::agent_route_allowed(
@@ -61,6 +62,10 @@ pub(super) async fn auth_guard(
             ) {
                 return forbidden("agent token is not permitted to access this endpoint");
             }
+            req.extensions_mut()
+                .insert(crate::control::AgentTokenDigest(
+                    crate::control::token_digest(&token),
+                ));
             req.extensions_mut().insert(CallerIdentity::Agent(claims));
             return next.run(req).await;
         }

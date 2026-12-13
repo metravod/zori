@@ -519,7 +519,7 @@ impl TrackedRun {
             "isolated task directory"
         };
         let snap = emitter.snapshot();
-        let effective_flow = self.effective_flow();
+        let effective_flow = crate::team::with_runtime_inputs(&self.effective_flow(), &self.inputs);
         let team_md =
             crate::team::build_team_context(&snap, &effective_flow, &task.id, Some(ws_label))
                 .map(|ctx| ctx.to_markdown());
@@ -1012,6 +1012,7 @@ impl TrackedRun {
             &task.harness,
             task.model.clone(),
             task.optional,
+            &task.depends_on,
             status.label(),
             AttemptRecord {
                 status: status.label().to_string(),
@@ -2004,6 +2005,7 @@ impl TrackedRun {
                     &task.harness,
                     task.model.clone(),
                     task.optional,
+                    &task.depends_on,
                     &nonce,
                     AttemptRecord {
                         status: "failed".into(),
@@ -3019,6 +3021,7 @@ impl TrackedRun {
             &meta.harness,
             task.model.clone(),
             task.optional,
+            &task.depends_on,
             nonce,
             AttemptRecord {
                 status: meta.status,

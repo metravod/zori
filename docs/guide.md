@@ -52,18 +52,24 @@ to the corresponding directory in the worktree. `${task.work}` and
 repository's HEAD in `manifest.json` at admission. The worktrees start at that
 commit even if HEAD moves during the run. Local uncommitted files stay in the
 original checkout. For a regular task, Zori applies completed upstream patches
-in `depends_on` order. A required dependency's conflict fails the node with
-`patch-conflict`. An optional dependency's conflict is reported in the brief
-and the rest of its inputs still apply. Derby and Compare read the separate
-results of their dependencies. A fresh retry recreates the task's starting
-tree and reapplies its inputs. If an interrupted attempt left uncaptured edits,
-Zori saves them under the new attempt's `before-reset/` directory before
-resetting. Steer resumes in the same worktree.
+in transitive topological post-order, using each ancestor's incremental
+`delta.patch` exactly once so diamond-shaped DAGs do not collide on inherited
+edits. Runs created before `delta.patch` fall back to cumulative `result.patch`;
+such a legacy patch is skipped only when the whole patch is already present,
+so partially overlapping legacy diamonds can still conflict. A required
+dependency's conflict fails the node with `patch-conflict`. An optional
+dependency's conflict is reported in the brief and the rest of its inputs still
+apply. Derby and Compare read the separate results of their dependencies. A
+fresh retry recreates the task's starting tree and reapplies its inputs. If an
+interrupted attempt left uncaptured edits, Zori saves them under the new
+attempt's `before-reset/` directory before resetting. Steer resumes in the same
+worktree.
 
 Each worktree attempt records a binary-capable `changes.patch` relative to
-the pinned base, including untracked files Git does not ignore, and
-`diffstat.json` with counts and post-image hunk ranges. The accepted result
-is saved as `result.patch` and `result.json`. Zori records it on the
+the pinned base, including untracked files Git does not ignore, an incremental
+`delta.patch` relative to the post-dependency tree, and `diffstat.json` with
+counts and post-image hunk ranges. The accepted cumulative result is saved as
+`result.patch` and `result.json`. Zori records it on the
 `zori/<run-id>/<task>` branch, whose name is saved in the task's artifact
 directory. Apply `result.patch` from the original repository with
 `git apply /path/to/result.patch`, merge the result branch, or restore
@@ -740,7 +746,9 @@ zori node add <run_id> --husky reviewer --after impl --prompt "Review changes" [
 
 ### Agent commands & scoped tokens
 
-Spawned nodes always receive `ZORI_RUN_ID` and `ZORI_NODE_ID`. Under `zori ui`, each live attempt also receives `ZORI_ENDPOINT` and an ephemeral per-node scoped Bearer token (`ZORI_TOKEN`, prefix `zori_node_`) that is revoked automatically as soon as the attempt finishes or stops. Agent tokens are restricted to their own run's read endpoints (`/api/agent/whoami`, `/api/runs/:id`, `/api/runs/:id/flow`, `/api/runs/:id/events`, `/api/runs/:id/transcript/:node`) and read-only catalog endpoints (`/api/fleet`, `/api/skills`, `/api/harnesses`, `/api/catalog`), and are refused (`403`) on console-admin or other-run endpoints even when console auth is off.
+Spawned nodes always receive `ZORI_RUN_ID` and `ZORI_NODE_ID`. Under `zori ui`, each live attempt also receives `ZORI_ENDPOINT` and an ephemeral per-node scoped Bearer token (`ZORI_TOKEN`, prefix `zori_node_`) that is revoked automatically as soon as the attempt finishes or stops; revocation also closes SSE streams already opened with that token. Agent tokens are restricted to their own run's read endpoints (`/api/agent/whoami`, `/api/runs/:id`, `/api/runs/:id/flow`, `/api/runs/:id/events`, `/api/runs/:id/transcript/:node`, `/api/runs/:id/team-context/:node`) and read-only catalog endpoints (`/api/fleet`, `/api/skills`, `/api/harnesses`, `/api/catalog`), and are refused (`403`) on console-admin or other-run endpoints even when console auth is off.
+
+This scope is a credential boundary, not a sandbox: when console authentication is disabled, a local process that simply omits the agent token can still call the unauthenticated operator API by design. Do not treat scoped tokens as protection against a malicious already-local agent without OS/environment isolation and an appropriate permission mode.
 
 ```bash
 zori whoami [--json]        # current node identity, workspace, deps, live token claims

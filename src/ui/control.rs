@@ -415,6 +415,20 @@ pub(super) async fn run_flow(
     Ok(Json(lookup(&state, &id)?.tracked.effective_flow()))
 }
 
+/// The live situational context for one node, built server-side so its goal
+/// uses the run's effective inputs rather than only the reusable flow spec.
+pub(super) async fn team_context(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath((id, node)): AxPath<(String, String)>,
+) -> Result<Json<crate::team::TeamContext>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let snap = m.emitter.snapshot();
+    let flow = crate::team::with_runtime_inputs(&m.tracked.effective_flow(), &m.tracked.inputs);
+    crate::team::build_team_context(&snap, &flow, &node, None)
+        .map(Json)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))
+}
+
 fn run_flow_yaml(flow: &Flow) -> Result<String, ApiError> {
     if flow.tasks.iter().all(|task| task.husky.is_none()) {
         return spec_to_yaml(flow);

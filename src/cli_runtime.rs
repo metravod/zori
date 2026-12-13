@@ -3,7 +3,7 @@
 //! `zori wait`) and agents running inside a node (`zori whoami`, `zori team`,
 //! `zori context`, `zori output`, `zori fleet`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -215,6 +215,14 @@ impl RuntimeClient {
         self.get_json(&format!("/api/runs/{run_id}/transcript/{node}"))
     }
 
+    /// Fetch the server's live team context for a node. Built server-side so
+    /// boot-time input overrides are reflected in the reported goal.
+    pub fn get_team_context(&self, run_id: &str, node: &str) -> Result<TeamContext> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("node id", node)?;
+        self.get_json(&format!("/api/runs/{run_id}/team-context/{node}"))
+    }
+
     /// Fetch fleet models + huskies: prefers live server, falls back to `~/.zori/fleet.json`.
     pub fn get_fleet(&self) -> Result<serde_json::Value> {
         if self.endpoint.is_some() {
@@ -223,18 +231,20 @@ impl RuntimeClient {
             }
         }
         let shape = crate::fleet::load_all();
-        let builtins = crate::husky::builtins();
-        let mut all_huskies: Vec<Husky> = builtins.into_iter().collect();
-        for h in shape.huskies {
-            if let Some(pos) = all_huskies.iter().position(|b| b.name == h.name) {
-                all_huskies[pos] = h;
-            } else {
-                all_huskies.push(h);
-            }
-        }
+        // Keep the same shape as the live `/api/fleet` response: personal
+        // huskies under `huskies`, compiled-in presets under `builtin_huskies`.
+        let builtin_huskies = crate::husky::builtins()
+            .into_iter()
+            .map(|husky| {
+                let mut value = serde_json::to_value(husky).expect("husky serializes");
+                value["builtin"] = json!(true);
+                value
+            })
+            .collect::<Vec<_>>();
         Ok(json!({
             "models": shape.models,
-            "huskies": all_huskies,
+            "huskies": shape.huskies,
+            "builtin_huskies": builtin_huskies,
         }))
     }
 
@@ -500,7 +510,7 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
             &entry.harness,
             entry.model.clone(),
             entry.optional,
-            vec![],
+            entry.depends_on.clone(),
         );
         if let Some((nonce, attempt)) = entry.attempts.iter().next_back() {
             node.status = match attempt.status.as_str() {
@@ -542,6 +552,13 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
     };
     state.recompute_status();
     state
+}
+
+fn manifest_inputs_from_disk(state: &RunState) -> Option<HashMap<String, String>> {
+    let dir = state.out_dir.as_ref()?;
+    let raw = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let manifest: artifacts::Manifest = serde_json::from_str(&raw).ok()?;
+    Some(manifest.inputs.into_iter().collect())
 }
 
 fn load_flow_from_disk(state: &RunState) -> Option<Flow> {
@@ -1204,22 +1221,38 @@ pub fn cmd_context(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&st
     let node_id = resolve_agent_node_id(node_id)?;
     let client = RuntimeClient::new(opts);
     let state = client.get_run(&run_id)?;
-    let flow = client.get_flow(&run_id, &state).unwrap_or_else(|| Flow {
-        name: state.flow_name.clone(),
-        cwd: None,
-        permission_mode: None,
-        default_timeout_secs: None,
-        max_parallel: None,
-        inputs: BTreeMap::new(),
-        harnesses: BTreeMap::new(),
-        watchdog: None,
-        skills: Vec::new(),
-        skills_dirs: Vec::new(),
-        team_context: None,
-        tasks: Vec::new(),
-    });
-    let ctx: TeamContext = team::build_team_context(&state, &flow, &node_id, None)
-        .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?;
+    let mut live_ctx = None;
+    if client.endpoint().is_some() {
+        match client.get_team_context(&run_id, &node_id) {
+            Ok(ctx) => live_ctx = Some(ctx),
+            Err(e) if client.explicit_endpoint_error(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let ctx: TeamContext = match live_ctx {
+        Some(ctx) => ctx,
+        None => {
+            let mut flow = client.get_flow(&run_id, &state).unwrap_or_else(|| Flow {
+                name: state.flow_name.clone(),
+                cwd: None,
+                permission_mode: None,
+                default_timeout_secs: None,
+                max_parallel: None,
+                inputs: BTreeMap::new(),
+                harnesses: BTreeMap::new(),
+                watchdog: None,
+                skills: Vec::new(),
+                skills_dirs: Vec::new(),
+                team_context: None,
+                tasks: Vec::new(),
+            });
+            if let Some(inputs) = manifest_inputs_from_disk(&state) {
+                flow = team::with_runtime_inputs(&flow, &inputs);
+            }
+            team::build_team_context(&state, &flow, &node_id, None)
+                .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?
+        }
+    };
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&ctx)?);
     } else {
@@ -1239,10 +1272,22 @@ pub fn cmd_fleet(opts: &RuntimeOpts) -> Result<()> {
         .get("models")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    let huskies: Vec<Husky> = fleet
+    let personal: Vec<Husky> = fleet
         .get("huskies")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let builtins: Vec<Husky> = fleet
+        .get("builtin_huskies")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let mut huskies = builtins;
+    for h in personal {
+        if let Some(pos) = huskies.iter().position(|b| b.name == h.name) {
+            huskies[pos] = h;
+        } else {
+            huskies.push(h);
+        }
+    }
     println!("Fleet models ({}):", models.len());
     for m in &models {
         println!("  {:<12} {}", m.harness, m.model);

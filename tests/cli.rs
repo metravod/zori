@@ -618,6 +618,71 @@ tasks:
 }
 
 #[tokio::test]
+async fn runtime_cli_headless_disk_fallback_preserves_inputs_and_edges() {
+    let fixture = RunFixture::new();
+    let yaml = r#"
+name: offline-context
+team_context: true
+inputs:
+  goal: yaml default goal
+tasks:
+  - id: first
+    harness: echo
+    in: first output
+  - id: second
+    harness: echo
+    depends_on: [first]
+    in: consume upstream
+"#;
+    let run = fixture
+        .run(yaml, &["--input", "goal=runtime override goal"])
+        .await;
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_dir = fixture.run_dir();
+    let run_id = run_dir.file_name().unwrap().to_str().unwrap().to_string();
+    // The run-owned snapshot, not the original file, must be enough for offline context.
+    std::fs::remove_file(fixture.root.join("flow.yml")).unwrap();
+
+    let home = fixture.root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+        .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
+        .args(["context", "--run", &run_id, "--node", "second", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ctx: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ctx["goal"], "runtime override goal");
+    assert_eq!(ctx["identity"]["depends_on"], serde_json::json!(["first"]));
+    assert_eq!(ctx["colleagues"][0]["node"], "first");
+    assert_eq!(ctx["colleagues"][0]["relation"], "upstream");
+
+    let fleet = std::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+        .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
+        .args(["fleet", "--json"])
+        .output()
+        .unwrap();
+    assert!(fleet.status.success());
+    let fleet: serde_json::Value = serde_json::from_slice(&fleet.stdout).unwrap();
+    assert!(fleet["huskies"].is_array());
+    assert!(fleet["builtin_huskies"].as_array().is_some_and(|items| {
+        !items.is_empty() && items.iter().all(|item| item["builtin"] == true)
+    }));
+}
+
+#[tokio::test]
 async fn runtime_cli_live_agent_and_operator_commands_and_disk_fallback() {
     let fixture = RunFixture::new();
     let runs_root = fixture.root.join("ui-runs");
@@ -669,6 +734,8 @@ tasks:
         .args([
             "ui",
             flow.to_str().unwrap(),
+            "--input",
+            "goal=Live override goal",
             "--bind",
             &format!("127.0.0.1:{port}"),
             "--runs-root",
@@ -736,7 +803,8 @@ tasks:
     assert!(body.contains(r#""kind": "agent""#), "{body}");
     assert!(body.contains(r#""node": "second""#), "{body}");
     assert!(body.contains("hello from first"), "{body}");
-    assert!(body.contains("Verify live runtime CLI"), "{body}");
+    assert!(body.contains("Live override goal"), "{body}");
+    assert!(!body.contains("Goal: Verify live runtime CLI"), "{body}");
     assert!(body.contains(r#""huskies""#), "{body}");
 
     // 4. Operator dynamically adds a node via `zori node add`, waits for it, then steers it!

@@ -90,27 +90,50 @@ pub(super) async fn get_run(
 pub(super) async fn events(
     State(state): State<std::sync::Arc<AppState>>,
     AxPath(id): AxPath<String>,
+    extensions: axum::http::Extensions,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let m = lookup(&state, &id)?;
     let emitter = m.emitter.clone();
     let rx = emitter.subscribe();
     let current = emitter.snapshot();
+    let agent_digest = extensions
+        .get::<crate::control::AgentTokenDigest>()
+        .map(|digest| digest.0);
+    let token_store = state.agent_tokens.clone();
+    let token_active =
+        move || agent_digest.is_none_or(|digest| token_store.is_digest_active(&digest));
 
     // Fold the broadcast (tokio) into a `futures::Stream` (axum SSE). The
     // channel carries whole snapshots, so each frame is self-contained: the
     // browser re-renders from the latest it holds. A lagged receiver refetches
-    // via GET and simply misses a frame; Closed ends the stream.
+    // via GET and simply misses a frame; Closed ends the stream. Agent bearer
+    // credentials are re-checked while the stream is open: revocation must not
+    // leave a pre-revocation connection streaming fresh run data forever.
     let shutdown = state.shutdown.clone();
     let stream = async_stream::stream! {
-        yield Ok(snap_event(&current));
-        let mut rx = rx;
-        loop {
-            tokio::select! {
-                _ = shutdown.fired() => break,
-                msg = rx.recv() => match msg {
-                    Ok(snap) => yield Ok(snap_event(&snap)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+        if token_active() {
+            yield Ok(snap_event(&current));
+            let mut rx = rx;
+            let mut revocation_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.fired() => break,
+                    _ = revocation_tick.tick() => {
+                        if !token_active() {
+                            break;
+                        }
+                    }
+                    msg = rx.recv() => match msg {
+                        Ok(snap) => {
+                            if !token_active() {
+                                break;
+                            }
+                            yield Ok(snap_event(&snap));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }
         }

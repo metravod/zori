@@ -6,7 +6,7 @@
 //! injection at task start and the `zori context` / `zori team` / `zori whoami`
 //! CLI commands.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,18 @@ pub fn should_inject_team_context(flow: &Flow, task: &Task, effective_skills: &[
         return flag;
     }
     effective_skills.iter().any(|s| s == "zori-team")
+}
+
+/// Return a copy of `flow` whose inputs reflect the values effective for this
+/// run (boot `--input` overrides merged over YAML defaults). Team context is
+/// situational runtime state, so its goal must come from those effective
+/// values rather than from the reusable flow spec alone.
+pub fn with_runtime_inputs(flow: &Flow, inputs: &HashMap<String, String>) -> Flow {
+    let mut flow = flow.clone();
+    for (key, value) in inputs {
+        flow.inputs.insert(key.clone(), value.clone());
+    }
+    flow
 }
 
 /// Build the live [`TeamContext`] for `node_id` from `state` and `flow`.
