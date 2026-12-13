@@ -980,6 +980,23 @@ impl RuntimeAuth {
         self.login_limiter.record_success(client_key);
     }
 
+    #[cfg(test)]
+    pub(crate) fn available_verify_slots_for_test(&self) -> usize {
+        self.verify_semaphore.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn login_failure_count_for_test(&self, client_key: &str) -> usize {
+        self.login_limiter
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .buckets
+            .get(client_key)
+            .map(|bucket| bucket.failures.len())
+            .unwrap_or(0)
+    }
+
     pub fn set_cookie_header(&self, value: &str, request_https: bool) -> String {
         let secure = if self.secure_cookie || request_https {
             "; Secure"

@@ -1867,12 +1867,15 @@ async fn router_aborted_login_connections_still_trigger_rate_limit() {
         local_endpoint: String::new(),
         update: Default::default(),
     });
+    let auth_state = state.clone();
     let addr = spawn_test_server(state).await;
 
     // Send 5 wrong-password requests sequentially and abort each TCP socket
-    // before Argon2 finishes. Because attempts are charged up front before
-    // spawning Argon2id, the 6th request (even with the correct password) must
-    // be rejected with 429 Too Many Requests.
+    // before Argon2 finishes. Wait for each up-front charge before aborting:
+    // this keeps the regression deterministic instead of depending on the
+    // scheduler happening to poll the request future within a fixed timeout.
+    // Because attempts are charged before spawning Argon2id, the 6th request
+    // (even with the correct password) must be rejected with 429.
     for _ in 0..5 {
         use tokio::io::AsyncWriteExt;
         let body = r#"{"password":"wrong-password"}"#;
@@ -1884,11 +1887,34 @@ async fn router_aborted_login_connections_still_trigger_rate_limit() {
         );
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream.write_all(req.as_bytes()).await.unwrap();
-        // Give Axum a moment to parse the request and enter auth_login, then drop mid-Argon2.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let before = auth_state
+            .auth
+            .login_failure_count_for_test("198.51.100.88");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if auth_state
+                    .auth
+                    .login_failure_count_for_test("198.51.100.88")
+                    > before
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("aborted login attempt was not charged before the socket closed");
         drop(stream);
-        // Let the slot finish before next sequential aborted connection if concurrency saturated.
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        // Aborted verification continues off the async runtime; wait for its
+        // Argon2 slot so the next sequential attempt is charged rather than
+        // rejected as Busy by the concurrency cap.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while auth_state.auth.available_verify_slots_for_test() < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("aborted Argon2 verification did not release its slot");
     }
 
     let base = format!("http://{addr}");
