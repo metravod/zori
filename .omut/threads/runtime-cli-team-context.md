@@ -32,9 +32,11 @@ by: agy/gemini-4-neon-high
 - Agent-token revocation is re-checked inside long-lived SSE responses and closes those streams; regression covered in `agent_token_enforces_run_scope_and_revokes_on_drop`.
 - Live/offline `zori fleet` JSON shapes are aligned (`huskies` + `builtin_huskies`), and guide documentation now states both the credential-vs-sandbox boundary and the all-or-nothing legacy cumulative-patch fallback.
 
-**Verification:** `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` green (**405 lib + 8/9 ACP + 9 CLI**).
+**Release (2026-12-13, devin/swe-2.1-medium):** integrated onto `main` as `ac4ab17` + `e76f274`, added deterministic aborted-login rate-limit regression coverage (`edf31e8`) after the v0.6.3/main CI flake, released `v0.7.0` at `6ac1dcb`. Main CI, all four release targets, publish, x86_64 checksum + 5/5 echo smoke, and the Homebrew tap update are green.
 
-**Next step:** start Stage 3 (`zori spawn` + explicit relationship metadata) after this branch is merged or rebased.
+**Verification:** pre-push `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` green (**405 lib + 8/9 ACP + 9 CLI**) plus all 12 web suites.
+
+**Next step:** start Stage 3 (`zori spawn` + explicit relationship metadata) in a fresh thread/branch.
 
 **Next (Stages 3–4 from `plans.md`):**
 1. Stage 3: `zori spawn` + explicit relationship metadata (`spawned_by`, `reviews`, `continues`) + orchestration limits (`manual`/`assisted`/`autonomous`, `max_nodes`, `max_depth`, `allowed_huskies`) + canvas auto-layout for dynamically added nodes.
