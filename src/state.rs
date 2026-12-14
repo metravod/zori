@@ -533,6 +533,178 @@ pub struct DerbyMark {
     pub blinding: Vec<DerbyBlinding>,
 }
 
+/// Structured verdict kinds a reviewer can submit for a target node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictKind {
+    Approved,
+    ChangesRequested,
+    Blocked,
+}
+
+impl VerdictKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// Severity of one structured review finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FindingSeverity {
+    Blocker,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+impl FindingSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocker => "blocker",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// One machine-readable review finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    pub severity: FindingSeverity,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+/// A structured verdict submitted by a reviewer node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewVerdict {
+    pub verdict: VerdictKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ReviewFinding>,
+    pub reviewer: String,
+    pub round: u32,
+    pub ts: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawned_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_action_id: Option<String>,
+}
+
+/// Lifecycle of an operator-confirmation action in assisted/escalated orchestration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PendingActionStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Cancelled,
+}
+
+/// The graph mutation or decision a pending action asks the operator to confirm.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PendingActionKind {
+    Spawn {
+        task: Box<crate::config::Task>,
+        depth: u32,
+        review_round: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        held_downstream: Vec<String>,
+    },
+    FeedbackIteration {
+        reviewer: String,
+        target: String,
+        round: u32,
+        verdict: ReviewVerdict,
+        tasks: Vec<crate::config::Task>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        held_downstream: Vec<String>,
+    },
+    ReviewEscalation {
+        reviewer: String,
+        target: String,
+        round: u32,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<ReviewVerdict>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proposed_tasks: Vec<crate::config::Task>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        held_downstream: Vec<String>,
+    },
+}
+
+/// One operator-confirmation request persisted with the run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingAction {
+    pub id: String,
+    pub status: PendingActionStatus,
+    pub requested_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(flatten)]
+    pub payload: PendingActionKind,
+}
+
+impl PendingAction {
+    pub fn is_pending(&self) -> bool {
+        self.status == PendingActionStatus::Pending
+    }
+
+    pub fn held_downstream(&self) -> &[String] {
+        match &self.payload {
+            PendingActionKind::Spawn {
+                held_downstream, ..
+            }
+            | PendingActionKind::FeedbackIteration {
+                held_downstream, ..
+            }
+            | PendingActionKind::ReviewEscalation {
+                held_downstream, ..
+            } => held_downstream,
+        }
+    }
+}
+
+/// Mark every still-pending action with a terminal status. Used by run stop,
+/// shutdown, and crash recovery paths. Returns how many actions changed.
+pub fn settle_pending_actions(
+    state: &mut RunState,
+    status: PendingActionStatus,
+    resolution: &str,
+) -> usize {
+    let now = now_secs();
+    let mut changed = 0;
+    for action in &mut state.pending_actions {
+        if action.is_pending() {
+            action.status = status;
+            action.resolved_at = Some(now);
+            action.resolution = Some(resolution.to_string());
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// One DAG node: its identity, status, session handle, transcript and result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskNode {
@@ -547,6 +719,27 @@ pub struct TaskNode {
     /// DAG edges straight from a snapshot, without re-reading the YAML.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Provenance: which node initiated creation of this node. Not a DAG edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<String>,
+    /// Formal review target, when this node is a reviewer. Not a DAG edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<String>,
+    /// Previous iteration this node continues. Not a DAG edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+    /// Spawn depth: zero for boot nodes, parent depth + 1 for spawned nodes.
+    #[serde(default, skip_serializing_if = "crate::config::is_zero_u32")]
+    pub depth: u32,
+    /// One-based iteration number inside a `continues` chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u32>,
+    /// Monotonic formal-review round (0 for non-reviewers).
+    #[serde(default, skip_serializing_if = "crate::config::is_zero_u32")]
+    pub review_round: u32,
+    /// Structured verdict submitted by this node, if it is a reviewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_verdict: Option<ReviewVerdict>,
     pub status: TaskStatus,
     /// A crash-recovered Stale node has unfinished work. Other stale nodes
     /// previously completed and merely need refreshing after a graph edit.
@@ -613,6 +806,13 @@ impl TaskNode {
             optional,
             permission_mode: None,
             depends_on,
+            spawned_by: None,
+            reviews: None,
+            continues: None,
+            depth: 0,
+            iteration: None,
+            review_round: 0,
+            review_verdict: None,
             status: TaskStatus::Pending,
             recovered_at: None,
             session: None,
@@ -636,6 +836,21 @@ impl TaskNode {
             nudges: Vec::new(),
         }
     }
+    /// Copy non-scheduling relation metadata from the task specification.
+    /// Depth/iteration/review-round are runtime concepts and are set by the
+    /// orchestration commit path rather than copied blindly here.
+    pub fn apply_task_relations(&mut self, task: &crate::config::Task) {
+        self.spawned_by = task.spawned_by.clone();
+        self.reviews = task.reviews.clone();
+        self.continues = task.continues.clone();
+        // A statically declared reviewer is round one of its review chain.
+        // Dynamically spawned reviewers may overwrite this with their exact
+        // round through NodeRuntimeMeta when the graph mutation is committed.
+        if task.reviews.is_some() && self.review_round == 0 {
+            self.review_round = 1;
+        }
+    }
+
     pub(crate) fn metrics_mut(&mut self) -> &mut TaskMetrics {
         self.metrics.get_or_insert_with(|| TaskMetrics {
             asks: count(self.questions.len()),
@@ -704,6 +919,12 @@ pub struct RunState {
     pub levels: Vec<Vec<String>>,
     /// Nodes keyed by id (BTreeMap so JSON order is deterministic).
     pub nodes: BTreeMap<String, TaskNode>,
+    /// Orchestration settings captured at boot for provenance and reloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<crate::config::Orchestration>,
+    /// Operator-confirmation actions created by assisted mode or escalations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_actions: Vec<PendingAction>,
     /// Latest cumulative USD cost reported by an ACP session, keyed first by
     /// harness and then by session id. Agents such as OpenCode report a
     /// session total rather than a per-turn amount; keeping the baseline here
@@ -746,6 +967,8 @@ impl RunState {
             status: RunStatus::Created,
             levels,
             nodes,
+            orchestration: None,
+            pending_actions: Vec::new(),
             acp_session_costs: BTreeMap::new(),
             created_at: now,
             updated_at: now,
@@ -759,6 +982,10 @@ impl RunState {
     pub fn recompute_status(&mut self) {
         let any_alive = self.nodes.values().any(|n| n.status.is_active());
         if any_alive {
+            self.status = RunStatus::Running;
+            return;
+        }
+        if self.pending_actions.iter().any(PendingAction::is_pending) {
             self.status = RunStatus::Running;
             return;
         }
@@ -1252,5 +1479,100 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(blank, SessionRef::Acp { ref id, .. } if id.is_empty()));
+    }
+
+    #[test]
+    fn pending_action_roundtrips_and_holds_run_running() {
+        let mut st = state();
+        st.nodes.get_mut("a").unwrap().status = TaskStatus::Done;
+        st.nodes.get_mut("b").unwrap().status = TaskStatus::Done;
+        let action = PendingAction {
+            id: "act-1".into(),
+            status: PendingActionStatus::Pending,
+            requested_by: "a".into(),
+            reason: Some("approve spawn".into()),
+            created_at: 10,
+            resolved_at: None,
+            resolution: None,
+            payload: PendingActionKind::Spawn {
+                task: Box::new(crate::config::Task {
+                    id: "reviewer".into(),
+                    harness: "echo".into(),
+                    model: None,
+                    in_field: "review".into(),
+                    out: None,
+                    depends_on: vec!["a".into()],
+                    spawned_by: Some("a".into()),
+                    reviews: Some("a".into()),
+                    continues: None,
+                    optional: false,
+                    cwd: None,
+                    env: Default::default(),
+                    args: vec![],
+                    timeout_secs: None,
+                    pos: None,
+                    workspace: None,
+                    permission_mode: None,
+                    check: None,
+                    chat: None,
+                    watchdog: None,
+                    skills: vec![],
+                    team_context: None,
+                    husky: None,
+                    view: None,
+                }),
+                depth: 1,
+                review_round: 1,
+                held_downstream: vec!["b".into()],
+            },
+        };
+        st.pending_actions.push(action);
+        st.recompute_status();
+        assert_eq!(st.status, RunStatus::Running);
+
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(json.contains("\"kind\":\"spawn\""), "{json}");
+        let mut back: RunState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pending_actions.len(), 1);
+        assert_eq!(
+            back.pending_actions[0].held_downstream(),
+            &["b".to_string()]
+        );
+        assert_eq!(
+            settle_pending_actions(&mut back, PendingActionStatus::Cancelled, "run stopped"),
+            1
+        );
+        back.recompute_status();
+        assert_eq!(back.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn review_verdict_serializes_machine_readable_findings() {
+        let verdict = ReviewVerdict {
+            verdict: VerdictKind::ChangesRequested,
+            target: "executor".into(),
+            summary: Some("needs a fix".into()),
+            findings: vec![ReviewFinding {
+                severity: FindingSeverity::High,
+                message: "close EOF race".into(),
+                file: Some("src/runner/acp.rs".into()),
+                line: Some(214),
+            }],
+            reviewer: "reviewer".into(),
+            round: 1,
+            ts: 42,
+            spawned_nodes: vec![],
+            pending_action_id: None,
+        };
+        let value = serde_json::to_value(&verdict).unwrap();
+        assert_eq!(value["verdict"], "changes_requested");
+        assert_eq!(value["findings"][0]["severity"], "high");
+        assert_eq!(value["findings"][0]["line"], 214);
+        assert!(
+            value.get("spawned_nodes").is_none(),
+            "empty lists are omitted: {value}"
+        );
+        let back: ReviewVerdict = serde_json::from_value(value).unwrap();
+        assert_eq!(back, verdict);
     }
 }

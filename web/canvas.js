@@ -4,7 +4,7 @@
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
-import { W, H } from './graph.js';
+import { W, H, relationEdges } from './graph.js';
 
 export { W, H };
 export const canvasApi = { el: null };
@@ -73,6 +73,8 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
     : viewIcon !== 'fleet' && html`<${Icon} n=${viewIcon} s=${12} />`;
   const mode = nonBypassMode(n.permission_mode ?? n.task?.permission_mode);
   const modeTag = mode && html`<span class="card-mode" title=${`Mode: ${mode} (bypass off)`}><${Icon} n="shield" s=${9} />${MODE_BADGE[mode] || mode}</span>`;
+  const iterationTag = n.iteration != null && html`<span class="card-ver" title=${`iteration v${n.iteration}`}>v${n.iteration}</span>`;
+  const verdictTag = n.review_verdict && html`<span class=${'card-verdict v-' + n.review_verdict.verdict} title=${n.review_verdict.summary || n.review_verdict.verdict}>${{ approved: '✓ approved', changes_requested: '↻ changes', blocked: '⊘ blocked' }[n.review_verdict.verdict] || n.review_verdict.verdict}</span>`;
   const now = useNow((liveNode(n.status) && S.snap?.status === 'running') || (n.born && Date.now() - n.born < 1200));
   const fresh = n.born && now - n.born < 1200;
   const failed = n.status === 'failed';
@@ -98,8 +100,8 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
       <span class="badge"><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span></div>
     ${flow
-      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${huskyTag}${modeTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
-      : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${modeTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
+      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
+      : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
     <div class="card-metrics">
       <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n, Math.floor(now / 1000)))}</span><i />
       <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span>
@@ -186,7 +188,7 @@ export function Canvas({ s }) {
     });
   };
 
-  const ns = nodes(s), byId = Object.fromEntries(ns.map((n) => [n.id, n])), v = s.view, es = edges(ns);
+  const ns = nodes(s), byId = Object.fromEntries(ns.map((n) => [n.id, n])), v = s.view, es = edges(ns), rels = relationEdges(ns);
   const single = s.sel.length === 1 && !moving && !link ? s.sel[0] : null;
   const now = Date.now();
   const snap = s.drag?.over && s.drag.snap && byId[s.drag.snap];
@@ -206,8 +208,12 @@ export function Canvas({ s }) {
           const flow = B.status === 'running' && A.status === 'done';
           return html`<g key=${a + '>' + b}>
             <path class="edge-hit" d=${d(bz)} onPointerDown=${(e) => { e.stopPropagation(); set({ selEdge: [a, b], sel: [] }); }} />
-            <path class=${`edge st-${A.status}${isSel ? ' sel' : ''}${fresh ? ' fresh' : ''}${flow ? ' flow' : ''}${A.draft || B.draft ? ' pend' : ''}`} d=${d(bz)}
+            <path class=${`edge st-${A.status}${isSel ? ' sel' : ''}${fresh ? ' fresh' : ''}${flow ? ' flow' : ''}${A.draft || B.draft ? ' pend' : ''}${B.reviews === a ? ' is-review' : ''}`} d=${d(bz)}
               marker-end=${`url(#ar-${isSel ? 'sel' : A.status})`} pathLength=${fresh ? 1 : undefined} /></g>`;
+        })}
+        ${rels.map((r) => {
+          const A = byId[r.from], B = byId[r.to];
+          return html`<path key=${r.kind + r.from + '>' + r.to} class=${'edge rel-' + (r.kind === 'continues' ? 'continues' : 'spawned')} d=${d(bez(outP(A), inP(B)))} />`;
         })}
         ${link && html`<path class=${'edge live' + (link.target ? ' ok' : '')} d=${d(bez(outP(byId[link.from]), link.target ? inP(byId[link.target]) : [link.x, link.y]))} />`}
         ${snap && html`<path class="edge live ok" d=${d(bez(outP(snap), [s.drag.wx, s.drag.wy + H / 2]))} />`}
@@ -216,7 +222,8 @@ export function Canvas({ s }) {
           target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${portDown} />`)}
     </div>
     ${!empty && html`<div class="cv-head cv-ui">
-      <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span><span>·</span>
+      <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span>
+      ${s.snap?.orchestration?.mode && s.snap.orchestration.mode !== 'manual' && html`<span class=${'orch-badge m-' + s.snap.orchestration.mode}>${s.snap.orchestration.mode === 'assisted' ? 'ASSISTED' : 'AUTO'}</span>`}<span>·</span>
       ${Object.entries(counts).map(([k, c]) => html`<span class=${'cnt st-' + k}><i />${c} ${STATUS[k]?.label || k}</span>`)}
       ${s.runId && ns.some((n) => liveNode(n.status)) && html`<button class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
     </div>`}

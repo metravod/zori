@@ -1,4 +1,4 @@
-import { S, set, nodes, attention, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer } from './store.js';
+import { S, set, nodes, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll } from './panels.js';
 
@@ -123,6 +123,88 @@ set({
   eq('nonBypassMode surfaces non-bypass modes with badge labels',
     ['accept-edits', 'plan', 'default'].map((m) => MODE_BADGE[nonBypassMode(m)]),
     ['accept-edits', 'plan', 'no-bypass']);
+}
+
+
+reset();
+set({
+  runId: 'run-orch',
+  flow: { name: 'orch', tasks: [
+    { id: 'executor', harness: 'echo', in: 'implement' },
+    { id: 'deploy', harness: 'echo', in: 'deploy', depends_on: ['executor'] },
+  ] },
+  snap: { nodes: {
+    executor: { id: 'executor', status: 'done', questions: [], depends_on: [] },
+    deploy: { id: 'deploy', status: 'pending', questions: [], depends_on: ['executor'] },
+  }, pending_actions: [
+    { id: 'act-1', status: 'pending', requested_by: 'executor', kind: 'spawn', task: { id: 'reviewer', harness: 'claude', in: 'review' }, held_downstream: ['deploy'] },
+    { id: 'act-2', status: 'approved', requested_by: 'executor', kind: 'spawn', task: { id: 'old', harness: 'claude', in: 'old' } },
+  ] },
+});
+eq('pending orchestration actions are attention items', attention().map((a) => a.kind), ['action']);
+eq('pending orchestration actions are urgent', urgent(), 1);
+{
+  const by = Object.fromEntries(nodes().map((n) => [n.id, n]));
+  eq('live nodes expose orchestration defaults without inventing provenance',
+    [by.executor.depth, by.executor.iteration, by.executor.spawned_by], [0, null, null]);
+}
+
+{
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (path, opts) => {
+    calls.push([path, JSON.parse(opts.body)]);
+    return new Response(JSON.stringify({ state: { run_id: 'run-orch', nodes: {}, pending_actions: [] } }));
+  };
+  try {
+    eq('operator approval can be sent from the inbox', await approveAction('act-1', { resolution: 'continue_downstream' }), true);
+    eq('approval hits the scoped action route', calls[0], ['/api/runs/run-orch/actions/act-1/approve', { resolution: 'continue_downstream' }]);
+    eq('operator rejection can be sent from the inbox', await rejectAction('act-1', 'not needed'), true);
+    eq('rejection hits the scoped action route', calls[1], ['/api/runs/run-orch/actions/act-1/reject', { reason: 'not needed' }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
+  set({
+    runId: 'run-orch',
+    flow: { name: 'orch', tasks: [
+      { id: 'executor', harness: 'echo', in: 'x' },
+      { id: 'deploy', harness: 'echo', in: 'x', depends_on: ['executor'] },
+    ] },
+    snap: { run_id: 'run-orch', nodes: {
+      executor: { id: 'executor', status: 'done', depends_on: [], questions: [] },
+      deploy: { id: 'deploy', status: 'pending', depends_on: ['executor'], questions: [] },
+    }, pending_actions: [] },
+    logs: [], spark: {},
+  });
+  const originalFetch = globalThis.fetch;
+  let flowFetches = 0;
+  globalThis.fetch = async (path) => {
+    if (path === '/api/runs/run-orch/flow') {
+      flowFetches++;
+      return new Response(JSON.stringify({ name: 'orch', tasks: [
+        { id: 'executor', harness: 'echo', in: 'x' },
+        { id: 'reviewer', harness: 'echo', in: 'r', depends_on: ['executor'] },
+        { id: 'deploy', harness: 'echo', in: 'x', depends_on: ['executor', 'reviewer'] },
+      ] }));
+    }
+    return new Response('{}');
+  };
+  try {
+    await applySnapshot('run-orch', { run_id: 'run-orch', nodes: {
+      executor: { id: 'executor', status: 'done', depends_on: [], questions: [] },
+      reviewer: { id: 'reviewer', status: 'pending', depends_on: ['executor'], questions: [], spawned_by: 'executor', reviews: 'executor' },
+      deploy: { id: 'deploy', status: 'pending', depends_on: ['executor', 'reviewer'], questions: [] },
+    }, pending_actions: [] });
+    eq('a rewired or grown graph refreshes the run flow once', flowFetches, 1);
+    eq('the refreshed flow contains the spawned reviewer', S.flow.tasks.some((t) => t.id === 'reviewer'), true);
+    eq('spawn provenance is written to the run log', S.logs.some(([, level, text]) => level === 'spawn' && text.includes('reviewer')), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }

@@ -18,6 +18,16 @@ pub struct Topology {
     pub(super) removed: HashSet<String>,
 }
 
+/// Runtime orchestration metadata committed together with a graph mutation.
+/// Keeping this in the same snapshot mutation as the topology change preserves
+/// provenance atomically for canvas subscribers.
+#[derive(Debug, Clone, Default)]
+pub(super) struct NodeRuntimeMeta {
+    pub depth: u32,
+    pub iteration: Option<u32>,
+    pub review_round: u32,
+}
+
 /// One atomic edit of a live run's graph. Applied all-or-nothing.
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 pub struct GraphPatch {
@@ -47,11 +57,61 @@ impl GraphPatch {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+/// Relation invariants for newly introduced tasks. Existing nodes may retain
+/// provenance whose referent was later removed; a new mutation, however, must
+/// not introduce a dangling review/continuation edge, a self-reference, or a
+/// `continues` cycle.
+pub(super) fn validate_added_relations(
+    graph: &BTreeMap<String, Task>,
+    added: &[String],
+) -> std::result::Result<(), String> {
+    for id in added {
+        let task = &graph[id];
+        for (field, target) in [
+            ("spawned_by", task.spawned_by.as_deref()),
+            ("reviews", task.reviews.as_deref()),
+            ("continues", task.continues.as_deref()),
+        ] {
+            if target == Some(task.id.as_str()) {
+                return Err(format!("node '{id}': {field} cannot reference itself"));
+            }
+        }
+        for (field, target) in [
+            ("reviews", task.reviews.as_deref()),
+            ("continues", task.continues.as_deref()),
+        ] {
+            if let Some(target) = target {
+                if !graph.contains_key(target) {
+                    return Err(format!(
+                        "node '{id}': {field} references unknown node '{target}'"
+                    ));
+                }
+            }
+        }
+        if let Some(target) = task.reviews.as_deref() {
+            if !task.depends_on.iter().any(|d| d == target) {
+                return Err(format!(
+                    "node '{id}': reviews target '{target}' must also be in depends_on"
+                ));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = task.continues.as_deref();
+        while let Some(next) = cur {
+            if !seen.insert(next) {
+                return Err(format!("node '{id}': continues chain contains a cycle"));
+            }
+            cur = graph.get(next).and_then(|t| t.continues.as_deref());
+        }
+    }
+    Ok(())
 }
 
 impl TrackedRun {
@@ -162,6 +222,8 @@ impl TrackedRun {
             }
             t.depends_on.retain(|d| d != from);
         }
+        let added_ids: Vec<String> = patch.add.iter().map(|t| t.id.trim().to_string()).collect();
+        validate_added_relations(&graph, &added_ids)?;
         for (id, t) in &graph {
             if t.depends_on.iter().any(|d| !graph.contains_key(d)) {
                 return Err(format!("node '{id}' depends on a node that does not exist"));
@@ -184,27 +246,55 @@ impl TrackedRun {
             }
         }
 
-        // Commit: topology, overrides, then the observable snapshot.
-        let added: Vec<String> = patch.add.iter().map(|t| t.id.trim().to_string()).collect();
+        let added = added_ids;
+        let rewired = self.commit_graph_changes(
+            emitter,
+            &before,
+            &graph,
+            &added,
+            &patch.remove,
+            levels,
+            &HashMap::new(),
+        );
+        for id in &rewired {
+            self.mark_downstream_stale(emitter, id);
+        }
+        Ok(added)
+    }
+
+    /// Commit an already validated graph transformation to topology, overrides,
+    /// and the observable snapshot in one admission-critical section. Returns
+    /// the existing nodes whose dependency wiring changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_graph_changes(
+        &self,
+        emitter: &Emitter,
+        before: &BTreeMap<String, Task>,
+        graph: &BTreeMap<String, Task>,
+        added: &[String],
+        removed: &[String],
+        levels: Vec<Vec<String>>,
+        runtime_meta: &HashMap<String, NodeRuntimeMeta>,
+    ) -> Vec<String> {
         let mut rewired: Vec<String> = Vec::new();
         {
             let mut topo = self.topology.write().expect("topology lock");
-            for id in &patch.remove {
+            for id in removed {
                 topo.added.retain(|t| &t.id != id);
                 topo.removed.insert(id.clone());
             }
-            for id in &added {
+            for id in added {
                 topo.removed.remove(id);
                 topo.added.push(graph[id].clone());
             }
         }
         {
             let mut ov = self.overrides.write().expect("overrides lock");
-            for id in &added {
+            for id in added {
                 ov.remove(id);
             }
         }
-        for (id, t) in &graph {
+        for (id, t) in graph {
             if added.contains(id) {
                 continue;
             }
@@ -219,10 +309,10 @@ impl TrackedRun {
             }
         }
         emitter.mutate(|st| {
-            for id in &patch.remove {
+            for id in removed {
                 st.nodes.remove(id);
             }
-            for id in &added {
+            for id in added {
                 let t = &graph[id];
                 let mut node = TaskNode::new(
                     id,
@@ -232,6 +322,12 @@ impl TrackedRun {
                     t.depends_on.clone(),
                 );
                 node.permission_mode = t.permission_mode.or(self.flow.permission_mode);
+                node.apply_task_relations(t);
+                if let Some(meta) = runtime_meta.get(id) {
+                    node.depth = meta.depth;
+                    node.iteration = meta.iteration;
+                    node.review_round = meta.review_round;
+                }
                 st.nodes.insert(id.clone(), node);
             }
             for id in &rewired {
@@ -242,11 +338,18 @@ impl TrackedRun {
                     }
                 }
             }
-            st.levels = levels.clone();
+            for (id, meta) in runtime_meta {
+                if added.iter().any(|a| a == id) {
+                    continue;
+                }
+                if let Some(n) = st.nodes.get_mut(id) {
+                    n.depth = meta.depth;
+                    n.iteration = meta.iteration;
+                    n.review_round = meta.review_round;
+                }
+            }
+            st.levels = levels;
         });
-        for id in &rewired {
-            self.mark_downstream_stale(emitter, id);
-        }
-        Ok(added)
+        rewired
     }
 }

@@ -10,6 +10,15 @@ pub(super) enum ExecMode {
         /// brief is intentionally reconstructed clean.
         operator_context: Option<String>,
     },
+    /// Continue a previous iteration's agent session inside a fresh workspace.
+    /// Unlike `Resume`, this mode prepares a new worktree and applies dependency
+    /// patches; it exists for review-feedback iterations (`continues`).
+    Continue {
+        source_node: String,
+        session: SessionRef,
+        outputs: HashMap<String, String>,
+        operator_context: Option<String>,
+    },
     /// Resume an existing session with this human/system message (the
     /// watchdog's nudges and canned answers take the same path as a steer).
     Resume(SessionRef, String),
@@ -66,7 +75,7 @@ pub(super) fn verdict_label(verdict: &Verdict) -> &'static str {
 /// answer) is the current second — so artifacts never overwrite each other.
 pub(super) fn mode_nonce(mode: &ExecMode, attempt: u32) -> String {
     match mode {
-        ExecMode::FirstRun { .. } => format!("r{attempt}"),
+        ExecMode::FirstRun { .. } | ExecMode::Continue { .. } => format!("r{attempt}"),
         ExecMode::Resume(..) | ExecMode::CoddySummary { .. } => format!("t{}", now_secs()),
     }
 }

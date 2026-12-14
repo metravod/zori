@@ -340,6 +340,349 @@ pub(super) struct StopReq {
     node: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SpawnReq {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    husky: Option<String>,
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(rename = "task")]
+    task_text: String,
+    #[serde(default)]
+    out: Option<String>,
+    #[serde(default)]
+    after: Vec<String>,
+    #[serde(default)]
+    reviews: Option<String>,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    permission_mode: Option<crate::config::PermissionMode>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VerdictReq {
+    verdict: crate::state::VerdictKind,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    findings: Vec<crate::state::ReviewFinding>,
+    #[serde(default)]
+    next_task: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ActionDecisionReq {
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn caller_agent(extensions: &axum::http::Extensions) -> Option<&crate::control::AgentClaims> {
+    match extensions.get::<super::auth::CallerIdentity>() {
+        Some(super::auth::CallerIdentity::Agent(claims)) => Some(claims),
+        _ => None,
+    }
+}
+
+fn orchestration_error(msg: String) -> ApiError {
+    let lower = msg.to_ascii_lowercase();
+    let status = if lower.contains("already")
+        || lower.contains("limit")
+        || lower.contains("exceeds")
+        || lower.contains("exhausted")
+        || lower.contains("active reviewer")
+        || lower.contains("not done")
+    {
+        StatusCode::CONFLICT
+    } else if lower.contains("forbidden") || lower.contains("not permitted") {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    ApiError(status, msg)
+}
+
+fn generated_spawn_id(m: &RunHandle, req: &SpawnReq) -> String {
+    let raw = req
+        .id
+        .clone()
+        .or_else(|| req.husky.clone())
+        .or_else(|| req.harness.clone())
+        .unwrap_or_else(|| "spawn".to_string());
+    let mut base: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    base = base.trim_matches('-').to_string();
+    if base.is_empty() {
+        base = "spawn".to_string();
+    }
+    if let Some(explicit) = req.id.as_ref() {
+        return explicit.trim().to_string();
+    }
+    let existing: std::collections::HashSet<String> =
+        m.tracked.tasks().into_iter().map(|t| t.id).collect();
+    if !existing.contains(&base) {
+        return base;
+    }
+    for n in 2..=9999 {
+        let candidate = format!("{base}-{n}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", epoch_secs())
+}
+
+fn spawn_task_from_request(
+    m: &RunHandle,
+    claims: Option<&crate::control::AgentClaims>,
+    req: &SpawnReq,
+) -> Result<Task, ApiError> {
+    if req.task_text.trim().is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "spawn task text is empty".into(),
+        ));
+    }
+    let flow = m.tracked.effective_flow();
+    let orch = crate::config::ResolvedOrchestration::from_flow(&flow);
+    let caller_id = claims.map(|c| c.node_id.as_str());
+    let mut after: Vec<String> = req.after.clone();
+    if after.is_empty() {
+        if let Some(caller) = caller_id {
+            after.push(caller.to_string());
+        }
+    }
+    for dep in &mut after {
+        if dep == "self" {
+            let Some(caller) = caller_id else {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "the 'self' alias is only available to an agent caller".into(),
+                ));
+            };
+            *dep = caller.to_string();
+        }
+    }
+    let mut reviews = req.reviews.clone();
+    if reviews.as_deref() == Some("self") {
+        let Some(caller) = caller_id else {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "the 'self' alias is only available to an agent caller".into(),
+            ));
+        };
+        reviews = Some(caller.to_string());
+    }
+    if let Some(target) = reviews.as_ref() {
+        if !after.iter().any(|d| d == target) {
+            after.push(target.clone());
+        }
+    }
+    let mut seen_after = std::collections::HashSet::new();
+    after.retain(|dep| seen_after.insert(dep.clone()));
+    let mut permission_mode = req.permission_mode;
+
+    if let Some(claims) = claims {
+        if !orch.allowed_huskies.is_empty() {
+            let Some(husky) = req.husky.as_ref() else {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    "orchestration.allowed_huskies is set: spawn requires an allowed --husky"
+                        .into(),
+                ));
+            };
+            if !orch.allowed_huskies.iter().any(|h| h == husky) {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    format!("husky '{husky}' is not in orchestration.allowed_huskies"),
+                ));
+            }
+        }
+        if let Some(husky_name) = req.husky.as_ref() {
+            let table = crate::husky::effective(crate::fleet::load_all().huskies);
+            let Some(husky) = table.get(husky_name) else {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown husky '{husky_name}'"),
+                ));
+            };
+            if let (Some(fixed), Some(requested)) = (&husky.harness, &req.harness) {
+                if fixed != requested {
+                    return Err(ApiError(
+                        StatusCode::FORBIDDEN,
+                        format!("husky '{husky_name}' fixes harness '{fixed}'; overriding it is forbidden"),
+                    ));
+                }
+            }
+            if let (Some(fixed), Some(requested)) = (&husky.model, &req.model) {
+                if fixed != requested {
+                    return Err(ApiError(
+                        StatusCode::FORBIDDEN,
+                        format!("husky '{husky_name}' fixes model '{fixed}'; overriding it is forbidden"),
+                    ));
+                }
+            }
+        }
+        // Permission non-escalation: the child may ask for less privilege,
+        // never more than the effective mode of the node minting the request.
+        let caller_effective = m
+            .tracked
+            .task(&claims.node_id)
+            .and_then(|task| crate::runner::effective_permission_mode(&flow, &task))
+            .unwrap_or(crate::config::PermissionMode::Bypass);
+        if let Some(requested) = req.permission_mode {
+            if requested.privilege_rank() > caller_effective.privilege_rank() {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "spawn cannot escalate permission_mode from {} to {}",
+                        caller_effective.as_str(),
+                        requested.as_str()
+                    ),
+                ));
+            }
+        } else {
+            // An omitted mode is not neutral: harnesses otherwise fall back to
+            // their own default (normally bypass). Clamp the implicit mode to
+            // the caller's privilege so omission cannot silently escalate.
+            let implicit = flow
+                .permission_mode
+                .unwrap_or(crate::config::PermissionMode::Bypass);
+            if implicit.privilege_rank() > caller_effective.privilege_rank() {
+                permission_mode = Some(caller_effective);
+            }
+        }
+    }
+
+    let id = generated_spawn_id(m, req);
+    let mut task = Task {
+        id,
+        harness: req.harness.clone().unwrap_or_default(),
+        husky: req.husky.clone(),
+        view: None,
+        model: req.model.clone(),
+        in_field: req.task_text.clone(),
+        out: req.out.clone(),
+        depends_on: after,
+        spawned_by: caller_id.map(str::to_string),
+        reviews,
+        continues: None,
+        optional: false,
+        cwd: None,
+        workspace: None,
+        permission_mode,
+        check: None,
+        timeout_secs: None,
+        args: Vec::new(),
+        env: Default::default(),
+        pos: None,
+        chat: None,
+        watchdog: None,
+        skills: req.skills.clone(),
+        team_context: None,
+    };
+    crate::husky::expand_tasks(std::slice::from_mut(&mut task))
+        .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
+    if task.harness.trim().is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "spawn requires --harness or a husky that supplies one".into(),
+        ));
+    }
+    if orch.mode != crate::config::OrchestrationMode::Manual
+        && !flow.skills.iter().any(|s| s == "zori-team")
+        && !task.skills.iter().any(|s| s == "zori-team")
+    {
+        task.skills.push("zori-team".to_string());
+    }
+    let conn = crate::connectors::resolve(&task.harness, flow.harnesses.get(&task.harness))
+        .map_err(|e| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown harness '{}': {e:#}", task.harness),
+            )
+        })?;
+    if !(conn.is_agent || conn.id == "echo") {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("harness '{}' is not an agent harness", conn.id),
+        ));
+    }
+    if task.model.is_some() && !conn.supports_model {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("harness '{}' cannot set a model per run", conn.id),
+        ));
+    }
+    if let Some(error) = missing_task_harness(&task) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, error));
+    }
+    let resolver = crate::skills::Resolver::for_flow(&flow);
+    let skill_names = crate::skills::effective(&flow, &task);
+    resolver
+        .sections(&skill_names)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(task)
+}
+
+/// Persist a graph mutation and launch each newly added node through the
+/// server-wide driver registry. Every dynamic topology admission uses this
+/// one path so shutdown waits for exactly the same workers as boot-time nodes.
+pub(super) fn launch_added_nodes(
+    state: &std::sync::Arc<AppState>,
+    m: &RunHandle,
+    epoch: u64,
+    added: Vec<String>,
+) {
+    if added.is_empty() {
+        return;
+    }
+    persist_run_flow(m);
+    for node in added {
+        let (tracked, emitter) = (m.tracked.clone(), m.emitter.clone());
+        state.spawn_driver(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
+    }
+}
+
+/// Cancel every unresolved orchestration action when a run is stopped or the
+/// console shuts down. The action log remains visible as provenance, but no
+/// approval can resurrect work after the owning run was interrupted.
+pub(super) fn cancel_pending_actions(emitter: &Emitter, resolution: &str) {
+    let now = epoch_secs();
+    emitter.mutate(|st| {
+        for action in &mut st.pending_actions {
+            if action.is_pending() {
+                action.status = crate::state::PendingActionStatus::Cancelled;
+                action.resolved_at = Some(now);
+                action.resolution = Some(resolution.to_string());
+            }
+        }
+    });
+}
+
 /// Signal the workers to stop. They kill any child groups and settle
 /// `Stopped` while keeping available session handles. Pending workers
 /// can settle before their dependencies finish.
@@ -350,7 +693,10 @@ pub(super) async fn stop(
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
     match req.node {
-        None => m.tracked.stop_run(),
+        None => {
+            m.tracked.stop_run();
+            cancel_pending_actions(&m.emitter, "run stopped");
+        }
         Some(node) => {
             let status = m.emitter.snapshot().nodes.get(&node).map(|n| n.status);
             match status {
@@ -400,11 +746,259 @@ pub(super) async fn patch_graph(
     if !patch.is_empty() {
         persist_run_flow(&m);
     }
-    for node in added {
-        let (tracked, emitter) = (m.tracked.clone(), m.emitter.clone());
-        state.spawn_driver(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
-    }
+    launch_added_nodes(&state, &m, epoch, added);
     Ok(Json(m.emitter.snapshot()))
+}
+
+/// Narrow dynamic-graph mutation available to scoped agents: propose or
+/// commit exactly one new node. Unlike raw `/patch`, this request carries no
+/// argv/env/cwd/workspace escape hatches and every guardrail is re-checked in
+/// the runner's admission critical section.
+pub(super) async fn spawn_node(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: axum::http::Extensions,
+    Json(req): Json<SpawnReq>,
+) -> Result<axum::response::Response, ApiError> {
+    let m = lookup(&state, &id)?;
+    let snap = m.emitter.snapshot();
+    if snap.is_chat {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "a planner chat has no orchestration graph".into(),
+        ));
+    }
+    let claims = caller_agent(&extensions).cloned();
+    let caller = if let Some(claims) = claims.as_ref() {
+        let orch = crate::config::ResolvedOrchestration::from_flow(&m.tracked.flow);
+        if orch.mode == crate::config::OrchestrationMode::Manual {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "orchestration mode is manual".into(),
+            ));
+        }
+        if !snap.nodes.contains_key(&claims.node_id) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!("calling node '{}' is not part of this run", claims.node_id),
+            ));
+        }
+        crate::runner::OrchestrationCaller::Agent {
+            node_id: &claims.node_id,
+        }
+    } else {
+        crate::runner::OrchestrationCaller::Operator
+    };
+    let task = spawn_task_from_request(&m, claims.as_ref(), &req)?;
+    let epoch = m.tracked.epoch();
+    let outcome = m
+        .tracked
+        .orchestrated_spawn(&m.emitter, caller, task, req.reason.clone())
+        .map_err(orchestration_error)?;
+    if let Some(action) = outcome.action {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "pending_approval",
+                "action_id": action.id,
+                "run_id": id,
+                "node_id": outcome.node_id,
+                "depth": outcome.depth,
+                "held_downstream": outcome.held_downstream,
+                "action": action,
+            })),
+        )
+            .into_response());
+    }
+    launch_added_nodes(&state, &m, epoch, outcome.added.clone());
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "status": "spawned",
+            "run_id": id,
+            "node_id": outcome.node_id,
+            "depth": outcome.depth,
+            "held_downstream": outcome.held_downstream,
+            "state": m.emitter.snapshot(),
+        })),
+    )
+        .into_response())
+}
+
+/// Submit the formal review verdict of the authenticated reviewer node. The
+/// reviewer identity comes exclusively from the bearer token claims — never
+/// from the JSON body — so one node cannot forge another node's verdict.
+pub(super) async fn submit_verdict(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: axum::http::Extensions,
+    Json(req): Json<VerdictReq>,
+) -> Result<axum::response::Response, ApiError> {
+    let m = lookup(&state, &id)?;
+    let Some(claims) = caller_agent(&extensions).cloned() else {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "verdict submission requires a scoped agent token".into(),
+        ));
+    };
+    let orch = crate::config::ResolvedOrchestration::from_flow(&m.tracked.flow);
+    if orch.mode == crate::config::OrchestrationMode::Manual {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "orchestration mode is manual".into(),
+        ));
+    }
+    let epoch = m.tracked.epoch();
+    let outcome = m
+        .tracked
+        .submit_verdict(
+            &m.emitter,
+            &claims.node_id,
+            req.target.as_deref(),
+            req.verdict,
+            req.summary,
+            req.findings,
+            req.next_task,
+            crate::runner::OrchestrationCaller::Agent {
+                node_id: &claims.node_id,
+            },
+        )
+        .map_err(orchestration_error)?;
+    if !outcome.added.is_empty() {
+        launch_added_nodes(&state, &m, epoch, outcome.added.clone());
+    }
+    let state_now = m.emitter.snapshot();
+    if outcome.verdict.verdict == crate::state::VerdictKind::Approved {
+        return Ok(Json(json!({
+            "status": "approved",
+            "verdict": outcome.verdict,
+            "state": state_now,
+        }))
+        .into_response());
+    }
+    if outcome.escalated {
+        let proposed = outcome.action.as_ref().and_then(|a| match &a.payload {
+            crate::state::PendingActionKind::ReviewEscalation { proposed_tasks, .. } => Some(
+                proposed_tasks
+                    .iter()
+                    .map(|t| t.id.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        });
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "escalated",
+                "action_id": outcome.action.as_ref().map(|a| a.id.clone()),
+                "reason": outcome.escalation_reason,
+                "proposed_nodes": proposed,
+                "held_downstream": outcome.held_downstream,
+                "verdict": outcome.verdict,
+                "action": outcome.action,
+                "state": state_now,
+            })),
+        )
+            .into_response());
+    }
+    if let Some(action) = outcome.action {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "pending_approval",
+                "action_id": action.id,
+                "proposed_nodes": match &action.payload {
+                    crate::state::PendingActionKind::FeedbackIteration { tasks, .. } => {
+                        tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                },
+                "held_downstream": outcome.held_downstream,
+                "verdict": outcome.verdict,
+                "action": action,
+                "state": state_now,
+            })),
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "status": "iteration_spawned",
+            "spawned_nodes": outcome.spawned_nodes,
+            "held_downstream": outcome.held_downstream,
+            "verdict": outcome.verdict,
+            "state": state_now,
+        })),
+    )
+        .into_response())
+}
+
+pub(super) async fn list_actions(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Vec<crate::state::PendingAction>>, ApiError> {
+    let m = lookup(&state, &id)?;
+    Ok(Json(m.emitter.snapshot().pending_actions))
+}
+
+pub(super) async fn approve_action(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath((id, action_id)): AxPath<(String, String)>,
+    Json(req): Json<ActionDecisionReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let epoch = m.tracked.epoch();
+    let outcome = m
+        .tracked
+        .approve_action(
+            &m.emitter,
+            &action_id,
+            req.resolution.as_deref(),
+            req.note.as_deref(),
+        )
+        .map_err(orchestration_error)?;
+    launch_added_nodes(&state, &m, epoch, outcome.added);
+    let snap = m.emitter.snapshot();
+    let action = snap
+        .pending_actions
+        .iter()
+        .find(|a| a.id == action_id)
+        .cloned()
+        .unwrap_or(outcome.action);
+    Ok(Json(json!({
+        "status": "approved",
+        "action": action,
+        "state": snap,
+    })))
+}
+
+pub(super) async fn reject_action(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath((id, action_id)): AxPath<(String, String)>,
+    Json(req): Json<ActionDecisionReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let outcome = m
+        .tracked
+        .reject_action(
+            &m.emitter,
+            &action_id,
+            req.reason.as_deref().or(req.note.as_deref()),
+        )
+        .map_err(orchestration_error)?;
+    let snap = m.emitter.snapshot();
+    let action = snap
+        .pending_actions
+        .iter()
+        .find(|a| a.id == action_id)
+        .cloned()
+        .unwrap_or(outcome.action);
+    Ok(Json(json!({
+        "status": "rejected",
+        "action": action,
+        "state": snap,
+    })))
 }
 
 /// The run's flow as it runs now (boot spec plus edits and fixes).
@@ -607,8 +1201,10 @@ pub(super) async fn boot_flow(
     for t in &flow.tasks {
         if let Some(n) = run_state.nodes.get_mut(&t.id) {
             n.permission_mode = t.permission_mode.or(flow.permission_mode);
+            n.apply_task_relations(t);
         }
     }
+    run_state.orchestration = flow.orchestration.clone();
     run_state.is_chat = is_chat;
     let emitter = Emitter::new(run_state);
     if is_chat {

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Flow, Task, Workspace};
-use crate::state::{RunState, TaskNode};
+use crate::state::{ReviewVerdict, RunState, TaskNode};
 
 /// Structured situational context for one node inside a multi-agent workflow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,21 @@ pub struct TeamContext {
     pub colleagues: Vec<ColleagueInfo>,
     pub responsibilities: Vec<String>,
     pub available_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<OrchestrationSummary>,
+}
+
+/// Resolved orchestration posture and the caller's current position inside it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestrationSummary {
+    pub mode: String,
+    pub max_nodes: usize,
+    pub live_nodes: usize,
+    pub max_depth: u32,
+    pub current_depth: u32,
+    pub max_review_rounds: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_huskies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +51,18 @@ pub struct AgentIdentity {
     pub workspace: String,
     pub status: String,
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "crate::config::is_zero_u32")]
+    pub depth: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u32>,
+    #[serde(default, skip_serializing_if = "crate::config::is_zero_u32")]
+    pub review_round: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
 }
@@ -52,6 +79,16 @@ pub struct ColleagueInfo {
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewVerdict>,
 }
 
 /// Decide whether a task should receive the `# Zori team context` block at
@@ -65,6 +102,10 @@ pub fn should_inject_team_context(flow: &Flow, task: &Task, effective_skills: &[
         return flag;
     }
     effective_skills.iter().any(|s| s == "zori-team")
+        || flow
+            .orchestration
+            .as_ref()
+            .is_some_and(|o| o.mode != crate::config::OrchestrationMode::Manual)
 }
 
 /// Return a copy of `flow` whose inputs reflect the values effective for this
@@ -108,6 +149,12 @@ pub fn build_team_context(
         workspace,
         status: self_node.status.label().to_string(),
         depends_on: self_node.depends_on.clone(),
+        depth: self_node.depth,
+        spawned_by: self_node.spawned_by.clone(),
+        reviews: self_node.reviews.clone(),
+        continues: self_node.continues.clone(),
+        iteration: self_node.iteration,
+        review_round: self_node.review_round,
         skills: effective_skills,
     };
 
@@ -137,6 +184,11 @@ pub fn build_team_context(
             model: other_node.model.clone(),
             role: other_task.and_then(|t| t.husky.clone()),
             summary: other_task.and_then(task_summary),
+            spawned_by: other_node.spawned_by.clone(),
+            reviews: other_node.reviews.clone(),
+            continues: other_node.continues.clone(),
+            iteration: other_node.iteration,
+            verdict: other_node.review_verdict.clone(),
         });
     }
 
@@ -164,13 +216,56 @@ pub fn build_team_context(
         ));
     }
 
-    let available_actions = vec![
+    let orch = crate::config::ResolvedOrchestration::from_flow(flow);
+    let orchestration =
+        (orch.mode != crate::config::OrchestrationMode::Manual).then(|| OrchestrationSummary {
+            mode: orch.mode.as_str().to_string(),
+            max_nodes: orch.max_nodes,
+            live_nodes: state.nodes.len(),
+            max_depth: orch.max_depth,
+            current_depth: self_node.depth,
+            max_review_rounds: orch.max_review_rounds,
+            allowed_huskies: orch.allowed_huskies.clone(),
+        });
+
+    if let (Some(target), Some(orch)) = (&self_node.reviews, &orchestration) {
+        responsibilities.push(format!(
+            "You are the formal reviewer of `{target}` (round {}/{}). Inspect the result and submit exactly one structured verdict before finishing: `zori verdict approve` or `zori verdict request-changes` (or `zori verdict blocked` if the branch cannot proceed).",
+            self_node.review_round.max(1),
+            orch.max_review_rounds
+        ));
+    }
+
+    let mut available_actions = vec![
         "zori whoami".to_string(),
         "zori team".to_string(),
         "zori context".to_string(),
         "zori output <node>".to_string(),
         "zori fleet".to_string(),
     ];
+    if orch.mode != crate::config::OrchestrationMode::Manual
+        && !state.is_chat
+        && self_task.and_then(|t| t.view.as_deref()) != Some("derby")
+        && self_node.depth < orch.max_depth
+        && state.nodes.len() < orch.max_nodes
+    {
+        let husky = orch
+            .allowed_huskies
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "<husky>".to_string());
+        available_actions.push(format!(
+            "zori spawn --husky {husky} --after self --reviews self --task \"<review task>\""
+        ));
+    }
+    if orch.mode != crate::config::OrchestrationMode::Manual && self_node.reviews.is_some() {
+        available_actions.push("zori verdict approve --summary \"<why accepted>\"".to_string());
+        available_actions.push(
+            "zori verdict request-changes --summary \"<what must change>\" --finding \"high:<file>:<line>:<issue>\""
+                .to_string(),
+        );
+        available_actions.push("zori verdict blocked --summary \"<why blocked>\"".to_string());
+    }
 
     Some(TeamContext {
         run_id: state.run_id.clone(),
@@ -180,6 +275,7 @@ pub fn build_team_context(
         colleagues,
         responsibilities,
         available_actions,
+        orchestration,
     })
 }
 
@@ -191,7 +287,25 @@ impl TeamContext {
         out.push_str("# Zori team context\n\n");
         out.push_str("You are working inside a multi-agent Zori workflow.\n\n");
         out.push_str(&format!("Run: {}\n", self.run_id));
-        out.push_str(&format!("Goal: {}\n\n", self.goal));
+        out.push_str(&format!("Goal: {}\n", self.goal));
+        if let Some(orch) = &self.orchestration {
+            let allowed = if orch.allowed_huskies.is_empty() {
+                "any".to_string()
+            } else {
+                format!("[{}]", orch.allowed_huskies.join(", "))
+            };
+            out.push_str(&format!(
+                "Orchestration: {} (nodes {}/{}, depth {}/{}, max_review_rounds={}, allowed_huskies={})\n",
+                orch.mode,
+                orch.live_nodes,
+                orch.max_nodes,
+                orch.current_depth,
+                orch.max_depth,
+                orch.max_review_rounds,
+                allowed
+            ));
+        }
+        out.push('\n');
 
         out.push_str("## Your identity\n");
         out.push_str(&format!("- Node: {}\n", self.identity.node));
@@ -210,6 +324,24 @@ impl TeamContext {
             out.push_str(&format!(
                 "- Upstream inputs: {}\n",
                 self.identity.depends_on.join(", ")
+            ));
+        }
+        if let Some(spawner) = &self.identity.spawned_by {
+            out.push_str(&format!("- Spawned by: {spawner}\n"));
+        }
+        if let Some(target) = &self.identity.reviews {
+            let round = self.identity.review_round.max(1);
+            let max = self
+                .orchestration
+                .as_ref()
+                .map(|o| o.max_review_rounds.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            out.push_str(&format!("- Reviewing: {target} (round {round}/{max})\n"));
+        }
+        if let Some(previous) = &self.identity.continues {
+            let iteration = self.identity.iteration.unwrap_or(1);
+            out.push_str(&format!(
+                "- Continues: {previous} (iteration v{iteration})\n"
             ));
         }
 
@@ -336,6 +468,16 @@ pub struct TeamMember {
     pub is_self: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewVerdict>,
 }
 
 pub fn build_team_roster(
@@ -360,6 +502,11 @@ pub fn build_team_roster(
                 role: task.and_then(|t| t.husky.clone()),
                 depends_on: node.depends_on.clone(),
                 summary: task.and_then(task_summary),
+                spawned_by: node.spawned_by.clone(),
+                reviews: node.reviews.clone(),
+                continues: node.continues.clone(),
+                iteration: node.iteration,
+                verdict: node.review_verdict.clone(),
             })
         })
         .collect()
@@ -477,5 +624,87 @@ tasks:
             &task,
             &["zori-team".to_string()]
         ));
+    }
+
+    #[test]
+    fn orchestration_context_is_capability_aware() {
+        let mut flow = sample_flow();
+        flow.orchestration = Some(crate::config::Orchestration {
+            mode: crate::config::OrchestrationMode::Autonomous,
+            max_nodes: Some(8),
+            max_depth: Some(2),
+            max_review_rounds: Some(2),
+            allowed_huskies: vec!["reviewer".into()],
+            max_parallel: None,
+            timeout_minutes: None,
+        });
+        let meta = flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut state = RunState::new(
+            "orch-1".into(),
+            flow.name.clone(),
+            std::path::PathBuf::from("flow.yml"),
+            None,
+            vec![
+                vec!["architect".into()],
+                vec!["backend".into(), "peer".into()],
+                vec!["reviewer".into()],
+            ],
+            &meta,
+        );
+        {
+            let reviewer = state.nodes.get_mut("reviewer").unwrap();
+            reviewer.reviews = Some("backend".into());
+            reviewer.depth = 1;
+            reviewer.review_round = 1;
+            reviewer.spawned_by = Some("backend".into());
+        }
+
+        assert!(should_inject_team_context(&flow, &flow.tasks[0], &[]));
+        let ctx = build_team_context(&state, &flow, "reviewer", None).unwrap();
+        assert_eq!(ctx.orchestration.as_ref().unwrap().mode, "autonomous");
+        assert_eq!(ctx.identity.reviews.as_deref(), Some("backend"));
+        assert!(ctx
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori verdict approve")));
+        let md = ctx.to_markdown();
+        assert!(
+            md.contains("Orchestration: autonomous (nodes 4/8, depth 1/2"),
+            "{md}"
+        );
+        assert!(md.contains("- Reviewing: backend (round 1/2)"), "{md}");
+        assert!(md.contains("formal reviewer of `backend`"), "{md}");
+
+        // Depth cap and manual mode both hide the ability to spawn more work.
+        state.nodes.get_mut("reviewer").unwrap().depth = 2;
+        let capped = build_team_context(&state, &flow, "reviewer", None).unwrap();
+        assert!(!capped
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori spawn")));
+        state.nodes.get_mut("reviewer").unwrap().depth = 1;
+        flow.orchestration.as_mut().unwrap().mode = crate::config::OrchestrationMode::Manual;
+        let manual = build_team_context(&state, &flow, "reviewer", None).unwrap();
+        assert!(manual.orchestration.is_none());
+        assert!(!manual
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori spawn")));
+        assert!(!manual
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori verdict")));
     }
 }

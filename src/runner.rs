@@ -32,6 +32,8 @@ pub(crate) use derby_check::run_check_command;
 mod env;
 mod exec;
 mod graph;
+mod orchestration;
+pub use orchestration::OrchestrationCaller;
 mod groups;
 mod paths;
 mod planning;
@@ -41,6 +43,7 @@ mod run;
 mod util;
 
 use capture::{first_line, spawn_captured};
+pub(crate) use env::effective_permission_mode;
 use env::{connector_for, env_keys, env_pairs, resolved_inputs};
 use exec::{
     attempt_verdict, mode_nonce, resumable, verdict_failure, verdict_label, ExecMode,

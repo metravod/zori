@@ -61,6 +61,7 @@ export function serverTask(t) {
   if (task.cwd == null || task.cwd === '') delete task.cwd;
   if (task.permission_mode == null || task.permission_mode === '') delete task.permission_mode;
   if (!task.depends_on?.length) delete task.depends_on;
+  for (const rel of ['spawned_by', 'reviews', 'continues']) if (task[rel] == null || task[rel] === '') delete task[rel];
   if (task.in == null) task.in = '';
   return task;
 }
@@ -99,4 +100,19 @@ export function freeSpot(nodes, x, y) {
   const hit = (yy) => nodes.some((n) => Math.abs(n.x - x) < W + 20 && Math.abs(n.y - yy) < H + 16);
   for (let i = 0; i < 16; i++) for (const yy of [y + i * STEP_Y, y - i * STEP_Y]) if (!hit(yy)) return yy;
   return y;
+}
+
+// Non-scheduling orchestration relations for the canvas. `depends_on` remains
+// the only execution edge; review/iteration/provenance edges are drawn with
+// distinct dashed styling so a feedback loop cannot be mistaken for a cycle.
+export function relationEdges(ns) {
+  const ids = new Set((ns || []).map((n) => n.id));
+  const out = [];
+  for (const n of ns || []) {
+    if (n.continues && ids.has(n.continues)) out.push({ from: n.continues, to: n.id, kind: 'continues' });
+    if (n.spawned_by && ids.has(n.spawned_by) && !(n.depends_on || []).includes(n.spawned_by)) {
+      out.push({ from: n.spawned_by, to: n.id, kind: 'spawned_by' });
+    }
+  }
+  return out;
 }

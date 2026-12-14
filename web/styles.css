@@ -197,6 +197,28 @@ select.inp { padding: 0 4px; }
 .edge.live.ok { stroke: var(--cyan); }
 .edge-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
 .edge-hit:hover + .edge { stroke-width: 2.6; }
+
+.edge.is-review { stroke: var(--purple); stroke-width: 2.1; }
+.edge.rel-continues { stroke: var(--cyan); stroke-width: 1.5; stroke-dasharray: 7 5; opacity: .9; }
+.edge.rel-spawned { stroke: var(--blue); stroke-width: 1.1; stroke-dasharray: 2 5; opacity: .75; }
+.orch-badge { padding: 1px 6px; border-radius: 5px; border: 1px solid var(--purple); color: var(--purple); font-size: 10px; font-weight: 700; letter-spacing: .5px; }
+.orch-badge.m-autonomous { border-color: var(--cyan); color: var(--cyan); }
+.card-ver, .card-verdict { flex: none; padding: 0 4px; border-radius: 4px; font-size: 10px; line-height: 15px; border: 1px solid var(--line-2); color: var(--dim); }
+.card-verdict.v-approved { border-color: var(--green); color: var(--green); }
+.card-verdict.v-changes_requested { border-color: var(--amber); color: var(--amber); }
+.card-verdict.v-blocked { border-color: var(--red); color: var(--red); }
+.ib-item.k-action, .pib-card.k-action { border-left: 3px solid var(--purple); }
+.action-detail { margin: 5px 0; color: var(--dim); font-size: 11.5px; white-space: pre-wrap; }
+.action-findings { margin: 5px 0 5px 12px; padding: 0; color: var(--dim); font-size: 11px; }
+.action-findings li { margin: 2px 0; }
+.action-held { color: var(--amber); font-size: 10.5px; }
+.prov { display: flex; gap: 5px; flex-wrap: wrap; padding: 7px 12px 0; }
+.prov button { padding: 1px 7px; border: 1px solid var(--line-2); border-radius: 5px; color: var(--dim); font-size: 10.5px; }
+.prov button:hover { color: var(--text); border-color: var(--blue); }
+.verdict-box { margin: 8px 12px 0; padding: 7px 9px; border: 1px solid var(--line); border-left: 3px solid var(--amber); border-radius: 6px; background: var(--bg-2); }
+.verdict-box.approved { border-left-color: var(--green); }
+.verdict-box.blocked { border-left-color: var(--red); }
+.verdict-box ul { margin: 5px 0 0 15px; padding: 0; color: var(--dim); font-size: 11px; }
 .ah { fill: #6e7a87; } .ah.st-sel { fill: var(--blue); } .ah.st-running { fill: var(--amber); } .ah.st-failed { fill: var(--red); } .ah.st-draft { fill: var(--cyan); } .ah.st-stale { fill: var(--purple); }
 
 .card { position: absolute; width: 236px; height: 134px; padding: 10px 12px 0; border: 1.5px solid var(--c); border-radius: 9px; cursor: grab; user-select: none;

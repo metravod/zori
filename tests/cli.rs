@@ -6,6 +6,28 @@ use std::time::Duration;
 
 use zori::artifacts::{self, Manifest};
 
+/// Integration tests launch zori as an operator-facing subprocess. When the
+/// test suite itself runs inside a zori node, the parent environment carries
+/// scoped agent credentials that would make those subprocesses talk to the
+/// outer control plane instead of the isolated fixture. Strip the injected
+/// runtime identity unless a test explicitly passes its own value below.
+macro_rules! scrub_agent_runtime_env {
+    ($command:expr) => {{
+        for key in [
+            zori::control::ENV_RUN_ID,
+            zori::control::ENV_NODE_ID,
+            zori::control::ENV_ENDPOINT,
+            zori::control::ENV_TOKEN,
+            "ZORI_RUN_DIR",
+            "ZORI_TASK_DIR",
+            "ZORI_TASK_WORK",
+            "ZORI_PROJECT_DIR",
+        ] {
+            $command.env_remove(key);
+        }
+    }};
+}
+
 struct RunFixture {
     root: PathBuf,
 }
@@ -21,6 +43,7 @@ impl RunFixture {
         let flow = self.root.join("flow.yml");
         std::fs::write(&flow, yaml).unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+        scrub_agent_runtime_env!(command);
         command
             .current_dir(&self.root)
             .env(artifacts::RUNS_ROOT_ENV, self.root.join("runs"))
@@ -132,6 +155,7 @@ tasks:
 
     let port = free_port();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
     command
         .current_dir(&fixture.root)
         .env("HOME", &home)
@@ -248,6 +272,7 @@ tasks:
     // must expose the terminal interrupted state rather than zombie running.
     let reload_port = free_port();
     let mut reload = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(reload);
     reload
         .current_dir(&fixture.root)
         .env("HOME", &home)
@@ -308,7 +333,9 @@ tasks:
 "#,
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
+    let mut child = command
         .current_dir(&fixture.root)
         .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
         .args(["run", "flow.yml"])
@@ -464,6 +491,7 @@ async fn auth_cli_lifecycle_and_public_url_exposure_guard() {
 
     let run_zori = |args: &[&str], stdin_data: Option<&str>| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+        scrub_agent_runtime_env!(cmd);
         cmd.current_dir(&fixture.root)
             .env("HOME", &home)
             .env_remove("ZORI_AUTH_PASSWORD")
@@ -576,7 +604,9 @@ tasks:
     )
     .unwrap();
 
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
+    let output = command
         .current_dir(&fixture.root)
         .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
         .env("ZORI_AUTH_PASSWORD", "super-secret-pw")
@@ -649,7 +679,9 @@ tasks:
 
     let home = fixture.root.join("home");
     std::fs::create_dir(&home).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+    let mut out_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(out_cmd);
+    let out = out_cmd
         .current_dir(&fixture.root)
         .env("HOME", &home)
         .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
@@ -667,7 +699,9 @@ tasks:
     assert_eq!(ctx["colleagues"][0]["node"], "first");
     assert_eq!(ctx["colleagues"][0]["relation"], "upstream");
 
-    let fleet = std::process::Command::new(env!("CARGO_BIN_EXE_zori"))
+    let mut fleet_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(fleet_cmd);
+    let fleet = fleet_cmd
         .current_dir(&fixture.root)
         .env("HOME", &home)
         .env(artifacts::RUNS_ROOT_ENV, fixture.root.join("runs"))
@@ -728,7 +762,9 @@ tasks:
     )
     .unwrap();
 
-    let mut ui = tokio::process::Command::new(zori_bin)
+    let mut ui_cmd = tokio::process::Command::new(zori_bin);
+    scrub_agent_runtime_env!(ui_cmd);
+    let mut ui = ui_cmd
         .current_dir(&fixture.root)
         .env("HOME", &home)
         .args([
@@ -763,8 +799,9 @@ tasks:
     assert!(control_file.is_file(), "control file was not written");
 
     let run_cli = |args: &[&str]| -> Output {
-        std::process::Command::new(zori_bin)
-            .current_dir(&fixture.root)
+        let mut cmd = std::process::Command::new(zori_bin);
+        scrub_agent_runtime_env!(cmd);
+        cmd.current_dir(&fixture.root)
             .env("HOME", &home)
             .env(artifacts::RUNS_ROOT_ENV, &runs_root)
             .args(args)
@@ -876,4 +913,323 @@ tasks:
     assert!(offline_out.status.success());
     let offline_node: serde_json::Value = serde_json::from_slice(&offline_out.stdout).unwrap();
     assert_eq!(offline_node["output"], "follow up turn");
+}
+
+async fn operator_cli(root: &std::path::Path, args: &[&str]) -> Output {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
+    command
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env_remove("ZORI_AUTH_PASSWORD")
+        .env_remove("ZORI_AUTH_PASSWORD_HASH")
+        .env_remove("ZORI_AUTH_TOKEN")
+        .env_remove("ZORI_TOKEN")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap()
+}
+
+fn assert_cli_ok(output: &Output, label: &str) {
+    assert!(
+        output.status.success(),
+        "{label} failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn ui_run_state(runs_root: &std::path::Path) -> Option<(PathBuf, serde_json::Value)> {
+    let mut dirs: Vec<_> = std::fs::read_dir(runs_root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    let dir = dirs.into_iter().next()?;
+    let text = std::fs::read_to_string(dir.join("state.json")).ok()?;
+    let state = serde_json::from_str(&text).ok()?;
+    Some((dir, state))
+}
+
+async fn wait_for_state(
+    runs_root: &std::path::Path,
+    description: &str,
+    mut predicate: impl FnMut(&serde_json::Value) -> bool,
+) -> (PathBuf, serde_json::Value) {
+    for _ in 0..240 {
+        if let Some((dir, state)) = ui_run_state(runs_root) {
+            if predicate(&state) {
+                return (dir, state);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let latest = ui_run_state(runs_root).map(|(_, state)| state);
+    panic!(
+        "timed out waiting for {description}; latest state: {}",
+        latest
+            .map(|state| serde_json::to_string_pretty(&state).unwrap())
+            .unwrap_or_else(|| "<none>".to_string())
+    );
+}
+
+/// Live control-plane smoke for the orchestration CLI surface: scripted
+/// harness processes use their injected scoped credentials to spawn a formal
+/// reviewer, submit a changes-requested verdict, and approve the next round,
+/// while the operator drives the assisted action queue through `zori runs`.
+#[tokio::test]
+async fn orchestration_cli_smoke_assisted_iteration_and_operator_actions() {
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("ui-runs");
+    let flows_root = fixture.root.join("ui-flows");
+    let home = fixture.root.join("home");
+    let log_dir = fixture.root.join("orchestration-cli");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&log_dir).unwrap();
+
+    let script_path = fixture.root.join("orchestrated-agent.sh");
+    let script = r#"#!/bin/sh
+set -eu
+cat >/dev/null
+log=__LOGDIR__
+bin=${ZORI_BIN_UNDER_TEST:?missing zori binary path}
+node=${ZORI_NODE_ID:?missing node id}
+case "$node" in
+  executor)
+    "$bin" spawn --id reviewer --harness agent --after self --reviews self \
+      --task "Review implementation v1" --reason "independent review" --json \
+      > "$log/spawn-reviewer.json"
+    "$bin" spawn --id helper --harness agent --after self \
+      --task "Offer optional helper" --reason "reject-path coverage" --json \
+      > "$log/spawn-helper.json"
+    printf 'executor v1 output\n'
+    ;;
+  reviewer)
+    "$bin" verdict request-changes --summary "implementation still races" \
+      --finding "high:src/main.rs:10:close the race" --json \
+      > "$log/verdict-v1.json"
+    printf 'reviewer v1 output\n'
+    ;;
+  executor-v2)
+    printf 'executor v2 fixed output\n'
+    ;;
+  reviewer-v2)
+    "$bin" feedback executor-v2 --message "fixed and verified" --verdict approved --json \
+      > "$log/verdict-v2.json"
+    printf 'reviewer v2 approved\n'
+    ;;
+  deploy)
+    printf 'deploy completed\n'
+    ;;
+  helper)
+    printf 'helper unexpectedly ran\n'
+    exit 42
+    ;;
+  *)
+    printf 'unexpected node %s\n' "$node"
+    exit 42
+    ;;
+esac
+"#;
+    std::fs::write(
+        &script_path,
+        script.replace("__LOGDIR__", &log_dir.display().to_string()),
+    )
+    .unwrap();
+    let flow = fixture.root.join("orchestrated.yml");
+    std::fs::write(
+        &flow,
+        format!(
+            r#"
+name: orchestrated-cli
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+orchestration:
+  mode: assisted
+  max_nodes: 8
+  max_depth: 2
+  max_review_rounds: 2
+harnesses:
+  agent:
+    command: [sh, "{script}"]
+    prompt_via: stdin
+tasks:
+  - {{id: executor, harness: agent, in: implement the feature, workspace: task}}
+  - {{id: deploy, harness: agent, in: deploy the accepted implementation, depends_on: [executor], workspace: task}}
+"#,
+            script = script_path.display()
+        ),
+    )
+    .unwrap();
+
+    let port = free_port();
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
+    command
+        .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .env("ZORI_BIN_UNDER_TEST", env!("CARGO_BIN_EXE_zori"))
+        .env_remove("ZORI_AUTH_PASSWORD")
+        .env_remove("ZORI_AUTH_PASSWORD_HASH")
+        .env_remove("ZORI_AUTH_TOKEN")
+        .env_remove("ZORI_AUTH_SESSION_SECRET")
+        .arg("ui")
+        .arg(&flow)
+        .arg("--bind")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--runs-root")
+        .arg(&runs_root)
+        .arg("--flows-root")
+        .arg(&flows_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().unwrap();
+    let server_pid = child.id().unwrap();
+
+    let (run_dir, initial) = wait_for_state(&runs_root, "two queued spawn actions", |state| {
+        state["nodes"]["executor"]["status"] == "done"
+            && state["pending_actions"]
+                .as_array()
+                .is_some_and(|actions| actions.len() == 2)
+    })
+    .await;
+    let run_id = run_dir.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(initial["pending_actions"][0]["id"], "act-1");
+    assert_eq!(initial["pending_actions"][1]["id"], "act-2");
+
+    let text_list = operator_cli(
+        &fixture.root,
+        &["runs", "actions", &run_id, "--endpoint", &endpoint],
+    )
+    .await;
+    assert_cli_ok(&text_list, "zori runs actions");
+    let text_list = String::from_utf8(text_list.stdout).unwrap();
+    assert!(text_list.contains("act-1"), "{text_list}");
+    assert!(text_list.contains("act-2"), "{text_list}");
+    assert!(text_list.contains("spawn"), "{text_list}");
+
+    let json_list = operator_cli(
+        &fixture.root,
+        &[
+            "runs",
+            "actions",
+            &run_id,
+            "--endpoint",
+            &endpoint,
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&json_list, "zori runs actions --json");
+    let actions: serde_json::Value = serde_json::from_slice(&json_list.stdout).unwrap();
+    assert_eq!(actions.as_array().unwrap().len(), 2);
+
+    let rejected = operator_cli(
+        &fixture.root,
+        &[
+            "runs",
+            "reject",
+            &run_id,
+            "act-2",
+            "--endpoint",
+            &endpoint,
+            "--reason",
+            "optional helper is unnecessary",
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&rejected, "zori runs reject");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&rejected.stdout).unwrap()["status"],
+        "rejected"
+    );
+    let approved = operator_cli(
+        &fixture.root,
+        &[
+            "runs",
+            "approve",
+            &run_id,
+            "act-1",
+            "--endpoint",
+            &endpoint,
+            "--note",
+            "review is required",
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&approved, "zori runs approve");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&approved.stdout).unwrap()["status"],
+        "approved"
+    );
+
+    wait_for_state(&runs_root, "queued feedback iteration", |state| {
+        state["pending_actions"].as_array().is_some_and(|actions| {
+            actions.iter().any(|action| {
+                action["id"] == "act-3"
+                    && action["status"] == "pending"
+                    && action["kind"] == "feedback-iteration"
+            })
+        })
+    })
+    .await;
+    let approved_iteration = operator_cli(
+        &fixture.root,
+        &[
+            "runs",
+            "approve",
+            &run_id,
+            "act-3",
+            "--endpoint",
+            &endpoint,
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&approved_iteration, "zori runs approve act-3");
+
+    let (_, final_state) = wait_for_state(&runs_root, "completed orchestrated run", |state| {
+        state["status"] == "completed"
+    })
+    .await;
+    let nodes = &final_state["nodes"];
+    assert_eq!(nodes["reviewer"]["status"], "done");
+    assert_eq!(nodes["executor-v2"]["output"], "executor v2 fixed output\n");
+    assert_eq!(
+        nodes["reviewer-v2"]["review_verdict"]["verdict"],
+        "approved"
+    );
+    assert_eq!(nodes["deploy"]["output"], "deploy completed\n");
+    assert!(
+        nodes.get("helper").is_none(),
+        "rejected spawn never enters the graph"
+    );
+    let actions = final_state["pending_actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[0]["status"], "approved");
+    assert_eq!(actions[1]["status"], "rejected");
+    assert_eq!(actions[2]["status"], "approved");
+
+    for (file, expected) in [
+        ("spawn-reviewer.json", "pending_approval"),
+        ("spawn-helper.json", "pending_approval"),
+        ("verdict-v1.json", "pending_approval"),
+        ("verdict-v2.json", "approved"),
+    ] {
+        let body = std::fs::read_to_string(log_dir.join(file)).unwrap();
+        assert!(body.contains(expected), "{file}: {body}");
+    }
+
+    signal(server_pid, "-TERM");
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await;
 }

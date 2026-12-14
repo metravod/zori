@@ -205,6 +205,10 @@ pub(super) fn spawn_persister(
 ) -> PersisterHandle {
     let (flush_tx, mut flush_rx) =
         tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::io::Result<()>>>();
+    let done = std::sync::Arc::new(tokio::sync::Notify::new());
+    let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_done = done.clone();
+    let task_done_flag = done_flag.clone();
     tokio::spawn(async move {
         let path = dir.join("state.json");
         let mut dirty = None;
@@ -241,8 +245,14 @@ pub(super) fn spawn_persister(
         }
         // Release the advisory lock before notifying waiters that persistence stopped.
         drop(ownership);
+        task_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        task_done.notify_waiters();
     });
-    PersisterHandle { flush_tx }
+    PersisterHandle {
+        flush_tx,
+        done,
+        done_flag,
+    }
 }
 
 /// The run's *effective* inputs as recorded in `manifest.json` (flow defaults
@@ -326,6 +336,24 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
             for q in &mut n.questions {
                 q.closed = true;
             }
+        }
+    }
+    // A pending action whose requesting node was interrupted can no longer
+    // be treated as that node's live proposal. Actions requested by already
+    // terminal (normally Done) nodes survive restart for the operator to decide.
+    let now = epoch_secs();
+    for action in &mut snap.pending_actions {
+        if !action.is_pending() {
+            continue;
+        }
+        let requester_stale = snap
+            .nodes
+            .get(&action.requested_by)
+            .is_none_or(|n| n.status == crate::state::TaskStatus::Stale);
+        if requester_stale {
+            action.status = crate::state::PendingActionStatus::Cancelled;
+            action.resolved_at = Some(now);
+            action.resolution = Some("requester interrupted by restart".to_string());
         }
     }
     snap.recompute_status();

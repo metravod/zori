@@ -46,7 +46,7 @@ pub enum AgentScope {
     ReadRun,
     /// Read available fleet models, huskies, skills, harnesses, and catalog.
     ReadFleet,
-    /// Patch/extend the live run graph (used by future autonomous spawn stages).
+    /// Create one guarded node in the live run graph.
     Spawn,
     /// Submit structured feedback/verdicts on `claims.run_id`.
     Feedback,
@@ -316,7 +316,7 @@ pub fn agent_route_allowed(method: &str, path: &str, claims: &AgentClaims) -> bo
         (m, None) if m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD") => {
             claims.has_scope(AgentScope::ReadRun)
         }
-        (m, Some("flow" | "events"))
+        (m, Some("flow" | "events" | "actions"))
             if m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD") =>
         {
             claims.has_scope(AgentScope::ReadRun)
@@ -328,7 +328,11 @@ pub fn agent_route_allowed(method: &str, path: &str, claims: &AgentClaims) -> bo
         {
             claims.has_scope(AgentScope::ReadRun)
         }
-        ("POST", Some("patch")) => claims.has_scope(AgentScope::Spawn),
+        // Raw graph patches stay operator-only: they can remove/unwire nodes
+        // and bypass every orchestration guardrail. Dynamic agents receive the
+        // deliberately narrow spawn/verdict mutations instead.
+        ("POST", Some("spawn")) => claims.has_scope(AgentScope::Spawn),
+        ("POST", Some("verdict")) => claims.has_scope(AgentScope::Feedback),
         _ => false,
     }
 }
@@ -449,17 +453,44 @@ mod tests {
         assert!(!agent_route_allowed("POST", "/api/update", &claims));
         assert!(!agent_route_allowed("PUT", "/api/fleet", &claims));
 
-        // Spawn scope unlocks patch on own run only.
+        // Spawn/feedback scopes unlock only the narrow mutation endpoints on
+        // the token's own run; raw patch and operator action decisions remain forbidden.
         let mut spawn_claims = claims.clone();
         spawn_claims.scopes.push(AgentScope::Spawn);
+        spawn_claims.scopes.push(AgentScope::Feedback);
         assert!(agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/spawn",
+            &spawn_claims
+        ));
+        assert!(agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/verdict",
+            &spawn_claims
+        ));
+        assert!(agent_route_allowed(
+            "GET",
+            "/api/runs/run-a/actions",
+            &spawn_claims
+        ));
+        assert!(!agent_route_allowed(
+            "POST",
+            "/api/runs/run-b/spawn",
+            &spawn_claims
+        ));
+        assert!(!agent_route_allowed(
             "POST",
             "/api/runs/run-a/patch",
             &spawn_claims
         ));
         assert!(!agent_route_allowed(
             "POST",
-            "/api/runs/run-b/patch",
+            "/api/runs/run-a/actions/act-1/approve",
+            &spawn_claims
+        ));
+        assert!(!agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/actions/act-1/reject",
             &spawn_claims
         ));
     }

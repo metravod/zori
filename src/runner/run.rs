@@ -140,7 +140,7 @@ fn collect_patch_deps(snap: &crate::state::RunState, task: &Task) -> Vec<(String
     out
 }
 
-fn upstream_ids<'a>(
+pub(super) fn upstream_ids<'a>(
     state: &'a crate::state::RunState,
     id: &str,
 ) -> std::collections::HashSet<&'a str> {
@@ -280,10 +280,18 @@ impl TrackedRun {
         let default_timeout = flow_default_timeout(&flow);
         let inputs = resolved_inputs(&flow, extra_inputs);
         let art = RunArtifacts::adopt(&out_dir, &flow, &plan, &inputs)?;
-        let parallelism = flow
-            .max_parallel
-            .unwrap_or(Semaphore::MAX_PERMITS)
-            .clamp(1, Semaphore::MAX_PERMITS);
+        let orchestration_parallel = flow
+            .orchestration
+            .as_ref()
+            .filter(|o| o.mode != crate::config::OrchestrationMode::Manual)
+            .and_then(|o| o.max_parallel);
+        let parallelism = match (flow.max_parallel, orchestration_parallel) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => Semaphore::MAX_PERMITS,
+        }
+        .clamp(1, Semaphore::MAX_PERMITS);
         Ok(TrackedRun {
             admission: Default::default(),
             stops_changed: Default::default(),
@@ -604,13 +612,12 @@ impl TrackedRun {
                         .expect("stop flags")
                         .get(id)
                         .is_some_and(StopFlag::is_fired);
-                if stopped
-                    || n.depends_on.iter().all(|dep| {
-                        snap.nodes
-                            .get(dep)
-                            .is_none_or(|parent| parent.status.is_terminal())
-                    })
-                {
+                let deps_terminal = n.depends_on.iter().all(|dep| {
+                    snap.nodes
+                        .get(dep)
+                        .is_none_or(|parent| parent.status.is_terminal())
+                });
+                if stopped || (deps_terminal && !self.is_held_by_orchestration(&snap, id)) {
                     let Some(task) = self.task(id) else { return };
                     let blockers = blocker_names(&snap, &n.depends_on).join(", ");
                     emitter.set_status(id, TaskStatus::Queued);
@@ -633,7 +640,7 @@ impl TrackedRun {
                     );
                     self.finish_node(emitter, &claim, TaskStatus::Skipped, None, false);
                 } else {
-                    let mode = self.first_run(emitter, id, None);
+                    let mode = self.initial_mode_for_task(emitter, &task);
                     let _ = self.drive(emitter, claim, task, mode, false).await;
                 }
                 return;
@@ -776,7 +783,7 @@ impl TrackedRun {
 
     pub(crate) async fn rerun_claimed(&self, emitter: &Emitter, claim: NodeClaim) -> Result<()> {
         let task = self.task(&claim.id).expect("claimed task");
-        let mode = self.first_run(emitter, &claim.id, None);
+        let mode = self.initial_mode_for_task(emitter, &task);
         self.drive(emitter, claim, task, mode, true).await
     }
 
@@ -786,6 +793,103 @@ impl TrackedRun {
         ExecMode::FirstRun {
             outputs: self.dependency_outputs(emitter, id),
             operator_context,
+        }
+    }
+
+    /// Choose the first execution mode for a fresh node. A `continues` edge
+    /// resumes the previous iteration's session when the harness is unchanged
+    /// and the handle is resumable; otherwise zori starts a self-contained
+    /// fresh session with the continuation brief.
+    pub(super) fn initial_mode_for_task(&self, emitter: &Emitter, task: &Task) -> ExecMode {
+        if let Some(previous) = task.continues.as_deref() {
+            let snap = emitter.snapshot();
+            if let Some(prev_node) = snap.nodes.get(previous) {
+                if prev_node.harness == task.harness && resumable(&prev_node.session) {
+                    if let Some(session) = prev_node.session.clone() {
+                        return ExecMode::Continue {
+                            source_node: previous.to_string(),
+                            session,
+                            outputs: self.dependency_outputs(emitter, &task.id),
+                            operator_context: None,
+                        };
+                    }
+                }
+            }
+            // No usable same-harness session: this is still a continuation,
+            // not an ordinary first run. Build the fresh-session brief with
+            // the original assignment and the previous iteration's output so
+            // the new agent does not lose the evidence the reviewer saw.
+            let placeholder = ExecMode::Continue {
+                source_node: previous.to_string(),
+                session: SessionRef::Opaque {
+                    detail: "continuation source is not resumable".into(),
+                },
+                outputs: self.dependency_outputs(emitter, &task.id),
+                operator_context: None,
+            };
+            return self.continue_fallback_mode(emitter, task, &placeholder);
+        }
+        self.first_run(emitter, &task.id, None)
+    }
+
+    /// Render the follow-up carried into a continued session. It intentionally
+    /// names the NEW worktree: CLI sessions often remember their original cwd,
+    /// and the agent must edit the fresh iteration workspace rather than the
+    /// previous iteration's retained tree.
+    fn continuation_message(
+        &self,
+        task: &Task,
+        outputs: &HashMap<String, String>,
+        ctx: &PromptCtx,
+        operator_context: Option<&str>,
+        skills: Option<&str>,
+        cwd: &Path,
+    ) -> Result<String> {
+        let rendered = render_prompt(task, &self.inputs, outputs, ctx, operator_context, skills)?;
+        Ok(format!(
+            "# Zori continuation workspace\nYou are continuing an earlier agent session, but this iteration has a fresh workspace. Work only in `{}` (not the previous iteration's directory); it already contains the upstream patches.\n\n{}",
+            cwd.display(),
+            rendered
+        ))
+    }
+
+    /// Rebuild a continuation as a fresh, self-contained prompt when session
+    /// resume itself fails. The current task brief already carries the review
+    /// findings; this context restores the original assignment and the prior
+    /// iteration's reply so no evidence is lost.
+    pub(super) fn continue_fallback_mode(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        mode: &ExecMode,
+    ) -> ExecMode {
+        let ExecMode::Continue {
+            source_node,
+            operator_context,
+            ..
+        } = mode
+        else {
+            return self.first_run(emitter, &task.id, None);
+        };
+        let snap = emitter.snapshot();
+        let mut context = String::new();
+        if let Some(source_task) = self.task(source_node) {
+            context.push_str("# Original task from the first iteration\n");
+            context.push_str(source_task.in_text().trim());
+            context.push_str("\n\n");
+        }
+        if let Some(source) = snap.nodes.get(source_node) {
+            context.push_str(&format!("# Previous iteration ({source_node})\n"));
+            context.push_str(source.output.trim());
+            context.push_str("\n\n");
+        }
+        if let Some(extra) = operator_context.as_deref() {
+            context.push_str(extra);
+            context.push('\n');
+        }
+        ExecMode::FirstRun {
+            outputs: self.dependency_outputs(emitter, &task.id),
+            operator_context: Some(context),
         }
     }
 
@@ -1101,13 +1205,38 @@ impl TrackedRun {
         };
         let mut attempt_no: u32 = 0;
         let mut mode = mode;
+        let mut verdict_nudged = false;
+        let mut continue_fallback_used = false;
 
         let (status, captured) = loop {
             emitter.set_status(&task.id, TaskStatus::Queued);
             let nonce = mode_nonce(&mode, attempt_no);
-            let (verdict, status, captured) = self
+            let continue_initial =
+                matches!(mode, ExecMode::Continue { .. }) && !continue_fallback_used;
+            let executed = self
                 .exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop)
-                .await?;
+                .await;
+            let (verdict, status, captured) = match executed {
+                Ok(result) => result,
+                Err(_error) if continue_initial => {
+                    continue_fallback_used = true;
+                    let source_node = match &mode {
+                        ExecMode::Continue { source_node, .. } => source_node.clone(),
+                        _ => String::new(),
+                    };
+                    emitter.append_turn(
+                        &task.id,
+                        Role::System,
+                        format!(
+                            "[zori] session resume from '{source_node}' failed — continuing in a fresh session with full review context"
+                        ),
+                    );
+                    mode = self.continue_fallback_mode(emitter, task, &mode);
+                    attempt_no += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let n = &emitter.snapshot().nodes[&task.id];
 
             // A stop that landed during or just after this attempt (for
@@ -1129,6 +1258,30 @@ impl TrackedRun {
             // attempt and its partial output are already in the manifest.
             if matches!(mode, ExecMode::CoddySummary { .. }) && verdict != Verdict::Ok {
                 break (status, captured);
+            }
+            // A continued session can fail before producing a usable reply
+            // (notably cwd-bound CLI session stores). Do not spend watchdog
+            // retries on the broken resume: switch exactly once to a fresh,
+            // self-contained brief that carries the previous iteration plus
+            // the review findings.
+            if continue_initial
+                && (status == TaskStatus::Failed || matches!(verdict, Verdict::Retry(_)))
+            {
+                continue_fallback_used = true;
+                let source_node = match &mode {
+                    ExecMode::Continue { source_node, .. } => source_node.clone(),
+                    _ => String::new(),
+                };
+                emitter.append_turn(
+                    &task.id,
+                    Role::System,
+                    format!(
+                        "[zori] session resume from '{source_node}' failed — continuing in a fresh session with full review context"
+                    ),
+                );
+                mode = self.continue_fallback_mode(emitter, task, &mode);
+                attempt_no += 1;
+                continue;
             }
             match verdict {
                 // The process stop verdict ends the drive without another turn.
@@ -1248,6 +1401,16 @@ impl TrackedRun {
                         Self::count_nudge(emitter, &task.id);
                         mode = fix;
                         continue;
+                    }
+                    match self.review_gate(emitter, task, status, verdict_nudged) {
+                        super::orchestration::ReviewGate::Nudge(fix) => {
+                            verdict_nudged = true;
+                            Self::count_nudge(emitter, &task.id);
+                            mode = fix;
+                            continue;
+                        }
+                        super::orchestration::ReviewGate::Escalated
+                        | super::orchestration::ReviewGate::None => {}
                     }
                     break (status, captured);
                 }
@@ -1963,7 +2126,7 @@ impl TrackedRun {
         let (attempt_dir, attempt_nonce) = self.art.dirs.claim_attempt(&task.id, nonce)?;
         let is_retry = nonce.starts_with('r') && nonce != "r0";
         let nonce = attempt_nonce;
-        let fresh = matches!(mode, ExecMode::FirstRun { .. });
+        let fresh = matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Continue { .. });
         let deps = if fresh && paths::inherits_patches(task) {
             let snap = emitter.snapshot();
             collect_patch_deps(&snap, task)
@@ -2036,25 +2199,44 @@ impl TrackedRun {
             work_dir: Some(work_dir.clone()),
             project_dir: self.art.project_dir.clone(),
         };
-        let mode_with_patch_notes = match mode {
-            ExecMode::FirstRun {
-                outputs,
-                operator_context,
-            } if !skipped_patches.is_empty() => {
-                let mut outputs = outputs.clone();
-                for id in skipped_patches {
-                    outputs
-                        .entry(id)
-                        .or_default()
-                        .push_str("\n\n[Zori: this optional dependency's patch did not apply.]");
-                }
-                Some(ExecMode::FirstRun {
+        let mode_with_patch_notes =
+            match mode {
+                ExecMode::FirstRun {
                     outputs,
-                    operator_context: operator_context.clone(),
-                })
-            }
-            _ => None,
-        };
+                    operator_context,
+                } if !skipped_patches.is_empty() => {
+                    let mut outputs = outputs.clone();
+                    for id in skipped_patches {
+                        outputs.entry(id).or_default().push_str(
+                            "\n\n[Zori: this optional dependency's patch did not apply.]",
+                        );
+                    }
+                    Some(ExecMode::FirstRun {
+                        outputs,
+                        operator_context: operator_context.clone(),
+                    })
+                }
+                ExecMode::Continue {
+                    source_node,
+                    session,
+                    outputs,
+                    operator_context,
+                } if !skipped_patches.is_empty() => {
+                    let mut outputs = outputs.clone();
+                    for id in skipped_patches {
+                        outputs.entry(id).or_default().push_str(
+                            "\n\n[Zori: this optional dependency's patch did not apply.]",
+                        );
+                    }
+                    Some(ExecMode::Continue {
+                        source_node: source_node.clone(),
+                        session: session.clone(),
+                        outputs,
+                        operator_context: operator_context.clone(),
+                    })
+                }
+                _ => None,
+            };
         let mode = mode_with_patch_notes.as_ref().unwrap_or(mode);
         if let Some(reason) = &fallback {
             emitter.emit(RunEvent::Notice(
@@ -2107,7 +2289,7 @@ impl TrackedRun {
         // tests assert byte-exact outputs), the prompt block is data.
         if conn.id == "echo" || conn.id == "prompt" {
             let started_at = now_secs();
-            if matches!(mode, ExecMode::FirstRun { .. }) {
+            if matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Continue { .. }) {
                 self.reset_node(emitter, &task.id);
             }
             emitter.start_execution(&task.id, started_at);
@@ -2144,6 +2326,18 @@ impl TrackedRun {
                         skills.as_deref(),
                     )?,
                 },
+                ExecMode::Continue {
+                    outputs,
+                    operator_context,
+                    ..
+                } => self.continuation_message(
+                    task,
+                    outputs,
+                    &ctx,
+                    operator_context.as_deref(),
+                    skills.as_deref(),
+                    &cwd,
+                )?,
                 ExecMode::Resume(_, human) => human.clone(),
                 ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
             };
@@ -2232,16 +2426,7 @@ impl TrackedRun {
         // `--auto=false`. On the ACP transport those booleans are approval
         // policy, not argv: an explicit task `permission_mode` wins, then the
         // task's legacy args, then the flow default.
-        let legacy_opencode_mode = (conn.id == "opencode" && conn.acp)
-            .then(|| {
-                connectors::opencode_legacy_auto_mode(&task.args)
-                    .or_else(|| connectors::opencode_legacy_auto_mode(&conn.extra_args))
-            })
-            .flatten();
-        let effective_mode = task
-            .permission_mode
-            .or(legacy_opencode_mode)
-            .or(self.flow.permission_mode);
+        let effective_mode = effective_permission_mode(&self.flow, task);
         let (mut sp, harness_session, prompt) = match &mode {
             ExecMode::FirstRun {
                 outputs,
@@ -2335,6 +2520,101 @@ impl TrackedRun {
                     None
                 };
                 (sp, session, prompt)
+            }
+            ExecMode::Continue {
+                source_node,
+                session,
+                outputs,
+                operator_context,
+            } => {
+                let skills = self.team_context_and_skills(
+                    emitter,
+                    task,
+                    checkout.is_some(),
+                    &conn.id,
+                    derby_dossier.is_some(),
+                )?;
+                let follow = self.continuation_message(
+                    task,
+                    outputs,
+                    &ctx,
+                    operator_context.as_deref(),
+                    skills.as_deref(),
+                    &cwd,
+                )?;
+                if let SessionRef::Transcript { attempt } = session {
+                    anyhow::ensure!(
+                        conn.transcript_chat,
+                        "transcript chat disabled for {}",
+                        conn.id
+                    );
+                    anyhow::ensure!(
+                        Path::new(attempt).file_name() == Some(attempt.as_ref()),
+                        "invalid attempt id"
+                    );
+                    // Transcript-backed harnesses have no server-side session:
+                    // the previous iteration therefore has to be reconstructed
+                    // from the SOURCE node's attempt directory. Reading
+                    // task.id here would either miss or accidentally reuse the
+                    // new iteration's own empty attempt.
+                    let previous = self.art.dirs.attempt_dir(source_node, attempt);
+                    let prior_prompt = tokio::fs::read_to_string(previous.join("prompt.txt"))
+                        .await
+                        .context("reading the previous iteration conversation prompt")?;
+                    let reply = tokio::fs::read_to_string(previous.join("out.txt"))
+                        .await
+                        .context("reading the previous iteration agent reply")?;
+                    let protocol = if prior_prompt.contains("# Operator communication protocol") {
+                        None
+                    } else {
+                        supervision.and_then(crate::watchdog::preamble)
+                    };
+                    let prompt = format!(
+                        "{prior_prompt}
+{}
+# Previous assistant reply
+{reply}
+
+# Follow-up message
+{follow}
+
+Continue the task from this exchange and the work already in this directory.",
+                        protocol.as_deref().unwrap_or("")
+                    );
+                    let mut continued = conn.clone();
+                    if continued.prompt_file_flag.is_some()
+                        && continued.prompt_via == PromptVia::Arg
+                    {
+                        continued.prompt_via = PromptVia::File;
+                    }
+                    let sp = connectors::plan_with_mode(
+                        &continued,
+                        task,
+                        &prompt,
+                        flag_cwd.as_deref(),
+                        effective_mode,
+                    )?;
+                    (
+                        sp,
+                        Some(SessionRef::Transcript {
+                            attempt: nonce.clone(),
+                        }),
+                        prompt,
+                    )
+                } else {
+                    let sp = connectors::resume_plan_with_options(
+                        &conn,
+                        session,
+                        &follow,
+                        Some(&cwd),
+                        &task.args,
+                        task.model.as_deref(),
+                        effective_mode,
+                    )?;
+                    // Keep the original session handle: subsequent steers and
+                    // watchdog turns belong to the same continued conversation.
+                    (sp, Some(session.clone()), follow)
+                }
             }
             ExecMode::Resume(SessionRef::Transcript { attempt }, human) => {
                 anyhow::ensure!(
@@ -2465,7 +2745,7 @@ impl TrackedRun {
             );
             return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
         }
-        if matches!(mode, ExecMode::FirstRun { .. }) {
+        if matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Continue { .. }) {
             self.reset_node(emitter, &task.id);
         }
 
@@ -2502,11 +2782,26 @@ impl TrackedRun {
         env.push((crate::control::ENV_RUN_ID.into(), run_id.clone()));
         env.push((crate::control::ENV_NODE_ID.into(), task.id.clone()));
         let agent_token = if let Some(ctrl) = &self.control {
+            let snap = emitter.snapshot();
+            let depth = snap.nodes.get(&task.id).map(|n| n.depth).unwrap_or(0);
+            let orch = crate::config::ResolvedOrchestration::from_flow(&self.flow);
+            let mut scopes = ctrl.scopes.clone();
+            if orch.mode != crate::config::OrchestrationMode::Manual
+                && !snap.is_chat
+                && task.view.as_deref() != Some("derby")
+            {
+                if depth < orch.max_depth && !scopes.contains(&crate::control::AgentScope::Spawn) {
+                    scopes.push(crate::control::AgentScope::Spawn);
+                }
+                if !scopes.contains(&crate::control::AgentScope::Feedback) {
+                    scopes.push(crate::control::AgentScope::Feedback);
+                }
+            }
             let issued = ctrl.tokens.issue(crate::control::AgentClaims {
                 run_id,
                 node_id: task.id.clone(),
-                scopes: ctrl.scopes.clone(),
-                depth: 0,
+                scopes,
+                depth,
             })?;
             env.push((crate::control::ENV_ENDPOINT.into(), ctrl.endpoint.clone()));
             env.push((crate::control::ENV_TOKEN.into(), issued.token().to_string()));

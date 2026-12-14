@@ -1,5 +1,5 @@
 // Run: node web/graph.test.mjs
-import { levels, layout, wouldCycle, uniqueId, serverTask, nearestOut, freeSpot, W, H, STEP_X, STEP_Y } from './graph.js';
+import { levels, layout, wouldCycle, uniqueId, serverTask, nearestOut, freeSpot, relationEdges, W, H, STEP_X, STEP_Y } from './graph.js';
 
 let failed = 0, passed = 0;
 const ok = (name, cond, detail = '') => { if (cond) passed++; else { failed++; console.error(`FAIL ${name} ${detail}`); } };
@@ -40,6 +40,24 @@ const cards = [{ id: 'a', x: 0, y: 0 }, { id: 'b', x: 0, y: 400 }];
 eq('drop right of a card wires to it', nearestOut(cards, W + 80, H / 2 + 30)?.id, 'a');
 eq('drop far away wires to nothing', nearestOut(cards, W + 900, 0), null);
 eq('free spot skips an occupied slot', freeSpot(cards, 0, 0), STEP_Y);
+
+
+eq('serverTask preserves orchestration provenance fields',
+  serverTask({ id: 'reviewer', harness: 'echo', in: 'review', spawned_by: 'executor', reviews: 'executor', continues: null }),
+  { id: 'reviewer', harness: 'echo', in: 'review', spawned_by: 'executor', reviews: 'executor' });
+{
+  const rel = [
+    { id: 'executor' },
+    { id: 'reviewer', depends_on: ['executor'], spawned_by: 'executor', reviews: 'executor' },
+    { id: 'executor-v2', depends_on: ['reviewer'], continues: 'executor' },
+    { id: 'helper', spawned_by: 'executor' },
+  ];
+  eq('relationEdges keeps continues and nonduplicate spawn provenance', relationEdges(rel), [
+    { from: 'executor', to: 'executor-v2', kind: 'continues' },
+    { from: 'executor', to: 'helper', kind: 'spawned_by' },
+  ]);
+  eq('relationEdges drops edges whose endpoints are absent', relationEdges([{ id: 'x', continues: 'ghost' }]), []);
+}
 
 if (failed) { console.error(`graph: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`graph: ${passed} cases passed`);

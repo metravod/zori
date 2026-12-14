@@ -117,6 +117,9 @@ mod tests {
             env: BTreeMap::new(),
             args: vec![],
             timeout_secs: None,
+            spawned_by: None,
+            reviews: None,
+            continues: None,
             optional: false,
             pos: None,
             workspace: Some(crate::config::Workspace::Task),
@@ -130,6 +133,7 @@ mod tests {
     async fn fixture(view: Option<&str>) -> (std::sync::Arc<AppState>, String, PathBuf) {
         let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("compare-api"));
         let flow = Flow {
+            orchestration: None,
             skills: vec![],
             skills_dirs: vec![],
             team_context: None,
@@ -246,6 +250,7 @@ REPLY
         let mut compare = task("compare", "comparecli", &["a", "b"], Some("compare"));
         compare.in_field = "compare these".into();
         Flow {
+            orchestration: None,
             skills: vec![],
             skills_dirs: vec![],
             team_context: None,

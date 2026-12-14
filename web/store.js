@@ -190,6 +190,8 @@ export function nodes(s = S) {
     if (s.runId && !n && s.snap) continue;
     const p = s.pos[t.id] || { x: 0, y: 0 };
     out.push({ ...(n || {}), task: t, id: t.id, harness: n?.harness || t.harness, model: n?.model ?? t.model, depends_on: n?.depends_on || t.depends_on || [],
+      spawned_by: n?.spawned_by ?? t.spawned_by ?? null, reviews: n?.reviews ?? t.reviews ?? null, continues: n?.continues ?? t.continues ?? null,
+      depth: n?.depth ?? 0, iteration: n?.iteration ?? null, review_round: n?.review_round ?? 0, review_verdict: n?.review_verdict ?? null,
       optional: n?.optional ?? !!t.optional, permission_mode: n?.permission_mode ?? t.permission_mode ?? s.flow?.permission_mode ?? null,
       status: n?.status || 'draft', x: p.x, y: p.y, draft: !s.runId });
   }
@@ -220,6 +222,9 @@ export function attention() {
   }
   const stale = Object.values(S.snap?.nodes || {}).filter((n) => n.status === 'stale');
   if (stale.length) out.push({ kind: 'stale', nodes: stale });
+  for (const action of S.snap?.pending_actions || []) {
+    if (action.status === 'pending') out.push({ kind: 'action', action });
+  }
   return out;
 }
 export function activePlannerProposal(s = S) {
@@ -227,7 +232,7 @@ export function activePlannerProposal(s = S) {
   return p?.status === 'proposed' && p.placed_at == null ? p : null;
 }
 export const proposalStatus = (p) => (p.valid ? 'ready' : 'needs a fix');
-export const urgent = () => attention().filter((a) => a.kind === 'question' || (a.kind === 'failed' && !a.node.optional)).length;
+export const urgent = () => attention().filter((a) => a.kind === 'question' || a.kind === 'action' || (a.kind === 'failed' && !a.node.optional)).length;
 
 // ── bootstrapping ──────────────────────────────────────────────────────────
 export async function boot({ skipAuthCheck = false } = {}) {
@@ -420,7 +425,7 @@ async function onSnapshot(id, snap) {
   pendingSnap = snap;
   if (pendingT == null) pendingT = setTimeout(() => { pendingT = null; applySnapshot(id, pendingSnap); }, FRAME_MS);
 }
-async function applySnapshot(id, snap) {
+export async function applySnapshot(id, snap) {
   pendingSnap = null;
   if (S.runId !== id) return;
   const prev = S.snap, logs = [...S.logs], spark = { ...S.spark };
@@ -428,6 +433,10 @@ async function applySnapshot(id, snap) {
     const p = prev?.nodes?.[n.id];
     if (p && p.status !== n.status) logs.push([now(), n.status, `[${n.id}] ${n.status}${n.status === 'failed' ? ' — ' + (n.stderr || '').split('\n')[0] : ''}`]);
     if (p && (n.nudges?.length || 0) > (p.nudges?.length || 0)) logs.push([now(), 'watch', `[${n.id}] watchdog intervened`]);
+    if (prev && !p && n.spawned_by) logs.push([now(), 'spawn', `[${n.id}] spawned by ${n.spawned_by}${n.reviews ? ` to review ${n.reviews}` : ''}`]);
+    if (n.review_verdict && JSON.stringify(p?.review_verdict || null) !== JSON.stringify(n.review_verdict)) {
+      logs.push([now(), 'verdict', `[${n.id}] verdict ${n.review_verdict.verdict} on ${n.review_verdict.target}`]);
+    }
     if (n.status === 'running') {
       const delta = n.progress?.activity_events != null
         ? n.progress.activity_events - (p?.progress?.activity_events || 0)
@@ -435,9 +444,19 @@ async function applySnapshot(id, snap) {
       spark[n.id] = [...(spark[n.id] || []).slice(-43), Math.max(0, delta)];
     }
   }
+  for (const action of snap.pending_actions || []) {
+    const old = (prev?.pending_actions || []).find((x) => x.id === action.id);
+    if (!old) logs.push([now(), 'action', `[${action.id}] ${action.kind} proposed by ${action.requested_by}`]);
+    else if (old.status !== action.status) logs.push([now(), 'action', `[${action.id}] ${action.status}`]);
+  }
   const known = new Set(S.flow.tasks.map((t) => t.id));
-  // A focused run executes part of its flow, so only an unknown node means the flow grew.
-  const changed = Object.keys(snap.nodes).some((k) => !known.has(k));
+  // A focused run executes part of its flow: unknown ids mean growth, while a
+  // changed dependency list means the review loop rewired downstream nodes.
+  const depSig = (st) => Object.fromEntries(Object.entries(st?.nodes || {}).map(([id, n]) => [id, (n.depends_on || []).join('\0')]));
+  const beforeDeps = depSig(prev), afterDeps = depSig(snap);
+  const changed = Object.keys(snap.nodes).some((k) => !known.has(k))
+    || Object.keys(afterDeps).length !== Object.keys(beforeDeps).length
+    || Object.entries(afterDeps).some(([id, deps]) => beforeDeps[id] != null && beforeDeps[id] !== deps);
   set({ snap, logs: logs.slice(-500), spark });
   if (changed) {
     const flow = await api(`/api/runs/${enc(id)}/flow`).catch(() => null);
@@ -726,6 +745,22 @@ export async function rerun(id, task) {
     const flow = await api(`/api/runs/${enc(runId)}/flow`);
     if (S.runId === runId) set({ flow });
     toast(`${id}: rerunning`);
+    return true;
+  } catch (e) { fail(e); return false; }
+}
+export async function approveAction(actionId, body = {}) {
+  try {
+    const response = await api(`/api/runs/${enc(S.runId)}/actions/${enc(actionId)}/approve`, body);
+    if (response?.state && S.runId === response.state.run_id) await applySnapshot(response.state.run_id, response.state);
+    toast(`Approved ${actionId}`);
+    return true;
+  } catch (e) { fail(e); return false; }
+}
+export async function rejectAction(actionId, reason) {
+  try {
+    const response = await api(`/api/runs/${enc(S.runId)}/actions/${enc(actionId)}/reject`, reason ? { reason } : {});
+    if (response?.state && S.runId === response.state.run_id) await applySnapshot(response.state.run_id, response.state);
+    toast(`Rejected ${actionId}`);
     return true;
   } catch (e) { fail(e); return false; }
 }

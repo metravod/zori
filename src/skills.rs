@@ -383,6 +383,9 @@ mod tests {
             in_field: "hi".into(),
             out: None,
             depends_on: vec![],
+            spawned_by: None,
+            reviews: None,
+            continues: None,
             optional: false,
             cwd: None,
             workspace: None,
@@ -401,6 +404,7 @@ mod tests {
 
     fn flow_with(skills: &[&str]) -> Flow {
         Flow {
+            orchestration: None,
             name: "f".into(),
             cwd: None,
             permission_mode: None,

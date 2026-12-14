@@ -1496,13 +1496,137 @@ tasks:
     assert!(load_run(fresh.clone(), &backup).await.is_err());
     drop(m);
     drop(state);
-    writer.flush_tx.closed().await;
+    writer.finished().await;
     let reloaded = load_run(fresh.clone(), &run_dir).await.unwrap();
     let rm = lookup(&fresh, &reloaded).unwrap();
     assert_eq!(
         rm.tracked.task("work").unwrap().cwd.as_deref(),
         Some(a.as_path()),
         "the restarted run keeps the Brief cwd fix"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reload_cancels_pending_actions_from_interrupted_requesters_only() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("reload-actions"));
+    let run_id = "restart-actions";
+    let run_dir = dir.join(run_id);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let flow_path = run_dir.join("flow.yml");
+    std::fs::write(
+        &flow_path,
+        r#"
+name: restart-actions
+orchestration: {mode: assisted}
+tasks:
+  - {id: executor, harness: echo, in: implement}
+  - {id: finished, harness: echo, in: finished requester}
+  - {id: deploy, harness: echo, in: deploy, depends_on: [executor]}
+"#,
+    )
+    .unwrap();
+    let tasks: Vec<crate::state::TaskMeta> = vec![
+        ("executor".into(), "echo".into(), None, false, vec![]),
+        ("finished".into(), "echo".into(), None, false, vec![]),
+        (
+            "deploy".into(),
+            "echo".into(),
+            None,
+            false,
+            vec!["executor".into()],
+        ),
+    ];
+    let mut snapshot = RunState::new(
+        run_id.into(),
+        "restart-actions".into(),
+        flow_path.clone(),
+        Some(run_dir.clone()),
+        vec![
+            vec!["executor".into(), "finished".into()],
+            vec!["deploy".into()],
+        ],
+        &tasks,
+    );
+    snapshot.orchestration = Some(crate::config::Orchestration {
+        mode: crate::config::OrchestrationMode::Assisted,
+        ..Default::default()
+    });
+    snapshot.nodes.get_mut("executor").unwrap().status = TaskStatus::Running;
+    let finished = snapshot.nodes.get_mut("finished").unwrap();
+    finished.status = TaskStatus::Done;
+    finished.output = "already finished".into();
+    let spawn_task = |id: &str| -> Box<crate::config::Task> {
+        Box::new(
+            serde_yaml::from_str(&format!(
+                "id: {id}\nharness: echo\nin: proposed helper\ndepends_on: [executor]\n"
+            ))
+            .unwrap(),
+        )
+    };
+    let now = super::control::epoch_secs();
+    for (action_id, requester, task_id) in [
+        ("act-stale", "executor", "helper-stale"),
+        ("act-done", "finished", "helper-done"),
+    ] {
+        snapshot.pending_actions.push(crate::state::PendingAction {
+            id: action_id.into(),
+            status: crate::state::PendingActionStatus::Pending,
+            requested_by: requester.into(),
+            reason: Some("restart lifecycle fixture".into()),
+            created_at: now,
+            resolved_at: None,
+            resolution: None,
+            payload: crate::state::PendingActionKind::Spawn {
+                task: spawn_task(task_id),
+                depth: 1,
+                review_round: 0,
+                held_downstream: vec![],
+            },
+        });
+    }
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.clone(),
+        flows_root: dir.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+
+    let loaded = load_run(state.clone(), &run_dir).await.unwrap();
+    let snap = lookup(&state, &loaded).unwrap().emitter.snapshot();
+    assert_eq!(snap.nodes["executor"].status, TaskStatus::Stale);
+    assert_eq!(snap.nodes["finished"].status, TaskStatus::Done);
+    let action = |id: &str| {
+        snap.pending_actions
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap()
+            .clone()
+    };
+    let stale = action("act-stale");
+    assert_eq!(stale.status, crate::state::PendingActionStatus::Cancelled);
+    assert_eq!(
+        stale.resolution.as_deref(),
+        Some("requester interrupted by restart")
+    );
+    assert!(stale.resolved_at.is_some());
+    let done = action("act-done");
+    assert_eq!(
+        done.status,
+        crate::state::PendingActionStatus::Pending,
+        "a proposal from an already terminal node survives for the operator"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1608,6 +1732,704 @@ fn client_ip_respects_trust_proxy_and_ignores_spoofable_headers() {
     // Without X-Forwarded-For, falls back directly to TCP peer IP (still ignoring CF/X-Real-IP).
     headers.remove("x-forwarded-for");
     assert_eq!(auth::client_ip(&headers, &ext, true), "127.0.0.1");
+}
+
+fn orchestration_test_state(dir: &std::path::Path) -> Arc<AppState> {
+    Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    })
+}
+
+fn orchestration_claims(run_id: &str, node_id: &str, depth: u32) -> crate::control::AgentClaims {
+    crate::control::AgentClaims {
+        run_id: run_id.into(),
+        node_id: node_id.into(),
+        scopes: vec![
+            crate::control::AgentScope::ReadRun,
+            crate::control::AgentScope::ReadFleet,
+            crate::control::AgentScope::Spawn,
+            crate::control::AgentScope::Feedback,
+        ],
+        depth,
+    }
+}
+
+fn post_json_sync(
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let mut req = test_http_agent()
+        .post(&format!("{base}{path}"))
+        .header("Content-Type", "application/json");
+    if let Some(token) = token {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut resp = req.send(body.to_string()).expect("HTTP POST response");
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().expect("response body");
+    let json = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"raw": text}));
+    (status, json)
+}
+
+async fn post_json(
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let base = base.to_string();
+    let path = path.to_string();
+    let token = token.map(str::to_string);
+    tokio::task::spawn_blocking(move || post_json_sync(&base, &path, token.as_deref(), body))
+        .await
+        .unwrap()
+}
+
+async fn get_json(base: &str, path: &str, token: Option<&str>) -> (u16, serde_json::Value) {
+    let base = base.to_string();
+    let path = path.to_string();
+    let token = token.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        let mut req = test_http_agent().get(&format!("{base}{path}"));
+        if let Some(token) = token.as_deref() {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut resp = req.call().expect("HTTP GET response");
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().expect("response body");
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"raw": text})),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+async fn wait_node_status(m: &RunHandle, node: &str, status: TaskStatus) {
+    let emitter = m.emitter.clone();
+    let node = node.to_string();
+    let waited = node.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async move {
+        loop {
+            if emitter
+                .snapshot()
+                .nodes
+                .get(&waited)
+                .is_some_and(|n| n.status == status)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{node} did not become {status:?}"));
+}
+
+async fn boot_orchestration_fixture(
+    state: Arc<AppState>,
+    dir: &std::path::Path,
+    yaml: &str,
+) -> String {
+    let path = dir.join("flow.yml");
+    std::fs::write(&path, yaml).unwrap();
+    boot_flow(state, yaml, Some(path), vec![], None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn agent_http_scopes_keep_operator_mutations_closed_and_manual_mode_read_only() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-orch-manual-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: manual-orch
+orchestration: {mode: manual}
+workspace: flow
+tasks:
+  - {id: executor, harness: echo, in: implement}
+  - {id: deploy, harness: echo, in: deploy, depends_on: [executor]}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "deploy", TaskStatus::Done).await;
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "executor", 0))
+        .unwrap();
+    let token = issued.token().to_string();
+
+    let spawn_body = serde_json::json!({
+        "id": "reviewer", "harness": "echo", "task": "review",
+        "after": ["self"], "reviews": "self"
+    });
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        spawn_body,
+    )
+    .await;
+    assert_eq!(status, 403, "manual mode rejects agent spawn: {body}");
+    let (status, _) = post_json(
+        &base,
+        &format!("/api/runs/{run}/patch"),
+        Some(&token),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "raw patch is operator-only even with Spawn scope"
+    );
+    let (status, _) = post_json(
+        &base,
+        &format!("/api/runs/{run}/actions/act-1/approve"),
+        Some(&token),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 403, "action approval is operator-only for agents");
+    let (status, body) = get_json(&base, &format!("/api/runs/{run}/actions"), Some(&token)).await;
+    assert_eq!(status, 200, "ReadRun may inspect the action log: {body}");
+    drop(issued);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn assisted_spawn_endpoint_enforces_allowed_huskies() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-orch-huskies-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: assisted-husky-guardrails
+orchestration: {mode: assisted, allowed_huskies: [compare]}
+workspace: flow
+tasks:
+  - {id: executor, harness: echo, in: implement}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "executor", TaskStatus::Done).await;
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "executor", 0))
+        .unwrap();
+    let token = issued.token().to_string();
+    let spawn = |husky: Option<&str>| {
+        serde_json::json!({
+            "id": "reviewer",
+            "husky": husky,
+            "harness": "echo",
+            "task": "compare the result",
+            "after": ["self"],
+            "reviews": "self"
+        })
+    };
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        spawn(None),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "an allow-listed orchestration requires --husky: {body}"
+    );
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        spawn(Some("derby")),
+    )
+    .await;
+    assert_eq!(status, 403, "a non-listed husky is forbidden: {body}");
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        spawn(Some("compare")),
+    )
+    .await;
+    assert_eq!(
+        status, 202,
+        "an allowed husky reaches the assisted approval queue: {body}"
+    );
+    assert_eq!(body["status"], "pending_approval");
+    let action_id = body["action_id"].as_str().unwrap().to_string();
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/actions/{action_id}/reject"),
+        None,
+        serde_json::json!({"reason":"guardrail test complete"}),
+    )
+    .await;
+    assert_eq!(status, 200, "operator can reject the queued spawn: {body}");
+    assert!(!m.emitter.snapshot().nodes.contains_key("reviewer"));
+    drop(issued);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn autonomous_spawn_without_permission_mode_inherits_caller_ceiling() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-orch-mode-clamp"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: autonomous-permission-clamp
+orchestration: {mode: autonomous, max_nodes: 3, max_depth: 1}
+workspace: flow
+tasks:
+  - {id: executor, harness: echo, in: implement, permission_mode: plan}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "executor", TaskStatus::Done).await;
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "executor", 0))
+        .unwrap();
+    let token = issued.token().to_string();
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        serde_json::json!({
+            "id": "helper",
+            "harness": "echo",
+            "task": "inspect the implementation",
+            "after": ["self"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        status, 201,
+        "non-escalating implicit mode is accepted: {body}"
+    );
+    assert_eq!(
+        m.emitter.snapshot().nodes["helper"].permission_mode,
+        Some(crate::config::PermissionMode::Plan),
+        "an omitted permission mode must not fall through to the harness's bypass default"
+    );
+    drop(issued);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn autonomous_spawn_endpoint_enforces_permission_depth_and_node_guardrails() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-orch-auto-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: autonomous-orch
+permission_mode: plan
+orchestration: {mode: autonomous, max_nodes: 4, max_depth: 1, timeout_minutes: 1}
+workspace: flow
+tasks:
+  - {id: executor, harness: echo, in: implement}
+  - {id: peer, harness: echo, in: peer}
+  - {id: deploy, harness: echo, in: deploy, depends_on: [executor]}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "deploy", TaskStatus::Done).await;
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "executor", 0))
+        .unwrap();
+    let token = issued.token().to_string();
+    let spawn = |id: &str, permission: Option<&str>| {
+        serde_json::json!({
+            "id": id,
+            "harness": "echo",
+            "task": "inspect the implementation",
+            "after": ["self"],
+            "reviews": if id == "reviewer" { serde_json::json!("self") } else { serde_json::Value::Null },
+            "permission_mode": permission,
+        })
+    };
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        spawn("escalating", Some("bypass")),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "spawn cannot escalate the caller's plan mode: {body}"
+    );
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        serde_json::json!({"id":"shell","harness":"prompt","task":"not an agent","after":["self"]}),
+    )
+    .await;
+    assert_eq!(status, 403, "non-agent harnesses are refused: {body}");
+
+    let original_created_at = m.emitter.snapshot().created_at;
+    m.emitter.mutate(|st| {
+        st.created_at = super::control::epoch_secs().saturating_sub(120);
+    });
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        serde_json::json!({"id":"late","harness":"echo","task":"too late","after":["self"],"permission_mode":"plan"}),
+    )
+    .await;
+    assert_eq!(
+        status, 409,
+        "the wall-clock orchestration budget is enforced server-side: {body}"
+    );
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("timeout budget"));
+    m.emitter.mutate(|st| st.created_at = original_created_at);
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        spawn("reviewer", Some("plan")),
+    )
+    .await;
+    assert_eq!(status, 201, "valid autonomous spawn commits: {body}");
+    assert_eq!(body["status"], "spawned");
+    assert_eq!(body["depth"], 1);
+    let snap = m.emitter.snapshot();
+    assert!(snap.nodes.contains_key("reviewer"));
+    assert!(
+        !snap.nodes["deploy"]
+            .depends_on
+            .iter()
+            .any(|d| d == "reviewer"),
+        "an already-terminal downstream node is provenance, not a node to hold/rewire"
+    );
+    assert_eq!(snap.nodes["reviewer"].reviews.as_deref(), Some("executor"));
+    assert_eq!(snap.nodes["reviewer"].depth, 1);
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        serde_json::json!({"id":"helper","harness":"echo","task":"help","after":["self"],"permission_mode":"plan"}),
+    )
+    .await;
+    assert_eq!(
+        status, 409,
+        "max_nodes is enforced in the admission critical section: {body}"
+    );
+
+    let reviewer_issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "reviewer", 1))
+        .unwrap();
+    let reviewer_token = reviewer_issued.token().to_string();
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&reviewer_token),
+        serde_json::json!({"id":"grandchild","harness":"echo","task":"too deep","after":["self"],"permission_mode":"plan"}),
+    )
+    .await;
+    assert_eq!(status, 409, "max_depth is enforced server-side: {body}");
+
+    drop((issued, reviewer_issued));
+    wait_node_status(&m, "reviewer", TaskStatus::Done).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.drivers.closed()).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn assisted_spawn_endpoint_holds_downstream_until_operator_approval() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-orch-assisted-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let release = dir.join("release");
+    let yaml = format!(
+        r#"
+name: assisted-orch
+orchestration: {{mode: assisted}}
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+harnesses:
+  probe:
+    command: [sh, -c, 'while test ! -f "$1"; do sleep 0.02; done; echo executor-done', sh, {release}]
+    prompt_via: stdin
+workspace: flow
+tasks:
+  - {{id: executor, harness: probe, in: implement}}
+  - {{id: deploy, harness: echo, in: deploy, depends_on: [executor]}}
+"#,
+        release = release.display()
+    );
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(state.clone(), &dir, &yaml).await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "executor", TaskStatus::Running).await;
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "executor", 0))
+        .unwrap();
+    let token = issued.token().to_string();
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        serde_json::json!({
+            "id": "reviewer", "harness": "echo", "task": "review implementation",
+            "after": ["self"], "reviews": "self", "reason": "independent review"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status, 202,
+        "assisted spawn is queued for the operator: {body}"
+    );
+    assert_eq!(body["status"], "pending_approval");
+    let action_id = body["action_id"].as_str().unwrap().to_string();
+    assert!(!m.emitter.snapshot().nodes.contains_key("reviewer"));
+
+    std::fs::write(&release, "go").unwrap();
+    wait_node_status(&m, "executor", TaskStatus::Done).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        m.emitter.snapshot().nodes["deploy"].status,
+        TaskStatus::Pending,
+        "the pending assisted spawn holds downstream even after hard deps settle"
+    );
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/actions/{action_id}/approve"),
+        None,
+        serde_json::json!({"note": "looks safe"}),
+    )
+    .await;
+    assert_eq!(status, 200, "operator approval commits the spawn: {body}");
+    wait_node_status(&m, "reviewer", TaskStatus::Done).await;
+    // Echo cannot submit a structured verdict, so the review gate correctly
+    // escalates instead of silently releasing the branch. The operator's
+    // continue_downstream decision is what releases deploy.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if m.emitter.snapshot().pending_actions.iter().any(|a| {
+                a.is_pending()
+                    && matches!(
+                        a.payload,
+                        crate::state::PendingActionKind::ReviewEscalation { .. }
+                    )
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("review gate escalation");
+    let escalation_id = m
+        .emitter
+        .snapshot()
+        .pending_actions
+        .iter()
+        .find(|a| {
+            a.is_pending()
+                && matches!(
+                    a.payload,
+                    crate::state::PendingActionKind::ReviewEscalation { .. }
+                )
+        })
+        .map(|a| a.id.clone())
+        .unwrap();
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/actions/{escalation_id}/approve"),
+        None,
+        serde_json::json!({"resolution":"continue_downstream"}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "operator can continue the branch after escalation: {body}"
+    );
+    wait_node_status(&m, "deploy", TaskStatus::Done).await;
+    let snap = m.emitter.snapshot();
+    assert!(snap.nodes["deploy"]
+        .depends_on
+        .iter()
+        .any(|d| d == "reviewer"));
+    assert_eq!(
+        snap.pending_actions[0].status,
+        crate::state::PendingActionStatus::Approved
+    );
+    let persisted = std::fs::read_to_string(dir.join("runs").join(&run).join("flow.yml"))
+        .expect("dynamic flow persisted");
+    assert!(persisted.contains("reviewer"), "{persisted}");
+    drop(issued);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.drivers.closed()).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn verdict_endpoint_uses_token_identity_enforces_idempotency_and_spawns_iteration() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-orch-verdict-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let release = dir.join("release");
+    let yaml = format!(
+        r#"
+name: verdict-orch
+orchestration: {{mode: autonomous, max_nodes: 8, max_review_rounds: 2}}
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+harnesses:
+  probe:
+    command: [sh, -c, 'while test ! -f "$1"; do sleep 0.02; done; echo review-done', sh, {release}]
+    prompt_via: stdin
+workspace: flow
+tasks:
+  - {{id: executor, harness: echo, in: implement}}
+  - {{id: reviewer, harness: probe, in: review, depends_on: [executor], reviews: executor}}
+  - {{id: deploy, harness: echo, in: deploy, depends_on: [executor, reviewer]}}
+"#,
+        release = release.display()
+    );
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(state.clone(), &dir, &yaml).await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "executor", TaskStatus::Done).await;
+    wait_node_status(&m, "reviewer", TaskStatus::Running).await;
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "reviewer", 1))
+        .unwrap();
+    let token = issued.token().to_string();
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/verdict"),
+        Some(&token),
+        serde_json::json!({"verdict":"approved","target":"deploy","summary":"wrong target"}),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "a formal reviewer cannot retarget its verdict: {body}"
+    );
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/verdict"),
+        Some(&token),
+        serde_json::json!({
+            "verdict":"changes_requested",
+            "summary":"fix EOF handling",
+            "findings":[{"severity":"high","message":"EOF leaves requests unresolved","file":"src/runner/acp.rs","line":214}]
+        }),
+    )
+    .await;
+    assert_eq!(
+        status, 201,
+        "changes_requested spawns the next iteration autonomously: {body}"
+    );
+    assert_eq!(body["status"], "iteration_spawned");
+    assert_eq!(
+        body["spawned_nodes"],
+        serde_json::json!(["executor-v2", "reviewer-v2"])
+    );
+    let snap = m.emitter.snapshot();
+    assert_eq!(
+        snap.nodes["reviewer"]
+            .review_verdict
+            .as_ref()
+            .unwrap()
+            .reviewer,
+        "reviewer"
+    );
+    assert_eq!(snap.nodes["reviewer"].review_round, 1);
+    assert_eq!(
+        snap.nodes["executor-v2"].continues.as_deref(),
+        Some("executor")
+    );
+    assert_eq!(
+        snap.nodes["reviewer-v2"].reviews.as_deref(),
+        Some("executor-v2")
+    );
+    assert!(snap.nodes["deploy"]
+        .depends_on
+        .iter()
+        .any(|d| d == "reviewer-v2"));
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/verdict"),
+        Some(&token),
+        serde_json::json!({"verdict":"approved","summary":"second verdict"}),
+    )
+    .await;
+    assert_eq!(
+        status, 409,
+        "a reviewer can submit exactly one verdict: {body}"
+    );
+
+    std::fs::write(&release, "go").unwrap();
+    wait_node_status(&m, "reviewer", TaskStatus::Done).await;
+    wait_node_status(&m, "executor-v2", TaskStatus::Done).await;
+    drop(issued);
+    m.tracked.stop_run();
+    super::control::cancel_pending_actions(&m.emitter, "test finished");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.drivers.closed()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 async fn spawn_test_server(state: Arc<AppState>) -> SocketAddr {

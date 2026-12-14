@@ -248,6 +248,40 @@ impl RuntimeClient {
         }))
     }
 
+    pub fn spawn_node(&self, run_id: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        validate_path_segment("run id", run_id)?;
+        self.post_json(&format!("/api/runs/{run_id}/spawn"), body)
+    }
+
+    pub fn submit_verdict(
+        &self,
+        run_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        validate_path_segment("run id", run_id)?;
+        self.post_json(&format!("/api/runs/{run_id}/verdict"), body)
+    }
+
+    pub fn list_actions(&self, run_id: &str) -> Result<Vec<crate::state::PendingAction>> {
+        validate_path_segment("run id", run_id)?;
+        self.get_json(&format!("/api/runs/{run_id}/actions"))
+    }
+
+    pub fn decide_action(
+        &self,
+        run_id: &str,
+        action_id: &str,
+        decision: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("action id", action_id)?;
+        self.post_json(
+            &format!("/api/runs/{run_id}/actions/{action_id}/{decision}"),
+            body,
+        )
+    }
+
     pub fn stop_run(&self, run_id: &str, node: Option<&str>) -> Result<RunState> {
         validate_path_segment("run id", run_id)?;
         let body = match node {
@@ -546,6 +580,8 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
         levels: m.levels.clone(),
         nodes,
         is_chat: false,
+        orchestration: None,
+        pending_actions: Vec::new(),
         acp_session_costs: BTreeMap::new(),
         created_at: 0,
         updated_at: 0,
@@ -699,6 +735,306 @@ pub fn cmd_runs_stop(opts: &RuntimeOpts, run_id: &str) -> Result<()> {
             state.run_id,
             run_status_label(state.status)
         );
+    }
+    Ok(())
+}
+
+pub fn cmd_runs_actions(opts: &RuntimeOpts, run_id: &str) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let actions = client.list_actions(run_id)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&actions)?);
+        return Ok(());
+    }
+    if actions.is_empty() {
+        println!("(no orchestration actions)");
+        return Ok(());
+    }
+    println!(
+        "{:<10} {:<10} {:<20} {:<18} REASON",
+        "ACTION", "STATUS", "REQUESTED BY", "KIND"
+    );
+    for action in actions {
+        let kind = match &action.payload {
+            crate::state::PendingActionKind::Spawn { .. } => "spawn",
+            crate::state::PendingActionKind::FeedbackIteration { .. } => "feedback-iteration",
+            crate::state::PendingActionKind::ReviewEscalation { .. } => "review-escalation",
+        };
+        let status = format!("{:?}", action.status).to_lowercase();
+        println!(
+            "{:<10} {:<10} {:<20} {:<18} {}",
+            action.id,
+            status,
+            action.requested_by,
+            kind,
+            action.reason.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_runs_action_decision(
+    opts: &RuntimeOpts,
+    run_id: &str,
+    action_id: &str,
+    approve: bool,
+    resolution: Option<&str>,
+    note: Option<&str>,
+    reason: Option<&str>,
+) -> Result<()> {
+    let client = RuntimeClient::new(opts);
+    let mut body = serde_json::Map::new();
+    if let Some(v) = resolution {
+        body.insert("resolution".into(), json!(v));
+    }
+    if let Some(v) = note {
+        body.insert("note".into(), json!(v));
+    }
+    if let Some(v) = reason {
+        body.insert("reason".into(), json!(v));
+    }
+    let decision = if approve { "approve" } else { "reject" };
+    let response = client.decide_action(
+        run_id,
+        action_id,
+        decision,
+        &serde_json::Value::Object(body),
+    )?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        println!(
+            "action '{action_id}' {} in run '{run_id}'",
+            if approve { "approved" } else { "rejected" }
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_spawn(opts: &RuntimeOpts, args: SpawnArgs) -> Result<()> {
+    let run_id = resolve_agent_run_id(args.run_id.as_deref())?;
+    let task = match (args.task, args.task_file) {
+        (Some(text), None) => text,
+        (None, Some(path)) => std::fs::read_to_string(&path)
+            .with_context(|| format!("reading task file {}", path.display()))?,
+        _ => bail!("pass exactly one of --task or --task-file"),
+    };
+    let mut body = serde_json::Map::new();
+    for (key, value) in [
+        ("id", args.id),
+        ("husky", args.husky),
+        ("harness", args.harness),
+        ("model", args.model),
+        ("out", args.out),
+        ("reviews", args.reviews),
+        ("permission_mode", args.permission_mode),
+        ("reason", args.reason),
+    ] {
+        if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+            body.insert(key.into(), json!(value));
+        }
+    }
+    body.insert("task".into(), json!(task));
+    if !args.after.is_empty() {
+        body.insert("after".into(), json!(args.after));
+    }
+    if !args.skills.is_empty() {
+        body.insert("skills".into(), json!(args.skills));
+    }
+    let client = RuntimeClient::new(opts);
+    let response = client.spawn_node(&run_id, &serde_json::Value::Object(body))?;
+    print_mutation_response(opts, &response, "spawn")
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpawnArgs {
+    pub run_id: Option<String>,
+    pub id: Option<String>,
+    pub husky: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub task: Option<String>,
+    pub task_file: Option<PathBuf>,
+    pub out: Option<String>,
+    pub after: Vec<String>,
+    pub reviews: Option<String>,
+    pub skills: Vec<String>,
+    pub permission_mode: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerdictArgs {
+    pub run_id: Option<String>,
+    pub target: Option<String>,
+    pub summary: Option<String>,
+    pub findings: Vec<String>,
+    pub findings_json: Option<String>,
+    pub next_task: Option<String>,
+}
+
+fn parse_finding(text: &str) -> crate::state::ReviewFinding {
+    let severity_names = ["blocker", "high", "medium", "low", "info"];
+    let parts: Vec<&str> = text.splitn(4, ':').collect();
+    let (severity, rest) = if parts.len() >= 2 && severity_names.contains(&parts[0]) {
+        (parts[0], parts[1..].join(":"))
+    } else {
+        ("high", text.to_string())
+    };
+    let severity = match severity {
+        "blocker" => crate::state::FindingSeverity::Blocker,
+        "medium" => crate::state::FindingSeverity::Medium,
+        "low" => crate::state::FindingSeverity::Low,
+        "info" => crate::state::FindingSeverity::Info,
+        _ => crate::state::FindingSeverity::High,
+    };
+    let rest_parts: Vec<&str> = rest.splitn(3, ':').collect();
+    let (file, line, message) = if rest_parts.len() == 3 && rest_parts[1].parse::<u32>().is_ok() {
+        (
+            Some(rest_parts[0].to_string()),
+            rest_parts[1].parse::<u32>().ok(),
+            rest_parts[2].to_string(),
+        )
+    } else {
+        (None, None, rest)
+    };
+    crate::state::ReviewFinding {
+        severity,
+        message,
+        file,
+        line,
+    }
+}
+
+fn findings_from_args(args: &VerdictArgs) -> Result<Vec<crate::state::ReviewFinding>> {
+    let mut findings: Vec<_> = args.findings.iter().map(|s| parse_finding(s)).collect();
+    if let Some(source) = &args.findings_json {
+        let text = if source == "-" {
+            let mut buf = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                .context("reading findings JSON from stdin")?;
+            buf
+        } else if let Some(path) = source.strip_prefix('@') {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading findings JSON {path}"))?
+        } else {
+            source.clone()
+        };
+        let mut extra: Vec<crate::state::ReviewFinding> = serde_json::from_str(&text)
+            .context("parsing --findings-json as an array of findings")?;
+        findings.append(&mut extra);
+    }
+    Ok(findings)
+}
+
+pub fn cmd_verdict(opts: &RuntimeOpts, verdict: &str, args: VerdictArgs) -> Result<()> {
+    let run_id = resolve_agent_run_id(args.run_id.as_deref())?;
+    let findings = findings_from_args(&args)?;
+    let mut body = serde_json::Map::new();
+    body.insert("verdict".into(), json!(verdict));
+    if let Some(target) = args.target.filter(|v| !v.trim().is_empty()) {
+        body.insert("target".into(), json!(target));
+    }
+    if let Some(summary) = args.summary.filter(|v| !v.trim().is_empty()) {
+        body.insert("summary".into(), json!(summary));
+    }
+    if !findings.is_empty() {
+        body.insert("findings".into(), serde_json::to_value(findings)?);
+    }
+    if let Some(next) = args.next_task.filter(|v| !v.trim().is_empty()) {
+        body.insert("next_task".into(), json!(next));
+    }
+    let client = RuntimeClient::new(opts);
+    let response = client.submit_verdict(&run_id, &serde_json::Value::Object(body))?;
+    print_mutation_response(opts, &response, "verdict")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_feedback(
+    opts: &RuntimeOpts,
+    target: &str,
+    message: &str,
+    verdict: &str,
+    severity: &str,
+    file: Option<&str>,
+    line: Option<u32>,
+    mut args: VerdictArgs,
+) -> Result<()> {
+    let severity = match severity {
+        "blocker" => crate::state::FindingSeverity::Blocker,
+        "medium" => crate::state::FindingSeverity::Medium,
+        "low" => crate::state::FindingSeverity::Low,
+        "info" => crate::state::FindingSeverity::Info,
+        _ => crate::state::FindingSeverity::High,
+    };
+    let primary = crate::state::ReviewFinding {
+        severity,
+        message: message.to_string(),
+        file: file.map(str::to_string),
+        line,
+    };
+    let mut findings = vec![primary];
+    findings.extend(findings_from_args(&args)?);
+    // Serialise the already parsed findings through the JSON path so the
+    // shorthand and the canonical verdict command share one request shape.
+    args.findings.clear();
+    args.findings_json = Some(serde_json::to_string(&findings)?);
+    args.target = Some(target.to_string());
+    if args.summary.is_none() {
+        args.summary = Some(message.to_string());
+    }
+    cmd_verdict(opts, verdict, args)
+}
+
+fn print_mutation_response(
+    opts: &RuntimeOpts,
+    response: &serde_json::Value,
+    noun: &str,
+) -> Result<()> {
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(response)?);
+        return Ok(());
+    }
+    let status = response
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ok");
+    match status {
+        "pending_approval" => {
+            let action = response
+                .get("action_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            println!(
+                "{noun} recorded as {action}; awaiting operator approval (do not retry in a loop)"
+            );
+        }
+        "iteration_spawned" => {
+            let nodes = response
+                .get("spawned_nodes")
+                .and_then(|v| v.as_array())
+                .map(|xs| {
+                    xs.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            println!("feedback iteration spawned: {nodes}");
+        }
+        "escalated" => {
+            let action = response
+                .get("action_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let reason = response
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("orchestration escalation");
+            println!("{noun} escalated as {action}: {reason}");
+        }
+        other => println!("{noun}: {other}"),
     }
     Ok(())
 }
@@ -1244,6 +1580,7 @@ pub fn cmd_context(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&st
                 skills: Vec::new(),
                 skills_dirs: Vec::new(),
                 team_context: None,
+                orchestration: None,
                 tasks: Vec::new(),
             });
             if let Some(inputs) = manifest_inputs_from_disk(&state) {
@@ -1426,5 +1763,38 @@ mod tests {
                 "expected '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parse_finding_supports_contract_shapes() {
+        let plain = parse_finding("close the EOF race");
+        assert_eq!(plain.severity, crate::state::FindingSeverity::High);
+        assert_eq!(plain.message, "close the EOF race");
+        assert_eq!(plain.file, None);
+
+        let msg = parse_finding("medium:missing regression coverage");
+        assert_eq!(msg.severity, crate::state::FindingSeverity::Medium);
+        assert_eq!(msg.message, "missing regression coverage");
+
+        let located = parse_finding("blocker:src/runner/acp.rs:214:EOF race");
+        assert_eq!(located.severity, crate::state::FindingSeverity::Blocker);
+        assert_eq!(located.file.as_deref(), Some("src/runner/acp.rs"));
+        assert_eq!(located.line, Some(214));
+        assert_eq!(located.message, "EOF race");
+
+        let colon = parse_finding("low:src/a.rs:7:message: with colon");
+        assert_eq!(colon.message, "message: with colon");
+    }
+
+    #[test]
+    fn findings_json_accepts_inline_array() {
+        let args = VerdictArgs {
+            findings_json: Some(r#"[{"severity":"info","message":"note"}]"#.into()),
+            ..Default::default()
+        };
+        let findings = findings_from_args(&args).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::state::FindingSeverity::Info);
+        assert_eq!(findings[0].message, "note");
     }
 }

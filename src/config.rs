@@ -63,7 +63,130 @@ pub struct Flow {
     /// task that attaches the `zori-team` skill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_context: Option<bool>,
+    /// Dynamic agent orchestration guardrails. `None` behaves exactly like
+    /// `mode: manual` for backward compatibility with pre-orchestration runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<Orchestration>,
     pub tasks: Vec<Task>,
+}
+
+/// How much graph mutation authority running agents receive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrchestrationMode {
+    /// The graph is operator-controlled; agent tokens stay read-only.
+    #[default]
+    Manual,
+    /// Agents propose spawn / feedback iterations; the operator approves.
+    Assisted,
+    /// Agents may spawn / iterate automatically within the configured limits.
+    Autonomous,
+}
+
+impl OrchestrationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Assisted => "assisted",
+            Self::Autonomous => "autonomous",
+        }
+    }
+}
+
+/// Declarative guardrails for dynamic agent orchestration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Orchestration {
+    #[serde(default)]
+    pub mode: OrchestrationMode,
+    /// Maximum live nodes in the run, including boot nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+    /// Maximum spawn depth (boot nodes are depth 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    /// Maximum automatic review-fix rounds after the first review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_review_rounds: Option<u32>,
+    /// Optional allow-list of husky names agents may spawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_huskies: Vec<String>,
+    /// Optional orchestration parallelism cap (min'ed with `Flow::max_parallel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
+    /// Optional wall-clock budget for new dynamic work, in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_minutes: Option<u64>,
+}
+
+pub const DEFAULT_MAX_NODES: usize = 12;
+pub const DEFAULT_MAX_DEPTH: u32 = 3;
+pub const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 2;
+
+/// Orchestration settings with all defaults resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOrchestration {
+    pub mode: OrchestrationMode,
+    pub max_nodes: usize,
+    pub max_depth: u32,
+    pub max_review_rounds: u32,
+    pub allowed_huskies: Vec<String>,
+    pub max_parallel: Option<usize>,
+    pub timeout_minutes: Option<u64>,
+}
+
+impl ResolvedOrchestration {
+    pub fn from_flow(flow: &Flow) -> Self {
+        let orch = flow.orchestration.clone().unwrap_or_default();
+        Self {
+            mode: orch.mode,
+            max_nodes: orch.max_nodes.unwrap_or(DEFAULT_MAX_NODES),
+            max_depth: orch.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
+            max_review_rounds: orch.max_review_rounds.unwrap_or(DEFAULT_MAX_REVIEW_ROUNDS),
+            allowed_huskies: orch.allowed_huskies,
+            max_parallel: orch.max_parallel,
+            timeout_minutes: orch.timeout_minutes,
+        }
+    }
+}
+
+fn valid_husky_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=40).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Validate orchestration boundary values, collecting every problem.
+pub fn validate_orchestration(flow: &Flow) -> Vec<String> {
+    let Some(orch) = &flow.orchestration else {
+        return Vec::new();
+    };
+    let mut errors = Vec::new();
+    if orch.max_nodes == Some(0) {
+        errors.push("orchestration.max_nodes must be >= 1".to_string());
+    }
+    if orch.max_parallel == Some(0) {
+        errors.push("orchestration.max_parallel must be >= 1".to_string());
+    }
+    if orch.timeout_minutes == Some(0) {
+        errors.push("orchestration.timeout_minutes must be >= 1".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for name in &orch.allowed_huskies {
+        if !valid_husky_name(name) {
+            errors.push(format!(
+                "orchestration.allowed_huskies entry '{name}' must match ^[a-z0-9][a-z0-9-]{{0,39}}$"
+            ));
+        }
+        if !seen.insert(name) {
+            errors.push(format!(
+                "orchestration.allowed_huskies contains duplicate '{name}'"
+            ));
+        }
+    }
+    errors
 }
 
 /// One node in the DAG: one prompt to one harness+model.
@@ -98,6 +221,19 @@ pub struct Task {
     /// Ids of tasks this one waits for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Provenance: which node initiated this node's creation. Unlike
+    /// `depends_on`, this never participates in topological scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<String>,
+    /// Formal-review relation: this node reviews the referenced node's result.
+    /// Kept separate from the execution edge (`depends_on`) so the UI and the
+    /// review gate can distinguish review semantics from ordinary data flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<String>,
+    /// Iteration-chain relation: this node continues the work/session of the
+    /// referenced earlier iteration. Never a scheduling edge by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
     /// If true, a downstream task is NOT skipped when this one fails: it runs
     /// and this task's `${steps.<id>.output}` resolves to an explicit
     /// "did not complete" placeholder instead of aborting the join. Use it for
@@ -254,11 +390,90 @@ impl PermissionMode {
             Self::Default => "default",
         }
     }
+
+    /// Privilege rank used by orchestration non-escalation checks:
+    /// plan (0) < default (1) < accept-edits (2) < bypass (3).
+    pub fn privilege_rank(self) -> u8 {
+        match self {
+            Self::Plan => 0,
+            Self::Default => 1,
+            Self::AcceptEdits => 2,
+            Self::Bypass => 3,
+        }
+    }
 }
 
 /// serde helper: omit a bool that is just the default `false`.
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// serde helper: omit zero-valued numeric provenance/counter fields.
+pub fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Validate non-scheduling graph relations (`spawned_by` provenance,
+/// `reviews`, `continues`) for a static flow or a proposed graph.
+pub fn validate_relations(tasks: &[Task]) -> Vec<String> {
+    let ids: std::collections::HashSet<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let mut errors = Vec::new();
+    for task in tasks {
+        for (field, value) in [
+            ("spawned_by", task.spawned_by.as_deref()),
+            ("reviews", task.reviews.as_deref()),
+            ("continues", task.continues.as_deref()),
+        ] {
+            if value == Some(task.id.as_str()) {
+                errors.push(format!(
+                    "task '{}': {field} cannot reference itself",
+                    task.id
+                ));
+            }
+        }
+        for (field, value) in [
+            ("reviews", task.reviews.as_deref()),
+            ("continues", task.continues.as_deref()),
+        ] {
+            if let Some(target) = value {
+                if !ids.contains(target) {
+                    errors.push(format!(
+                        "task '{}': {field} references unknown node '{target}'",
+                        task.id
+                    ));
+                }
+            }
+        }
+        if let Some(target) = task.reviews.as_deref() {
+            if ids.contains(target) && !task.depends_on.iter().any(|d| d == target) {
+                errors.push(format!(
+                    "task '{}': reviews target '{target}' must also be in depends_on",
+                    task.id
+                ));
+            }
+        }
+    }
+
+    // `continues` is a chain, never a scheduling edge; reject cycles here so
+    // provenance stays a finite version history even though the DAG checker
+    // deliberately ignores it.
+    let by_id: std::collections::HashMap<&str, &Task> =
+        tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    for task in tasks {
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = task.continues.as_deref();
+        while let Some(id) = cur {
+            if !seen.insert(id) || id == task.id {
+                errors.push(format!(
+                    "task '{}': continues chain contains a cycle",
+                    task.id
+                ));
+                break;
+            }
+            cur = by_id.get(id).and_then(|t| t.continues.as_deref());
+        }
+    }
+    errors
 }
 
 pub(crate) fn validate_check(task: &Task) -> anyhow::Result<()> {
@@ -396,6 +611,7 @@ mod tests {
 
         // A flow with no skills writes no `skills:`/`skills_dirs:` line at all.
         let bare = Flow {
+            orchestration: None,
             name: "g".into(),
             cwd: None,
             permission_mode: None,
@@ -461,5 +677,112 @@ permission_modes:
             2,
             "unset task permission_mode omitted: {out}"
         );
+    }
+
+    #[test]
+    fn orchestration_round_trip_defaults_and_validation() {
+        let yaml = r#"name: f
+orchestration:
+  mode: autonomous
+  max_nodes: 7
+  max_depth: 2
+  max_review_rounds: 1
+  max_parallel: 3
+  timeout_minutes: 20
+  allowed_huskies: [reviewer]
+tasks:
+  - id: a
+    harness: echo
+    in: hi
+"#;
+        let flow: Flow = serde_yaml::from_str(yaml).unwrap();
+        let orch = flow.orchestration.as_ref().unwrap();
+        assert_eq!(orch.mode, OrchestrationMode::Autonomous);
+        assert_eq!(orch.max_nodes, Some(7));
+        assert_eq!(orch.allowed_huskies, vec!["reviewer"]);
+        let resolved = ResolvedOrchestration::from_flow(&flow);
+        assert_eq!(resolved.max_nodes, 7);
+        assert_eq!(resolved.max_depth, 2);
+        assert_eq!(resolved.max_review_rounds, 1);
+
+        let out = serde_yaml::to_string(&flow).unwrap();
+        assert!(out.contains("orchestration:"), "{out}");
+        let back: Flow = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(back.orchestration, flow.orchestration);
+
+        let mut bare = flow.clone();
+        bare.orchestration = None;
+        let bare_yaml = serde_yaml::to_string(&bare).unwrap();
+        assert!(!bare_yaml.contains("orchestration"), "{bare_yaml}");
+        let manual = ResolvedOrchestration::from_flow(&bare);
+        assert_eq!(manual.mode, OrchestrationMode::Manual);
+        assert_eq!(manual.max_nodes, DEFAULT_MAX_NODES);
+        assert_eq!(manual.max_depth, DEFAULT_MAX_DEPTH);
+        assert_eq!(manual.max_review_rounds, DEFAULT_MAX_REVIEW_ROUNDS);
+
+        for bad in [
+            "max_nodes: 0",
+            "max_parallel: 0",
+            "timeout_minutes: 0",
+            "allowed_huskies: [Bad_Name]",
+            "allowed_huskies: [reviewer, reviewer]",
+        ] {
+            let bad_yaml = format!(
+                "name: f\norchestration:\n  mode: autonomous\n  {bad}\ntasks:\n  - id: a\n    harness: echo\n    in: hi\n"
+            );
+            let bad_flow: Flow = serde_yaml::from_str(&bad_yaml).unwrap();
+            assert!(
+                !validate_orchestration(&bad_flow).is_empty(),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn relation_validation_separates_provenance_from_the_dag() {
+        let yaml = r#"name: f
+tasks:
+  - id: executor
+    harness: echo
+    in: implement
+  - id: reviewer
+    harness: echo
+    depends_on: [executor]
+    reviews: executor
+    spawned_by: executor
+    in: review
+  - id: executor-v2
+    harness: echo
+    depends_on: [reviewer]
+    continues: executor
+    in: fix
+"#;
+        let flow: Flow = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(validate_relations(&flow.tasks), Vec::<String>::new());
+        let out = serde_yaml::to_string(&flow).unwrap();
+        assert!(out.contains("spawned_by: executor"), "{out}");
+        assert!(out.contains("reviews: executor"), "{out}");
+        assert!(out.contains("continues: executor"), "{out}");
+
+        let mut missing = flow.clone();
+        missing.tasks[2].continues = Some("ghost".into());
+        assert!(validate_relations(&missing.tasks)
+            .iter()
+            .any(|e| e.contains("unknown node")));
+        let mut not_dep = flow.clone();
+        not_dep.tasks[1].depends_on.clear();
+        assert!(validate_relations(&not_dep.tasks)
+            .iter()
+            .any(|e| e.contains("must also be in depends_on")));
+        let mut cyclic = flow.clone();
+        cyclic.tasks[0].continues = Some("executor-v2".into());
+        assert!(validate_relations(&cyclic.tasks)
+            .iter()
+            .any(|e| e.contains("cycle")));
+        let mut self_review = flow.clone();
+        self_review.tasks[1].reviews = Some("reviewer".into());
+        assert!(validate_relations(&self_review.tasks)
+            .iter()
+            .any(|e| e.contains("cannot reference itself")));
     }
 }

@@ -97,8 +97,8 @@ use control::validate_task_edit;
 #[cfg(test)]
 use control::RerunReq;
 use control::{
-    answer, boot_flow, epoch_secs, patch_graph, rerun, rerun_stale, run_flow, slug, steer, stop,
-    team_context, BootReq,
+    answer, approve_action, boot_flow, epoch_secs, list_actions, patch_graph, reject_action, rerun,
+    rerun_stale, run_flow, slug, spawn_node, steer, stop, submit_verdict, team_context, BootReq,
 };
 use derby::get_derby;
 #[cfg(test)]

@@ -19,6 +19,9 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         env: BTreeMap::new(),
         args: vec![],
         timeout_secs: None,
+        spawned_by: None,
+        reviews: None,
+        continues: None,
         optional: false,
         pos: None,
         workspace: Some(Workspace::Task),
@@ -45,6 +48,9 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         env: BTreeMap::new(),
         args: vec![],
         timeout_secs: None,
+        spawned_by: None,
+        reviews: None,
+        continues: None,
         optional: false,
         pos: None,
         workspace: Some(Workspace::Task),
@@ -57,6 +63,7 @@ fn codex_task(id: &str, in_field: &str) -> Task {
 
 fn preview_flow(task: Task) -> Flow {
     Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -136,6 +143,7 @@ fn project_dir_falls_back_to_zoris_own_dir() {
 /// A two-level echo flow: a → b. Build TrackedRun + initial RunState.
 async fn tracked_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -350,6 +358,7 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             stream.into(),
         ];
         let flow = Flow {
+            orchestration: None,
             skills: vec![],
             skills_dirs: vec![],
             team_context: None,
@@ -1705,6 +1714,7 @@ echo '{"type":"turn.completed"}'
         ..Default::default()
     };
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -1773,6 +1783,7 @@ echo '{"type":"turn.completed"}'
 async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-park-two"));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -1827,6 +1838,7 @@ async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
 async fn watchdog_nudges_a_clipped_reply() {
     let dir = std::env::temp_dir().join(format!("zori-wd-clip-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -1893,6 +1905,7 @@ async fn watchdog_nudges_a_clipped_reply() {
 async fn watchdog_parks_ask_and_answer_resumes() {
     let dir = std::env::temp_dir().join(format!("zori-wd-ask-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -1976,6 +1989,7 @@ async fn watchdog_parks_ask_and_answer_resumes() {
 async fn watchdog_unattended_auto_answers() {
     let dir = std::env::temp_dir().join(format!("zori-wd-night-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2207,6 +2221,7 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2363,6 +2378,7 @@ async fn tracked_failed_attempt_records_the_reason() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2427,6 +2443,7 @@ async fn tracked_timeout_records_the_reason() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2490,6 +2507,7 @@ async fn tracked_timeout_records_the_reason() {
 async fn watchdog_ask_timeout_fails_the_node() {
     let dir = std::env::temp_dir().join(format!("zori-wd-tmo-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2544,6 +2562,7 @@ async fn watchdog_ask_timeout_fails_the_node() {
 async fn prompt_block_runs_scripted_and_feeds_dependents() {
     let dir = std::env::temp_dir().join(format!("zori-trk-prompt-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2650,6 +2669,7 @@ async fn sleeper_fixture(
         })
         .collect();
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2896,6 +2916,7 @@ async fn rerun_refuses_unfinished_deps_before_wiping_the_node() {
     // captured output first and only then died on the dep error.
     let dir = std::env::temp_dir().join(format!("zori-trk-rdep-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -2963,6 +2984,7 @@ async fn rerun_stale_holds_back_nodes_with_unfinished_deps() {
     // it with a broken prompt or silently doing nothing.
     let dir = std::env::temp_dir().join(format!("zori-trk-sdep-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -3018,6 +3040,7 @@ async fn optional_failed_dep_does_not_block_join() {
     // pre-marking a as Failed and checking b still runs.
     let dir = std::env::temp_dir().join(format!("zori-trk-opt-{}", now_secs()));
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -3110,6 +3133,7 @@ async fn chat_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter, Task)
         ..echo_task("chat", &[])
     };
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -3379,6 +3403,7 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -3581,6 +3606,7 @@ async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -3756,6 +3782,7 @@ async fn stop_node_settles_node_and_skips_dependents() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -3869,6 +3896,7 @@ async fn compare_gate_fixture(
     compare.in_field = "compare these".into();
     compare.view = Some("compare".into());
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -4130,6 +4158,7 @@ async fn derby_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
     derby.in_field = "judge these".into();
     derby.view = Some("derby".into());
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -4172,6 +4201,7 @@ async fn derby_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
     derby.in_field = "judge these".into();
     derby.view = Some("derby".into());
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -4277,5 +4307,942 @@ async fn rerun_of_a_derby_node_resets_the_fix_budget_and_transcript() {
         rounds, 2,
         "the fresh attempt gets its own bounded two fix requests"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- dynamic orchestration: spawn, verdict iterations, holds and approvals ----
+
+fn orchestrated_echo_flow(mode: crate::config::OrchestrationMode) -> Flow {
+    let mut flow = Flow {
+        orchestration: Some(crate::config::Orchestration {
+            mode,
+            max_nodes: Some(12),
+            max_depth: Some(3),
+            max_review_rounds: Some(2),
+            allowed_huskies: vec![],
+            max_parallel: None,
+            timeout_minutes: None,
+        }),
+        skills: vec![],
+        skills_dirs: vec![],
+        team_context: None,
+        watchdog: None,
+        name: "orch".into(),
+        harnesses: BTreeMap::new(),
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(10),
+        permission_mode: None,
+        max_parallel: Some(4),
+        tasks: vec![
+            echo_task("executor", &[]),
+            echo_task("deploy", &["executor"]),
+        ],
+    };
+    flow.tasks[0].in_field = "implement the feature".into();
+    flow
+}
+
+async fn orchestration_fixture(
+    dir: &std::path::Path,
+    mode: crate::config::OrchestrationMode,
+) -> (TrackedRun, Emitter) {
+    supervised_fixture(dir, orchestrated_echo_flow(mode)).await
+}
+
+fn mark_done(em: &Emitter, id: &str, output: &str) {
+    em.mutate(|st| {
+        let n = st.nodes.get_mut(id).expect(id);
+        n.status = TaskStatus::Done;
+        n.output = output.into();
+        n.session = Some(SessionRef::Echo);
+    });
+}
+
+fn reviewer_task(id: &str, target: &str) -> Task {
+    let mut reviewer = echo_task(id, &[target]);
+    reviewer.reviews = Some(target.into());
+    reviewer.in_field = format!("review {target} and submit a structured verdict");
+    reviewer
+}
+
+#[tokio::test]
+async fn autonomous_spawn_and_verdict_build_versioned_iteration_chain() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-auto"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Autonomous).await;
+    mark_done(&em, "executor", "implementation v1");
+
+    let spawn = tr
+        .orchestrated_spawn(
+            &em,
+            OrchestrationCaller::Agent {
+                node_id: "executor",
+            },
+            reviewer_task("reviewer", "executor"),
+            Some("independent review".into()),
+        )
+        .expect("autonomous spawn commits");
+    assert_eq!(spawn.added, vec!["reviewer"]);
+    assert_eq!(spawn.depth, 1);
+    assert_eq!(spawn.held_downstream, vec!["deploy"]);
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["reviewer"].depth, 1);
+    assert_eq!(snap.nodes["reviewer"].review_round, 1);
+    assert_eq!(
+        snap.nodes["reviewer"].spawned_by.as_deref(),
+        Some("executor")
+    );
+    assert_eq!(snap.nodes["reviewer"].reviews.as_deref(), Some("executor"));
+    assert!(
+        snap.nodes["deploy"]
+            .depends_on
+            .iter()
+            .any(|d| d == "reviewer"),
+        "deploy is rewired behind the reviewer: {:?}",
+        snap.nodes["deploy"].depends_on
+    );
+
+    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Running);
+    let outcome = tr
+        .submit_verdict(
+            &em,
+            "reviewer",
+            None,
+            crate::state::VerdictKind::ChangesRequested,
+            Some("one high finding".into()),
+            vec![crate::state::ReviewFinding {
+                severity: crate::state::FindingSeverity::High,
+                message: "close the EOF race".into(),
+                file: Some("src/runner/acp.rs".into()),
+                line: Some(214),
+            }],
+            None,
+            OrchestrationCaller::Agent {
+                node_id: "reviewer",
+            },
+        )
+        .expect("changes_requested spawns the next iteration");
+    assert_eq!(outcome.spawned_nodes, vec!["executor-v2", "reviewer-v2"]);
+    assert!(!outcome.escalated);
+
+    let snap = em.snapshot();
+    for old in ["executor", "reviewer"] {
+        assert_eq!(
+            snap.nodes[old].iteration,
+            Some(1),
+            "{old} is versioned as v1"
+        );
+    }
+    assert_eq!(snap.nodes["executor-v2"].iteration, Some(2));
+    assert_eq!(
+        snap.nodes["executor-v2"].continues.as_deref(),
+        Some("executor")
+    );
+    assert_eq!(snap.nodes["executor-v2"].depends_on, vec!["reviewer"]);
+    assert_eq!(snap.nodes["reviewer-v2"].iteration, Some(2));
+    assert_eq!(
+        snap.nodes["reviewer-v2"].continues.as_deref(),
+        Some("reviewer")
+    );
+    assert_eq!(
+        snap.nodes["reviewer-v2"].reviews.as_deref(),
+        Some("executor-v2")
+    );
+    assert_eq!(snap.nodes["reviewer-v2"].review_round, 2);
+    for id in ["reviewer", "executor-v2", "reviewer-v2"] {
+        assert!(
+            tr.task(id).unwrap().skills.iter().any(|s| s == "zori-team"),
+            "dynamic orchestration node {id} carries the teamwork skill"
+        );
+    }
+    assert_eq!(
+        snap.nodes["reviewer"]
+            .review_verdict
+            .as_ref()
+            .unwrap()
+            .spawned_nodes,
+        outcome.spawned_nodes
+    );
+
+    let deploy_deps = &snap.nodes["deploy"].depends_on;
+    assert!(
+        deploy_deps.iter().any(|d| d == "executor-v2"),
+        "{deploy_deps:?}"
+    );
+    assert!(
+        deploy_deps.iter().any(|d| d == "reviewer-v2"),
+        "{deploy_deps:?}"
+    );
+    assert!(
+        !deploy_deps.iter().any(|d| d == "reviewer"),
+        "{deploy_deps:?}"
+    );
+    assert!(
+        !deploy_deps.iter().any(|d| d == "executor"),
+        "{deploy_deps:?}"
+    );
+    let pos = |id: &str| {
+        snap.levels
+            .iter()
+            .position(|level| level.iter().any(|x| x == id))
+            .unwrap()
+    };
+    assert!(pos("executor") < pos("reviewer"));
+    assert!(pos("reviewer") < pos("executor-v2"));
+    assert!(pos("executor-v2") < pos("reviewer-v2"));
+    assert!(pos("reviewer-v2") < pos("deploy"));
+    assert!(!tr.is_held_by_orchestration(&snap, "deploy"));
+
+    // Iteration continuation chooses `Continue`, not `Resume`: the execution
+    // layer will build a fresh worktree and apply upstream patches while still
+    // resuming the previous session handle.
+    let continued_task = tr.task("executor-v2").unwrap();
+    match tr.initial_mode_for_task(&em, &continued_task) {
+        ExecMode::Continue {
+            source_node,
+            session,
+            ..
+        } => {
+            assert_eq!(source_node, "executor");
+            assert!(matches!(session, SessionRef::Echo));
+        }
+        _ => panic!("executor-v2 must continue executor's session"),
+    }
+    let fallback = tr.continue_fallback_mode(
+        &em,
+        &continued_task,
+        &ExecMode::Continue {
+            source_node: "executor".into(),
+            session: SessionRef::Echo,
+            outputs: HashMap::new(),
+            operator_context: None,
+        },
+    );
+    match fallback {
+        ExecMode::FirstRun {
+            operator_context, ..
+        } => {
+            let context = operator_context.expect("fallback carries prior context");
+            assert!(context.contains("# Original task from the first iteration"));
+            assert!(context.contains("implement the feature"));
+            assert!(context.contains("# Previous iteration (executor)"));
+            assert!(context.contains("implementation v1"));
+        }
+        _ => panic!("fallback must be a fresh first run"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn verdict_requires_done_target_and_is_idempotent() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-idem"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Autonomous).await;
+    let spawn = tr
+        .orchestrated_spawn(
+            &em,
+            OrchestrationCaller::Agent {
+                node_id: "executor",
+            },
+            reviewer_task("reviewer", "executor"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(spawn.added, vec!["reviewer"]);
+    let err = tr
+        .submit_verdict(
+            &em,
+            "reviewer",
+            None,
+            crate::state::VerdictKind::Approved,
+            None,
+            vec![],
+            None,
+            OrchestrationCaller::Agent {
+                node_id: "reviewer",
+            },
+        )
+        .unwrap_err();
+    assert!(err.contains("not done"), "{err}");
+
+    mark_done(&em, "executor", "implementation v1");
+    tr.submit_verdict(
+        &em,
+        "reviewer",
+        None,
+        crate::state::VerdictKind::Approved,
+        Some("looks good".into()),
+        vec![],
+        None,
+        OrchestrationCaller::Agent {
+            node_id: "reviewer",
+        },
+    )
+    .unwrap();
+    let second = tr
+        .submit_verdict(
+            &em,
+            "reviewer",
+            None,
+            crate::state::VerdictKind::Approved,
+            Some("duplicate".into()),
+            vec![],
+            None,
+            OrchestrationCaller::Agent {
+                node_id: "reviewer",
+            },
+        )
+        .unwrap_err();
+    assert!(second.contains("already submitted"), "{second}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn assisted_spawn_waits_for_operator_then_commits_and_rewires() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-assisted"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Assisted).await;
+    mark_done(&em, "executor", "implementation v1");
+    let outcome = tr
+        .orchestrated_spawn(
+            &em,
+            OrchestrationCaller::Agent {
+                node_id: "executor",
+            },
+            reviewer_task("reviewer", "executor"),
+            Some("please review".into()),
+        )
+        .expect("assisted spawn is queued");
+    assert!(outcome.added.is_empty());
+    let action = outcome.action.expect("pending spawn action");
+    assert_eq!(action.id, "act-1");
+    let snap = em.snapshot();
+    assert!(!snap.nodes.contains_key("reviewer"));
+    assert!(tr.is_held_by_orchestration(&snap, "deploy"));
+
+    let approved = tr
+        .approve_action(&em, "act-1", None, None)
+        .expect("operator approval");
+    assert_eq!(approved.added, vec!["reviewer"]);
+    let snap = em.snapshot();
+    assert!(snap.nodes.contains_key("reviewer"));
+    assert!(snap.nodes["deploy"]
+        .depends_on
+        .iter()
+        .any(|d| d == "reviewer"));
+    assert!(!tr.is_held_by_orchestration(&snap, "deploy"));
+    assert_eq!(
+        snap.pending_actions[0].status,
+        crate::state::PendingActionStatus::Approved
+    );
+    assert!(tr
+        .approve_action(&em, "act-1", None, None)
+        .unwrap_err()
+        .contains("already resolved"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn assisted_rejecting_spawn_accepts_current_branch() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-reject"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Assisted).await;
+    mark_done(&em, "executor", "implementation v1");
+    let outcome = tr
+        .orchestrated_spawn(
+            &em,
+            OrchestrationCaller::Agent {
+                node_id: "executor",
+            },
+            reviewer_task("reviewer", "executor"),
+            None,
+        )
+        .unwrap();
+    assert!(outcome.action.is_some());
+    tr.reject_action(&em, "act-1", Some("current implementation accepted"))
+        .expect("operator rejection");
+    let snap = em.snapshot();
+    assert!(!snap.nodes.contains_key("reviewer"));
+    assert!(!tr.is_held_by_orchestration(&snap, "deploy"));
+    assert_eq!(
+        snap.pending_actions[0].status,
+        crate::state::PendingActionStatus::Rejected
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn assisted_feedback_iteration_commits_v2_pair_on_approval() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-fb-assisted"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Assisted).await;
+    mark_done(&em, "executor", "implementation v1");
+    // The operator directly commits the initial reviewer; only the agent's
+    // iteration mutation needs approval in this test.
+    tr.orchestrated_spawn(
+        &em,
+        OrchestrationCaller::Operator,
+        reviewer_task("reviewer", "executor"),
+        None,
+    )
+    .unwrap();
+    let outcome = tr
+        .submit_verdict(
+            &em,
+            "reviewer",
+            None,
+            crate::state::VerdictKind::ChangesRequested,
+            Some("needs work".into()),
+            vec![],
+            None,
+            OrchestrationCaller::Agent {
+                node_id: "reviewer",
+            },
+        )
+        .expect("feedback action queued");
+    assert!(outcome.added.is_empty());
+    assert!(outcome.action.is_some());
+    let snap = em.snapshot();
+    assert!(!snap.nodes.contains_key("executor-v2"));
+    assert!(tr.is_held_by_orchestration(&snap, "deploy"));
+
+    // Restart recovery marks every non-terminal node Stale. Approval must
+    // still perform the same atomic rewiring a live pending node would get.
+    em.mutate(|st| {
+        let n = st.nodes.get_mut("deploy").unwrap();
+        n.status = TaskStatus::Stale;
+        n.recovered_at = Some(now_secs());
+    });
+    let approved = tr
+        .approve_action(&em, "act-1", None, None)
+        .expect("approve iteration");
+    assert_eq!(approved.added, vec!["executor-v2", "reviewer-v2"]);
+    let snap = em.snapshot();
+    assert!(snap.nodes.contains_key("executor-v2"));
+    assert!(snap.nodes.contains_key("reviewer-v2"));
+    assert_eq!(
+        snap.nodes["reviewer"]
+            .review_verdict
+            .as_ref()
+            .unwrap()
+            .spawned_nodes,
+        approved.added
+    );
+    assert!(!tr.is_held_by_orchestration(&snap, "deploy"));
+    assert!(snap.nodes["deploy"]
+        .depends_on
+        .iter()
+        .any(|d| d == "reviewer-v2"));
+    assert!(snap.nodes["deploy"]
+        .depends_on
+        .iter()
+        .any(|d| d == "executor-v2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn assisted_approval_can_rewire_restart_stale_downstream() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-stale-approve"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Assisted).await;
+    mark_done(&em, "executor", "implementation v1");
+    let outcome = tr
+        .orchestrated_spawn(
+            &em,
+            OrchestrationCaller::Agent {
+                node_id: "executor",
+            },
+            reviewer_task("reviewer", "executor"),
+            None,
+        )
+        .unwrap();
+    assert!(outcome.action.is_some());
+    // A console restart honestly marks every non-terminal node Stale. The
+    // surviving operator action must still be committable afterwards; without
+    // that, restart recovery would strand assisted approvals forever.
+    em.mutate(|st| {
+        let n = st.nodes.get_mut("deploy").unwrap();
+        n.status = TaskStatus::Stale;
+        n.recovered_at = Some(now_secs());
+    });
+    let approved = tr
+        .approve_action(&em, "act-1", None, None)
+        .expect("stale downstream may be rewired after restart recovery");
+    assert_eq!(approved.added, vec!["reviewer"]);
+    let snap = em.snapshot();
+    assert!(snap.nodes["deploy"]
+        .depends_on
+        .iter()
+        .any(|d| d == "reviewer"));
+    assert_eq!(snap.nodes["deploy"].status, TaskStatus::Stale);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn continuation_resume_failure_falls_back_to_self_contained_first_run() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-continue-fallback"));
+    let log_dir = dir.join("prompts");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let script_path = dir.join("flaky-claude.sh");
+    let script = r#"#!/bin/sh
+prompt=$(cat)
+mkdir -p __LOGDIR__
+n=$(ls __LOGDIR__/prompt-* 2>/dev/null | wc -l)
+n=$((n + 1))
+printf '%s' "$prompt" > "__LOGDIR__/prompt-$n"
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-v1"}'
+case " $* " in
+  *' --resume '*)
+    printf '%s\n' '{"type":"assistant","session_id":"claude-v1","message":{"content":[{"type":"text","text":"partial resume output"}]}}'
+    exit 1
+    ;;
+esac
+case "$prompt" in
+  *'# Original task from the first iteration'*'# Previous iteration (executor)'*)
+    result='fallback completed'
+    ;;
+  *)
+    result='iteration output'
+    ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"claude-v1"}\n' "$result"
+"#;
+    std::fs::write(
+        &script_path,
+        script.replace("__LOGDIR__", &log_dir.display().to_string()),
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+name: continue-fallback
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 8
+harnesses:
+  claude:
+    command: [sh, {script}]
+tasks:
+  - {{id: executor, harness: claude, in: implement the original assignment, workspace: task}}
+  - {{id: reviewer, harness: echo, in: review, depends_on: [executor], reviews: executor, workspace: task}}
+  - {{id: executor-v2, harness: claude, in: fix the review findings, depends_on: [reviewer], continues: executor, workspace: task}}
+"#,
+        script = script_path.display()
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let snap = em.snapshot();
+    assert_eq!(
+        snap.nodes["executor-v2"].status,
+        TaskStatus::Done,
+        "stderr: {}",
+        snap.nodes["executor-v2"].stderr
+    );
+    assert_eq!(snap.nodes["executor-v2"].output, "fallback completed");
+    assert!(snap.nodes["executor-v2"].turns.iter().any(|t| {
+        t.role == Role::System && t.text.contains("session resume from 'executor' failed")
+    }));
+    let fallback_prompt = std::fs::read_to_string(log_dir.join("prompt-3"))
+        .expect("first run, broken resume, then fallback prompt");
+    assert!(fallback_prompt.contains("implement the original assignment"));
+    assert!(fallback_prompt.contains("# Previous iteration (executor)"));
+    assert!(fallback_prompt.contains("iteration output"));
+    assert!(fallback_prompt.contains("fix the review findings"));
+    assert_eq!(snap.nodes["executor"].output, "iteration output");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn continuation_fallback_is_used_exactly_once() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-continue-fallback-once"));
+    let log_dir = dir.join("prompts");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let script_path = dir.join("fallback-once-claude.sh");
+    let script = r#"#!/bin/sh
+prompt=$(cat)
+mkdir -p __LOGDIR__
+n=$(ls __LOGDIR__/prompt-* 2>/dev/null | wc -l)
+n=$((n + 1))
+printf '%s' "$prompt" > "__LOGDIR__/prompt-$n"
+printf '%s
+' '{"type":"system","subtype":"init","session_id":"claude-v1"}'
+case " $* " in
+  *' --resume '*)
+    printf '%s
+' '{"type":"assistant","session_id":"claude-v1","message":{"content":[{"type":"text","text":"partial resume output"}]}}'
+    exit 1
+    ;;
+esac
+case "$prompt" in
+  *'# Original task from the first iteration'*)
+    if [ "$n" -eq 3 ]; then
+      printf '%s
+' '{"type":"assistant","session_id":"claude-v1","message":{"content":[{"type":"text","text":"fallback attempt failed"}]}}'
+      exit 1
+    fi
+    result='later fallback unexpectedly succeeded'
+    ;;
+  *)
+    result='iteration output'
+    ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"claude-v1"}
+' "$result"
+"#;
+    std::fs::write(
+        &script_path,
+        script.replace("__LOGDIR__", &log_dir.display().to_string()),
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+name: continue-fallback-once
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 8
+harnesses:
+  claude:
+    command: [sh, {script}]
+tasks:
+  - {{id: executor, harness: claude, in: implement the original assignment, workspace: task}}
+  - {{id: reviewer, harness: echo, in: review, depends_on: [executor], reviews: executor, workspace: task}}
+  - {{id: executor-v2, harness: claude, in: fix the review findings, depends_on: [reviewer], continues: executor, workspace: task}}
+"#,
+        script = script_path.display()
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["executor-v2"].status, TaskStatus::Failed);
+    assert!(log_dir.join("prompt-3").exists(), "first fallback ran");
+    assert!(
+        !log_dir.join("prompt-4").exists(),
+        "a failed fallback must not be reinterpreted as another broken resume"
+    );
+    let fallback_notes = snap.nodes["executor-v2"]
+        .turns
+        .iter()
+        .filter(|t| {
+            t.role == Role::System && t.text.contains("session resume from 'executor' failed")
+        })
+        .count();
+    assert_eq!(fallback_notes, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn autonomous_iteration_chains_worktree_delta_patches_without_conflicts() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-worktree"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(init.success(), "git init failed");
+    std::fs::write(dir.join("file.txt"), "base\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "file.txt"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Zori Test",
+            "-c",
+            "user.email=zori-test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let script_path = dir.join("writer.sh");
+    std::fs::write(
+        &script_path,
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+case "$ZORI_NODE_ID" in
+  executor)
+    grep -q '^base$' file.txt
+    printf 'v1\n' >> file.txt
+    printf 'executor v1 done\n'
+    ;;
+  executor-v2)
+    grep -q '^base$' file.txt
+    grep -q '^v1$' file.txt
+    printf 'v2\n' >> file.txt
+    printf 'executor v2 done\n'
+    ;;
+  reviewer|reviewer-v2)
+    printf 'review done\n'
+    ;;
+  deploy)
+    grep -q '^base$' file.txt
+    grep -q '^v1$' file.txt
+    grep -q '^v2$' file.txt
+    printf 'deploy sees cumulative patch\n'
+    ;;
+  *)
+    printf 'unexpected node\n'
+    exit 42
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+name: orchestrated-worktrees
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+orchestration: {{mode: autonomous, max_nodes: 8, max_depth: 2, max_review_rounds: 2}}
+harnesses:
+  writer:
+    command: [sh, "{script}"]
+    prompt_via: stdin
+    transcript_chat: true
+tasks:
+  - {{id: executor, harness: writer, in: implement v1}}
+  - {{id: deploy, harness: writer, in: deploy accepted work, depends_on: [executor]}}
+"#,
+        script = script_path.display()
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+
+    tr.launch(&em, "executor").await;
+    assert_eq!(em.snapshot().nodes["executor"].status, TaskStatus::Done);
+    let mut reviewer = tr.task("executor").unwrap();
+    reviewer.id = "reviewer".into();
+    reviewer.depends_on = vec!["executor".into()];
+    reviewer.reviews = Some("executor".into());
+    reviewer.in_field = "review executor".into();
+    let spawn = tr
+        .orchestrated_spawn(
+            &em,
+            OrchestrationCaller::Agent {
+                node_id: "executor",
+            },
+            reviewer,
+            None,
+        )
+        .expect("spawn reviewer");
+    assert_eq!(spawn.added, vec!["reviewer"]);
+    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Running);
+    let outcome = tr
+        .submit_verdict(
+            &em,
+            "reviewer",
+            None,
+            crate::state::VerdictKind::ChangesRequested,
+            Some("add the missing second line".into()),
+            vec![],
+            None,
+            OrchestrationCaller::Agent {
+                node_id: "reviewer",
+            },
+        )
+        .expect("iteration spawned");
+    assert_eq!(outcome.spawned_nodes, vec!["executor-v2", "reviewer-v2"]);
+    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Done);
+
+    tr.launch(&em, "executor-v2").await;
+    let snap = em.snapshot();
+    assert_eq!(
+        snap.nodes["executor-v2"].status,
+        TaskStatus::Done,
+        "stderr: {}",
+        snap.nodes["executor-v2"].stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("run/worktrees/executor/file.txt")).unwrap(),
+        "base\nv1\n",
+        "the first iteration worktree remains untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            dir.join("run/worktrees")
+                .join(artifacts::sanitize_component("executor-v2"))
+                .join("file.txt"),
+        )
+        .unwrap(),
+        "base\nv1\nv2\n",
+        "the continuation worktree starts from the v1 patch and adds v2"
+    );
+
+    tr.submit_verdict(
+        &em,
+        "reviewer-v2",
+        None,
+        crate::state::VerdictKind::Approved,
+        Some("v2 satisfies the findings".into()),
+        vec![],
+        None,
+        OrchestrationCaller::Agent {
+            node_id: "reviewer-v2",
+        },
+    )
+    .expect("approve v2");
+    tr.launch(&em, "reviewer-v2").await;
+    tr.launch(&em, "deploy").await;
+    let snap = em.snapshot();
+    assert_eq!(
+        snap.nodes["deploy"].status,
+        TaskStatus::Done,
+        "stderr: {}",
+        snap.nodes["deploy"].stderr
+    );
+    assert_eq!(
+        snap.nodes["deploy"].output,
+        "deploy sees cumulative patch\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("run/worktrees/deploy/file.txt")).unwrap(),
+        "base\nv1\nv2\n",
+        "deploy receives the ordered cumulative v1+v2 delta chain"
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn review_round_limit_escalates_and_continue_resolution_unblocks() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-limit"));
+    // Zero automatic fix rounds: the first changes-requested verdict goes to
+    // the operator rather than creating executor-v2/reviewer-v2.
+    // (The orchestration object is immutable input at boot, so build the small
+    // fixture directly here.)
+    let mut flow = orchestrated_echo_flow(crate::config::OrchestrationMode::Autonomous);
+    flow.orchestration.as_mut().unwrap().max_review_rounds = Some(0);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    mark_done(&em, "executor", "implementation v1");
+    tr.orchestrated_spawn(
+        &em,
+        OrchestrationCaller::Operator,
+        reviewer_task("reviewer", "executor"),
+        None,
+    )
+    .unwrap();
+    let outcome = tr
+        .submit_verdict(
+            &em,
+            "reviewer",
+            None,
+            crate::state::VerdictKind::ChangesRequested,
+            Some("still broken".into()),
+            vec![],
+            None,
+            OrchestrationCaller::Agent {
+                node_id: "reviewer",
+            },
+        )
+        .unwrap();
+    assert!(outcome.escalated);
+    assert!(outcome.added.is_empty());
+    let snap = em.snapshot();
+    assert!(matches!(
+        snap.pending_actions[0].payload,
+        crate::state::PendingActionKind::ReviewEscalation { .. }
+    ));
+    assert!(tr.is_held_by_orchestration(&snap, "deploy"));
+
+    let approved = tr
+        .approve_action(&em, "act-1", Some("continue_downstream"), None)
+        .expect("continue downstream");
+    assert!(approved.added.is_empty());
+    let snap = em.snapshot();
+    assert!(!snap.nodes.contains_key("executor-v2"));
+    assert!(!tr.is_held_by_orchestration(&snap, "deploy"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn autonomous_spawn_rejects_a_second_active_formal_reviewer_for_same_target() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-duplicate"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: duplicate-reviewer
+orchestration: {mode: autonomous, max_nodes: 8, max_depth: 2}
+tasks:
+  - {id: executor, harness: echo, in: implement}
+  - {id: deploy, harness: echo, in: deploy, depends_on: [executor]}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let reviewer = |id: &str| {
+        let mut task = tr.task("executor").unwrap();
+        task.id = id.into();
+        task.depends_on = vec!["executor".into()];
+        task.reviews = Some("executor".into());
+        task
+    };
+    tr.orchestrated_spawn(
+        &em,
+        OrchestrationCaller::Agent {
+            node_id: "executor",
+        },
+        reviewer("reviewer"),
+        None,
+    )
+    .expect("first active reviewer");
+    let err = tr
+        .orchestrated_spawn(
+            &em,
+            OrchestrationCaller::Agent {
+                node_id: "executor",
+            },
+            reviewer("reviewer-2"),
+            None,
+        )
+        .expect_err("second active reviewer is a conflict");
+    assert!(
+        err.contains("active reviewer for 'executor' already exists"),
+        "unexpected error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn review_gate_nudges_once_then_escalates_missing_verdict() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-gate"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Autonomous).await;
+    mark_done(&em, "executor", "implementation v1");
+    tr.orchestrated_spawn(
+        &em,
+        OrchestrationCaller::Operator,
+        reviewer_task("reviewer", "executor"),
+        None,
+    )
+    .unwrap();
+    em.mutate(|st| {
+        let n = st.nodes.get_mut("reviewer").unwrap();
+        n.status = TaskStatus::Done;
+        n.session = Some(SessionRef::Echo);
+    });
+    let task = tr.task("reviewer").unwrap();
+    match tr.review_gate(&em, &task, TaskStatus::Done, false) {
+        super::orchestration::ReviewGate::Nudge(ExecMode::Resume(_, text)) => {
+            assert!(text.contains("zori verdict approve"));
+        }
+        _ => panic!("first missing verdict should produce a same-session nudge"),
+    }
+    assert!(em.snapshot().pending_actions.is_empty());
+    match tr.review_gate(&em, &task, TaskStatus::Done, true) {
+        super::orchestration::ReviewGate::Escalated => {}
+        _ => panic!("second missing verdict should escalate"),
+    }
+    let snap = em.snapshot();
+    assert_eq!(snap.pending_actions.len(), 1);
+    assert!(matches!(
+        snap.pending_actions[0].payload,
+        crate::state::PendingActionKind::ReviewEscalation { .. }
+    ));
+    assert!(tr.is_held_by_orchestration(&snap, "deploy"));
     let _ = std::fs::remove_dir_all(&dir);
 }

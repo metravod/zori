@@ -78,6 +78,9 @@ fn plain_task(id: &str) -> Task {
         env: BTreeMap::new(),
         args: vec![],
         timeout_secs: None,
+        spawned_by: None,
+        reviews: None,
+        continues: None,
         optional: false,
         pos: None,
         workspace: Some(Workspace::Task),
@@ -86,6 +89,33 @@ fn plain_task(id: &str) -> Task {
         chat: None,
         team_context: None,
     }
+}
+
+#[test]
+fn effective_permission_mode_matches_execution_precedence() {
+    let mut flow = sh_flow("perm-precedence", "caller", "true");
+    flow.permission_mode = Some(PermissionMode::Plan);
+    let mut task = plain_task("caller");
+    task.harness = "opencode".into();
+    task.args = vec!["--auto=false".to_string()];
+    assert_eq!(
+        effective_permission_mode(&flow, &task),
+        Some(PermissionMode::Default),
+        "legacy --auto=false sits between the explicit task mode and flow default"
+    );
+    task.permission_mode = Some(PermissionMode::AcceptEdits);
+    assert_eq!(
+        effective_permission_mode(&flow, &task),
+        Some(PermissionMode::AcceptEdits),
+        "an explicit semantic task mode wins over legacy args"
+    );
+    task.permission_mode = None;
+    task.args.clear();
+    assert_eq!(
+        effective_permission_mode(&flow, &task),
+        Some(PermissionMode::Plan),
+        "the flow default is the final configured fallback"
+    );
 }
 
 /// A flow of one `sh` task running `script`, prompt fed via stdin.
@@ -100,6 +130,7 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
         },
     );
     Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -123,6 +154,9 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
             chat: None,
             out: None,
             depends_on: vec![],
+            spawned_by: None,
+            reviews: None,
+            continues: None,
             optional: false,
             pos: None,
             workspace: Some(Workspace::Task),
@@ -507,6 +541,7 @@ async fn prompt_block_feeds_a_child_process() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -575,6 +610,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
         );
     }
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -599,6 +635,9 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -622,6 +661,9 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 chat: None,
                 out: None,
                 depends_on: vec!["writer".to_string()],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -696,6 +738,7 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
         },
     );
     Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -722,6 +765,9 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
             chat: None,
             out: None,
             depends_on: vec![],
+            spawned_by: None,
+            reviews: None,
+            continues: None,
             optional: false,
             pos: None,
             workspace: Some(Workspace::Task),
@@ -1082,6 +1128,7 @@ async fn happy_path_captures_output_for_downstream() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -1106,6 +1153,9 @@ async fn happy_path_captures_output_for_downstream() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -1129,6 +1179,9 @@ async fn happy_path_captures_output_for_downstream() {
                 chat: None,
                 out: None,
                 depends_on: vec!["a".to_string()],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -1186,6 +1239,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -1210,6 +1264,9 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: true,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -1233,6 +1290,9 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 chat: None,
                 out: None,
                 depends_on: vec!["a".to_string()],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -1326,6 +1386,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
         },
     );
     let flow = Flow {
+        orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
         team_context: None,
@@ -1350,6 +1411,9 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -1373,6 +1437,9 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 chat: None,
                 out: None,
                 depends_on: vec!["a".to_string()],
+                spawned_by: None,
+                reviews: None,
+                continues: None,
                 optional: false,
                 pos: None,
                 workspace: Some(Workspace::Task),
@@ -1691,6 +1758,9 @@ esac
     flow.tasks = vec![
         a.clone(),
         Task {
+            spawned_by: None,
+            reviews: None,
+            continues: None,
             optional: true,
             ..worker("b", "b", &[])
         },

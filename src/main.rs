@@ -148,6 +148,88 @@ enum Command {
         #[command(subcommand)]
         action: NodeCommand,
     },
+    /// Dynamically spawn a node through the scoped orchestration endpoint (uses ZORI_RUN_ID).
+    Spawn {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+        /// Explicit node id (server generates one when omitted).
+        #[arg(long)]
+        id: Option<String>,
+        /// Fleet Husky preset name.
+        #[arg(long)]
+        husky: Option<String>,
+        /// Harness id (optional when --husky provides one).
+        #[arg(long)]
+        harness: Option<String>,
+        /// Per-run model override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Task prompt text.
+        #[arg(long)]
+        task: Option<String>,
+        /// Read the task prompt from a file.
+        #[arg(long)]
+        task_file: Option<PathBuf>,
+        /// Expected deliverable description.
+        #[arg(long)]
+        out: Option<String>,
+        /// Upstream dependency node id (repeatable; `self` means the calling node).
+        #[arg(long = "after")]
+        after: Vec<String>,
+        /// Formal review target node (`self` means the calling node).
+        #[arg(long)]
+        reviews: Option<String>,
+        /// Attach a skill by name (repeatable).
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        /// Permission mode for the spawned agent.
+        #[arg(long, value_parser = parse_permission_mode)]
+        permission_mode: Option<zori::config::PermissionMode>,
+        /// Human-readable reason shown to the operator in assisted mode.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Submit a structured review verdict (the canonical reviewer interface).
+    Verdict {
+        #[command(flatten)]
+        conn: ConnArgs,
+        #[command(subcommand)]
+        action: VerdictCommand,
+    },
+    /// Ergonomic review feedback shorthand over the verdict endpoint.
+    Feedback {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Target node receiving the feedback.
+        target: String,
+        /// Primary feedback message.
+        #[arg(long)]
+        message: String,
+        /// Verdict kind.
+        #[arg(long, default_value = "changes_requested", value_parser = ["approved", "changes_requested", "blocked"])]
+        verdict: String,
+        /// Severity of the primary finding.
+        #[arg(long, default_value = "high", value_parser = ["blocker", "high", "medium", "low", "info"])]
+        severity: String,
+        /// File for the primary finding.
+        #[arg(long)]
+        file: Option<String>,
+        /// Line for the primary finding.
+        #[arg(long)]
+        line: Option<u32>,
+        /// Additional finding (`sev:msg` or `sev:file:line:msg`; repeatable).
+        #[arg(long = "finding")]
+        findings: Vec<String>,
+        /// Additional findings as JSON array, `@file`, or `-` for stdin.
+        #[arg(long)]
+        findings_json: Option<String>,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
     /// Show the current agent node's identity and runtime context (uses ZORI_RUN_ID / ZORI_NODE_ID).
     Whoami {
         #[command(flatten)]
@@ -247,6 +329,34 @@ enum RunsCommand {
         /// Run id.
         run_id: String,
     },
+    /// List orchestration actions awaiting or already resolved by the operator.
+    Actions {
+        /// Run id.
+        run_id: String,
+    },
+    /// Approve a pending orchestration action.
+    Approve {
+        /// Run id.
+        run_id: String,
+        /// Pending action id (act-N).
+        action_id: String,
+        /// Escalation resolution.
+        #[arg(long, value_parser = ["continue_downstream", "spawn_extra_round"])]
+        resolution: Option<String>,
+        /// Operator note recorded with the decision.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Reject a pending orchestration action.
+    Reject {
+        /// Run id.
+        run_id: String,
+        /// Pending action id (act-N).
+        action_id: String,
+        /// Reason recorded with the rejection.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -344,6 +454,70 @@ enum NodeCommand {
         #[arg(long)]
         out: Option<String>,
     },
+}
+
+#[derive(Args, Clone, Default)]
+struct VerdictCliArgs {
+    /// Target node; optional for a formal reviewer with a configured target.
+    #[arg(long)]
+    target: Option<String>,
+    /// Human-readable verdict summary.
+    #[arg(long)]
+    summary: Option<String>,
+    /// Finding (`sev:msg` or `sev:file:line:msg`; repeatable).
+    #[arg(long = "finding")]
+    findings: Vec<String>,
+    /// Findings as a JSON array, `@file`, or `-` for stdin.
+    #[arg(long)]
+    findings_json: Option<String>,
+    /// Additional instruction for the next implementation iteration.
+    #[arg(long)]
+    next_task: Option<String>,
+    /// Override ZORI_RUN_ID.
+    #[arg(long = "run")]
+    run_id: Option<String>,
+}
+
+impl From<VerdictCliArgs> for cli_runtime::VerdictArgs {
+    fn from(v: VerdictCliArgs) -> Self {
+        Self {
+            run_id: v.run_id,
+            target: v.target,
+            summary: v.summary,
+            findings: v.findings,
+            findings_json: v.findings_json,
+            next_task: v.next_task,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum VerdictCommand {
+    /// Accept the reviewed work.
+    Approve {
+        #[command(flatten)]
+        args: VerdictCliArgs,
+    },
+    /// Request another implementation iteration.
+    RequestChanges {
+        #[command(flatten)]
+        args: VerdictCliArgs,
+    },
+    /// Report that the reviewed branch cannot proceed.
+    Blocked {
+        #[command(flatten)]
+        args: VerdictCliArgs,
+    },
+}
+
+fn parse_permission_mode(s: &str) -> Result<zori::config::PermissionMode, String> {
+    match s {
+        "bypass" => Ok(zori::config::PermissionMode::Bypass),
+        "accept-edits" => Ok(zori::config::PermissionMode::AcceptEdits),
+        "plan" => Ok(zori::config::PermissionMode::Plan),
+        "default" => Ok(zori::config::PermissionMode::Default),
+        _ => Err("expected bypass, accept-edits, plan or default".to_string()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -548,6 +722,15 @@ async fn real() -> Result<()> {
 
             zori::husky::expand(&mut flow).map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
             zori::ui::validate_harness_presence(&flow)?;
+            if flow
+                .orchestration
+                .as_ref()
+                .is_some_and(|o| o.mode != zori::config::OrchestrationMode::Manual)
+            {
+                eprintln!(
+                    "warning: dynamic orchestration requires the control plane (`zori ui`); `zori run` will execute only the static graph"
+                );
+            }
             let plan = runner::plan(&flow)?;
             let interactive = io::stdin().is_terminal();
             if dry_run {
@@ -619,6 +802,34 @@ async fn real() -> Result<()> {
                     Ok(())
                 }
                 RunsCommand::Stop { run_id } => cli_runtime::cmd_runs_stop(&opts, &run_id),
+                RunsCommand::Actions { run_id } => cli_runtime::cmd_runs_actions(&opts, &run_id),
+                RunsCommand::Approve {
+                    run_id,
+                    action_id,
+                    resolution,
+                    note,
+                } => cli_runtime::cmd_runs_action_decision(
+                    &opts,
+                    &run_id,
+                    &action_id,
+                    true,
+                    resolution.as_deref(),
+                    note.as_deref(),
+                    None,
+                ),
+                RunsCommand::Reject {
+                    run_id,
+                    action_id,
+                    reason,
+                } => cli_runtime::cmd_runs_action_decision(
+                    &opts,
+                    &run_id,
+                    &action_id,
+                    false,
+                    None,
+                    None,
+                    reason.as_deref(),
+                ),
             }
         }
         Command::Wait {
@@ -691,6 +902,82 @@ async fn real() -> Result<()> {
                     },
                 ),
             }
+        }
+        Command::Spawn {
+            conn,
+            run_id,
+            id,
+            husky,
+            harness,
+            model,
+            task,
+            task_file,
+            out,
+            after,
+            reviews,
+            skills,
+            permission_mode,
+            reason,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_spawn(
+                &opts,
+                cli_runtime::SpawnArgs {
+                    run_id,
+                    id,
+                    husky,
+                    harness,
+                    model,
+                    task,
+                    task_file,
+                    out,
+                    after,
+                    reviews,
+                    skills,
+                    permission_mode: permission_mode.map(|m| m.as_str().to_string()),
+                    reason,
+                },
+            )
+        }
+        Command::Verdict { conn, action } => {
+            let opts: RuntimeOpts = conn.into();
+            let (kind, args) = match action {
+                VerdictCommand::Approve { args } => ("approved", args),
+                VerdictCommand::RequestChanges { args } => ("changes_requested", args),
+                VerdictCommand::Blocked { args } => ("blocked", args),
+            };
+            cli_runtime::cmd_verdict(&opts, kind, args.into())
+        }
+        Command::Feedback {
+            conn,
+            target,
+            message,
+            verdict,
+            severity,
+            file,
+            line,
+            findings,
+            findings_json,
+            run_id,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_feedback(
+                &opts,
+                &target,
+                &message,
+                &verdict,
+                &severity,
+                file.as_deref(),
+                line,
+                cli_runtime::VerdictArgs {
+                    run_id,
+                    target: None,
+                    summary: None,
+                    findings,
+                    findings_json,
+                    next_task: None,
+                },
+            )
         }
         Command::Whoami {
             conn,
@@ -769,8 +1056,10 @@ async fn run_in_terminal(
     for t in &flow.tasks {
         if let Some(n) = state.nodes.get_mut(&t.id) {
             n.permission_mode = t.permission_mode.or(flow.permission_mode);
+            n.apply_task_relations(t);
         }
     }
+    state.orchestration = flow.orchestration.clone();
     state.recompute_status();
     let emitter = Emitter::new(state).with_event_handler(|event| match event {
         RunEvent::Notice(..) => eprintln!("{event}"),

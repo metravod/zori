@@ -27,6 +27,16 @@ pub fn plan(flow: &Flow) -> Result<ExecutionPlan> {
     for task in &flow.tasks {
         crate::config::validate_check(task)?;
     }
+    let relation_errors = crate::config::validate_orchestration(flow)
+        .into_iter()
+        .chain(crate::config::validate_relations(&flow.tasks))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        relation_errors.is_empty(),
+        "flow '{}': {}",
+        flow.name,
+        relation_errors.join("; ")
+    );
     let pairs: Vec<(String, Vec<String>)> = flow
         .tasks
         .iter()

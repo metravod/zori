@@ -1,7 +1,7 @@
 import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
-  useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun } from './store.js';
+  useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun, approveAction, rejectAction } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { nearestOut, freeSpot } from './graph.js';
 import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
@@ -477,6 +477,26 @@ export function canSteerNode(n, question) {
 // switching selection cannot carry a draft onto another node.
 const nodeDrafts = new Map();
 export const nodeDraftKey = (runId, id, qid) => `${runId || ''}:${id}:${qid ?? ''}`;
+function Provenance({ n }) {
+  const rows = [
+    n.spawned_by && ['spawned by', n.spawned_by],
+    n.reviews && ['reviews', n.reviews],
+    n.continues && ['continues', n.continues],
+  ].filter(Boolean);
+  if (!rows.length) return null;
+  return html`<div class="prov">${rows.map(([label, id]) => html`<button title=${`open ${id}`} onClick=${() => focusNode(id)}>${label}: ${id}</button>`)}
+    ${n.iteration != null && html`<button disabled>iteration v${n.iteration}</button>`}</div>`;
+}
+function VerdictBox({ n }) {
+  const v = n.review_verdict;
+  if (!v) return null;
+  const cls = v.verdict === 'approved' ? 'approved' : v.verdict === 'blocked' ? 'blocked' : '';
+  return html`<div class=${'verdict-box ' + cls}>
+    <div><b>${{ approved: '✓ approved', changes_requested: '↻ changes requested', blocked: '⊘ blocked' }[v.verdict] || v.verdict}</b> on <button class="chip btn-chip" onClick=${() => focusNode(v.target)}>${v.target}</button> · round ${v.round}</div>
+    ${v.summary && html`<div class="dim">${v.summary}</div>`}
+    ${v.findings?.length > 0 && html`<ul>${v.findings.map((f) => html`<li><b>${f.severity}</b> ${f.file ? `${f.file}${f.line ? ':' + f.line : ''} — ` : ''}${f.message}</li>`)}</ul>`}
+  </div>`;
+}
 // `phone`: full-screen node screen — no prev/next/✕, Transcript/Output/Brief
 // order, node actions above a one-line composer.
 export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onOpenDerby = openDerby }) {
@@ -522,6 +542,8 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onO
       <span title="Transcript turns"><${Icon} n="logs" s=${13} /> ${m.turns} turns</span>
       <span title=${live ? 'Output size · streamed so far' : 'Output size'}><${Icon} n="artifacts" s=${13} /> ${m.size}</span>
       ${note && html`<span title=${note.title}>${note.text}</span>`}</div>
+    <${Provenance} n=${n} />
+    <${VerdictBox} n=${n} />
     <div class="tabs">${(phone ? ['Transcript', 'Output', 'Brief'] : ['Transcript', 'Brief', 'Output']).map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
     ${tab === 'Transcript' && n.task?.view === 'derby' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenDerby(id)}><${Icon} n="derby" /> Open derby</button></div>`}
@@ -744,10 +766,40 @@ export function Reply({ n, q }) {
   return html`<div class="row-in"><input class="inp" placeholder="reply…" value=${v} onClick=${(e) => e.stopPropagation()} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && v && answer(n.id, v, q.id)} />
     <button class="ib" onClick=${(e) => { e.stopPropagation(); v && answer(n.id, v, q.id); }}><${Icon} n="send" /></button></div>`;
 }
+function actionTitle(action) {
+  if (action.kind === 'spawn') return `${action.requested_by} proposes spawning ${action.task?.id || 'a node'}`;
+  if (action.kind === 'feedback-iteration') return `${action.reviewer} proposes another iteration of ${action.target}`;
+  return `${action.reviewer || action.requested_by} escalated a review gate`;
+}
+function ActionCard({ a }) {
+  const action = a.action;
+  const task = action.task;
+  const findings = action.verdict?.findings || [];
+  const proposed = action.tasks || action.proposed_tasks || [];
+  const held = action.held_downstream || [];
+  const decide = (e, fn) => { e.stopPropagation(); fn(); };
+  return html`<div>
+    <div class="ib-t"><${Icon} n="shield" s=${14} /> <b>${action.id}</b> ${actionTitle(action)}</div>
+    ${action.kind === 'spawn' && html`<div class="action-detail">${task?.husky ? `husky ${task.husky} · ` : ''}${task?.harness || 'harness?'}${task?.reviews ? ` · reviews ${task.reviews}` : ''}<br />${firstLine(task?.in || '')}</div>`}
+    ${action.kind === 'feedback-iteration' && html`<div class="action-detail">round ${action.round} verdict: ${action.verdict?.verdict}${action.verdict?.summary ? ` — ${action.verdict.summary}` : ''}</div>`}
+    ${action.kind === 'review-escalation' && html`<div class="action-detail">${action.reason || 'review escalation'}</div>`}
+    ${findings.length > 0 && html`<ul class="action-findings">${findings.slice(0, 5).map((f) => html`<li><b>${f.severity}</b> ${f.file ? `${f.file}${f.line ? ':' + f.line : ''} — ` : ''}${f.message}</li>`)}</ul>`}
+    ${proposed.length > 0 && html`<div class="action-detail">proposed: ${proposed.map((t) => t.id).join(', ')}</div>`}
+    ${held.length > 0 && html`<div class="action-held">holding: ${held.join(', ')}</div>`}
+    <div class="row-in">
+      ${action.kind !== 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Approve iteration' : 'Approve'}</button>
+        <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Accept anyway' : 'Reject'}</button>`}
+      ${action.kind === 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'continue_downstream' }))}>Continue downstream</button>
+        ${proposed.length > 0 && html`<button class="btn" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'spawn_extra_round' }))}>Run extra round</button>`}
+        <button class="btn danger" onClick=${(e) => decide(e, () => rejectAction(action.id, 'review gate rejected by operator'))}>Stop branch</button>`}
+    </div>
+  </div>`;
+}
 export function InboxList({ s }) {
   const items = attention();
   if (!items.length) return html`<div class="empty big"><${Icon} n="check" s=${18} /><br />Nothing needs you.</div>`;
   return html`<div class="inbox">${items.map((a) => html`<div class=${'ib-item k-' + a.kind} onClick=${() => a.node && focusNode(a.node.id)}>
+    ${a.kind === 'action' && html`<${ActionCard} a=${a} />`}
     ${a.kind === 'question' && html`<div class="ib-t"><${Icon} n="user" s=${14} /> <b>${a.node.id}</b> asks: ${a.q.text}</div>
       ${a.q.options?.length > 0 && html`<div class="opts">${a.q.options.map((o) => html`<button class="chip btn-chip" onClick=${(e) => { e.stopPropagation(); answer(a.node.id, o, a.q.id); }}>${o}</button>`)}</div>`}<${Reply} n=${a.node} q=${a.q} />`}
     ${a.kind === 'failed' && html`<div class="ib-t"><${Icon} n="x" s=${14} /> <b>${a.node.id}</b> failed${a.node.exit_code != null ? ` · exit ${a.node.exit_code}` : ''}${a.node.optional ? html` <span class="dim">(optional)</span>` : ''}</div>

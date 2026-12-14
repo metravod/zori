@@ -2,7 +2,7 @@
 // navigation stacks. Pure navigation/derivation helpers stay exported for the
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus,
+import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus, approveAction, rejectAction,
   useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet, logout } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
@@ -70,7 +70,7 @@ export function inboxSummary(s) {
   };
 }
 export function orderedAttention(items) {
-  const order = { question: 0, failed: 1, stale: 2 };
+  const order = { question: 0, action: 1, failed: 2, stale: 3 };
   return [...items].sort((a, b) => (order[a.kind] ?? 9) - (order[b.kind] ?? 9));
 }
 export function phoneHostStatus(s) {
@@ -301,6 +301,35 @@ function StaleCard({ a }) {
     <div class="pib-actions"><button class="btn pri" onClick=${(e) => { e.stopPropagation(); rerunStale(); }}>Rerun stale</button></div>
   </article>`;
 }
+function PhoneActionCard({ a, s }) {
+  const action = a.action;
+  const task = action.task;
+  const findings = action.verdict?.findings || [];
+  const proposed = action.tasks || action.proposed_tasks || [];
+  const held = action.held_downstream || [];
+  const decide = (e, fn) => { e.stopPropagation(); fn(); };
+  const title = action.kind === 'spawn'
+    ? `${action.requested_by} proposes ${task?.id || 'a spawn'}`
+    : action.kind === 'feedback-iteration'
+      ? `${action.reviewer} proposes iteration ${action.round + 1}`
+      : 'Review gate escalation';
+  return html`<article class="pib-card k-action">
+    <div class="pib-title"><i class="dot st-waiting" /><b>Approval</b><span>${runName(s)}</span></div>
+    <div class="pib-meta">${action.id} · ${title}</div>
+    ${task?.in && html`<div class="pib-text">${firstLine(task.in)}</div>`}
+    ${action.reason && html`<div class="pib-text">${action.reason}</div>`}
+    ${findings.length > 0 && html`<div class="pib-text">${findings.slice(0, 3).map((f) => `[${f.severity}] ${f.message}`).join('\n')}</div>`}
+    ${proposed.length > 0 && html`<div class="pib-meta dim">proposed: ${proposed.map((t) => t.id).join(', ')}</div>`}
+    ${held.length > 0 && html`<div class="pib-meta dim">holding: ${held.join(', ')}</div>`}
+    <div class="pib-actions">
+      ${action.kind !== 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Approve iteration' : 'Approve'}</button>
+        <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Accept anyway' : 'Reject'}</button>`}
+      ${action.kind === 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'continue_downstream' }))}>Continue downstream</button>
+        ${proposed.length > 0 && html`<button class="btn" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'spawn_extra_round' }))}>Extra round</button>`}
+        <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id, 'review gate rejected by operator'))}>Stop branch</button>`}
+    </div>
+  </article>`;
+}
 function PhoneInbox({ s }) {
   const sum = inboxSummary(s), items = orderedAttention(attention());
   return html`<section class="phone-inbox">
@@ -308,6 +337,7 @@ function PhoneInbox({ s }) {
     <div class="pib-summary"><span class="sum-runs">${sum.runs} run${sum.runs === 1 ? '' : 's'} active</span> · <span>${sum.working} agents working</span> · <span class="sum-failed">${sum.failed} failed</span></div>
     <div class="pib-list">${items.map((a) => {
       if (a.kind === 'question') return html`<${QuestionCard} key=${'q' + a.node.id + a.q.id} a=${a} s=${s} />`;
+      if (a.kind === 'action') return html`<${PhoneActionCard} key=${a.action.id} a=${a} s=${s} />`;
       if (a.kind === 'failed') return html`<${FailedCard} key=${'f' + a.node.id} a=${a} s=${s} />`;
       return html`<${StaleCard} key="stale" a=${a} />`;
     })}

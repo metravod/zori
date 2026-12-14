@@ -15,6 +15,8 @@ pub(super) struct ManagedRun {
 pub(super) struct PersisterHandle {
     pub(super) flush_tx:
         tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<std::io::Result<()>>>,
+    pub(super) done: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) done_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PersisterHandle {
@@ -24,6 +26,26 @@ impl PersisterHandle {
             return false;
         }
         matches!(rx.await, Ok(Ok(())))
+    }
+
+    /// Wait until the writer task has exited and dropped the run-directory
+    /// ownership lock. Watching the flush channel only proves that requests can
+    /// no longer be accepted; the task may still be scheduled just before its
+    /// final `drop(ownership)`, which is exactly the restart race this closes.
+    pub(super) async fn finished(&self) {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.done_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.done_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 

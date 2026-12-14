@@ -65,6 +65,8 @@ pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<
     if flow.tasks.is_empty() {
         errors.push("flow needs at least one task".into());
     }
+    errors.extend(crate::config::validate_orchestration(flow));
+    errors.extend(crate::config::validate_relations(&flow.tasks));
     for t in &flow.tasks {
         if t.id.trim().is_empty() {
             errors.push("every task needs an id".into());

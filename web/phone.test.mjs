@@ -58,9 +58,9 @@ const summaryState = {
 eq('inbox summary counts active runs and open-run nodes', inboxSummary(summaryState), { runs: 2, working: 1, failed: 1 });
 eq('inbox summary tolerates empty state', inboxSummary({ runs: [], snap: null }), { runs: 0, working: 0, failed: 0 });
 {
-  const unordered = [{ kind: 'stale' }, { kind: 'failed' }, { kind: 'question' }];
-  eq('phone inbox uses the mockup card order', orderedAttention(unordered).map((a) => a.kind), ['question', 'failed', 'stale']);
-  eq('attention ordering is immutable', unordered.map((a) => a.kind), ['stale', 'failed', 'question']);
+  const unordered = [{ kind: 'stale' }, { kind: 'failed' }, { kind: 'action' }, { kind: 'question' }];
+  eq('phone inbox uses the mockup card order', orderedAttention(unordered).map((a) => a.kind), ['question', 'action', 'failed', 'stale']);
+  eq('attention ordering is immutable', unordered.map((a) => a.kind), ['stale', 'failed', 'action', 'question']);
 }
 
 eq('live run host dot is green', phoneHostStatus({ runId: 'r', conn: 'live', harnesses: [] }), 'done');

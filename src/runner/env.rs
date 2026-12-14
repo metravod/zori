@@ -41,6 +41,27 @@ pub(super) fn connector_for(flow: &Flow, task: &Task) -> Result<Connector> {
     connectors::resolve(&task.harness, ov)
 }
 
+/// Resolve the approval policy exactly as execution does. The order is part
+/// of the security contract for nested orchestration: an explicit semantic
+/// mode wins, then the legacy one-shot OpenCode `--auto` boolean, then the
+/// flow default (with `None` meaning the harness default, historically Bypass).
+pub(crate) fn effective_permission_mode(
+    flow: &Flow,
+    task: &Task,
+) -> Option<crate::config::PermissionMode> {
+    let legacy_opencode_mode = connector_for(flow, task).ok().and_then(|conn| {
+        (conn.id == "opencode" && conn.acp)
+            .then(|| {
+                connectors::opencode_legacy_auto_mode(&task.args)
+                    .or_else(|| connectors::opencode_legacy_auto_mode(&conn.extra_args))
+            })
+            .flatten()
+    });
+    task.permission_mode
+        .or(legacy_opencode_mode)
+        .or(flow.permission_mode)
+}
+
 /// Merge connector-level and task-level env into spawn pairs (task wins).
 pub(super) fn env_pairs(conn: &Connector, task: &Task) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = conn

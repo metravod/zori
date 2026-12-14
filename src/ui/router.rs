@@ -254,6 +254,17 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs/:id/rerun-stale", post(rerun_stale))
         .route("/api/runs/:id/stop", post(stop))
         .route("/api/runs/:id/patch", post(patch_graph))
+        .route("/api/runs/:id/spawn", post(spawn_node))
+        .route("/api/runs/:id/verdict", post(submit_verdict))
+        .route("/api/runs/:id/actions", get(list_actions))
+        .route(
+            "/api/runs/:id/actions/:action_id/approve",
+            post(approve_action),
+        )
+        .route(
+            "/api/runs/:id/actions/:action_id/reject",
+            post(reject_action),
+        )
         .route("/api/runs/:id/flow", get(run_flow))
         .route("/api/runs/:id/team-context/:node", get(team_context))
         .route("/api/runs/:id/run-proposal", post(run_proposal))
@@ -338,10 +349,17 @@ fn interrupt_runs(state: &AppState) {
 /// still-nonterminal node is settled as interrupted so the reload path never
 /// sees a zombie `Running`/`Waiting`/`Pending` status from a graceful stop.
 async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
-    let runs: Vec<(Emitter, PersisterHandle)> = runs_guard(&state.runs)
-        .values()
-        .map(|m| (m.emitter.clone(), m.persister.clone()))
-        .collect();
+    // Shutdown owns the registry: once the HTTP boundary is closed no lookup
+    // may resurrect a clone, and dropping these last emitters is what lets the
+    // persistence writers close their broadcast receivers and release the
+    // run-directory ownership locks before a supervisor immediately restarts.
+    let runs: Vec<(Emitter, PersisterHandle)> = {
+        let mut guard = runs_guard(&state.runs);
+        guard
+            .drain()
+            .map(|(_, m)| (m.emitter, m.persister))
+            .collect()
+    };
     // A node can transiently publish a terminal verdict between attempts.
     // Wait for the workers themselves (including their final manifest writes).
     if tokio::time::timeout(std::time::Duration::from_secs(25), state.drivers.closed())
@@ -352,6 +370,7 @@ async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
     }
     let now = epoch_secs();
     for (emitter, _) in &runs {
+        super::control::cancel_pending_actions(emitter, "run interrupted by shutdown");
         if emitter
             .snapshot()
             .nodes
@@ -374,12 +393,19 @@ async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
             });
         }
     }
-    futures_util::future::join_all(runs.into_iter().map(|(_, persister)| async move {
+    futures_util::future::join_all(runs.into_iter().map(|(emitter, persister)| async move {
         if !tokio::time::timeout(std::time::Duration::from_secs(3), persister.flush())
             .await
             .unwrap_or(false)
         {
             eprintln!("warning: shutdown persistence flush failed or timed out");
+        }
+        drop(emitter);
+        if tokio::time::timeout(std::time::Duration::from_secs(1), persister.finished())
+            .await
+            .is_err()
+        {
+            eprintln!("warning: shutdown persistence writer did not release its run lock");
         }
     }))
     .await;
