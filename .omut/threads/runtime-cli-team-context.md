@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-12-13
+updated: 2026-12-14
 by: agy/gemini-4-neon-high
 ---
 # Self-organizing agent teams — Stage 1 (Runtime CLI), Stage 2 (Team Context), and diamond-DAG patch fix
@@ -36,7 +36,7 @@ by: agy/gemini-4-neon-high
 
 **Verification:** pre-push `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` green (**405 lib + 8/9 ACP + 9 CLI**) plus all 12 web suites.
 
-**Next step:** start Stage 3 (`zori spawn` + explicit relationship metadata) in a fresh thread/branch.
+**Next step:** finish/integrate the already-implemented Stages 3–4; see [orchestration-feedback-loop](orchestration-feedback-loop.md).
 
 **Next (Stages 3–4 from `plans.md`):**
 1. Stage 3: `zori spawn` + explicit relationship metadata (`spawned_by`, `reviews`, `continues`) + orchestration limits (`manual`/`assisted`/`autonomous`, `max_nodes`, `max_depth`, `allowed_huskies`) + canvas auto-layout for dynamically added nodes.
