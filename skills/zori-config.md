@@ -39,6 +39,12 @@ harnesses:                    # overrides/custom harnesses (usually empty)
 watchdog:                     # the supervisor (see below), usually not needed
   nudges: 1
 team_context: true            # optional: inject live "# Zori team context" into every task
+orchestration:                # optional dynamic agent orchestration (default mode: manual)
+  mode: assisted              # manual | assisted | autonomous
+  max_nodes: 12               # max live + pending nodes (>= 1)
+  max_depth: 3                # max spawn depth (boot nodes = 0)
+  max_review_rounds: 2        # max automatic fix rounds after initial review
+  allowed_huskies: [reviewer] # optional allow-list of huskies agents may spawn
 tasks:                        # required, the list of nodes
   - id: ...                   # see Task
 ```
@@ -54,6 +60,7 @@ tasks:                        # required, the list of nodes
   in: "${inputs.brief}"       # prompt: text, or a reference ${steps.<id>.output} / ${inputs.<name>}
   out: "What the result should be" # plain-words spec of the result; reaches the agent as a "# Output" section
   depends_on: [prepare]       # ids of tasks that must finish first
+  reviews: prepare            # optional: formal review target (must also be in depends_on)
   optional: false             # true = best-effort branch: its failure doesn't sink the join
   cwd: /path                  # working directory of this task (overrides the flow cwd)
   workspace: worktree         # omit for auto; worktree (required Git) | task (scratch) | flow (in place)

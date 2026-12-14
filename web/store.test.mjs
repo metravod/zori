@@ -207,5 +207,33 @@ eq('pending orchestration actions are urgent', urgent(), 1);
   }
 }
 
+{
+  reset();
+  set({
+    runId: 'run-initial',
+    flow: { name: 'initial', tasks: [
+      { id: 'executor', harness: 'echo', in: 'x' },
+      { id: 'deploy', harness: 'echo', in: 'x', depends_on: ['executor'] },
+    ] },
+    snap: null,
+    logs: [], spark: {},
+  });
+  const originalFetch = globalThis.fetch;
+  let flowFetches = 0;
+  globalThis.fetch = async (path) => {
+    if (path === '/api/runs/run-initial/flow') flowFetches++;
+    return new Response('{}');
+  };
+  try {
+    await applySnapshot('run-initial', { run_id: 'run-initial', nodes: {
+      executor: { id: 'executor', status: 'running', depends_on: [], questions: [] },
+      deploy: { id: 'deploy', status: 'pending', depends_on: ['executor'], questions: [] },
+    }, pending_actions: [] });
+    eq('the initial snapshot does not redundantly refetch /flow when all nodes are known', flowFetches, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`store: ${passed} cases passed`);

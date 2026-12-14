@@ -746,7 +746,7 @@ zori node add <run_id> --husky reviewer --after impl --prompt "Review changes" [
 
 ### Agent commands & scoped tokens
 
-Spawned nodes always receive `ZORI_RUN_ID` and `ZORI_NODE_ID`. Under `zori ui`, each live attempt also receives `ZORI_ENDPOINT` and an ephemeral per-node scoped Bearer token (`ZORI_TOKEN`, prefix `zori_node_`) that is revoked automatically as soon as the attempt finishes or stops; revocation also closes SSE streams already opened with that token. Agent tokens are restricted to their own run's read endpoints (`/api/agent/whoami`, `/api/runs/:id`, `/api/runs/:id/flow`, `/api/runs/:id/events`, `/api/runs/:id/transcript/:node`, `/api/runs/:id/team-context/:node`) and read-only catalog endpoints (`/api/fleet`, `/api/skills`, `/api/harnesses`, `/api/catalog`), and are refused (`403`) on console-admin or other-run endpoints even when console auth is off.
+Spawned nodes always receive `ZORI_RUN_ID` and `ZORI_NODE_ID`. Under `zori ui`, each live attempt also receives `ZORI_ENDPOINT` and an ephemeral per-node scoped Bearer token (`ZORI_TOKEN`, prefix `zori_node_`) that is revoked automatically as soon as the attempt finishes or stops; revocation also closes SSE streams already opened with that token. In `manual` (default) runs, agent tokens are read-only and restricted to their own run's read endpoints (`/api/agent/whoami`, `/api/runs/:id`, `/api/runs/:id/flow`, `/api/runs/:id/events`, `/api/runs/:id/actions`, `/api/runs/:id/transcript/:node`, `/api/runs/:id/team-context/:node`) and read-only catalog endpoints (`/api/fleet`, `/api/skills`, `/api/harnesses`, `/api/catalog`). In `assisted` and `autonomous` runs, non-chat/non-Derby nodes additionally receive the narrow `Spawn` (when `depth < max_depth`) and `Feedback` scopes for `/api/runs/:id/spawn` and `/api/runs/:id/verdict`. Raw `/api/runs/:id/patch`, operator action approvals (`/api/runs/:id/actions/:aid/approve|reject`), run/node control endpoints, console-admin endpoints, and other-run endpoints remain strictly operator-only (`403`) for all `zori_node_*` tokens even when console auth is off.
 
 This scope is a credential boundary, not a sandbox: when console authentication is disabled, a local process that simply omits the agent token can still call the unauthenticated operator API by design. Do not treat scoped tokens as protection against a malicious already-local agent without OS/environment isolation and an appropriate permission mode.
 
@@ -760,4 +760,152 @@ zori fleet [--json]         # configured Fleet models and available Huskies
 
 ### Situational Team Context & `zori-team` skill
 
-Set `team_context: true` on a flow or task — or attach the built-in `zori-team` skill (`skills: [zori-team]`) — to inject a live `# Zori team context` section (goal, identity, colleagues with `upstream`/`peer`/`downstream` relations and live statuses, responsibilities, and available CLI commands) into each node's starting prompt. Set `team_context: false` on a task to opt out. Blind Derby judges and raw `prompt` nodes never receive colleague metadata.
+Set `team_context: true` on a flow or task — or attach the built-in `zori-team` skill (`skills: [zori-team]`), or enable non-manual `orchestration` — to inject a live `# Zori team context` section (goal, orchestration limits, identity including `spawned_by`/`reviews`/`continues`/`iteration`, colleagues with `upstream`/`peer`/`downstream` relations and live statuses, responsibilities, and available CLI commands) into each node's starting prompt. Set `team_context: false` on a task to opt out. Blind Derby judges and raw `prompt` nodes never receive colleague metadata.
+
+## Dynamic Orchestration & Review Loops
+
+A flow can allow running agents to request independent reviewers, submit structured review verdicts, and drive bounded rework iterations (`executor → reviewer → executor-v2 → reviewer-v2 → deploy`) while keeping the execution DAG strictly acyclic.
+
+**Backward compatibility:** when `orchestration` is omitted or set to `mode: manual`, Zori preserves v0.7.0 behavior exactly — agent tokens stay read-only, `/spawn` and `/verdict` are refused for agents (`403`), team context is not auto-injected, and no review gate runs.
+
+### `orchestration` YAML reference
+
+Add an optional top-level `orchestration` block to a flow:
+
+```yaml
+orchestration:
+  mode: manual            # manual (default) | assisted | autonomous
+  max_nodes: 12           # max live + pending-approval nodes in the run (>= 1, default 12)
+  max_depth: 3            # max spawn depth; boot nodes are depth 0 (default 3)
+  max_review_rounds: 2    # max automatic fix rounds after the first review (0 = escalate immediately, 1 = up to v2, 2 = up to v3; default 2)
+  max_parallel: 4         # optional parallelism cap (takes min with flow max_parallel; >= 1)
+  timeout_minutes: 45     # optional wall-clock budget from run start for new spawns/iterations (>= 1)
+  allowed_huskies:        # optional allow-list of husky names agents may spawn (lowercase [a-z0-9-], <= 40 chars, unique)
+    - reviewer
+```
+
+- **`manual` (default):** operator-only graph editing; agents have read-only tokens.
+- **`assisted`:** agents propose spawns and feedback iterations; Zori queues each proposal as a `PendingAction` (`202 Accepted`), holds affected downstream nodes, and waits for operator approval or rejection in the console/phone Inbox or via CLI.
+- **`autonomous`:** agents spawn nodes and trigger review-fix iterations automatically within `max_nodes`, `max_depth`, `max_review_rounds`, `allowed_huskies`, and `timeout_minutes`. Exhausted budgets or `blocked` verdicts escalate to the operator as a `ReviewEscalation` pending action.
+
+Three optional provenance/relation fields on tasks stay separate from hard execution dependencies (`depends_on`):
+
+- `spawned_by`: which node initiated creation (provenance).
+- `reviews`: which target node is formally reviewed (must also be in `depends_on`; activates downstream holding and the review gate).
+- `continues`: which earlier iteration this node continues (`executor-v2` continues `executor`; `reviewer-v2` continues `reviewer`).
+
+Continuation nodes run in `ExecMode::Continue`: Zori creates a **fresh isolated Git worktree** (preserving `worktrees/executor` and `result.patch` from v1 for comparison), applies the previous iteration's `delta.patch` chain, resumes the prior same-harness session with the new workspace path and review findings, and automatically falls back once to a self-contained fresh session if resume fails.
+
+When a formal reviewer (`reviews: <target>`) finishes without calling `zori verdict`, Zori's **review gate** sends one same-session nudge (when the session is resumable); if no verdict arrives, it creates a `ReviewEscalation` action and holds downstream nodes until the operator decides.
+
+### Assisted flow example
+
+In `assisted` mode, every agent-initiated spawn or rework iteration waits for human confirmation before running, while keeping downstream nodes held so unreviewed changes never slip through:
+
+```yaml
+name: assisted-feature-review
+orchestration:
+  mode: assisted
+  max_nodes: 10
+  max_depth: 2
+  max_review_rounds: 2
+  allowed_huskies: [reviewer]
+tasks:
+  - id: executor
+    harness: coddy
+    model: glm-5
+    skills: [zori-team]
+    in: "Implement the requested change, run tests, then request a review via zori spawn."
+  - id: deploy
+    harness: codex
+    depends_on: [executor]
+    in: "Summarize the verified implementation and prepare the final checklist."
+```
+
+When `executor` runs `zori spawn --husky reviewer --after self --reviews self --task "…"`, Zori returns `202 pending_approval` with an `action_id` (for example `act-1`), holds `deploy`, and surfaces the approval card in the desktop/phone Inbox and `zori runs actions <run_id>`. Approving commits `reviewer` and rewires `deploy` behind it; rejecting clears the hold and lets `deploy` proceed.
+
+### Autonomous flow example
+
+In `autonomous` mode, Zori commits the reviewer and versioned fix loops (`executor-v2`, `reviewer-v2`) automatically within your configured guardrails, escalating only on `blocked` verdicts, missing verdicts, or exhausted limits:
+
+```yaml
+name: autonomous-feature-review
+orchestration:
+  mode: autonomous
+  max_nodes: 12
+  max_depth: 3
+  max_review_rounds: 2
+  max_parallel: 4
+  timeout_minutes: 45
+  allowed_huskies: [reviewer]
+tasks:
+  - id: executor
+    harness: coddy
+    model: glm-5
+    skills: [zori-team]
+    in: "Implement feature X, verify with tests, and spawn a reviewer before finishing."
+  - id: deploy
+    harness: codex
+    depends_on: [executor]
+    in: "Prepare the final release summary."
+```
+
+### Orchestration CLI reference
+
+All commands support `--endpoint`, `--token`, `--runs-root`, and `--json`, and default `--run` from `ZORI_RUN_ID`.
+
+#### Agent commands
+
+```bash
+# Spawn a new node (use --after self --reviews self for a formal reviewer)
+zori spawn \
+  [--husky <name>] [--harness <id>] [--model <id>] [--id <node-id>] \
+  --task <text> | --task-file <path> \
+  [--out <text>] [--after <node>]... [--reviews <node>] \
+  [--skill <name>]... [--permission-mode <bypass|accept-edits|plan|default>] \
+  [--reason <text>] [--run <run-id>] [--json]
+
+# Submit a formal review verdict (identity is taken strictly from ZORI_TOKEN)
+zori verdict approve [--target <node>] [--summary <text>] [--run <id>] [--json]
+zori verdict request-changes [--target <node>] [--summary <text>] \
+  [--finding <sev:msg | sev:file:line:msg>]... \
+  [--findings-json <json | @file | ->] \
+  [--next-task <text>] [--run <id>] [--json]
+zori verdict blocked [--target <node>] [--summary <text>] \
+  [--finding <...>]... [--findings-json <...>] [--run <id>] [--json]
+
+# Ergonomic single-finding shorthand over POST /api/runs/:id/verdict
+zori feedback <target> --message <text> \
+  [--verdict <changes_requested|approved|blocked>] \
+  [--severity <blocker|high|medium|low|info>] \
+  [--file <path>] [--line <u32>] \
+  [--finding <...>]... [--findings-json <...>] [--run <id>] [--json]
+```
+
+`--finding` accepts `sev:file:line:message`, `sev:message`, or plain `message` (default severity `high`; severities: `blocker`, `high`, `medium`, `low`, `info`). A reviewer may submit at most one verdict (`409 Conflict` on duplicates). Do not run `zori wait` on a node you spawned with `--after self` — finish your turn so the spawned node can start.
+
+#### Operator approval commands
+
+```bash
+zori runs actions <run_id> [--json]
+zori runs approve <run_id> <action_id> \
+  [--resolution continue_downstream|spawn_extra_round] [--note <text>] [--json]
+zori runs reject <run_id> <action_id> [--reason <text>] [--json]
+```
+
+- For `spawn` and `feedback-iteration` actions: `approve` commits the proposed node(s), persists `<run>/flow.yml`, rewires held downstream nodes, and launches execution; `reject` drops the proposal and releases held downstream nodes.
+- For `review-escalation` actions: `approve --resolution continue_downstream` (default) releases held downstream nodes; `approve --resolution spawn_extra_round` runs one additional fix/re-review round over the cap; `reject` marks held pending downstream nodes `Skipped`.
+- Stopping a run or shutting down `zori ui` cancels open pending actions. On reload after restart, pending actions from `Stale` (interrupted) requesters are cancelled while actions from already-`Done` requesters remain actionable for the operator.
+
+### Security & scoping rules
+
+- **Scoped endpoints only:** `POST /api/runs/:id/spawn` requires `AgentScope::Spawn` and `POST /api/runs/:id/verdict` requires `AgentScope::Feedback`, both strictly bound to `claims.run_id`. Verdict reviewer identity comes exclusively from the bearer token's `node_id` claim.
+- **Operator-only mutations:** `POST /api/runs/:id/patch` and `POST /api/runs/:id/actions/:aid/{approve,reject}` always return `403` for `zori_node_*` tokens.
+- **No execution escape hatches on `/spawn`:** agent spawn requests cannot supply `env`, `args`, `cwd`, or `workspace`, and non-agent harnesses (other than `echo`) are rejected.
+- **`allowed_huskies` lock:** when `allowed_huskies` is non-empty, agents must specify an allow-listed `--husky` and cannot override any `harness` or `model` fixed by that husky (`403`).
+- **`permission_mode` non-escalation:** agents can never spawn a node with higher privilege than their own effective mode (`plan < default < accept-edits < bypass`); omitting `--permission-mode` clamps to the caller's effective mode instead of escalating to bypass.
+- **Admission guardrails:** `max_nodes` (counting live nodes plus pending-approval proposals), `max_depth`, `timeout_minutes`, single active reviewer per target, and DAG acyclicity are all re-checked atomically under the run's admission lock.
+
+### Headless `zori run` limitation
+
+Dynamic orchestration requires the live control plane in `zori ui`. Running a flow with `orchestration.mode: assisted` or `autonomous` via headless `zori run flow.yml` prints a warning to `stderr` and executes only the static graph: Team Context omits `zori spawn`/`zori verdict` (noting `control_plane=unavailable`) and the review gate does not block static downstream nodes on operator approvals.

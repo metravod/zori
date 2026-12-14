@@ -38,6 +38,19 @@ pub struct OrchestrationSummary {
     pub max_review_rounds: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_huskies: Vec<String>,
+    /// Whether a live `zori ui` control plane is attached to this run.
+    /// Headless `zori run` executions have no control plane and therefore
+    /// cannot accept `zori spawn` or `zori verdict`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub live_control: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,12 +133,26 @@ pub fn with_runtime_inputs(flow: &Flow, inputs: &HashMap<String, String>) -> Flo
     flow
 }
 
-/// Build the live [`TeamContext`] for `node_id` from `state` and `flow`.
+/// Build the live [`TeamContext`] for `node_id` from `state` and `flow`,
+/// assuming a live control plane is attached.
 pub fn build_team_context(
     state: &RunState,
     flow: &Flow,
     node_id: &str,
     workspace_label: Option<&str>,
+) -> Option<TeamContext> {
+    build_team_context_with_control(state, flow, node_id, workspace_label, true)
+}
+
+/// Build the [`TeamContext`] for `node_id` from `state` and `flow`, gating
+/// dynamic orchestration actions (`zori spawn` / `zori verdict`) on whether
+/// a live `zori ui` control plane is actually attached (`live_control`).
+pub fn build_team_context_with_control(
+    state: &RunState,
+    flow: &Flow,
+    node_id: &str,
+    workspace_label: Option<&str>,
+    live_control: bool,
 ) -> Option<TeamContext> {
     let self_node = state.nodes.get(node_id)?;
     let tasks_by_id: BTreeMap<&str, &Task> =
@@ -226,14 +253,17 @@ pub fn build_team_context(
             current_depth: self_node.depth,
             max_review_rounds: orch.max_review_rounds,
             allowed_huskies: orch.allowed_huskies.clone(),
+            live_control,
         });
 
-    if let (Some(target), Some(orch)) = (&self_node.reviews, &orchestration) {
-        responsibilities.push(format!(
-            "You are the formal reviewer of `{target}` (round {}/{}). Inspect the result and submit exactly one structured verdict before finishing: `zori verdict approve` or `zori verdict request-changes` (or `zori verdict blocked` if the branch cannot proceed).",
-            self_node.review_round.max(1),
-            orch.max_review_rounds
-        ));
+    if live_control {
+        if let (Some(target), Some(orch)) = (&self_node.reviews, &orchestration) {
+            responsibilities.push(format!(
+                "You are the formal reviewer of `{target}` (round {}/{}). Inspect the result and submit exactly one structured verdict before finishing: `zori verdict approve` or `zori verdict request-changes` (or `zori verdict blocked` if the branch cannot proceed).",
+                self_node.review_round.max(1),
+                orch.max_review_rounds
+            ));
+        }
     }
 
     let mut available_actions = vec![
@@ -243,7 +273,8 @@ pub fn build_team_context(
         "zori output <node>".to_string(),
         "zori fleet".to_string(),
     ];
-    if orch.mode != crate::config::OrchestrationMode::Manual
+    if live_control
+        && orch.mode != crate::config::OrchestrationMode::Manual
         && !state.is_chat
         && self_task.and_then(|t| t.view.as_deref()) != Some("derby")
         && self_node.depth < orch.max_depth
@@ -258,7 +289,10 @@ pub fn build_team_context(
             "zori spawn --husky {husky} --after self --reviews self --task \"<review task>\""
         ));
     }
-    if orch.mode != crate::config::OrchestrationMode::Manual && self_node.reviews.is_some() {
+    if live_control
+        && orch.mode != crate::config::OrchestrationMode::Manual
+        && self_node.reviews.is_some()
+    {
         available_actions.push("zori verdict approve --summary \"<why accepted>\"".to_string());
         available_actions.push(
             "zori verdict request-changes --summary \"<what must change>\" --finding \"high:<file>:<line>:<issue>\""
@@ -294,15 +328,21 @@ impl TeamContext {
             } else {
                 format!("[{}]", orch.allowed_huskies.join(", "))
             };
+            let control_note = if orch.live_control {
+                ""
+            } else {
+                ", control_plane=unavailable (headless run; dynamic mutations disabled)"
+            };
             out.push_str(&format!(
-                "Orchestration: {} (nodes {}/{}, depth {}/{}, max_review_rounds={}, allowed_huskies={})\n",
+                "Orchestration: {} (nodes {}/{}, depth {}/{}, max_review_rounds={}, allowed_huskies={}{})\n",
                 orch.mode,
                 orch.live_nodes,
                 orch.max_nodes,
                 orch.current_depth,
                 orch.max_depth,
                 orch.max_review_rounds,
-                allowed
+                allowed,
+                control_note
             ));
         }
         out.push('\n');
@@ -706,5 +746,34 @@ tasks:
             .available_actions
             .iter()
             .any(|a| a.starts_with("zori verdict")));
+
+        // Headless runs without a live control plane must not advertise
+        // mutation commands that cannot be executed without `zori ui`.
+        flow.orchestration.as_mut().unwrap().mode = crate::config::OrchestrationMode::Autonomous;
+        let headless =
+            build_team_context_with_control(&state, &flow, "reviewer", None, false).unwrap();
+        assert!(!headless.orchestration.as_ref().unwrap().live_control);
+        assert!(!headless
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori spawn")));
+        assert!(!headless
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori verdict")));
+        assert!(!headless
+            .responsibilities
+            .iter()
+            .any(|r| r.contains("zori verdict")));
+        let headless_md = headless.to_markdown();
+        assert!(
+            headless_md.contains("control_plane=unavailable"),
+            "{headless_md}"
+        );
+        assert!(!headless_md.contains("zori spawn"), "{headless_md}");
+        assert!(
+            !headless_md.contains("zori verdict approve"),
+            "{headless_md}"
+        );
     }
 }

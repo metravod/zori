@@ -4347,7 +4347,12 @@ async fn orchestration_fixture(
     dir: &std::path::Path,
     mode: crate::config::OrchestrationMode,
 ) -> (TrackedRun, Emitter) {
-    supervised_fixture(dir, orchestrated_echo_flow(mode)).await
+    let (tr, em) = supervised_fixture(dir, orchestrated_echo_flow(mode)).await;
+    let ctrl = crate::control::RunControl::new(
+        "http://127.0.0.1:0".into(),
+        crate::control::AgentTokenStore::new(),
+    );
+    (tr.with_control(Some(ctrl)), em)
 }
 
 fn mark_done(em: &Emitter, id: &str, output: &str) {
@@ -5244,5 +5249,121 @@ async fn review_gate_nudges_once_then_escalates_missing_verdict() {
         crate::state::PendingActionKind::ReviewEscalation { .. }
     ));
     assert!(tr.is_held_by_orchestration(&snap, "deploy"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn headless_run_hides_orchestration_actions_and_runs_static_reviewer_without_deadlock() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-headless"));
+    let mut flow = orchestrated_echo_flow(crate::config::OrchestrationMode::Autonomous);
+    let mut reviewer = reviewer_task("reviewer", "executor");
+    reviewer.workspace = Some(Workspace::Flow);
+    flow.tasks[0].workspace = Some(Workspace::Flow);
+    flow.tasks[1].workspace = Some(Workspace::Flow);
+    flow.tasks[1].depends_on = vec!["executor".into(), "reviewer".into()];
+    flow.tasks.insert(1, reviewer);
+
+    // Headless run (`control: None`): mirrors `zori run flow.yml`.
+    let (headless_tr, headless_em) = supervised_fixture(&dir.join("headless"), flow.clone()).await;
+    headless_tr.run_all(&headless_em).await;
+    let snap = headless_em.snapshot();
+    assert_eq!(
+        snap.nodes["deploy"].status,
+        TaskStatus::Done,
+        "headless zori run must not deadlock downstream on an un-approvable review gate"
+    );
+    assert!(
+        snap.pending_actions.is_empty(),
+        "headless zori run must not enqueue operator-only review escalations"
+    );
+    let executor_prompt = std::fs::read_to_string(
+        headless_tr
+            .art
+            .dirs
+            .attempt_dir("executor", "r0")
+            .join("prompt.txt"),
+    )
+    .unwrap();
+    let reviewer_prompt = std::fs::read_to_string(
+        headless_tr
+            .art
+            .dirs
+            .attempt_dir("reviewer", "r0")
+            .join("prompt.txt"),
+    )
+    .unwrap();
+    assert!(
+        executor_prompt.contains("# Zori team context")
+            && executor_prompt.contains("control_plane=unavailable"),
+        "headless prompt should explain unavailable control plane: {executor_prompt}"
+    );
+    assert!(
+        !executor_prompt.contains("zori spawn --husky"),
+        "headless prompt must not advertise zori spawn: {executor_prompt}"
+    );
+    assert!(
+        !reviewer_prompt.contains("zori verdict approve"),
+        "headless reviewer prompt must not advertise zori verdict: {reviewer_prompt}"
+    );
+
+    // Control-plane run (`control: Some(..)`): mirrors `zori ui`.
+    let (live_tr, live_em) = supervised_fixture(&dir.join("live"), flow).await;
+    let ctrl = crate::control::RunControl::new(
+        "http://127.0.0.1:0".into(),
+        crate::control::AgentTokenStore::new(),
+    );
+    let live_tr = live_tr.with_control(Some(ctrl));
+    live_tr.launch(&live_em, "executor").await;
+    let live_executor_prompt = std::fs::read_to_string(
+        live_tr
+            .art
+            .dirs
+            .attempt_dir("executor", "r0")
+            .join("prompt.txt"),
+    )
+    .unwrap();
+    assert!(
+        live_executor_prompt.contains("zori spawn --husky"),
+        "control-plane prompt should advertise zori spawn: {live_executor_prompt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn omitted_and_manual_orchestration_preserve_v0_7_0_static_behavior() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-compat"));
+    for (label, orch) in [
+        ("omitted", None),
+        (
+            "manual",
+            Some(crate::config::Orchestration {
+                mode: crate::config::OrchestrationMode::Manual,
+                ..Default::default()
+            }),
+        ),
+    ] {
+        let mut flow = orchestrated_echo_flow(crate::config::OrchestrationMode::Manual);
+        flow.orchestration = orch;
+        flow.tasks[0].workspace = Some(Workspace::Flow);
+        flow.tasks[1].workspace = Some(Workspace::Flow);
+        let (tr, em) = supervised_fixture(&dir.join(label), flow).await;
+        let ctrl = crate::control::RunControl::new(
+            "http://127.0.0.1:0".into(),
+            crate::control::AgentTokenStore::new(),
+        );
+        let tr = tr.with_control(Some(ctrl));
+        tr.run_all(&em).await;
+        let snap = em.snapshot();
+        assert_eq!(snap.status, crate::state::RunStatus::Completed, "{label}");
+        assert!(snap.pending_actions.is_empty(), "{label}");
+        let prompt =
+            std::fs::read_to_string(tr.art.dirs.attempt_dir("executor", "r0").join("prompt.txt"))
+                .unwrap();
+        assert!(
+            !prompt.contains("# Zori team context"),
+            "{label} without zori-team/team_context must not auto-inject team context: {prompt}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

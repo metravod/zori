@@ -62,7 +62,7 @@ pub struct TrackedRun {
     stop_nodes: Arc<StdMutex<HashMap<String, StopFlag>>>,
     /// Optional live control-plane wiring (attached when hosted by `zori ui`)
     /// for issuing ephemeral per-node scoped tokens (`ZORI_ENDPOINT`/`ZORI_TOKEN`).
-    control: Option<crate::control::RunControl>,
+    pub(super) control: Option<crate::control::RunControl>,
     /// Test-only probe fired once an attempt is fully prepared, immediately
     /// before the OS spawn — the one admission window the public stop APIs
     /// cannot reach from outside.
@@ -528,9 +528,14 @@ impl TrackedRun {
         };
         let snap = emitter.snapshot();
         let effective_flow = crate::team::with_runtime_inputs(&self.effective_flow(), &self.inputs);
-        let team_md =
-            crate::team::build_team_context(&snap, &effective_flow, &task.id, Some(ws_label))
-                .map(|ctx| ctx.to_markdown());
+        let team_md = crate::team::build_team_context_with_control(
+            &snap,
+            &effective_flow,
+            &task.id,
+            Some(ws_label),
+            self.control.is_some(),
+        )
+        .map(|ctx| ctx.to_markdown());
         match (team_md, skills) {
             (Some(team), Some(sk)) => Ok(Some(format!("{team}\n{sk}"))),
             (Some(team), None) => Ok(Some(team)),

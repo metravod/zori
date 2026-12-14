@@ -243,7 +243,10 @@ pub(super) fn spawn_persister(
                 let _ = ack.send(result);
             }
         }
-        // Release the advisory lock before notifying waiters that persistence stopped.
+        // Unlock explicitly before closing the fd: under heavy parallel fork/exec
+        // activity a child briefly inherits O_CLOEXEC fds before execve, so a
+        // bare close() alone would leave flock held until exec completes.
+        let _ = ownership.unlock();
         drop(ownership);
         task_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         task_done.notify_waiters();

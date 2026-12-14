@@ -996,12 +996,19 @@ impl TrackedRun {
                 );
                 let task_id = task.id.clone();
                 let held = held_downstream.clone();
+                let snap_for_rewire = snap.clone();
                 let (ids, _) = self.commit_graph_mutation_locked(
                     emitter,
                     vec![task.as_ref().clone()],
                     runtime_meta,
                     move |graph| {
                         for downstream in &held {
+                            if snap_for_rewire.nodes.get(downstream).is_some_and(|n| {
+                                n.status != TaskStatus::Pending
+                                    && !(n.status == TaskStatus::Stale && n.recovered_at.is_some())
+                            }) {
+                                continue;
+                            }
                             if let Some(d) = graph.get_mut(downstream) {
                                 if !d.depends_on.iter().any(|dep| dep == &task_id) {
                                     d.depends_on.push(task_id.clone());
@@ -1282,6 +1289,7 @@ impl TrackedRun {
         if task.reviews.is_none()
             || status != TaskStatus::Done
             || self.resolved_orchestration().mode == crate::config::OrchestrationMode::Manual
+            || self.control.is_none()
         {
             return ReviewGate::None;
         }

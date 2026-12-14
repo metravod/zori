@@ -1586,7 +1586,7 @@ pub fn cmd_context(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&st
             if let Some(inputs) = manifest_inputs_from_disk(&state) {
                 flow = team::with_runtime_inputs(&flow, &inputs);
             }
-            team::build_team_context(&state, &flow, &node_id, None)
+            team::build_team_context_with_control(&state, &flow, &node_id, None, false)
                 .ok_or_else(|| anyhow!("no node '{node_id}' in run '{run_id}'"))?
         }
     };

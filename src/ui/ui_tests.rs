@@ -1504,6 +1504,14 @@ tasks:
         Some(a.as_path()),
         "the restarted run keeps the Brief cwd fix"
     );
+    let reloaded_writer = runs_guard(&fresh.runs)
+        .remove(&reloaded)
+        .map(|mr| mr.persister);
+    drop(rm);
+    drop(fresh);
+    if let Some(reloaded_writer) = reloaded_writer {
+        reloaded_writer.finished().await;
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1628,6 +1636,13 @@ tasks:
         crate::state::PendingActionStatus::Pending,
         "a proposal from an already terminal node survives for the operator"
     );
+    let persister = runs_guard(&state.runs)
+        .remove(&loaded)
+        .map(|mr| mr.persister);
+    drop(state);
+    if let Some(persister) = persister {
+        persister.finished().await;
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1745,7 +1760,7 @@ fn orchestration_test_state(dir: &std::path::Path) -> Arc<AppState> {
         allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
         auth: Default::default(),
         agent_tokens: Default::default(),
-        local_endpoint: String::new(),
+        local_endpoint: "http://127.0.0.1:0".into(),
         update: Default::default(),
     })
 }
@@ -1913,7 +1928,7 @@ tasks:
     let (status, body) = get_json(&base, &format!("/api/runs/{run}/actions"), Some(&token)).await;
     assert_eq!(status, 200, "ReadRun may inspect the action log: {body}");
     drop(issued);
-    std::fs::remove_dir_all(dir).unwrap();
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
 
 #[tokio::test]
@@ -1996,7 +2011,7 @@ tasks:
     assert_eq!(status, 200, "operator can reject the queued spawn: {body}");
     assert!(!m.emitter.snapshot().nodes.contains_key("reviewer"));
     drop(issued);
-    std::fs::remove_dir_all(dir).unwrap();
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
 
 #[tokio::test]
@@ -2048,7 +2063,8 @@ tasks:
         "an omitted permission mode must not fall through to the harness's bypass default"
     );
     drop(issued);
-    let _ = std::fs::remove_dir_all(dir);
+    wait_node_status(&m, "helper", TaskStatus::Done).await;
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
 
 #[tokio::test]
@@ -2182,8 +2198,7 @@ tasks:
 
     drop((issued, reviewer_issued));
     wait_node_status(&m, "reviewer", TaskStatus::Done).await;
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.drivers.closed()).await;
-    std::fs::remove_dir_all(dir).unwrap();
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
 
 #[tokio::test]
@@ -2314,8 +2329,7 @@ tasks:
         .expect("dynamic flow persisted");
     assert!(persisted.contains("reviewer"), "{persisted}");
     drop(issued);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.drivers.closed()).await;
-    std::fs::remove_dir_all(dir).unwrap();
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
 
 #[tokio::test]
@@ -2427,8 +2441,36 @@ tasks:
     drop(issued);
     m.tracked.stop_run();
     super::control::cancel_pending_actions(&m.emitter, "test finished");
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.drivers.closed()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
+}
+
+/// Wait for every driver and the run's state.json persister to exit before
+/// deleting the temporary fixture directory, eliminating `DirectoryNotEmpty`
+/// cleanup races with background snapshot flushes.
+async fn teardown_orchestration_fixture(
+    state: &AppState,
+    run_id: &str,
+    m: RunHandle,
+    dir: PathBuf,
+) {
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), state.drivers.closed())
+            .await
+            .is_ok(),
+        "orchestration test drivers did not settle before cleanup"
+    );
+    let persister = runs_guard(&state.runs)
+        .remove(run_id)
+        .map(|mr| mr.persister);
+    drop(m);
+    if let Some(persister) = persister {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), persister.finished())
+                .await
+                .is_ok(),
+            "run persister did not exit before directory cleanup"
+        );
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

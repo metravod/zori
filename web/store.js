@@ -451,12 +451,14 @@ export async function applySnapshot(id, snap) {
   }
   const known = new Set(S.flow.tasks.map((t) => t.id));
   // A focused run executes part of its flow: unknown ids mean growth, while a
-  // changed dependency list means the review loop rewired downstream nodes.
+  // changed dependency list on a subsequent frame means the review loop rewired
+  // downstream nodes. Skip the count/dep comparison on the initial snapshot so
+  // openRun does not redundantly refetch /flow when every node is already known.
   const depSig = (st) => Object.fromEntries(Object.entries(st?.nodes || {}).map(([id, n]) => [id, (n.depends_on || []).join('\0')]));
   const beforeDeps = depSig(prev), afterDeps = depSig(snap);
   const changed = Object.keys(snap.nodes).some((k) => !known.has(k))
-    || Object.keys(afterDeps).length !== Object.keys(beforeDeps).length
-    || Object.entries(afterDeps).some(([id, deps]) => beforeDeps[id] != null && beforeDeps[id] !== deps);
+    || (prev != null && (Object.keys(afterDeps).length !== Object.keys(beforeDeps).length
+      || Object.entries(afterDeps).some(([id, deps]) => beforeDeps[id] != null && beforeDeps[id] !== deps)));
   set({ snap, logs: logs.slice(-500), spark });
   if (changed) {
     const flow = await api(`/api/runs/${enc(id)}/flow`).catch(() => null);
