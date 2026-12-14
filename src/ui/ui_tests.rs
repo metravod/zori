@@ -1859,9 +1859,13 @@ async fn boot_orchestration_fixture(
     dir: &std::path::Path,
     yaml: &str,
 ) -> String {
+    // `cwd` is a throwaway non-git directory: the fixtures and the nodes they
+    // spawn dynamically then use scratch workspaces instead of registering
+    // `zori/*` worktrees in whatever repository the test binary runs.
+    let yaml = yaml.replace("__CWD__", &dir.display().to_string());
     let path = dir.join("flow.yml");
-    std::fs::write(&path, yaml).unwrap();
-    boot_flow(state, yaml, Some(path), vec![], None)
+    std::fs::write(&path, &yaml).unwrap();
+    boot_flow(state, &yaml, Some(path), vec![], None)
         .await
         .unwrap()
 }
@@ -1877,7 +1881,7 @@ async fn agent_http_scopes_keep_operator_mutations_closed_and_manual_mode_read_o
         r#"
 name: manual-orch
 orchestration: {mode: manual}
-workspace: flow
+cwd: __CWD__
 tasks:
   - {id: executor, harness: echo, in: implement}
   - {id: deploy, harness: echo, in: deploy, depends_on: [executor]}
@@ -1942,7 +1946,7 @@ async fn assisted_spawn_endpoint_enforces_allowed_huskies() {
         r#"
 name: assisted-husky-guardrails
 orchestration: {mode: assisted, allowed_huskies: [compare]}
-workspace: flow
+cwd: __CWD__
 tasks:
   - {id: executor, harness: echo, in: implement}
 "#,
@@ -2025,7 +2029,7 @@ async fn autonomous_spawn_without_permission_mode_inherits_caller_ceiling() {
         r#"
 name: autonomous-permission-clamp
 orchestration: {mode: autonomous, max_nodes: 3, max_depth: 1}
-workspace: flow
+cwd: __CWD__
 tasks:
   - {id: executor, harness: echo, in: implement, permission_mode: plan}
 "#,
@@ -2079,7 +2083,7 @@ async fn autonomous_spawn_endpoint_enforces_permission_depth_and_node_guardrails
 name: autonomous-orch
 permission_mode: plan
 orchestration: {mode: autonomous, max_nodes: 4, max_depth: 1, timeout_minutes: 1}
-workspace: flow
+cwd: __CWD__
 tasks:
   - {id: executor, harness: echo, in: implement}
   - {id: peer, harness: echo, in: peer}
@@ -2216,7 +2220,7 @@ harnesses:
   probe:
     command: [sh, -c, 'while test ! -f "$1"; do sleep 0.02; done; echo executor-done', sh, {release}]
     prompt_via: stdin
-workspace: flow
+cwd: __CWD__
 tasks:
   - {{id: executor, harness: probe, in: implement}}
   - {{id: deploy, harness: echo, in: deploy, depends_on: [executor]}}
@@ -2347,7 +2351,7 @@ harnesses:
   probe:
     command: [sh, -c, 'while test ! -f "$1"; do sleep 0.02; done; echo review-done', sh, {release}]
     prompt_via: stdin
-workspace: flow
+cwd: __CWD__
 tasks:
   - {{id: executor, harness: echo, in: implement}}
   - {{id: reviewer, harness: probe, in: review, depends_on: [executor], reviews: executor}}
