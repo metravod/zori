@@ -13,13 +13,14 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-08
+- [Release v0.7.1](https://github.com/metravod/zori/releases/tag/v0.7.1), four native archives and SHA256SUMS · how: gh release view v0.7.1 --repo metravod/zori · seen 2026-12-14
 - [Release v0.7.0](https://github.com/metravod/zori/releases/tag/v0.7.0), four native archives and SHA256SUMS · how: gh release view v0.7.0 --repo metravod/zori · seen 2026-12-13
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.0 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-13
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.1 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-14
 
 ## Now
-**Stages 3–4 ready for independent review (2026-12-14):** committed on `zori/prep-2dzori-2dmain-1797235185350/impl` (`1463475` + `9b15fb5`, off `266dcae`), flaky parallel tests fixed, headless Team Context & `review_gate` gated on live control plane, `docs/guide.md` updated, and isolated full gate green twice consecutively (434 lib + 8/9 ACP + 10 CLI + 12 web suites). Next: independent review (`opencode-glm`), then fast-forward merge into `main`. See [orchestration thread](threads/orchestration-feedback-loop.md).
+**Latest release: v0.7.1** on `main` (`f2c53cb`, tag `v0.7.1`, CI + 4 native targets + GitHub release + Homebrew tap green): Stages 3–4 dynamic orchestration — `orchestration` modes (manual/assisted/autonomous) with guardrails, agent `zori spawn`/`verdict`/`feedback`, versioned review-fix iterations with session continuation, operator approvals in the desktop/phone Inbox and via `zori runs actions|approve|reject`; independently reviewed (two review fix commits: test fixtures kept out of the host repo, typed orchestration refusals). [Thread](threads/orchestration-feedback-loop.md)
 
-**Latest release: v0.7.0** on `main` (`6ac1dcb`, tag `v0.7.0`, CI + 4 native targets + GitHub release + Homebrew tap green). Recent shipped capabilities:
+**Previous release: v0.7.0** on `main` (`6ac1dcb`, tag `v0.7.0`, CI + 4 native targets + GitHub release + Homebrew tap green). Recent shipped capabilities:
 - **Runtime CLI, Team Context & diamond-DAG patch fix (v0.7.0):** control-plane discovery, scoped per-node agent tokens with post-revocation SSE close, operator/agent runtime commands, effective-input-aware `# Zori team context`, offline run inspection metadata, and incremental `delta.patch` transitive dependency chaining. [Thread](threads/runtime-cli-team-context.md)
 - **Console re-render fix (v0.6.3):** live elapsed clocks tick locally instead of re-rendering the whole console every second, SSE frames coalesce, and the node model picker keeps what is typed while a run streams. See [log](log.md).
 - **Console authentication & HTTPS exposure (v0.6.1):** password/session/Bearer auth, reverse-proxy `Host`/`Origin` guard, secure exposure defaults, logout revocation persistence, and secret scrubbing for spawned agents. [Thread](threads/ui-auth.md)

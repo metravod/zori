@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 updated: 2026-12-14
 by: agy/gemini-4-neon-high
 ---
@@ -7,7 +7,7 @@ by: agy/gemini-4-neon-high
 
 **Goal:** finish and integrate Stages 3–4 from `/srv/dev/plans.md`: agent-spawned reviewers, structured verdicts, versioned continuation iterations, orchestration guardrails, assisted operator approvals, and canvas/phone provenance.
 
-**Next step:** `opencode-glm` runs a full independent review of `266dcae..HEAD` on branch `zori/prep-2dzori-2dmain-1797235185350/impl` (`/srv/dev/zori-runs/prep-2dzori-2dmain-1797235185350/worktrees/impl`, using an isolated `CARGO_TARGET_DIR`), fixes or escalates any blocker/high findings, then prepares/lands a clean fast-forward merge into `main` without version bump or release.
+**Next step:** shipped in [v0.7.1](https://github.com/metravod/zori/releases/tag/v0.7.1) (2026-12-14). Review added `01c9adc` (HTTP fixtures use a throwaway non-git `cwd` instead of the ignored flow-level `workspace: flow`, so tests no longer register worktrees in the host repo) and `9be74b1` (typed `OrchestrationError` carries the 409/400 kind; restart-cancelled iterations clear the verdict's `pending_action_id`; guide notes restart-stale nodes are not held). Optional: a live smoke of an `assisted` flow with a real agent pair; Stages 5+ remain separate follow-ups.
 
 ## Branch & commits (base `266dcae` = `main`)
 
@@ -31,14 +31,12 @@ All gates green in `/srv/dev/zori-runs/prep-2dzori-2dmain-1797235185350/worktree
 - `cargo test --locked` — **2 consecutive full runs green**: **434 lib + 8/9 ACP + 10 CLI**;
 - `node --check web/*.js` and all 12 `web/*.test.mjs` (`store: 46`) — pass.
 
-## Remaining before merge
+## Review (2026-12-14, opencode/glm-5.4)
 
-1. Independent review by `opencode-glm` (and optional Codex pass) focusing on: admission-lock rewiring, hold/release semantics, PendingAction restart semantics, `ExecMode::Continue` fallback, security boundaries, desktop/phone UX, manual/omitted backward compatibility.
-2. Fix or record operator sign-off on any blocker/high findings; re-run isolated full gate.
-3. Fast-forward merge `zori/prep-2dzori-2dmain-1797235185350/impl` into `main` (no version bump/release).
+No blocker/high findings; low/medium notes fixed in `9be74b1` or recorded in the log. Gate at `f2c53cb`: fmt, clippy, 435 lib + 8/9 ACP + 10 CLI, 12 web suites.
 
 ## Follow-ups (out of scope)
 
-- Clean up stale `zori/*-orch-*` branches and `/tmp/zori-2dorch-*` test worktrees **only with operator approval** (root cause observed: top-level `workspace: flow` in `ui_tests.rs` fixtures is ignored by `Flow` because `workspace` is a `Task` field).
+- Stale `zori/*orch*` branches and test worktrees were removed from `/srv/dev/zori` with operator approval on 2026-12-14.
 - Offer `omut dream` consolidation after landing.
 - Stages 5+ (`workflow_status`, dreams, self-improvement, workflow promotion) remain separate follow-ups.
