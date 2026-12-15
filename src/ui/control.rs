@@ -399,22 +399,13 @@ fn caller_agent(extensions: &axum::http::Extensions) -> Option<&crate::control::
     }
 }
 
-fn orchestration_error(msg: String) -> ApiError {
-    let lower = msg.to_ascii_lowercase();
-    let status = if lower.contains("already")
-        || lower.contains("limit")
-        || lower.contains("exceeds")
-        || lower.contains("exhausted")
-        || lower.contains("active reviewer")
-        || lower.contains("not done")
-    {
+fn orchestration_error(error: crate::runner::OrchestrationError) -> ApiError {
+    let status = if error.conflict {
         StatusCode::CONFLICT
-    } else if lower.contains("forbidden") || lower.contains("not permitted") {
-        StatusCode::FORBIDDEN
     } else {
         StatusCode::BAD_REQUEST
     };
-    ApiError(status, msg)
+    ApiError(status, error.to_string())
 }
 
 fn generated_spawn_id(m: &RunHandle, req: &SpawnReq) -> String {
@@ -1251,4 +1242,22 @@ pub(super) async fn boot_flow(
     });
 
     Ok(run_id)
+}
+
+#[cfg(test)]
+mod orchestration_error_tests {
+    use super::*;
+
+    #[test]
+    fn conflict_status_is_carried_by_the_error_not_guessed_from_wording() {
+        let conflict =
+            crate::runner::OrchestrationError::conflicting("an active reviewer already exists");
+        let plain = crate::runner::OrchestrationError::from(
+            "node 'x' depends on a node that does not exist".to_string(),
+        );
+        assert_eq!(orchestration_error(conflict).0, StatusCode::CONFLICT);
+        let plain = orchestration_error(plain);
+        assert_eq!(plain.0, StatusCode::BAD_REQUEST);
+        assert_eq!(plain.1, "node 'x' depends on a node that does not exist");
+    }
 }

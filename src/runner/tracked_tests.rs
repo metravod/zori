@@ -4567,7 +4567,7 @@ async fn verdict_requires_done_target_and_is_idempotent() {
             },
         )
         .unwrap_err();
-    assert!(err.contains("not done"), "{err}");
+    assert!(err.to_string().contains("not done"), "{err}");
 
     mark_done(&em, "executor", "implementation v1");
     tr.submit_verdict(
@@ -4597,7 +4597,7 @@ async fn verdict_requires_done_target_and_is_idempotent() {
             },
         )
         .unwrap_err();
-    assert!(second.contains("already submitted"), "{second}");
+    assert!(second.to_string().contains("already submitted"), "{second}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4641,6 +4641,7 @@ async fn assisted_spawn_waits_for_operator_then_commits_and_rewires() {
     assert!(tr
         .approve_action(&em, "act-1", None, None)
         .unwrap_err()
+        .to_string()
         .contains("already resolved"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5207,7 +5208,8 @@ tasks:
         )
         .expect_err("second active reviewer is a conflict");
     assert!(
-        err.contains("active reviewer for 'executor' already exists"),
+        err.to_string()
+            .contains("active reviewer for 'executor' already exists"),
         "unexpected error: {err}"
     );
     let _ = std::fs::remove_dir_all(&dir);

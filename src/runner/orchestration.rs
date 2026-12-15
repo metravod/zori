@@ -30,6 +30,38 @@ impl<'a> OrchestrationCaller<'a> {
     }
 }
 
+/// A refused orchestration mutation. The kind is decided where the refusal is
+/// raised, so the HTTP layer never has to infer a status from message wording.
+#[derive(Debug, Clone)]
+pub(crate) struct OrchestrationError {
+    pub(crate) conflict: bool,
+    message: String,
+}
+
+impl OrchestrationError {
+    pub(crate) fn conflicting(message: impl Into<String>) -> Self {
+        Self {
+            conflict: true,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for OrchestrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for OrchestrationError {
+    fn from(message: String) -> Self {
+        Self {
+            conflict: false,
+            message,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SpawnOutcome {
     pub node_id: String,
@@ -306,20 +338,22 @@ impl TrackedRun {
         before: &BTreeMap<String, Task>,
         graph: &BTreeMap<String, Task>,
         added: &[String],
-    ) -> std::result::Result<Vec<Vec<String>>, String> {
+    ) -> std::result::Result<Vec<Vec<String>>, OrchestrationError> {
         for id in added {
             let task = &graph[id];
             if !valid_id(&task.id) {
-                return Err(format!(
+                return Err(OrchestrationError::from(format!(
                     "node id '{}' must be letters, digits, '-', '_' or '.'",
                     task.id
-                ));
+                )));
             }
         }
         super::graph::validate_added_relations(graph, added)?;
         for (id, task) in graph {
             if task.depends_on.iter().any(|d| !graph.contains_key(d)) {
-                return Err(format!("node '{id}' depends on a node that does not exist"));
+                return Err(OrchestrationError::from(format!(
+                    "node '{id}' depends on a node that does not exist"
+                )));
             }
             if before
                 .get(id)
@@ -330,9 +364,9 @@ impl TrackedRun {
                         && !(n.status == TaskStatus::Stale && n.recovered_at.is_some())
                 })
             {
-                return Err(format!(
+                return Err(OrchestrationError::conflicting(format!(
                     "node '{id}' is already executing or terminal — only pending or restart-stale downstream nodes can be rewired"
-                ));
+                )));
             }
         }
         let pairs: Vec<(String, Vec<String>)> = graph
@@ -350,7 +384,7 @@ impl TrackedRun {
         added_tasks: Vec<Task>,
         runtime_meta: HashMap<String, graph::NodeRuntimeMeta>,
         mutate: F,
-    ) -> std::result::Result<(Vec<String>, Vec<String>), String>
+    ) -> std::result::Result<(Vec<String>, Vec<String>), OrchestrationError>
     where
         F: FnOnce(&mut BTreeMap<String, Task>),
     {
@@ -365,15 +399,18 @@ impl TrackedRun {
         for mut task in added_tasks {
             task.id = task.id.trim().to_string();
             if graph.contains_key(&task.id) || snap.nodes.contains_key(&task.id) {
-                return Err(format!("a node named '{}' already exists", task.id));
+                return Err(OrchestrationError::conflicting(format!(
+                    "a node named '{}' already exists",
+                    task.id
+                )));
             }
             let conn = connectors::resolve(&task.harness, self.flow.harnesses.get(&task.harness))
                 .map_err(|e| format!("node '{}': {e:#}", task.id))?;
             if task.model.is_some() && !conn.supports_model {
-                return Err(format!(
+                return Err(OrchestrationError::from(format!(
                     "node '{}': harness '{}' cannot set a model per run",
                     task.id, task.harness
-                ));
+                )));
             }
             added.push(task.id.clone());
             graph.insert(task.id.clone(), task);
@@ -414,27 +451,31 @@ impl TrackedRun {
         additional_nodes: usize,
         reviews: Option<&str>,
         excluding_reviewer: Option<&str>,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), OrchestrationError> {
         if depth > orch.max_depth {
-            return Err(format!(
+            return Err(OrchestrationError::conflicting(format!(
                 "orchestration depth limit reached: depth {depth} exceeds max_depth {}",
                 orch.max_depth
-            ));
+            )));
         }
         let projected =
             snap.nodes.len() + Self::pending_action_node_budget(snap) + additional_nodes;
         if projected > orch.max_nodes {
-            return Err(format!(
+            return Err(OrchestrationError::conflicting(format!(
                 "orchestration node limit reached: {projected} would exceed max_nodes {}",
                 orch.max_nodes
-            ));
+            )));
         }
         if timeout_exceeded(snap, orch) {
-            return Err("orchestration timeout budget exhausted".to_string());
+            return Err(OrchestrationError::conflicting(
+                "orchestration timeout budget exhausted".to_string(),
+            ));
         }
         if let Some(target) = reviews {
             if formal_reviewer_exists(snap, target, excluding_reviewer) {
-                return Err(format!("an active reviewer for '{target}' already exists"));
+                return Err(OrchestrationError::conflicting(format!(
+                    "an active reviewer for '{target}' already exists"
+                )));
             }
         }
         Ok(())
@@ -493,14 +534,16 @@ impl TrackedRun {
         caller: OrchestrationCaller<'_>,
         mut task: Task,
         reason: Option<String>,
-    ) -> std::result::Result<SpawnOutcome, String> {
+    ) -> std::result::Result<SpawnOutcome, OrchestrationError> {
         let _admission = self.admission.lock().expect("admission lock");
         let snap = emitter.snapshot();
         let orch = self.resolved_orchestration();
         let caller_node = caller.node_id().and_then(|id| snap.nodes.get(id));
         if let Some(caller_id) = caller.node_id() {
             if caller_node.is_none() {
-                return Err(format!("calling node '{caller_id}' does not exist"));
+                return Err(OrchestrationError::from(format!(
+                    "calling node '{caller_id}' does not exist"
+                )));
             }
         }
         if task.spawned_by.is_none() {
@@ -531,31 +574,34 @@ impl TrackedRun {
         // already known to be malformed or duplicates. Approval repeats the
         // same checks against the then-current graph because it may have changed.
         if !valid_id(&task.id) {
-            return Err(format!(
+            return Err(OrchestrationError::from(format!(
                 "node id '{}' must be letters, digits, '-', '_' or '.'",
                 task.id
-            ));
+            )));
         }
         if graph.contains_key(&task.id) || snap.nodes.contains_key(&task.id) {
-            return Err(format!("a node named '{}' already exists", task.id));
+            return Err(OrchestrationError::conflicting(format!(
+                "a node named '{}' already exists",
+                task.id
+            )));
         }
         let conn = connectors::resolve(&task.harness, self.flow.harnesses.get(&task.harness))
             .map_err(|e| format!("node '{}': {e:#}", task.id))?;
         if task.model.is_some() && !conn.supports_model {
-            return Err(format!(
+            return Err(OrchestrationError::from(format!(
                 "node '{}': harness '{}' cannot set a model per run",
                 task.id, task.harness
-            ));
+            )));
         }
         let mut proposed = graph.clone();
         proposed.insert(task.id.clone(), task.clone());
         graph::validate_added_relations(&proposed, std::slice::from_ref(&task.id))?;
         for dep in &task.depends_on {
             if !proposed.contains_key(dep) {
-                return Err(format!(
+                return Err(OrchestrationError::from(format!(
                     "node '{}' depends on a node that does not exist",
                     task.id
-                ));
+                )));
             }
         }
         let pairs: Vec<(String, Vec<String>)> = proposed
@@ -639,7 +685,7 @@ impl TrackedRun {
         findings: Vec<ReviewFinding>,
         next_task: Option<String>,
         caller: OrchestrationCaller<'_>,
-    ) -> std::result::Result<VerdictOutcome, String> {
+    ) -> std::result::Result<VerdictOutcome, OrchestrationError> {
         let _admission = self.admission.lock().expect("admission lock");
         let snap = emitter.snapshot();
         let orch = self.resolved_orchestration();
@@ -648,29 +694,29 @@ impl TrackedRun {
             .get(reviewer_id)
             .ok_or_else(|| format!("no node '{reviewer_id}'"))?;
         if reviewer_node.review_verdict.is_some() {
-            return Err(format!(
+            return Err(OrchestrationError::conflicting(format!(
                 "node '{reviewer_id}' has already submitted a verdict"
-            ));
+            )));
         }
         let target = match (reviewer_node.reviews.clone(), requested_target) {
             (Some(expected), Some(given)) if expected != given => {
-                return Err(format!(
+                return Err(OrchestrationError::from(format!(
                     "node '{reviewer_id}' reviews '{expected}', not '{given}'"
-                ))
+                )))
             }
             (Some(expected), _) => expected,
             (None, Some(given)) => {
                 if !reviewer_node.depends_on.iter().any(|d| d == given) {
-                    return Err(format!(
+                    return Err(OrchestrationError::from(format!(
                         "node '{reviewer_id}' cannot review '{given}': target is not one of its dependencies"
-                    ));
+                    )));
                 }
                 given.to_string()
             }
             (None, None) => {
-                return Err(format!(
+                return Err(OrchestrationError::from(format!(
                     "node '{reviewer_id}' has no formal reviews target; pass one explicitly"
-                ))
+                )))
             }
         };
         let target_node = snap
@@ -678,18 +724,18 @@ impl TrackedRun {
             .get(&target)
             .ok_or_else(|| format!("no node '{target}'"))?;
         if target_node.status != TaskStatus::Done {
-            return Err(format!(
+            return Err(OrchestrationError::conflicting(format!(
                 "review target '{target}' is {}, not done",
                 target_node.status.label()
-            ));
+            )));
         }
         if matches!(kind, VerdictKind::ChangesRequested | VerdictKind::Blocked)
             && findings.is_empty()
             && summary.as_deref().is_none_or(|s| s.trim().is_empty())
         {
-            return Err(
-                "changes_requested/blocked requires a non-empty summary or findings".into(),
-            );
+            return Err(OrchestrationError::from(
+                "changes_requested/blocked requires a non-empty summary or findings".to_string(),
+            ));
         }
         let round = reviewer_node.review_round.max(1);
         let mut verdict = ReviewVerdict {
@@ -965,7 +1011,7 @@ impl TrackedRun {
         action_id: &str,
         resolution: Option<&str>,
         _note: Option<&str>,
-    ) -> std::result::Result<ActionOutcome, String> {
+    ) -> std::result::Result<ActionOutcome, OrchestrationError> {
         let _admission = self.admission.lock().expect("admission lock");
         let snap = emitter.snapshot();
         let index = snap
@@ -975,7 +1021,9 @@ impl TrackedRun {
             .ok_or_else(|| format!("no pending action '{action_id}'"))?;
         let action = snap.pending_actions[index].clone();
         if !action.is_pending() {
-            return Err(format!("action '{action_id}' is already resolved"));
+            return Err(OrchestrationError::conflicting(format!(
+                "action '{action_id}' is already resolved"
+            )));
         }
         let mut added = Vec::new();
         match &action.payload {
@@ -1048,7 +1096,9 @@ impl TrackedRun {
                 let resolution = resolution.unwrap_or("continue_downstream");
                 if resolution == "spawn_extra_round" {
                     if proposed_tasks.is_empty() {
-                        return Err("this escalation has no proposed extra-round tasks".into());
+                        return Err(OrchestrationError::from(
+                            "this escalation has no proposed extra-round tasks".to_string(),
+                        ));
                     }
                     added = self.commit_feedback_tasks(
                         emitter,
@@ -1060,7 +1110,9 @@ impl TrackedRun {
                         held_downstream.clone(),
                     )?;
                 } else if resolution != "continue_downstream" {
-                    return Err(format!("unknown resolution '{resolution}'"));
+                    return Err(OrchestrationError::from(format!(
+                        "unknown resolution '{resolution}'"
+                    )));
                 }
             }
         }
@@ -1108,9 +1160,11 @@ impl TrackedRun {
         round: u32,
         tasks: Vec<Task>,
         held: Vec<String>,
-    ) -> std::result::Result<Vec<String>, String> {
+    ) -> std::result::Result<Vec<String>, OrchestrationError> {
         if tasks.len() != 2 {
-            return Err("feedback iteration payload must contain exactly two tasks".into());
+            return Err(OrchestrationError::from(
+                "feedback iteration payload must contain exactly two tasks".to_string(),
+            ));
         }
         let new_target = tasks[0].id.clone();
         let new_reviewer = tasks[1].id.clone();
@@ -1193,7 +1247,7 @@ impl TrackedRun {
         emitter: &Emitter,
         action_id: &str,
         reason: Option<&str>,
-    ) -> std::result::Result<ActionOutcome, String> {
+    ) -> std::result::Result<ActionOutcome, OrchestrationError> {
         let _admission = self.admission.lock().expect("admission lock");
         let snap = emitter.snapshot();
         let action = snap
@@ -1203,7 +1257,9 @@ impl TrackedRun {
             .cloned()
             .ok_or_else(|| format!("no pending action '{action_id}'"))?;
         if !action.is_pending() {
-            return Err(format!("action '{action_id}' is already resolved"));
+            return Err(OrchestrationError::from(format!(
+                "action '{action_id}' is already resolved"
+            )));
         }
         emitter.mutate(|st| {
             if let Some(a) = st.pending_actions.iter_mut().find(|a| a.id == action_id) {

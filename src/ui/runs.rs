@@ -345,6 +345,7 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     // be treated as that node's live proposal. Actions requested by already
     // terminal (normally Done) nodes survive restart for the operator to decide.
     let now = epoch_secs();
+    let mut cancelled = std::collections::HashSet::new();
     for action in &mut snap.pending_actions {
         if !action.is_pending() {
             continue;
@@ -357,6 +358,20 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
             action.status = crate::state::PendingActionStatus::Cancelled;
             action.resolved_at = Some(now);
             action.resolution = Some("requester interrupted by restart".to_string());
+            cancelled.insert(action.id.clone());
+        }
+    }
+    // A cancelled iteration leaves its recorded verdict in place as evidence;
+    // drop the pointer so nothing reads the closed action as still open.
+    for node in snap.nodes.values_mut() {
+        if let Some(verdict) = node.review_verdict.as_mut() {
+            if verdict
+                .pending_action_id
+                .as_ref()
+                .is_some_and(|id| cancelled.contains(id))
+            {
+                verdict.pending_action_id = None;
+            }
         }
     }
     snap.recompute_status();

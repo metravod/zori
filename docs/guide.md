@@ -895,6 +895,7 @@ zori runs reject <run_id> <action_id> [--reason <text>] [--json]
 
 - For `spawn` and `feedback-iteration` actions: `approve` commits the proposed node(s), persists `<run>/flow.yml`, rewires held downstream nodes, and launches execution; `reject` drops the proposal and releases held downstream nodes.
 - For `review-escalation` actions: `approve --resolution continue_downstream` (default) releases held downstream nodes; `approve --resolution spawn_extra_round` runs one additional fix/re-review round over the cap; `reject` marks held pending downstream nodes `Skipped`.
+- Nodes that were interrupted by a restart (`stale`) are neither held nor rewired by a later spawn or review iteration; they run only when you explicitly rerun them, which overrides the review hold.
 - Stopping a run or shutting down `zori ui` cancels open pending actions. On reload after restart, pending actions from `Stale` (interrupted) requesters are cancelled while actions from already-`Done` requesters remain actionable for the operator.
 
 ### Security & scoping rules

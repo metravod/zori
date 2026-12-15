@@ -34,6 +34,7 @@ mod exec;
 mod graph;
 mod orchestration;
 pub use orchestration::OrchestrationCaller;
+pub(crate) use orchestration::OrchestrationError;
 mod groups;
 mod paths;
 mod planning;
