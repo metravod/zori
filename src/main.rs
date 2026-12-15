@@ -148,13 +148,32 @@ enum Command {
         #[command(subcommand)]
         action: NodeCommand,
     },
-    /// Dynamically spawn a node through the scoped orchestration endpoint (uses ZORI_RUN_ID).
+    /// Dynamically spawn a node or subgraph through the scoped orchestration endpoint (uses ZORI_RUN_ID).
     Spawn {
         #[command(flatten)]
         conn: ConnArgs,
         /// Override ZORI_RUN_ID.
         #[arg(long = "run")]
         run_id: Option<String>,
+        /// Read an atomically spawned subgraph batch from a YAML file.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "id",
+                "husky",
+                "harness",
+                "model",
+                "task",
+                "task_file",
+                "out",
+                "after",
+                "reviews",
+                "independent",
+                "skills",
+                "permission_mode",
+            ]
+        )]
+        file: Option<PathBuf>,
         /// Explicit node id (server generates one when omitted).
         #[arg(long)]
         id: Option<String>,
@@ -179,6 +198,9 @@ enum Command {
         /// Upstream dependency node id (repeatable; `self` means the calling node).
         #[arg(long = "after")]
         after: Vec<String>,
+        /// Do not add the implicit dependency on the calling agent node.
+        #[arg(long, conflicts_with = "after")]
+        independent: bool,
         /// Formal review target node (`self` means the calling node).
         #[arg(long)]
         reviews: Option<String>,
@@ -906,6 +928,7 @@ async fn real() -> Result<()> {
         Command::Spawn {
             conn,
             run_id,
+            file,
             id,
             husky,
             harness,
@@ -914,6 +937,7 @@ async fn real() -> Result<()> {
             task_file,
             out,
             after,
+            independent,
             reviews,
             skills,
             permission_mode,
@@ -924,6 +948,7 @@ async fn real() -> Result<()> {
                 &opts,
                 cli_runtime::SpawnArgs {
                     run_id,
+                    file,
                     id,
                     husky,
                     harness,
@@ -932,6 +957,7 @@ async fn real() -> Result<()> {
                     task_file,
                     out,
                     after,
+                    independent,
                     reviews,
                     skills,
                     permission_mode: permission_mode.map(|m| m.as_str().to_string()),

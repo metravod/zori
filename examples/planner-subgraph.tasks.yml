@@ -1,0 +1,63 @@
+# The agent-authored batch file for examples/planner-subgraph.yml.
+#
+# This is NOT a flow file and you do not run it directly. It is the shape of
+# $ZORI_TASK_WORK/subgraph.yml that the `planner` node writes, then commits
+# atomically with:
+#
+#   zori spawn --file "$ZORI_TASK_WORK/subgraph.yml" \
+#     --reason "Split investigation, implementation and review"
+#
+# (--reason here overrides the top-level `reason` below.)
+#
+# Only these fields are accepted in batch v1:
+#   top level : reason (optional), tasks (required, non-empty)
+#   per task  : id (required), in (required), husky, harness, model, out,
+#               depends_on, reviews, optional, permission_mode, skills,
+#               team_context
+# Everything else is REJECTED for an agent-authored file — spawned_by,
+# continues, env, args, cwd, workspace, check, watchdog, pos, chat,
+# timeout_secs, view. spawned_by is server-assigned provenance (the calling
+# node, stamped on every batch node); continues is system-owned iteration
+# metadata. Huskies may still add their own preset fields during expansion.
+#
+# Dependency semantics (see docs/guide.md#batch-spawn-delegate-a-subgraph):
+#   - No implicit dependency on the caller inside a batch. `investigate` has
+#     depends_on omitted => it is INDEPENDENT and can start the moment the
+#     batch commits, while `planner` is still running.
+#   - `self` is the calling node (`planner`). Use it only when a node truly
+#     needs the caller's finished output or patch; the caller must then finish
+#     its turn, so never poll a node behind `self`.
+#   - A `reviews` target must also appear in `depends_on`, and only one active
+#     formal reviewer per target is allowed (targets inside the batch included).
+
+reason: "Split investigation, implementation and review of the delegated scope"
+tasks:
+  # Independent: does not need the planner's result, so it starts at once.
+  - id: investigate
+    husky: researcher                # a Fleet preset; swap for one you have
+    in: "Locate ACP session loading and describe the failure path with file:line"
+    out: "Concise findings with file:line references"
+
+  # Sequenced inside the batch: waits for the investigation above.
+  - id: implement
+    husky: backend
+    in: "Implement graceful handling for a missing ACP session using the findings"
+    out: "Patch summary and the tests that verify it"
+    depends_on: [investigate]
+
+  # Formal review of a batch sibling. reviews must also be in depends_on; the
+  # verdict/iteration machinery works for this in-batch relation.
+  - id: review
+    husky: reviewer
+    in: "Review the implementation for correctness, edge cases and test coverage"
+    depends_on: [implement]
+    reviews: implement
+
+  # Genuinely needs the planner's own final output/patch, so it sits behind
+  # `self`. The planner must finish its turn before this node can start.
+  - id: finalize
+    harness: coddy
+    model: neuraldeep/qwen3.8-27b    # replace with a model from `zori fleet`
+    in: "Fold the accepted change together with the planner's summary into the final report"
+    out: "Final report for the operator"
+    depends_on: [self, review]

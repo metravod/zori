@@ -1,0 +1,59 @@
+# Assisted dynamic review: an agent requests its own formal reviewer, and the
+# operator approves it from the console/phone Inbox before it launches.
+#
+# This exercises the v0.7.1 review loop with a live operator veto. Dynamic
+# orchestration needs the live control plane, so run it under the console
+# (NOT headless `zori run`, which ignores dynamic spawn):
+#
+#   zori ui                       # then open the console and run this flow
+#
+# Flow of events:
+#   1. `implement` finishes and, from its team context, runs:
+#        zori spawn --husky reviewer --after self --reviews self \
+#          --task "Review the connector change for correctness and edge cases"
+#   2. In assisted mode zori returns 202 pending_approval with an action id and
+#      HOLDS `merge` (the downstream of the review target). The approval card
+#      appears in the Inbox and in `zori runs actions <run_id>`.
+#   3. The operator approves (commits `reviewer`, rewires `merge` behind it)
+#      or rejects (clears the hold, `merge` proceeds). The reviewer then posts
+#      a verdict with `zori verdict ...`; a `request-changes` verdict can drive
+#      one bounded fix iteration within max_review_rounds.
+#
+# See docs/guide.md#dynamic-orchestration--review-loops for the full contract.
+name: assisted-review
+cwd: .
+default_timeout_secs: 1200
+max_parallel: 2
+
+orchestration:
+  mode: assisted           # every spawn/iteration is one operator Approve/Reject
+  max_nodes: 12
+  max_depth: 2             # implement(0) -> reviewer(1)
+  max_review_rounds: 2
+  allowed_huskies: []      # any husky; lock this to [reviewer] to restrict spawns
+  timeout_minutes: 60
+
+tasks:
+  - id: implement
+    harness: coddy
+    model: neuraldeep/qwen3.8-27b   # replace with a model from `zori fleet`
+    team_context: true               # injects the "zori spawn" action + limits
+    in: |
+      Implement the change described below in the current repository. When the
+      change is complete, request an independent formal reviewer with:
+        zori spawn --husky reviewer --after self --reviews self \
+          --task "Review the change for correctness and edge cases"
+      Then finish your turn; do not poll for the reviewer.
+
+      Change: add graceful handling for a missing ACP session on load, with a
+      focused test.
+    out: "Summary of the change, files touched, and the tests you ran."
+
+  - id: merge
+    harness: coddy
+    model: neuraldeep/qwen3.8-27b
+    depends_on: [implement]
+    # `merge` is downstream of the review target, so it is held while a review
+    # is pending and rewired behind the reviewer once the reviewer is approved.
+    in: "Write the release note for the change, based on the accepted result."
+    out: "A short release note."

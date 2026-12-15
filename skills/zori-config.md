@@ -41,10 +41,10 @@ watchdog:                     # the supervisor (see below), usually not needed
 team_context: true            # optional: inject live "# Zori team context" into every task
 orchestration:                # optional dynamic agent orchestration (default mode: manual)
   mode: assisted              # manual | assisted | autonomous
-  max_nodes: 12               # max live + pending nodes (>= 1)
-  max_depth: 3                # max spawn depth (boot nodes = 0)
+  max_nodes: 12               # max live + pending nodes (>= 1; a batch counts as its whole node set)
+  max_depth: 3                # max spawn depth (boot nodes = 0; one batch = one step: its nodes share caller depth + 1)
   max_review_rounds: 2        # max automatic fix rounds after initial review
-  allowed_huskies: [reviewer] # optional allow-list of huskies agents may spawn
+  allowed_huskies: [reviewer] # optional allow-list of huskies agents may spawn (checked per task of a batch)
 tasks:                        # required, the list of nodes
   - id: ...                   # see Task
 ```
@@ -79,6 +79,11 @@ tasks:                        # required, the list of nodes
 `skills`, `out`, `args`, `env` and `view`. Task fields win. The built-in
 `husky: compare` sets `view: compare` and needs a `harness` and `model` from
 the Fleet. For compare, wire the nodes to compare into it with `depends_on`.
+The built-in `husky: planner` (a *runtime* subplanner that delegates a subgraph
+mid-run via `zori spawn --file`) is harness-less the same way — give it an
+explicit `harness` and `model` from the Fleet. This skill only covers placing a
+planner node in the *initial* graph; the runtime subgraph file and the
+`zori spawn --file` protocol belong to the `zori-subplanner` skill, not here.
 
 When `workspace` is omitted, a task in Git gets its own worktree at the
 run's pinned HEAD and a task outside Git uses its own scratch directory. Use

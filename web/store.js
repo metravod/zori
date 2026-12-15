@@ -227,6 +227,42 @@ export function attention() {
   }
   return out;
 }
+// Presentation model for a `spawn-batch` pending action (one approval for the
+// whole subgraph). Tolerates missing/odd fields so a malformed action still
+// renders a decidable card instead of throwing the whole inbox.
+export const isBatchAction = (action) => action?.kind === 'spawn-batch';
+const refList = (v) => (v == null || v === '' ? [] : (Array.isArray(v) ? v : [v]).map((x) => (typeof x === 'object' && x !== null ? x.id : x)).filter((x) => typeof x === 'string' && x));
+const oneLine = (s) => (typeof s === 'string' ? s.split('\n').map((l) => l.trim()).find(Boolean) || '' : '');
+export function batchActionView(action) {
+  const raw = Array.isArray(action?.tasks) ? action.tasks : (action?.proposed_tasks ?? []);
+  const tasks = (Array.isArray(raw) ? raw : []).filter((t) => t && typeof t === 'object');
+  const rows = tasks.map((t) => {
+    const depends_on = refList(t.depends_on), reviews = refList(t.reviews);
+    return {
+      id: typeof t.id === 'string' && t.id ? t.id : '?',
+      spec: [t.husky ? `husky ${t.husky}` : '', t.harness || 'harness?', typeof t.model === 'string' ? t.model : ''].filter(Boolean).join(' · '),
+      depends_on, reviews,
+      independent: depends_on.length === 0 && reviews.length === 0,
+      summary: oneLine(t.in),
+    };
+  });
+  const relations = [];
+  for (const r of rows) {
+    if (r.independent) relations.push(`${r.id} independent`);
+    for (const d of r.depends_on) relations.push(`${r.id} ← ${d}`);
+    for (const t of r.reviews) relations.push(`${r.id} reviews ${t}`);
+  }
+  return {
+    requester: typeof action?.requested_by === 'string' && action.requested_by ? action.requested_by : 'unknown agent',
+    reason: oneLine(action?.reason),
+    rows,
+    count: rows.length,
+    depth: typeof action?.depth === 'number' ? action.depth : null,
+    relations,
+    held: refList(action?.held_downstream),
+  };
+}
+
 export function activePlannerProposal(s = S) {
   const p = s.chatSnap?.nodes?.chat?.proposal;
   return p?.status === 'proposed' && p.placed_at == null ? p : null;

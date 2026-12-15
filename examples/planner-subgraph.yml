@@ -1,0 +1,63 @@
+# Runtime subgraph delegation: a planner node splits its own scope into a small
+# graph and commits it atomically with `zori spawn --file`, as ONE operator
+# Approve/Reject in assisted mode.
+#
+# Dynamic orchestration needs the live control plane, so run this under the
+# console (NOT headless `zori run`, which ignores dynamic spawn entirely):
+#
+#   zori ui                     # open the console and run this flow
+#
+# Flow of events:
+#   1. `planner` boots. Its skill (zori-subplanner) tells it to inspect
+#      `zori context` / `zori team` / `zori fleet`, decompose ONLY its delegated
+#      scope (normally 1-4 nodes), and write $ZORI_TASK_WORK/subgraph.yml —
+#      see examples/planner-subgraph.tasks.yml for the shape of that file.
+#   2. The planner runs:
+#        zori spawn --file "$ZORI_TASK_WORK/subgraph.yml" \
+#          --reason "Split investigation, implementation and review"
+#   3. Assisted mode validates the WHOLE batch under the admission lock, then
+#      returns 202 pending_approval with ONE action id. One Inbox card shows the
+#      proposed node ids (with husky/harness/model), the depends_on/reviews
+#      relations, and the held downstream nodes. Approving commits every node
+#      atomically; rejecting drops the whole batch and releases the holds.
+#   4. Independent nodes (depends_on omitted/[]) can launch the moment the batch
+#      commits, even while `planner` is still running. Nodes behind `self` wait
+#      for the planner to finish its turn — the planner must never poll them.
+#
+# `planner` is a built-in harness-less husky (like compare/derby): you supply
+# its harness and model from the Fleet. `reviewer`/`researcher`/`backend` are
+# Fleet presets; swap them for huskies you actually have (check `zori fleet`).
+# Full contract: docs/guide.md#batch-spawn-delegate-a-subgraph
+name: planner-subgraph
+cwd: .
+default_timeout_secs: 1800
+max_parallel: 3
+
+orchestration:
+  mode: assisted           # the whole batch is a single operator approval
+  max_nodes: 16            # counts live + every node pending in approvals
+  max_depth: 2             # planner(0) -> its batch nodes share depth 1
+  max_review_rounds: 2
+  allowed_huskies: []      # any husky; lock this down in real use
+  timeout_minutes: 90      # consumed once for the whole batch
+
+tasks:
+  - id: planner
+    husky: planner                  # built-in, harness-less; attaches zori-subplanner automatically
+    harness: coddy
+    model: neuraldeep/qwen3.8-27b   # replace with a model from `zori fleet`
+    in: |
+      Scope: add graceful handling for a missing ACP session on load in the
+      console connector. Decompose ONLY this scope into a small subgraph and
+      delegate it with `zori spawn --file` — do not implement it yourself.
+      Prefer independent nodes for work that does not need your result.
+    out: "The node ids you delegated, their roles, and the approval action id."
+
+  - id: wrap-up
+    harness: coddy
+    model: neuraldeep/qwen3.8-27b
+    depends_on: [planner]
+    # Runs after the planner returns; reads the delegated subgraph via the run
+    # flow / node outputs to report how each part landed.
+    in: "Summarize what the planner delegated and the outcome of each node."
+    out: "A short report: delegated nodes, their results, anything left open."

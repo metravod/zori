@@ -934,6 +934,73 @@ async fn operator_cli(root: &std::path::Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn mock_http_endpoint(
+    response_json: &str,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<String>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let response_json = response_json.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0_usize;
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                header_end = bytes
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|pos| pos + 4);
+                if let Some(end) = header_end {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                    content_len = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                }
+            }
+            if let Some(end) = header_end {
+                if bytes.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(bytes.len());
+        let head = String::from_utf8_lossy(&bytes[..end]).to_string();
+        let request_line = head.lines().next().unwrap_or_default().to_string();
+        let body = if bytes.len() >= end {
+            String::from_utf8_lossy(&bytes[end..]).to_string()
+        } else {
+            String::new()
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_json.len(),
+            response_json
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        tx.send(format!("{request_line}\n{body}")).unwrap();
+    });
+    (format!("http://127.0.0.1:{port}"), rx, handle)
+}
+
 fn assert_cli_ok(output: &Output, label: &str) {
     assert!(
         output.status.success(),
@@ -1229,6 +1296,569 @@ tasks:
         let body = std::fs::read_to_string(log_dir.join(file)).unwrap();
         assert!(body.contains(expected), "{file}: {body}");
     }
+
+    signal(server_pid, "-TERM");
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await;
+}
+
+#[tokio::test]
+async fn spawn_file_posts_batch_json_and_renders_batch_results() {
+    let fixture = RunFixture::new();
+    let subgraph = fixture.root.join("subgraph.yml");
+    std::fs::write(
+        &subgraph,
+        r#"
+reason: file reason
+tasks:
+  - id: researcher
+    husky: researcher
+    in: Investigate ACP session loading
+    depends_on: []
+  - id: implementer
+    husky: backend
+    harness: codex
+    model: gpt-6
+    in: Implement the connector change
+    depends_on: [researcher]
+"#,
+    )
+    .unwrap();
+    let subgraph_arg = subgraph.display().to_string();
+
+    let (endpoint, rx, server) =
+        mock_http_endpoint(r#"{"status":"spawned","run_id":"run-1","held_downstream":["deploy"]}"#);
+    let output = operator_cli(
+        &fixture.root,
+        &[
+            "spawn",
+            "--run",
+            "run-1",
+            "--endpoint",
+            &endpoint,
+            "--file",
+            &subgraph_arg,
+            "--reason",
+            "CLI reason",
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&output, "zori spawn --file --json");
+    let captured = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    server.join().unwrap();
+    assert!(
+        captured.starts_with("POST /api/runs/run-1/spawn "),
+        "{captured}"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(captured.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(body["reason"], "CLI reason");
+    assert!(body.get("task").is_none());
+    let tasks = body["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["id"], "researcher");
+    assert_eq!(tasks[0]["in"], "Investigate ACP session loading");
+    assert_eq!(tasks[1]["depends_on"], serde_json::json!(["researcher"]));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        stdout["node_ids"],
+        serde_json::json!(["researcher", "implementer"])
+    );
+
+    let (endpoint, rx, server) = mock_http_endpoint(
+        r#"{"status":"pending_approval","run_id":"run-1","action_id":"act-9","action":{"id":"act-9","held_downstream":["deploy"]}}"#,
+    );
+    let output = operator_cli(
+        &fixture.root,
+        &[
+            "spawn",
+            "--run",
+            "run-1",
+            "--endpoint",
+            &endpoint,
+            "--file",
+            &subgraph_arg,
+        ],
+    )
+    .await;
+    assert_cli_ok(&output, "zori spawn --file");
+    let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("proposed nodes: researcher, implementer"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("act-9"), "{stdout}");
+    assert!(stdout.contains("held downstream nodes: deploy"), "{stdout}");
+
+    let response = r#"{"status":"rejected","action":{"id":"act-5","tasks":[{"id":"helper"}],"held_downstream":["deploy"]}}"#;
+    let (endpoint, rx, server) = mock_http_endpoint(response);
+    let output = operator_cli(
+        &fixture.root,
+        &["runs", "reject", "run-1", "act-5", "--endpoint", &endpoint],
+    )
+    .await;
+    assert_cli_ok(&output, "zori runs reject spawn-batch");
+    let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("action 'act-5' rejected"), "{stdout}");
+    assert!(!stdout.contains("spawned nodes:"), "{stdout}");
+    assert!(!stdout.contains("held downstream nodes:"), "{stdout}");
+}
+
+#[tokio::test]
+async fn spawn_independent_posts_explicit_empty_after() {
+    let fixture = RunFixture::new();
+    let (endpoint, rx, server) =
+        mock_http_endpoint(r#"{"status":"spawned","run_id":"run-1","node_id":"helper"}"#);
+    let output = operator_cli(
+        &fixture.root,
+        &[
+            "spawn",
+            "--run",
+            "run-1",
+            "--endpoint",
+            &endpoint,
+            "--task",
+            "work independently",
+            "--independent",
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&output, "zori spawn --independent");
+    let captured = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    server.join().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(captured.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(body["after"], serde_json::json!([]));
+    assert_eq!(body["task"], "work independently");
+
+    let (endpoint, rx, server) =
+        mock_http_endpoint(r#"{"status":"spawned","run_id":"run-1","node_id":"child"}"#);
+    let output = operator_cli(
+        &fixture.root,
+        &[
+            "spawn",
+            "--run",
+            "run-1",
+            "--endpoint",
+            &endpoint,
+            "--task",
+            "legacy implicit child",
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&output, "zori spawn legacy implicit dependency");
+    let captured = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    server.join().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(captured.split_once('\n').unwrap().1).unwrap();
+    assert!(body.get("after").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn spawn_rejects_invalid_flag_combinations_and_bad_batch_files() {
+    let fixture = RunFixture::new();
+    for args in [
+        vec!["spawn", "--file", "x.yml", "--task", "hello"],
+        vec!["spawn", "--file", "x.yml", "--task-file", "task.txt"],
+        vec!["spawn", "--file", "x.yml", "--id", "node"],
+        vec!["spawn", "--file", "x.yml", "--husky", "backend"],
+        vec!["spawn", "--file", "x.yml", "--harness", "codex"],
+        vec!["spawn", "--file", "x.yml", "--model", "gpt-6"],
+        vec!["spawn", "--file", "x.yml", "--out", "result"],
+        vec!["spawn", "--file", "x.yml", "--after", "self"],
+        vec!["spawn", "--file", "x.yml", "--reviews", "self"],
+        vec!["spawn", "--file", "x.yml", "--independent"],
+        vec!["spawn", "--file", "x.yml", "--skill", "zori-team"],
+        vec!["spawn", "--file", "x.yml", "--permission-mode", "plan"],
+        vec![
+            "spawn",
+            "--task",
+            "hello",
+            "--after",
+            "self",
+            "--independent",
+        ],
+    ] {
+        let output = operator_cli(&fixture.root, &args).await;
+        assert!(
+            !output.status.success(),
+            "{} unexpectedly succeeded",
+            args.join(" ")
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot be used with"),
+            "{}: {stderr}",
+            args.join(" ")
+        );
+    }
+
+    let bad = fixture.root.join("bad-subgraph.yml");
+    std::fs::write(
+        &bad,
+        "tasks:\n  - id: helper\n    in: test\n    env:\n      TOKEN: secret\n",
+    )
+    .unwrap();
+    let bad_arg = bad.display().to_string();
+    let output = operator_cli(
+        &fixture.root,
+        &[
+            "spawn",
+            "--run",
+            "run-1",
+            "--endpoint",
+            "http://127.0.0.1:1",
+            "--file",
+            &bad_arg,
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unsupported field 'env'"), "{stderr}");
+    assert!(!stderr.contains("error sending request"), "{stderr}");
+}
+
+#[tokio::test]
+async fn runs_actions_renders_spawn_batch_details() {
+    let fixture = RunFixture::new();
+    let response = r#"[{"id":"act-4","status":"pending","requested_by":"planner","reason":"split implementation","kind":"spawn-batch","depth":1,"tasks":[{"id":"researcher","husky":"researcher","depends_on":[]},{"id":"implementer","harness":"codex","model":"gpt-6","depends_on":["researcher"]},{"id":"reviewer","husky":"reviewer","depends_on":["implementer"],"reviews":"implementer"}],"held_downstream":["deploy"]}]"#;
+    let (endpoint, rx, server) = mock_http_endpoint(response);
+    let output = operator_cli(
+        &fixture.root,
+        &["runs", "actions", "run-1", "--endpoint", &endpoint],
+    )
+    .await;
+    assert_cli_ok(&output, "zori runs actions spawn-batch");
+    let captured = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    server.join().unwrap();
+    assert!(
+        captured.starts_with("GET /api/runs/run-1/actions "),
+        "{captured}"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("spawn-batch"), "{stdout}");
+    assert!(stdout.contains("proposed nodes: 3"), "{stdout}");
+    assert!(
+        stdout.contains("researcher (husky=researcher): independent"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("implementer (harness=codex model=gpt-6): depends_on=researcher"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("reviewer (husky=reviewer): depends_on=implementer reviews=implementer"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("holds downstream: deploy"), "{stdout}");
+}
+
+#[tokio::test]
+async fn runs_approve_renders_committed_batch_nodes_and_holds() {
+    let fixture = RunFixture::new();
+    let response = r#"{"status":"approved","node_ids":["researcher","implementer"],"action":{"id":"act-4","held_downstream":["deploy"]}}"#;
+    let (endpoint, rx, server) = mock_http_endpoint(response);
+    let output = operator_cli(
+        &fixture.root,
+        &["runs", "approve", "run-1", "act-4", "--endpoint", &endpoint],
+    )
+    .await;
+    assert_cli_ok(&output, "zori runs approve spawn-batch");
+    let captured = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    server.join().unwrap();
+    assert!(
+        captured.starts_with("POST /api/runs/run-1/actions/act-4/approve "),
+        "{captured}"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("action 'act-4' approved"), "{stdout}");
+    assert!(
+        stdout.contains("spawned nodes: researcher, implementer"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("held downstream nodes: deploy"), "{stdout}");
+}
+
+#[tokio::test]
+async fn orchestration_cli_planner_batch_end_to_end_with_live_ui() {
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("runs");
+    let flows_root = fixture.root.join("flows");
+    let home = fixture.root.join("home");
+    let log_dir = fixture.root.join("logs");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&log_dir).unwrap();
+
+    let script_path = fixture.root.join("planner-agent.sh");
+    let script = r#"#!/bin/sh
+set -eu
+log=__LOGDIR__
+bin=${ZORI_BIN_UNDER_TEST:?missing zori binary path}
+node=${ZORI_NODE_ID:?missing node id}
+case "$node" in
+  planner)
+    cat > "$log/planner-prompt.txt"
+    cat > "$ZORI_TASK_WORK/bad.yml" <<'YAML'
+tasks:
+  - id: ok-node
+    harness: echo
+    in: fine
+  - id: broken-node
+    harness: echo
+    in: references missing dep
+    depends_on: [does-not-exist]
+YAML
+    if "$bin" spawn --file "$ZORI_TASK_WORK/bad.yml" --json > "$log/bad-batch.out" 2> "$log/bad-batch.err"; then
+      echo "expected invalid batch to fail" >&2
+      exit 41
+    fi
+    cat > "$ZORI_TASK_WORK/subgraph.yml" <<'YAML'
+reason: file reason overridden by cli
+tasks:
+  - id: researcher
+    harness: echo
+    in: research findings
+    depends_on: []
+  - id: implementer
+    harness: agent
+    in: implement scoped change
+    depends_on: [researcher]
+  - id: reviewer
+    harness: agent
+    in: review implementer
+    depends_on: [implementer]
+    reviews: implementer
+  - id: ship
+    harness: agent
+    in: ship after review
+    depends_on: [implementer]
+YAML
+    "$bin" spawn --file "$ZORI_TASK_WORK/subgraph.yml" \
+      --reason "delegate scoped subgraph" --json \
+      > "$log/spawn-batch.json"
+    while [ ! -f "$log/release-planner" ]; do
+      sleep 0.05
+    done
+    printf 'planner delegated subgraph\n'
+    ;;
+  implementer)
+    cat >/dev/null
+    printf 'implementer done\n'
+    ;;
+  reviewer)
+    cat >/dev/null
+    "$bin" verdict approve --summary "verified in batch" --json > "$log/verdict.json"
+    printf 'reviewer approved\n'
+    ;;
+  ship)
+    cat >/dev/null
+    printf 'shipped after review\n'
+    ;;
+  wrap-up)
+    cat >/dev/null
+    printf 'wrap-up complete\n'
+    ;;
+  *)
+    cat >/dev/null
+    printf 'unexpected node %s\n' "$node" >&2
+    exit 42
+    ;;
+esac
+"#;
+    std::fs::write(
+        &script_path,
+        script.replace("__LOGDIR__", &log_dir.display().to_string()),
+    )
+    .unwrap();
+
+    let flow = fixture.root.join("planner-flow.yml");
+    std::fs::write(
+        &flow,
+        format!(
+            r#"
+name: planner-batch-e2e
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 20
+orchestration:
+  mode: assisted
+  max_nodes: 8
+  max_depth: 2
+  max_review_rounds: 2
+harnesses:
+  agent:
+    command: [sh, "{script}"]
+    prompt_via: stdin
+tasks:
+  - {{id: planner, husky: planner, harness: agent, in: decompose scoped work, workspace: task}}
+  - {{id: wrap-up, harness: agent, in: summarize run, depends_on: [planner], workspace: task}}
+"#,
+            script = script_path.display()
+        ),
+    )
+    .unwrap();
+
+    let port = free_port();
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
+    command
+        .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .env("ZORI_BIN_UNDER_TEST", env!("CARGO_BIN_EXE_zori"))
+        .env_remove("ZORI_AUTH_PASSWORD")
+        .env_remove("ZORI_AUTH_PASSWORD_HASH")
+        .env_remove("ZORI_AUTH_TOKEN")
+        .env_remove("ZORI_AUTH_SESSION_SECRET")
+        .arg("ui")
+        .arg(&flow)
+        .arg("--bind")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--runs-root")
+        .arg(&runs_root)
+        .arg("--flows-root")
+        .arg(&flows_root)
+        .arg("--no-auth")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().unwrap();
+    let server_pid = child.id().unwrap();
+
+    let (run_dir, queued) = wait_for_state(&runs_root, "queued spawn-batch action", |state| {
+        state["nodes"]["planner"]["status"] == "running"
+            && state["pending_actions"]
+                .as_array()
+                .is_some_and(|actions| actions.len() == 1)
+    })
+    .await;
+    let run_id = run_dir.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(queued["pending_actions"][0]["id"], "act-1");
+    assert_eq!(queued["pending_actions"][0]["kind"], "spawn-batch");
+    assert_eq!(
+        queued["pending_actions"][0]["reason"],
+        "delegate scoped subgraph"
+    );
+    assert_eq!(queued["pending_actions"][0]["depth"], 1);
+    assert_eq!(
+        queued["pending_actions"][0]["held_downstream"],
+        serde_json::json!(["ship"])
+    );
+    // Invalid batch before the valid one must have committed nothing.
+    assert!(queued["nodes"].get("ok-node").is_none());
+    assert!(queued["nodes"].get("broken-node").is_none());
+
+    let actions_out = operator_cli(
+        &fixture.root,
+        &["runs", "actions", &run_id, "--endpoint", &endpoint],
+    )
+    .await;
+    assert_cli_ok(&actions_out, "zori runs actions");
+    let actions_text = String::from_utf8(actions_out.stdout).unwrap();
+    assert!(actions_text.contains("spawn-batch"), "{actions_text}");
+    assert!(actions_text.contains("proposed nodes: 4"), "{actions_text}");
+    assert!(
+        actions_text.contains("researcher (harness=echo): independent"),
+        "{actions_text}"
+    );
+    assert!(
+        actions_text.contains("reviews=implementer"),
+        "{actions_text}"
+    );
+    assert!(
+        actions_text.contains("holds downstream: ship"),
+        "{actions_text}"
+    );
+
+    let approved = operator_cli(
+        &fixture.root,
+        &[
+            "runs",
+            "approve",
+            &run_id,
+            "act-1",
+            "--endpoint",
+            &endpoint,
+            "--json",
+        ],
+    )
+    .await;
+    assert_cli_ok(&approved, "zori runs approve act-1");
+    let approved_json: serde_json::Value = serde_json::from_slice(&approved.stdout).unwrap();
+    assert_eq!(approved_json["status"], "approved");
+    assert_eq!(
+        approved_json["node_ids"],
+        serde_json::json!(["researcher", "implementer", "reviewer", "ship"])
+    );
+
+    // Independent helper must run and finish while planner is still running.
+    let (_, mid_state) = wait_for_state(&runs_root, "independent researcher done", |state| {
+        state["nodes"]["researcher"]["status"] == "done"
+    })
+    .await;
+    assert_eq!(mid_state["nodes"]["planner"]["status"], "running");
+
+    std::fs::write(log_dir.join("release-planner"), "go").unwrap();
+
+    let (_, final_state) = wait_for_state(&runs_root, "completed batch run", |state| {
+        state["status"] == "completed"
+    })
+    .await;
+    let nodes = &final_state["nodes"];
+    assert_eq!(nodes["researcher"]["status"], "done");
+    assert_eq!(nodes["researcher"]["spawned_by"], "planner");
+    assert_eq!(nodes["implementer"]["status"], "done");
+    assert_eq!(nodes["reviewer"]["review_verdict"]["verdict"], "approved");
+    assert_eq!(nodes["ship"]["status"], "done");
+    assert!(
+        nodes["ship"]["depends_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|dep| dep == "reviewer"),
+        "same-batch downstream must be rewired behind formal reviewer: {}",
+        nodes["ship"]["depends_on"]
+    );
+    assert_eq!(nodes["wrap-up"]["status"], "done");
+
+    let persisted_flow = std::fs::read_to_string(run_dir.join("flow.yml")).unwrap();
+    assert!(
+        persisted_flow.contains("id: researcher"),
+        "{persisted_flow}"
+    );
+    assert!(
+        persisted_flow.contains("reviews: implementer"),
+        "{persisted_flow}"
+    );
+    assert!(
+        persisted_flow.contains("spawned_by: planner"),
+        "{persisted_flow}"
+    );
+
+    let planner_prompt = std::fs::read_to_string(log_dir.join("planner-prompt.txt")).unwrap();
+    assert!(
+        planner_prompt.contains("Runtime Subgraph Delegation"),
+        "planner husky should attach zori-subplanner: {planner_prompt}"
+    );
+    assert!(
+        planner_prompt.contains("zori spawn --file"),
+        "team context should advertise batch spawn: {planner_prompt}"
+    );
+
+    let spawn_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(log_dir.join("spawn-batch.json")).unwrap())
+            .unwrap();
+    assert_eq!(spawn_json["status"], "pending_approval");
+    assert_eq!(
+        spawn_json["node_ids"],
+        serde_json::json!(["researcher", "implementer", "reviewer", "ship"])
+    );
 
     signal(server_pid, "-TERM");
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await;

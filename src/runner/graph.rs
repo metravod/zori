@@ -58,7 +58,7 @@ impl GraphPatch {
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
-    !id.is_empty()
+    !matches!(id, "" | "." | "..")
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -115,20 +115,30 @@ pub(super) fn validate_added_relations(
 }
 
 impl TrackedRun {
+    pub(crate) fn lock_graph(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.admission.lock().expect("admission lock")
+    }
+
     /// Every live task, boot tasks first, then added ones, edits applied.
     pub fn tasks(&self) -> Vec<Task> {
-        let ids: Vec<String> = {
-            let topo = self.topology.read().expect("topology lock");
-            let mut seen = HashSet::new();
-            self.flow
-                .tasks
-                .iter()
-                .chain(topo.added.iter())
-                .map(|t| t.id.clone())
-                .filter(|id| seen.insert(id.clone()))
-                .collect()
-        };
-        ids.iter().filter_map(|id| self.task(id)).collect()
+        let topo = self.topology.read().expect("topology lock");
+        let overrides = self.overrides.read().expect("overrides lock");
+        // A removed boot id may have been reintroduced with a different spec.
+        let added: HashMap<_, _> = topo.added.iter().map(|t| (&t.id, t)).collect();
+        let mut seen = HashSet::new();
+        self.flow
+            .tasks
+            .iter()
+            .chain(&topo.added)
+            .filter(|t| !topo.removed.contains(&t.id) && seen.insert(&t.id))
+            .map(|t| {
+                overrides
+                    .get(&t.id)
+                    .or_else(|| added.get(&t.id).copied())
+                    .unwrap_or(t)
+                    .clone()
+            })
+            .collect()
     }
 
     /// Level plan of the live graph (boot plan plus edits).
@@ -158,7 +168,7 @@ impl TrackedRun {
         emitter: &Emitter,
         patch: &GraphPatch,
     ) -> std::result::Result<Vec<String>, String> {
-        let _admission = self.admission.lock().expect("admission lock");
+        let _admission = self.lock_graph();
         let snap = emitter.snapshot();
         let status = |id: &str| snap.nodes.get(id).map(|n| n.status);
         let mut graph: BTreeMap<String, Task> = self
@@ -188,6 +198,15 @@ impl TrackedRun {
                     "node id '{}' must be letters, digits, '-', '_' or '.'",
                     t.id
                 ));
+            }
+            if snap
+                .pending_actions
+                .iter()
+                .filter(|a| a.is_pending())
+                .flat_map(crate::state::PendingAction::proposed_tasks)
+                .any(|task| task.id == id)
+            {
+                return Err(format!("a node named '{id}' is pending approval"));
             }
             if graph.contains_key(id)
                 || snap.nodes.contains_key(id) && !patch.remove.iter().any(|r| r == id)
@@ -255,6 +274,7 @@ impl TrackedRun {
             &patch.remove,
             levels,
             &HashMap::new(),
+            |_| {},
         );
         for id in &rewired {
             self.mark_downstream_stale(emitter, id);
@@ -275,10 +295,12 @@ impl TrackedRun {
         removed: &[String],
         levels: Vec<Vec<String>>,
         runtime_meta: &HashMap<String, NodeRuntimeMeta>,
+        finish: impl FnOnce(&mut crate::state::RunState),
     ) -> Vec<String> {
         let mut rewired: Vec<String> = Vec::new();
         {
             let mut topo = self.topology.write().expect("topology lock");
+            let mut ov = self.overrides.write().expect("overrides lock");
             for id in removed {
                 topo.added.retain(|t| &t.id != id);
                 topo.removed.insert(id.clone());
@@ -286,26 +308,21 @@ impl TrackedRun {
             for id in added {
                 topo.removed.remove(id);
                 topo.added.push(graph[id].clone());
-            }
-        }
-        {
-            let mut ov = self.overrides.write().expect("overrides lock");
-            for id in added {
                 ov.remove(id);
             }
-        }
-        for (id, t) in graph {
-            if added.contains(id) {
-                continue;
-            }
-            if before.get(id).is_some_and(|b| b.depends_on != t.depends_on) {
-                rewired.push(id.clone());
-            }
-            if before
-                .get(id)
-                .is_some_and(|b| b.depends_on != t.depends_on || b.pos != t.pos)
-            {
-                self.override_task(t.clone());
+            for (id, t) in graph {
+                if added.contains(id) {
+                    continue;
+                }
+                if before.get(id).is_some_and(|b| b.depends_on != t.depends_on) {
+                    rewired.push(id.clone());
+                }
+                if before
+                    .get(id)
+                    .is_some_and(|b| b.depends_on != t.depends_on || b.pos != t.pos)
+                {
+                    ov.insert(id.clone(), t.clone());
+                }
             }
         }
         emitter.mutate(|st| {
@@ -349,6 +366,7 @@ impl TrackedRun {
                 }
             }
             st.levels = levels;
+            finish(st);
         });
         rewired
     }

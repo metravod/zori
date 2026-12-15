@@ -1,4 +1,4 @@
-import { S, set, nodes, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot } from './store.js';
+import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll } from './panels.js';
 
@@ -232,6 +232,83 @@ eq('pending orchestration actions are urgent', urgent(), 1);
     eq('the initial snapshot does not redundantly refetch /flow when all nodes are known', flowFetches, 0);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+}
+
+// ── spawn-batch approval card ──────────────────────────────────────────────
+{
+  const batch = {
+    id: 'act-b1', status: 'pending', kind: 'spawn-batch', requested_by: 'planner', depth: 1,
+    reason: 'Split implementation\nand independent review',
+    tasks: [
+      { id: 'researcher', husky: 'researcher', harness: 'opencode', model: 'glm', in: 'Investigate ACP\nmore', depends_on: [] },
+      { id: 'implementer', husky: 'backend', harness: 'codex', in: 'Implement', depends_on: ['researcher'] },
+      { id: 'reviewer', harness: 'claude', in: 'Review', depends_on: ['implementer'], reviews: 'implementer' },
+    ],
+    held_downstream: ['deploy', 'ship'],
+  };
+  const v = batchActionView(batch);
+  eq('batch card names the requester and first line of the reason', [v.requester, v.reason], ['planner', 'Split implementation']);
+  eq('batch card counts every proposed node', v.count, 3);
+  eq('batch card shows id with harness/husky/model where available', v.rows.map((r) => [r.id, r.spec]), [
+    ['researcher', 'husky researcher · opencode · glm'], ['implementer', 'husky backend · codex'], ['reviewer', 'claude']]);
+  eq('batch card flags only truly independent nodes', v.rows.map((r) => r.independent), [true, false, false]);
+  eq('batch card lists dependency and review relations', v.relations, ['researcher independent', 'implementer ← researcher', 'reviewer ← implementer', 'reviewer reviews implementer']);
+  eq('batch card shows held downstream nodes and depth', [v.held, v.depth], [['deploy', 'ship'], 1]);
+  eq('batch card accepts array-shaped reviews', batchActionView({ kind: 'spawn-batch', tasks: [{ id: 'r', depends_on: ['self'], reviews: ['self'] }] }).relations, ['r ← self', 'r reviews self']);
+  const bare = batchActionView({ id: 'a', kind: 'spawn-batch', tasks: [{ id: 'x' }], depth: 2, held_downstream: [] });
+  eq('minimal contract shape renders without invented fields', [bare.rows[0].spec, bare.rows[0].independent, bare.reason, bare.held], ['harness?', true, '', []]);
+  const broken = batchActionView({ id: 'a', kind: 'spawn-batch', tasks: 'nope', held_downstream: null });
+  eq('malformed batch still yields a decidable card', [broken.count, broken.requester, broken.held, broken.relations], [0, 'unknown agent', [], []]);
+  eq('only spawn-batch actions are batch cards', [isBatchAction(batch), isBatchAction({ kind: 'spawn' }), isBatchAction(null)], [true, false, false]);
+  eq('single spawn card view is untouched by batch fields', batchActionView({ kind: 'spawn', task: { id: 's' }, tasks: [{ id: 't' }] }).count, 1);
+
+  reset();
+  set({ snap: { nodes: {}, pending_actions: [batch, { id: 'act-s', status: 'pending', kind: 'spawn', requested_by: 'executor', task: { id: 'rev', harness: 'echo', in: 'r' } }] } });
+  eq('pending spawn-batch actions are inbox attention items', attention().map((a) => a.action.kind), ['spawn-batch', 'spawn']);
+  eq('pending spawn-batch actions are urgent', urgent(), 2);
+}
+
+// ── both shells render the batch card from one action ──────────────────────
+{
+  const { html } = await import('./vendor/preact-htm.js');
+  const { InboxList } = await import('./panels.js');
+  const { PhoneInbox } = await import('./phone.js');
+  const batch = { id: 'act-b1', status: 'pending', kind: 'spawn-batch', requested_by: 'planner', depth: 1, reason: 'Split work',
+    tasks: [{ id: 'a', husky: 'backend', harness: 'opencode', model: 'glm', in: 'do A' }, { id: 'b', harness: 'echo', in: 'do B', depends_on: ['a'], reviews: 'a' }],
+    held_downstream: ['deploy'] };
+  // htm without a DOM: expand component vnodes into their text (class/value attrs dropped).
+  const text = (v) => {
+    if (v == null || typeof v === 'boolean') return '';
+    if (typeof v !== 'object') return String(v).replace(/\s+/g, ' ');
+    if (Array.isArray(v)) return v.map(text).join(' ').replace(/\s+/g, ' ');
+    return text(typeof v.type === 'function' ? v.type(v.props) : v.props.children).replace(/\s+/g, ' ');
+  };
+  reset();
+  const snap = (pending) => ({ runId: 'r1', runs: [{ run_id: 'r1', status: 'running' }], snap: { run_id: 'r1', status: 'running', nodes: {}, pending_actions: pending } });
+  const wants = ['act-b1', 'Split work', 'a', 'do A', 'husky backend · opencode · glm', 'b', 'echo', 'do B',
+    'b ← a', 'b reviews a', 'deploy', 'Approve all 2', 'Reject batch'];
+  const single = { id: 'act-s', status: 'pending', kind: 'spawn', requested_by: 'executor', task: { id: 'rev', husky: 'reviewer', harness: 'claude', in: 'review it\nnow' }, held_downstream: ['deploy'] };
+  const iter = { id: 'act-i', status: 'pending', kind: 'feedback-iteration', reviewer: 'rev', target: 'executor', round: 1, verdict: { verdict: 'changes_requested', summary: 'fix' } };
+  const esc = { id: 'act-e', status: 'pending', kind: 'review-escalation', reviewer: 'rev', reason: 'disagree', tasks: [{ id: 'extra' }] };
+  for (const [name, comp] of [['desktop', () => InboxList({ s: S })], ['phone', () => PhoneInbox({ s: S })]]) {
+    set(snap([batch]));
+    const out = text(html`<${comp} />`);
+    for (const w of [...wants, name === 'desktop' ? 'planner proposes a subgraph of 2 nodes' : 'planner proposes 2 nodes', 'a independent · b ← a · b reviews a', name === 'desktop' ? 'relations:' : 'independent', name === 'desktop' ? 'depth: 1' : 'depth 1']) {
+      const hit = w === 'relations' ? out.includes('a independent · b ← a · b reviews a') : out.includes(w);
+      ok(`${name} batch card shows "${w}"`, hit, out);
+    }
+    ok(`${name} batch card is one decision`, (out.match(/Approve all 2/g) || []).length === 1 && (out.match(/Reject batch/g) || []).length === 1);
+    ok(`${name} batch card does not duplicate the node list as "proposed"`, !out.includes('proposed:'));
+    set(snap([single]));
+    const s1 = text(html`<${comp} />`);
+    ok(`${name} single spawn card is unchanged`, ['act-s', name === 'desktop' ? 'executor proposes spawning rev' : 'executor proposes rev', ...name === 'desktop' ? ['husky reviewer · claude'] : [], 'review it', 'deploy', 'Approve', 'Reject'].every((w) => s1.includes(w)) && !s1.includes('Reject batch') && !s1.includes('Approve all'), s1);
+    set(snap([iter]));
+    const s2 = text(html`<${comp} />`);
+    ok(`${name} feedback-iteration card is unchanged`, ['act-i', ...name === 'desktop' ? ['round', 'changes_requested', 'fix'] : ['rev proposes iteration 2'], 'Approve iteration', 'Accept anyway'].every((w) => s2.includes(w)) && !s2.includes('Reject batch'), s2);
+    set(snap([esc]));
+    const s3 = text(html`<${comp} />`);
+    ok(`${name} review-escalation card is unchanged`, ['act-e', 'disagree', 'proposed: extra', 'Continue downstream', name === 'desktop' ? 'Run extra round' : 'Extra round', 'Stop branch'].every((w) => s3.includes(w)), s3);
   }
 }
 

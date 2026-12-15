@@ -5369,3 +5369,236 @@ async fn omitted_and_manual_orchestration_preserve_v0_7_0_static_behavior() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn spawn_batch_revalidates_holds_and_commits_one_reviewable_graph() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("batch-review"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Assisted).await;
+    let caller = OrchestrationCaller::Agent {
+        node_id: "executor",
+    };
+    // Forward references, multiple review targets, and a join already gated
+    // transitively by both reviews. No synthetic edge should be added to it.
+    let tasks = vec![
+        echo_task("join", &["ship"]),
+        echo_task("ship", &["author", "self"]),
+        reviewer_task("followup", "qa"),
+        reviewer_task("qa", "author"),
+        reviewer_task("audit", "self"),
+        echo_task("author", &[]),
+    ];
+    let queued = tr
+        .orchestrated_spawn_batch(&em, caller, tasks, Some("review both".into()))
+        .unwrap();
+    let action = queued.action.unwrap();
+    assert_eq!(
+        queued.held_downstream,
+        ["deploy", "followup", "join", "ship"]
+    );
+    let json = serde_json::to_value(&action).unwrap();
+    assert_eq!(json["kind"], "spawn-batch");
+    assert_eq!(json["tasks"][4]["reviews"], "executor");
+    assert_eq!(json["depth"], 1);
+    assert_eq!(json["requested_by"], "executor");
+    let restored: crate::state::PendingAction = serde_json::from_value(json).unwrap();
+    assert_eq!(restored.proposed_tasks().len(), 6);
+    assert_eq!(em.snapshot().nodes.len(), 2);
+    assert_eq!(em.snapshot().pending_actions.len(), 1);
+    assert!(tr.is_held_by_orchestration(&em.snapshot(), "deploy"));
+    for task in [echo_task("qa", &[]), reviewer_task("another", "executor")] {
+        assert!(tr
+            .orchestrated_spawn(&em, caller, task, None)
+            .unwrap_err()
+            .to_string()
+            .contains("already exists"));
+    }
+
+    // A new downstream node arrives while the action is awaiting approval.
+    tr.apply_patch(
+        &em,
+        &GraphPatch {
+            add: vec![echo_task("late", &["executor"])],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(tr.is_held_by_orchestration(&em.snapshot(), "late"));
+    em.mutate(|st| {
+        let n = st.nodes.get_mut("deploy").unwrap();
+        n.status = TaskStatus::Stale;
+        n.recovered_at = Some(123);
+    });
+    let result = tr.approve_action(&em, &action.id, None, None).unwrap();
+    assert_eq!(
+        result.added,
+        ["join", "ship", "followup", "qa", "audit", "author"]
+    );
+    let snap = em.snapshot();
+    for id in &result.added {
+        assert_eq!(snap.nodes[id].depth, 1);
+        assert_eq!(snap.nodes[id].spawned_by.as_deref(), Some("executor"));
+        assert!(tr.task(id).unwrap().pos.is_some());
+    }
+    assert_eq!(snap.nodes["qa"].review_round, 1);
+    assert_eq!(snap.nodes["author"].depends_on, Vec::<String>::new());
+    assert_eq!(
+        snap.nodes["ship"].depends_on,
+        ["author", "executor", "qa", "audit", "followup"]
+    );
+    assert_eq!(snap.nodes["join"].depends_on, ["ship"]);
+    assert_eq!(snap.nodes["deploy"].depends_on, ["executor", "audit"]);
+    assert_eq!(snap.nodes["late"].depends_on, ["executor", "audit"]);
+    let flow: Flow =
+        serde_yaml::from_str(&std::fs::read_to_string(&snap.flow_path).unwrap()).unwrap();
+    let pos: Vec<_> = flow.tasks.iter().filter_map(|t| t.pos).collect();
+    assert!(pos.iter().enumerate().all(|(i, p)| !pos[..i].contains(p)));
+    assert_eq!(
+        flow.tasks
+            .iter()
+            .find(|t| t.id == "ship")
+            .unwrap()
+            .depends_on,
+        snap.nodes["ship"].depends_on
+    );
+    mark_done(&em, "author", "initial implementation");
+    let feedback = tr
+        .submit_verdict(
+            &em,
+            "qa",
+            None,
+            crate::state::VerdictKind::ChangesRequested,
+            Some("revise".into()),
+            vec![],
+            None,
+            OrchestrationCaller::Agent { node_id: "qa" },
+        )
+        .unwrap();
+    mark_done(&em, "qa", "changes requested");
+    tr.orchestrated_spawn_batch(
+        &em,
+        OrchestrationCaller::Operator,
+        vec![echo_task("after-feedback", &["author"])],
+        None,
+    )
+    .unwrap();
+    tr.approve_action(&em, &feedback.action.unwrap().id, None, None)
+        .unwrap();
+    assert_eq!(
+        tr.task("qa-v2").unwrap().reviews.as_deref(),
+        Some("author-v2")
+    );
+    assert!(tr
+        .task("ship")
+        .unwrap()
+        .depends_on
+        .contains(&"qa-v2".to_string()));
+    assert!(tr
+        .task("after-feedback")
+        .unwrap()
+        .depends_on
+        .contains(&"qa-v2".into()));
+    let followup = tr.task("followup").unwrap();
+    assert_eq!(followup.reviews.as_deref(), Some("qa"));
+    assert!(followup.depends_on.contains(&"qa".into()));
+    assert!(followup.depends_on.contains(&"qa-v2".into()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn spawn_batch_failures_preserve_graph_budget_and_pending_decision() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("batch-fail"));
+    let mut flow = orchestrated_echo_flow(crate::config::OrchestrationMode::Assisted);
+    flow.orchestration.as_mut().unwrap().max_nodes = Some(5);
+    flow.orchestration.as_mut().unwrap().timeout_minutes = Some(3);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let caller = OrchestrationCaller::Agent {
+        node_id: "executor",
+    };
+    let bad_batches = [
+        vec![echo_task("x", &["y"]), echo_task("y", &["x"])],
+        vec![echo_task("x", &[]), echo_task("x", &[])],
+        vec![echo_task("x", &[]), echo_task("deploy", &[])],
+        vec![echo_task("x", &[]), echo_task("bad id", &[])],
+        vec![echo_task("x", &[]), echo_task("..", &[])],
+        vec![echo_task("x", &[]), echo_task("y", &["no-node"])],
+        vec![
+            echo_task("x", &[]),
+            reviewer_task("a", "x"),
+            reviewer_task("b", "x"),
+        ],
+        // Rewiring deploy behind a reviewer which itself needs deploy is cyclic.
+        vec![Task {
+            depends_on: vec!["self".into(), "deploy".into()],
+            ..reviewer_task("r", "self")
+        }],
+        vec![Task {
+            depends_on: vec![],
+            ..reviewer_task("r", "self")
+        }],
+    ];
+    for tasks in bad_batches {
+        assert!(tr
+            .orchestrated_spawn_batch(&em, caller, tasks, None)
+            .is_err());
+        assert!(em.snapshot().pending_actions.is_empty());
+        assert_eq!(tr.tasks().len(), 2);
+    }
+    let tasks = vec![echo_task("x", &[]), reviewer_task("r", "self")];
+    let action = tr
+        .orchestrated_spawn_batch(&em, caller, tasks, None)
+        .unwrap()
+        .action
+        .unwrap();
+    assert!(tr
+        .orchestrated_spawn_batch(
+            &em,
+            caller,
+            vec![echo_task("z", &[]), echo_task("w", &[])],
+            None
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("max_nodes"));
+    let created = em.snapshot().created_at;
+    em.mutate(|st| st.created_at = 0);
+    assert!(tr
+        .approve_action(&em, &action.id, None, None)
+        .unwrap_err()
+        .to_string()
+        .contains("timeout"));
+    em.mutate(|st| st.created_at = created);
+    // Persistence failure is recoverable without a partial in-memory commit.
+    let path = dir.join("run/flow.yml");
+    std::fs::create_dir(&path).unwrap();
+    assert!(tr
+        .approve_action(&em, &action.id, None, None)
+        .unwrap_err()
+        .to_string()
+        .contains("persisting"));
+    assert!(em.snapshot().pending_actions[0].is_pending());
+    assert_eq!(tr.tasks().len(), 2);
+    std::fs::remove_dir(path).unwrap();
+    // An operator graph edit can invalidate a previously valid reference.
+    tr.apply_patch(
+        &em,
+        &GraphPatch {
+            remove: vec!["executor".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(tr.approve_action(&em, &action.id, None, None).is_err());
+    assert!(em.snapshot().pending_actions[0].is_pending());
+    assert!(tr.task("x").is_none());
+    tr.reject_action(&em, &action.id, None).unwrap();
+    assert!(!tr.is_held_by_orchestration(&em.snapshot(), "deploy"));
+    assert_eq!(em.snapshot().nodes.len(), 1);
+    tr.orchestrated_spawn_batch(
+        &em,
+        OrchestrationCaller::Agent { node_id: "deploy" },
+        vec![echo_task("x", &[])],
+        None,
+    )
+    .expect("rejection releases reservations");
+    std::fs::remove_dir_all(dir).unwrap();
+}

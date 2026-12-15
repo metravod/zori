@@ -262,7 +262,7 @@ impl RuntimeClient {
         self.post_json(&format!("/api/runs/{run_id}/verdict"), body)
     }
 
-    pub fn list_actions(&self, run_id: &str) -> Result<Vec<crate::state::PendingAction>> {
+    pub fn list_actions(&self, run_id: &str) -> Result<Vec<serde_json::Value>> {
         validate_path_segment("run id", run_id)?;
         self.get_json(&format!("/api/runs/{run_id}/actions"))
     }
@@ -755,22 +755,91 @@ pub fn cmd_runs_actions(opts: &RuntimeOpts, run_id: &str) -> Result<()> {
         "ACTION", "STATUS", "REQUESTED BY", "KIND"
     );
     for action in actions {
-        let kind = match &action.payload {
-            crate::state::PendingActionKind::Spawn { .. } => "spawn",
-            crate::state::PendingActionKind::FeedbackIteration { .. } => "feedback-iteration",
-            crate::state::PendingActionKind::ReviewEscalation { .. } => "review-escalation",
-        };
-        let status = format!("{:?}", action.status).to_lowercase();
+        let kind = action
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let status = action
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let requested_by = action
+            .get("requested_by")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        let reason = action
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         println!(
             "{:<10} {:<10} {:<20} {:<18} {}",
-            action.id,
+            action.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
             status,
-            action.requested_by,
+            requested_by,
             kind,
-            action.reason.unwrap_or_default()
+            reason
         );
+        if kind == "spawn-batch" {
+            print_spawn_batch_action_details(&action);
+        }
+        let held = json_string_list(&action, "held_downstream");
+        if !held.is_empty() {
+            println!("  holds downstream: {}", held.join(", "));
+        }
     }
     Ok(())
+}
+
+fn json_string_list(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|xs| {
+            xs.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn print_spawn_batch_action_details(action: &serde_json::Value) {
+    let Some(tasks) = action.get("tasks").and_then(|v| v.as_array()) else {
+        return;
+    };
+    println!("  proposed nodes: {}", tasks.len());
+    for task in tasks {
+        let id = task
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<missing id>");
+        let mut attrs = Vec::new();
+        for key in ["harness", "husky", "model"] {
+            if let Some(value) = task
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                attrs.push(format!("{key}={value}"));
+            }
+        }
+        let deps = json_string_list(task, "depends_on");
+        let deps = if deps.is_empty() {
+            "independent".to_string()
+        } else {
+            format!("depends_on={}", deps.join(","))
+        };
+        let reviews = task
+            .get("reviews")
+            .and_then(|v| v.as_str())
+            .map(|target| format!(" reviews={target}"))
+            .unwrap_or_default();
+        let attrs = if attrs.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", attrs.join(" "))
+        };
+        println!("    {id}{attrs}: {deps}{reviews}");
+    }
 }
 
 pub fn cmd_runs_action_decision(
@@ -807,49 +876,318 @@ pub fn cmd_runs_action_decision(
             "action '{action_id}' {} in run '{run_id}'",
             if approve { "approved" } else { "rejected" }
         );
+        if approve {
+            let mut node_ids = json_string_list(&response, "node_ids");
+            if node_ids.is_empty() {
+                if let Some(tasks) = response
+                    .get("action")
+                    .and_then(|action| action.get("tasks"))
+                    .and_then(|v| v.as_array())
+                {
+                    node_ids = tasks
+                        .iter()
+                        .filter_map(|task| task.get("id")?.as_str().map(str::to_string))
+                        .collect();
+                }
+            }
+            if !node_ids.is_empty() {
+                println!("spawned nodes: {}", node_ids.join(", "));
+            }
+        }
+        let mut held = json_string_list(&response, "held_downstream");
+        if held.is_empty() {
+            if let Some(action) = response.get("action") {
+                held = json_string_list(action, "held_downstream");
+            }
+        }
+        if approve && !held.is_empty() {
+            println!("held downstream nodes: {}", held.join(", "));
+        }
     }
     Ok(())
+}
+
+fn valid_batch_node_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn require_task_string<'a>(
+    task: &'a serde_json::Map<String, serde_json::Value>,
+    id: &str,
+    key: &str,
+) -> Result<&'a str> {
+    task.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| anyhow!("subgraph task '{id}': '{key}' must be a non-empty string"))
+}
+
+fn optional_task_string(
+    task: &serde_json::Map<String, serde_json::Value>,
+    id: &str,
+    key: &str,
+) -> Result<()> {
+    if let Some(value) = task.get(key) {
+        if value.as_str().is_none() {
+            bail!("subgraph task '{id}': '{key}' must be a string");
+        }
+    }
+    Ok(())
+}
+
+fn optional_task_bool(
+    task: &serde_json::Map<String, serde_json::Value>,
+    id: &str,
+    key: &str,
+) -> Result<()> {
+    if let Some(value) = task.get(key) {
+        if !value.is_boolean() {
+            bail!("subgraph task '{id}': '{key}' must be a boolean");
+        }
+    }
+    Ok(())
+}
+
+fn optional_task_string_list(
+    task: &serde_json::Map<String, serde_json::Value>,
+    id: &str,
+    key: &str,
+) -> Result<Vec<String>> {
+    let Some(value) = task.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        bail!("subgraph task '{id}': '{key}' must be a list of strings");
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(text) = item.as_str().filter(|v| !v.trim().is_empty()) else {
+            bail!("subgraph task '{id}': '{key}' must be a list of non-empty strings");
+        };
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
+fn validate_subgraph_batch(value: &serde_json::Value) -> Result<()> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("subgraph YAML must be a mapping"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "reason" | "tasks") {
+            bail!("subgraph YAML has unknown top-level field '{key}'");
+        }
+    }
+    if let Some(reason) = obj.get("reason") {
+        if !reason.is_string() {
+            bail!("subgraph field 'reason' must be a string");
+        }
+    }
+    let tasks = obj
+        .get("tasks")
+        .and_then(|v| v.as_array())
+        .filter(|xs| !xs.is_empty())
+        .ok_or_else(|| anyhow!("subgraph YAML requires a non-empty 'tasks' list"))?;
+
+    const ALLOWED_TASK_FIELDS: &[&str] = &[
+        "id",
+        "husky",
+        "harness",
+        "model",
+        "in",
+        "out",
+        "depends_on",
+        "reviews",
+        "optional",
+        "permission_mode",
+        "skills",
+        "team_context",
+    ];
+    let mut ids = std::collections::HashSet::new();
+    let mut internal_edges: Vec<(String, Vec<String>)> = Vec::new();
+    for (index, task_value) in tasks.iter().enumerate() {
+        let task = task_value
+            .as_object()
+            .ok_or_else(|| anyhow!("subgraph task #{index} must be a mapping"))?;
+        for key in task.keys() {
+            if !ALLOWED_TASK_FIELDS.contains(&key.as_str()) {
+                bail!("subgraph task #{index} has unsupported field '{key}'");
+            }
+        }
+        let provisional = task
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<missing id>");
+        let id = require_task_string(task, provisional, "id")?;
+        if !valid_batch_node_id(id) {
+            bail!("subgraph task '{id}': id must use only letters, digits, '-', '_' or '.'");
+        }
+        if !ids.insert(id.to_string()) {
+            bail!("subgraph YAML duplicates task id '{id}'");
+        }
+        require_task_string(task, id, "in")?;
+        for key in ["husky", "harness", "model", "out", "reviews"] {
+            optional_task_string(task, id, key)?;
+        }
+        for key in ["optional", "team_context"] {
+            optional_task_bool(task, id, key)?;
+        }
+        let depends_on = optional_task_string_list(task, id, "depends_on")?;
+        optional_task_string_list(task, id, "skills")?;
+        if let Some(mode) = task.get("permission_mode").and_then(|v| v.as_str()) {
+            if !matches!(mode, "bypass" | "accept-edits" | "plan" | "default") {
+                bail!("subgraph task '{id}': unknown permission_mode '{mode}'");
+            }
+        } else if task.contains_key("permission_mode") {
+            bail!("subgraph task '{id}': 'permission_mode' must be a string");
+        }
+        if let Some(reviews) = task.get("reviews").and_then(|v| v.as_str()) {
+            if reviews.trim().is_empty() {
+                bail!("subgraph task '{id}': 'reviews' must be a non-empty string");
+            }
+            let covered = depends_on
+                .iter()
+                .any(|dep| dep == reviews || dep == "self" || reviews == "self");
+            if !covered {
+                bail!(
+                    "subgraph task '{id}': reviews target '{reviews}' must also appear in depends_on"
+                );
+            }
+        }
+        internal_edges.push((id.to_string(), depends_on));
+    }
+
+    let batch_ids: std::collections::HashSet<&str> =
+        internal_edges.iter().map(|(id, _)| id.as_str()).collect();
+    let mut visiting = std::collections::HashSet::new();
+    let mut done = std::collections::HashSet::new();
+    fn visit(
+        id: &str,
+        edges: &std::collections::BTreeMap<&str, &Vec<String>>,
+        batch_ids: &std::collections::HashSet<&str>,
+        visiting: &mut std::collections::HashSet<String>,
+        done: &mut std::collections::HashSet<String>,
+    ) -> Result<()> {
+        if done.contains(id) {
+            return Ok(());
+        }
+        if !visiting.insert(id.to_string()) {
+            bail!("subgraph YAML contains a dependency cycle through '{id}'");
+        }
+        if let Some(deps) = edges.get(id) {
+            for dep in deps.iter().filter(|dep| batch_ids.contains(dep.as_str())) {
+                visit(dep, edges, batch_ids, visiting, done)?;
+            }
+        }
+        visiting.remove(id);
+        done.insert(id.to_string());
+        Ok(())
+    }
+    let edges: std::collections::BTreeMap<&str, &Vec<String>> = internal_edges
+        .iter()
+        .map(|(id, deps)| (id.as_str(), deps))
+        .collect();
+    for (id, _) in &internal_edges {
+        visit(id, &edges, &batch_ids, &mut visiting, &mut done)?;
+    }
+    Ok(())
+}
+
+fn batch_body_from_file(
+    path: &Path,
+    reason_override: Option<String>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading subgraph file {}", path.display()))?;
+    let yaml: serde_yaml::Value = serde_yaml::from_str(&text)
+        .with_context(|| format!("parsing subgraph YAML {}", path.display()))?;
+    let json = serde_json::to_value(yaml).context("converting subgraph YAML to JSON")?;
+    validate_subgraph_batch(&json)?;
+    let mut obj = json
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow!("subgraph YAML must be a mapping"))?;
+    if let Some(reason) = reason_override {
+        obj.insert("reason".into(), json!(reason));
+    }
+    Ok(obj)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_spawn(opts: &RuntimeOpts, args: SpawnArgs) -> Result<()> {
     let run_id = resolve_agent_run_id(args.run_id.as_deref())?;
-    let task = match (args.task, args.task_file) {
-        (Some(text), None) => text,
-        (None, Some(path)) => std::fs::read_to_string(&path)
-            .with_context(|| format!("reading task file {}", path.display()))?,
-        _ => bail!("pass exactly one of --task or --task-file"),
+    let body = if let Some(path) = args.file.as_ref() {
+        batch_body_from_file(path, args.reason)?
+    } else {
+        if args.independent && !args.after.is_empty() {
+            bail!("--independent cannot be used together with --after");
+        }
+        let task = match (args.task, args.task_file) {
+            (Some(text), None) => text,
+            (None, Some(path)) => std::fs::read_to_string(&path)
+                .with_context(|| format!("reading task file {}", path.display()))?,
+            _ => bail!("pass exactly one of --task or --task-file"),
+        };
+        let mut body = serde_json::Map::new();
+        for (key, value) in [
+            ("id", args.id),
+            ("husky", args.husky),
+            ("harness", args.harness),
+            ("model", args.model),
+            ("out", args.out),
+            ("reviews", args.reviews),
+            ("permission_mode", args.permission_mode),
+            ("reason", args.reason),
+        ] {
+            if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                body.insert(key.into(), json!(value));
+            }
+        }
+        body.insert("task".into(), json!(task));
+        if args.independent {
+            body.insert("after".into(), json!(Vec::<String>::new()));
+        } else if !args.after.is_empty() {
+            body.insert("after".into(), json!(args.after));
+        }
+        if !args.skills.is_empty() {
+            body.insert("skills".into(), json!(args.skills));
+        }
+        body
     };
-    let mut body = serde_json::Map::new();
-    for (key, value) in [
-        ("id", args.id),
-        ("husky", args.husky),
-        ("harness", args.harness),
-        ("model", args.model),
-        ("out", args.out),
-        ("reviews", args.reviews),
-        ("permission_mode", args.permission_mode),
-        ("reason", args.reason),
-    ] {
-        if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
-            body.insert(key.into(), json!(value));
+    let batch_node_ids = body
+        .get("tasks")
+        .and_then(|v| v.as_array())
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|task| task.get("id")?.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let client = RuntimeClient::new(opts);
+    let mut response = client.spawn_node(&run_id, &serde_json::Value::Object(body))?;
+    if !batch_node_ids.is_empty() && response.get("node_ids").is_none() {
+        response["node_ids"] = json!(batch_node_ids);
+    }
+    if response.get("held_downstream").is_none() {
+        if let Some(held) = response
+            .get("action")
+            .and_then(|action| action.get("held_downstream"))
+            .cloned()
+        {
+            response["held_downstream"] = held;
         }
     }
-    body.insert("task".into(), json!(task));
-    if !args.after.is_empty() {
-        body.insert("after".into(), json!(args.after));
-    }
-    if !args.skills.is_empty() {
-        body.insert("skills".into(), json!(args.skills));
-    }
-    let client = RuntimeClient::new(opts);
-    let response = client.spawn_node(&run_id, &serde_json::Value::Object(body))?;
     print_mutation_response(opts, &response, "spawn")
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SpawnArgs {
     pub run_id: Option<String>,
+    pub file: Option<PathBuf>,
     pub id: Option<String>,
     pub husky: Option<String>,
     pub harness: Option<String>,
@@ -858,6 +1196,7 @@ pub struct SpawnArgs {
     pub task_file: Option<PathBuf>,
     pub out: Option<String>,
     pub after: Vec<String>,
+    pub independent: bool,
     pub reviews: Option<String>,
     pub skills: Vec<String>,
     pub permission_mode: Option<String>,
@@ -1000,12 +1339,17 @@ fn print_mutation_response(
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("ok");
+    let node_ids = json_string_list(response, "node_ids");
+    let held = json_string_list(response, "held_downstream");
     match status {
         "pending_approval" => {
             let action = response
                 .get("action_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("?");
+            if !node_ids.is_empty() {
+                println!("proposed nodes: {}", node_ids.join(", "));
+            }
             println!(
                 "{noun} recorded as {action}; awaiting operator approval (do not retry in a loop)"
             );
@@ -1034,7 +1378,18 @@ fn print_mutation_response(
                 .unwrap_or("orchestration escalation");
             println!("{noun} escalated as {action}: {reason}");
         }
-        other => println!("{noun}: {other}"),
+        other => {
+            if !node_ids.is_empty() {
+                println!("spawned nodes: {}", node_ids.join(", "));
+            } else if let Some(node) = response.get("node_id").and_then(|v| v.as_str()) {
+                println!("spawned node: {node}");
+            } else {
+                println!("{noun}: {other}");
+            }
+        }
+    }
+    if !held.is_empty() {
+        println!("held downstream nodes: {}", held.join(", "));
     }
     Ok(())
 }
@@ -1796,5 +2151,114 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, crate::state::FindingSeverity::Info);
         assert_eq!(findings[0].message, "note");
+    }
+
+    fn subgraph_json(yaml: &str) -> serde_json::Value {
+        let yaml: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        serde_json::to_value(yaml).unwrap()
+    }
+
+    #[test]
+    fn subgraph_batch_file_produces_batch_body_and_reason_override() {
+        let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-subgraph-test"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("subgraph.yml");
+        std::fs::write(
+            &path,
+            r#"
+reason: file reason
+tasks:
+  - id: researcher
+    husky: researcher
+    in: Investigate ACP session loading
+    out: Concise findings
+    depends_on: []
+  - id: implementer
+    harness: codex
+    model: gpt-6
+    in: Implement the connector change
+    depends_on: [researcher]
+    skills: [zori-team]
+    optional: false
+    team_context: true
+  - id: reviewer
+    husky: reviewer
+    in: Review the implementation
+    depends_on: [implementer]
+    reviews: implementer
+    permission_mode: accept-edits
+"#,
+        )
+        .unwrap();
+        let body = serde_json::Value::Object(
+            batch_body_from_file(&path, Some("override reason".to_string())).unwrap(),
+        );
+        assert_eq!(body["reason"], "override reason");
+        let tasks = body["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0]["id"], "researcher");
+        assert_eq!(tasks[0]["in"], "Investigate ACP session loading");
+        assert_eq!(tasks[1]["depends_on"], json!(["researcher"]));
+        assert_eq!(tasks[1]["team_context"], json!(true));
+        assert_eq!(tasks[2]["reviews"], "implementer");
+        assert!(tasks[0].get("spawned_by").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subgraph_batch_validation_rejects_malformed_shapes() {
+        for (yaml, expected) in [
+            ("reason: x\nextra: true\ntasks: []\n", "unknown top-level"),
+            ("tasks: []\n", "non-empty"),
+            ("tasks:\n  - id: a\n", "'in'"),
+            ("tasks:\n  - id: a\n    in: x\n    env: {}\n", "unsupported field 'env'"),
+            (
+                "tasks:\n  - id: a\n    in: x\n  - id: a\n    in: y\n",
+                "duplicates",
+            ),
+            (
+                "tasks:\n  - id: a\n    in: x\n    depends_on: [b]\n  - id: b\n    in: y\n    depends_on: [a]\n",
+                "cycle",
+            ),
+            (
+                "tasks:\n  - id: r\n    in: x\n    reviews: target\n",
+                "must also appear in depends_on",
+            ),
+            (
+                "tasks:\n  - id: a\n    in: x\n    permission_mode: root\n",
+                "unknown permission_mode",
+            ),
+            ("tasks:\n  - id: ..\n    in: x\n", "id must use"),
+            (
+                "tasks:\n  - id: r\n    in: x\n    depends_on: [self]\n    reviews: ''\n",
+                "non-empty string",
+            ),
+        ] {
+            let err = validate_subgraph_batch(&subgraph_json(yaml)).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "expected '{expected}' in '{err}' for {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn subgraph_batch_validation_accepts_self_and_external_references() {
+        let value = subgraph_json(
+            r#"
+tasks:
+  - id: helper
+    in: independent helper
+    depends_on: []
+  - id: follower
+    in: use caller and existing node
+    depends_on: [self, existing-node]
+  - id: reviewer
+    in: review follower
+    depends_on: [follower]
+    reviews: follower
+"#,
+        );
+        validate_subgraph_batch(&value).unwrap();
     }
 }

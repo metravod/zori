@@ -204,7 +204,7 @@ two steps for scripts.
 |---|---|
 | left, top | **Runs** (history, `+` = new canvas) · **Pipelines** (saved flows) · **Fleet** (**Harness** and **Huskies** tabs) · **Artifacts** |
 | left, bottom | **Timeline** (attempts per node, watchdog marks) · **Logs** (status changes of this session) |
-| right | **Node** (transcript, brief, output, chat with that agent) · **Planner** (chat with the supermodel) · **Inbox** (questions, failures, stale nodes) |
+| right | **Node** (transcript, brief, output, chat with that agent) · **Planner** (chat with the supermodel) · **Inbox** (questions, failures, stale nodes, spawn/iteration approvals) |
 
 Each card is one task: its status colours the whole border, and it shows the
 time spent, transcript turns, output size, watchdog interventions and the
@@ -634,6 +634,16 @@ and model and list the source nodes in `depends_on`.
   depends_on: [claude-review, pi-review]
 ```
 
+The built-in **`planner`** husky is a runtime subplanner for [batch
+spawn](#batch-spawn-delegate-a-subgraph): it decomposes its delegated scope
+into a small subgraph and commits it with `zori spawn --file`. Like `compare`
+and `derby` it is **harness-less** — it ships no `harness`/`model` — so,
+exactly as for those two, you supply or select a harness and model from your
+saved Fleet wherever you use it. Its playbook is the built-in `zori-subplanner`
+skill. `compare`, `derby` and `planner` are the built-ins compiled into the
+binary; a `reviewer` husky is a preset you save yourself in the Huskies tab
+(the examples use one).
+
 ## Skills
 
 A *skill* is a markdown file of standing instructions you hand to a node so it
@@ -684,6 +694,20 @@ already speaks flow *and* keeps to the protocol, so "make me a three-reviewer fl
 comes back as a config the builder can render. Send an explicit `skills` list —
 including an empty one — to override that default; the chat's skills toggle in the
 dialog controls it, and it round-trips into the node so reopening the chat keeps them.
+
+Two more built-ins drive dynamic orchestration rather than flow authoring.
+**`zori-team`** injects the live "# Zori team context" (your identity, the
+colleagues list, available `zori` actions) into spawned nodes; it is listed
+automatically for orchestration nodes and carries the batch and independence
+semantics of [batch spawn](#batch-spawn-delegate-a-subgraph). **`zori-subplanner`**
+is the runtime delegation playbook for the `planner` husky: it teaches a running
+node to inspect `zori context` / `zori team` / `zori fleet`, decompose *only its
+delegated scope* into a small (normally 1–4 node) graph, prefer independent
+dependencies, write `$ZORI_TASK_WORK/subgraph.yml`, and commit it with
+`zori spawn --file` — and never to emit a ` ```zori-flow ` block. It is
+deliberately **not** the same as `zori-planner`: that skill is the *conversational*
+Planner-chat protocol for proposing a flow's initial graph, whereas
+`zori-subplanner` is an in-run agent expanding a live graph through the CLI.
 
 The built-in skills ship in the repo's top-level **`skills/`** directory
 and are baked into the binary
@@ -764,9 +788,9 @@ Set `team_context: true` on a flow or task — or attach the built-in `zori-team
 
 ## Dynamic Orchestration & Review Loops
 
-A flow can allow running agents to request independent reviewers, submit structured review verdicts, and drive bounded rework iterations (`executor → reviewer → executor-v2 → reviewer-v2 → deploy`) while keeping the execution DAG strictly acyclic.
+A flow can let running agents grow the graph themselves: request an independent reviewer, submit a structured review verdict, drive a bounded rework iteration (`executor → reviewer → executor-v2 → reviewer-v2 → deploy`), or — as a runtime **planner** — hand off a slice of work as a whole **subgraph** that commits atomically in one step. The execution DAG stays strictly acyclic in every mode, and in `assisted` runs every expansion waits for the operator's approval.
 
-**Backward compatibility:** when `orchestration` is omitted or set to `mode: manual`, Zori preserves v0.7.0 behavior exactly — agent tokens stay read-only, `/spawn` and `/verdict` are refused for agents (`403`), team context is not auto-injected, and no review gate runs.
+**Backward compatibility:** when `orchestration` is omitted or set to `mode: manual`, Zori preserves v0.7.0 behavior exactly — agent tokens stay read-only, `/spawn` and `/verdict` are refused for agents (`403`), team context is not auto-injected, and no review gate runs. Single-node spawn keeps its v0.7.1 semantics unchanged, and older `kind: "spawn"` pending actions keep deserializing and rendering after a restart/reload next to the new `spawn-batch` cards.
 
 ### `orchestration` YAML reference
 
@@ -785,14 +809,16 @@ orchestration:
 ```
 
 - **`manual` (default):** operator-only graph editing; agents have read-only tokens.
-- **`assisted`:** agents propose spawns and feedback iterations; Zori queues each proposal as a `PendingAction` (`202 Accepted`), holds affected downstream nodes, and waits for operator approval or rejection in the console/phone Inbox or via CLI.
-- **`autonomous`:** agents spawn nodes and trigger review-fix iterations automatically within `max_nodes`, `max_depth`, `max_review_rounds`, `allowed_huskies`, and `timeout_minutes`. Exhausted budgets or `blocked` verdicts escalate to the operator as a `ReviewEscalation` pending action.
+- **`assisted`:** agents propose spawns (single-node or whole batches) and feedback iterations; Zori queues each proposal as a `PendingAction` (`202 Accepted`), holds affected downstream nodes, and waits for operator approval or rejection in the console/phone Inbox or via CLI. A batch proposal is **one** action for the whole subgraph.
+- **`autonomous`:** agents spawn nodes and trigger review-fix iterations automatically within `max_nodes`, `max_depth`, `max_review_rounds`, `allowed_huskies`, and `timeout_minutes`. Exhausted budgets or `blocked` verdicts escalate to the operator as a `ReviewEscalation` pending action. A batch commits atomically — there is never a partial commit.
 
 Three optional provenance/relation fields on tasks stay separate from hard execution dependencies (`depends_on`):
 
-- `spawned_by`: which node initiated creation (provenance).
+- `spawned_by`: which node initiated creation (provenance). Server-assigned: for a batch the same calling node is stamped on **every** node of the batch, and the field is never accepted from agent-authored input.
 - `reviews`: which target node is formally reviewed (must also be in `depends_on`; activates downstream holding and the review gate).
-- `continues`: which earlier iteration this node continues (`executor-v2` continues `executor`; `reviewer-v2` continues `reviewer`).
+- `continues`: which earlier iteration this node continues (`executor-v2` continues `executor`; `reviewer-v2` continues `reviewer`). System-owned iteration metadata — a batch file cannot set it.
+
+The guardrails apply to batches as a unit: `max_nodes` counts the whole batch plus nodes already pending in other approval actions; `max_depth` treats the batch as one organizational spawn step, so nodes authored in one batch share the caller's depth + 1; `allowed_huskies` is checked independently against every task; and the `timeout_minutes` budget is consumed once per batch.
 
 Continuation nodes run in `ExecMode::Continue`: Zori creates a **fresh isolated Git worktree** (preserving `worktrees/executor` and `result.patch` from v1 for comparison), applies the previous iteration's `delta.patch` chain, resumes the prior same-harness session with the new workspace path and review findings, and automatically falls back once to a self-contained fresh session if resume fails.
 
@@ -850,6 +876,83 @@ tasks:
     in: "Prepare the final release summary."
 ```
 
+### Batch spawn: delegate a subgraph
+
+A running agent can hand off a slice of its scope as a small subgraph — several nodes proposed, validated and committed **atomically as one unit**. In `assisted` mode the operator sees exactly **one** approval card for the whole batch. The planner stays an ordinary agent driving the CLI: zori never magic-parses agent prose. The agent writes a subgraph YAML file and explicitly calls `zori spawn --file <subgraph.yml>`.
+
+The built-in **`planner` husky** is built for this role. Like `compare` and `derby` it is harness-less — you supply or select its `harness` and `model` from the Fleet when wiring it in — and its playbook is the built-in `zori-subplanner` skill: inspect `zori context` / `zori team` / `zori fleet` as needed, decompose **only the delegated scope** (normally 1–4 nodes), prefer independent dependencies for helpers that don't need the caller's result, write the file, spawn, and finish the turn. It is deliberately separate from the conversational `zori-planner` skill, which proposes the *initial* flow in the Planner chat and ends in a ` ```zori-flow ` block — the runtime subplanner must never emit one.
+
+A boot flow with a runtime planner looks like this:
+
+```yaml
+name: delegated-with-subplanner
+orchestration:
+  mode: assisted
+  max_nodes: 16
+  max_depth: 2
+  allowed_huskies: []          # any husky the planner may use
+tasks:
+  - id: planner
+    husky: planner          # built-in, harness-less; attaches zori-subplanner automatically
+    harness: coddy
+    model: neuraldeep/kimi-k2.6
+    in: "Scope: add ACP session loading to the console. Decompose the scope and delegate it with zori spawn --file; do not implement it yourself."
+  - id: wrap-up
+    harness: codex
+    depends_on: [planner]
+    in: "Summarize what the planner delegated and how each part landed."
+```
+
+#### Subgraph YAML format
+
+The file the planner writes to `$ZORI_TASK_WORK/subgraph.yml` (then spawns with `zori spawn --file "$ZORI_TASK_WORK/subgraph.yml" --reason "…"`):
+
+```yaml
+reason: "Split implementation and independent review"   # optional; --reason overrides it
+tasks:                                                   # required, non-empty
+  - id: researcher               # required; unique; no collision with run or pending nodes
+    husky: researcher
+    in: "Investigate ACP session loading"   # required
+    out: "Concise findings with file references"
+    depends_on: []               # omitted or [] = independent of the caller
+
+  - id: implementer
+    husky: backend
+    in: "Implement the agreed connector change"
+    depends_on: [researcher]
+
+  - id: reviewer
+    husky: reviewer
+    in: "Review the implementation"
+    depends_on: [implementer]
+    reviews: implementer         # a review target must also be in depends_on
+```
+
+Top-level fields are the optional `reason` and the required non-empty `tasks`; anything else at the top level is rejected. Per task, the allowed fields are exactly `id`, `husky`, `harness`, `model`, `in`, `out`, `depends_on`, `reviews`, `optional`, `permission_mode`, `skills` and `team_context`. Everything else — `spawned_by`, `continues`, `env`, `args`, `cwd`, `workspace`, `check`, `watchdog`, `pos`, `chat`, `timeout_secs`, `view` — is rejected for agent-authored batch v1. Huskies may still supply their normal preset fields (`cwd`, `args`, `env`, …) during expansion.
+
+**Dependencies vs provenance.** `depends_on` may reference existing run nodes, other nodes of the same batch, or the alias `self` (the calling node; resolved before validation — operator calls cannot use `self`). Inside a batch there is **no implicit dependency on the caller**: a node with an empty or omitted `depends_on` is independent and may start as soon as the batch is committed, even while the caller is still running. Use `depends_on: [self]` when a node genuinely needs the caller's final output or patch. `reviews` may likewise target an existing node, a batch sibling, or `self`; after resolution the target is also required in `depends_on`. Provenance is separate and server-owned: zori stamps `spawned_by` with the calling node on every batch node and never reads it from the file, and `continues` is rejected in batch v1.
+
+**Atomic admission.** The whole batch is validated under the run's admission lock before it commits or queues — there is never a partial commit. Checks: unique ids free of collisions with existing or pending nodes; every dependency reference exists in the run or the batch; no cycles, including cycles through the existing graph; harness/model valid after husky expansion (an agent harness or `echo` only); `allowed_huskies` per task; `permission_mode` never above the caller's effective mode; `max_nodes` counting the whole batch plus nodes pending in other approval actions; `max_depth` as one organizational step (all nodes authored in one batch share caller depth + 1); the orchestration timeout budget consumed once per batch; at most one active formal reviewer per review target, targets inside the batch included. A failed check commits nothing and the agent can fix the file and retry. In `autonomous` mode a valid batch commits immediately; in `assisted` mode approval revalidates the stored batch against the then-current graph and commits all nodes atomically, while rejection drops the whole proposal and releases all holds.
+
+**Review holds and rewiring.** For every formal `reviews` relation Zori holds the union of the downstream sets of all review targets (v0.7.1 hold semantics extended to batches). If a held node is itself introduced by the same batch, it is rewired behind the formal reviewer before launch unless it already sits downstream of that reviewer. Only pending or restart-stale nodes are rewired, matching v0.7.1. A reviewer inside the batch can formally review a batch sibling, and the verdict/iteration machinery works for that relation.
+
+The committed batch persists in the run-owned `<run>/flow.yml`; canvas positions for batch nodes are auto-assigned without collisions where possible.
+
+#### Approval actions and the spawn API
+
+Both spawn shapes go to the same endpoint, `POST /api/runs/:id/spawn`. A batch body is `{ "tasks": [...], "reason": "..." }` — mutually exclusive with the single-node `task` field, with unknown fields rejected. A batch success response returns `node_ids: [...]` where single-node responses keep `node_id`. A batch proposal in assisted mode is one pending action with this wire shape (extra metadata allowed; these fields are required):
+
+```json
+{
+  "kind": "spawn-batch",
+  "tasks": [ /* the proposed nodes, after husky expansion */ ],
+  "depth": 1,
+  "held_downstream": [ /* nodes held pending the verdict */ ]
+}
+```
+
+Desktop and phone Inbox cards for `spawn-batch` show the requesting node and reason, the number of proposed nodes, every node id with its harness/husky/model where available, the dependency and review relations in compact form, and the held downstream nodes — with a single Approve/Reject decision for the whole batch. Existing single-spawn (`kind: "spawn"`, v0.7.1), feedback-iteration and review-escalation cards keep working, and older `kind: "spawn"` actions still deserialize and render after a restart.
+
 ### Orchestration CLI reference
 
 All commands support `--endpoint`, `--token`, `--runs-root`, and `--json`, and default `--run` from `ZORI_RUN_ID`.
@@ -861,9 +964,12 @@ All commands support `--endpoint`, `--token`, `--runs-root`, and `--json`, and d
 zori spawn \
   [--husky <name>] [--harness <id>] [--model <id>] [--id <node-id>] \
   --task <text> | --task-file <path> \
-  [--out <text>] [--after <node>]... [--reviews <node>] \
+  [--out <text>] [--after <node>]... [--reviews <node>] [--independent] \
   [--skill <name>]... [--permission-mode <bypass|accept-edits|plan|default>] \
   [--reason <text>] [--run <run-id>] [--json]
+
+# Spawn a whole subgraph from a YAML file (see "Batch spawn" above)
+zori spawn --file <subgraph.yml> [--reason <text>] [--run <run-id>] [--json]
 
 # Submit a formal review verdict (identity is taken strictly from ZORI_TOKEN)
 zori verdict approve [--target <node>] [--summary <text>] [--run <id>] [--json]
@@ -884,6 +990,10 @@ zori feedback <target> --message <text> \
 
 `--finding` accepts `sev:file:line:message`, `sev:message`, or plain `message` (default severity `high`; severities: `blocker`, `high`, `medium`, `low`, `info`). A reviewer may submit at most one verdict (`409 Conflict` on duplicates). Do not run `zori wait` on a node you spawned with `--after self` — finish your turn so the spawned node can start.
 
+For a single-node spawn without `--after`, the new node implicitly depends on the calling agent. `--independent` opts out of that implicit dependency so the node can start immediately; it is an error together with `--after`.
+
+`--file` is mutually exclusive with `--task`, `--task-file`, `--id`, `--husky`, `--harness`, `--model`, `--out`, `--after`, `--independent`, `--reviews`, `--skill` and `--permission-mode` — every per-node setting comes from the file (or husky expansion). `--reason` overrides a top-level `reason` in the file. Text output prints all spawned node ids, or the pending approval action id when the mode is `assisted`; `--json` exposes `node_ids` for batch operations (single-node responses keep `node_id`). A batch either commits atomically or commits nothing.
+
 #### Operator approval commands
 
 ```bash
@@ -893,20 +1003,20 @@ zori runs approve <run_id> <action_id> \
 zori runs reject <run_id> <action_id> [--reason <text>] [--json]
 ```
 
-- For `spawn` and `feedback-iteration` actions: `approve` commits the proposed node(s), persists `<run>/flow.yml`, rewires held downstream nodes, and launches execution; `reject` drops the proposal and releases held downstream nodes.
+- For `spawn`, `spawn-batch` and `feedback-iteration` actions: `approve` commits the proposed node(s) — a `spawn-batch` action commits **all** of its nodes atomically after revalidating the stored batch against the then-current graph — persists `<run>/flow.yml`, rewires held downstream nodes, and launches execution; `reject` drops the proposal (the whole batch, for `spawn-batch`) and releases all held downstream nodes.
 - For `review-escalation` actions: `approve --resolution continue_downstream` (default) releases held downstream nodes; `approve --resolution spawn_extra_round` runs one additional fix/re-review round over the cap; `reject` marks held pending downstream nodes `Skipped`.
-- Nodes that were interrupted by a restart (`stale`) are neither held nor rewired by a later spawn or review iteration; they run only when you explicitly rerun them, which overrides the review hold.
+- Only pending and restart-stale downstream nodes (marked `stale` when `zori ui` restarted before they ran) are eligible to be held and rewired behind a new reviewer or rework iteration. Already-running, terminal, or edit-stale nodes are not rewired.
 - Stopping a run or shutting down `zori ui` cancels open pending actions. On reload after restart, pending actions from `Stale` (interrupted) requesters are cancelled while actions from already-`Done` requesters remain actionable for the operator.
 
 ### Security & scoping rules
 
-- **Scoped endpoints only:** `POST /api/runs/:id/spawn` requires `AgentScope::Spawn` and `POST /api/runs/:id/verdict` requires `AgentScope::Feedback`, both strictly bound to `claims.run_id`. Verdict reviewer identity comes exclusively from the bearer token's `node_id` claim.
+- **Scoped endpoints only:** `POST /api/runs/:id/spawn` (single-node and batch alike) requires `AgentScope::Spawn` and `POST /api/runs/:id/verdict` requires `AgentScope::Feedback`, both strictly bound to `claims.run_id`. Verdict reviewer identity comes exclusively from the bearer token's `node_id` claim. The batch body is strict: `tasks` and the single-node `task` are mutually exclusive and unknown fields are rejected.
 - **Operator-only mutations:** `POST /api/runs/:id/patch` and `POST /api/runs/:id/actions/:aid/{approve,reject}` always return `403` for `zori_node_*` tokens.
-- **No execution escape hatches on `/spawn`:** agent spawn requests cannot supply `env`, `args`, `cwd`, or `workspace`, and non-agent harnesses (other than `echo`) are rejected.
-- **`allowed_huskies` lock:** when `allowed_huskies` is non-empty, agents must specify an allow-listed `--husky` and cannot override any `harness` or `model` fixed by that husky (`403`).
-- **`permission_mode` non-escalation:** agents can never spawn a node with higher privilege than their own effective mode (`plan < default < accept-edits < bypass`); omitting `--permission-mode` clamps to the caller's effective mode instead of escalating to bypass.
-- **Admission guardrails:** `max_nodes` (counting live nodes plus pending-approval proposals), `max_depth`, `timeout_minutes`, single active reviewer per target, and DAG acyclicity are all re-checked atomically under the run's admission lock.
+- **No execution escape hatches on `/spawn`:** agent spawn requests cannot supply `env`, `args`, `cwd`, or `workspace`, and non-agent harnesses (other than `echo`) are rejected. Batch files are held to the same rule and stricter: per task only `id`, `husky`, `harness`, `model`, `in`, `out`, `depends_on`, `reviews`, `optional`, `permission_mode`, `skills` and `team_context` are accepted; `spawned_by` and `continues` are server-owned and rejected from the file, as are `env`, `args`, `cwd`, `workspace`, `check`, `watchdog`, `pos`, `chat`, `timeout_secs` and `view`.
+- **`allowed_huskies` lock:** when `allowed_huskies` is non-empty, agents must specify an allow-listed `--husky` and cannot override any `harness` or `model` fixed by that husky (`403`). The list is checked independently against every task of a batch.
+- **`permission_mode` non-escalation:** agents can never spawn a node with higher privilege than their own effective mode (`plan < default < accept-edits < bypass`); omitting `--permission-mode` clamps to the caller's effective mode instead of escalating to bypass. Every task of a batch is clamped the same way.
+- **Admission guardrails:** `max_nodes` (counting live nodes plus every node pending in approval actions, a batch counting as its whole node set), `max_depth` (one organizational step per batch; batch nodes share caller depth + 1), `timeout_minutes` (consumed once per batch), single active reviewer per target (batch-internal targets included), and DAG acyclicity — including cycles through the existing graph — are all re-checked atomically under the run's admission lock. A batch never commits partially: assist approval revalidates against the then-current graph before committing everything.
 
 ### Headless `zori run` limitation
 
-Dynamic orchestration requires the live control plane in `zori ui`. Running a flow with `orchestration.mode: assisted` or `autonomous` via headless `zori run flow.yml` prints a warning to `stderr` and executes only the static graph: Team Context omits `zori spawn`/`zori verdict` (noting `control_plane=unavailable`) and the review gate does not block static downstream nodes on operator approvals.
+Dynamic orchestration requires the live control plane in `zori ui`. Running a flow with `orchestration.mode: assisted` or `autonomous` via headless `zori run flow.yml` prints a warning to `stderr` and executes only the static graph: Team Context omits `zori spawn`/`zori verdict` (noting `control_plane=unavailable`) and the review gate does not block static downstream nodes on operator approvals. This covers the batch form too — `zori spawn --file` has no effect headless, and no subgraph is ever committed or queued from `zori run`.

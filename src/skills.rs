@@ -59,6 +59,11 @@ pub const BUILTIN_CONFIG: &str = include_str!("../skills/zori-config.md");
 /// alongside `zori-config` (see `start_chat`).
 pub const BUILTIN_PLANNER: &str = include_str!("../skills/zori-planner.md");
 
+/// Runtime subgraph delegation protocol for the built-in `planner` husky:
+/// decompose a delegated scope into a small subgraph YAML and spawn it via
+/// `zori spawn --file`. Distinct from conversational `zori-planner`.
+pub const BUILTIN_SUBPLANNER: &str = include_str!("../skills/zori-subplanner.md");
+
 /// The compare husky's protocol: difference analysis plus one machine-readable
 /// `zori-compare` block whose verbatim quotes the server anchors and highlights.
 pub const BUILTIN_COMPARE: &str = include_str!("../skills/zori-compare.md");
@@ -75,6 +80,7 @@ pub const BUILTIN_TEAM: &str = include_str!("../skills/zori-team.md");
 pub const BUILTINS: &[&str] = &[
     "zori-config",
     "zori-planner",
+    "zori-subplanner",
     "zori-compare",
     "zori-derby",
     "zori-team",
@@ -290,6 +296,11 @@ fn builtin_skill(name: &str) -> Option<Skill> {
             BUILTIN_PLANNER,
             SkillSource::BuiltIn,
         )),
+        "zori-subplanner" => Some(from_markdown(
+            "zori-subplanner".to_string(),
+            BUILTIN_SUBPLANNER,
+            SkillSource::BuiltIn,
+        )),
         "zori-compare" => Some(from_markdown(
             "zori-compare".to_string(),
             BUILTIN_COMPARE,
@@ -460,6 +471,65 @@ mod tests {
         assert!(matches!(s.source, SkillSource::BuiltIn));
         // A token from the cheat-sheet, so the include_str! points at the file.
         assert!(s.body.contains("depends_on"), "built-in carries the schema");
+    }
+
+    #[test]
+    fn all_builtins_resolve_and_appear_in_list() {
+        let r = Resolver::with_dirs(vec![]);
+        let listed: Vec<String> = r.list().into_iter().map(|s| s.name).collect();
+        for &name in BUILTINS {
+            let skill = r
+                .resolve(name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("built-in skill '{name}' should resolve"));
+            assert!(matches!(skill.source, SkillSource::BuiltIn));
+            assert!(
+                skill.description.as_deref().is_some_and(|d| !d.is_empty()),
+                "built-in skill '{name}' should carry a frontmatter description"
+            );
+            assert!(
+                !skill.body.is_empty(),
+                "built-in skill '{name}' should carry body content"
+            );
+            assert!(
+                listed.iter().any(|n| n == name),
+                "built-in skill '{name}' should appear in list()"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_subplanner_and_team_encode_runtime_delegation_contract() {
+        let r = Resolver::with_dirs(vec![]);
+        let subplanner = r
+            .resolve("zori-subplanner")
+            .unwrap()
+            .expect("zori-subplanner resolves");
+        assert!(matches!(subplanner.source, SkillSource::BuiltIn));
+        assert!(subplanner.body.contains("zori context"));
+        assert!(subplanner.body.contains("zori team"));
+        assert!(subplanner.body.contains("zori fleet"));
+        assert!(subplanner.body.contains("$ZORI_TASK_WORK/subgraph.yml"));
+        assert!(subplanner
+            .body
+            .contains("zori spawn --file \"$ZORI_TASK_WORK/subgraph.yml\" --reason"));
+        assert!(subplanner.body.contains("pending_approval"));
+        assert!(subplanner.body.contains("```zori-flow"));
+        assert!(subplanner.body.contains("self"));
+
+        let planner = r
+            .resolve("zori-planner")
+            .unwrap()
+            .expect("zori-planner resolves");
+        assert_ne!(subplanner.body, planner.body);
+
+        let team = r.resolve("zori-team").unwrap().expect("zori-team resolves");
+        assert!(matches!(team.source, SkillSource::BuiltIn));
+        assert!(team.body.contains("zori spawn --file"));
+        assert!(team.body.contains("--independent"));
+        assert!(team.body.contains("depends_on"));
+        assert!(team.body.contains("pending_approval"));
+        assert!(team.body.contains("self"));
     }
 
     #[test]

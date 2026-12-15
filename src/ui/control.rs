@@ -262,6 +262,7 @@ pub(super) async fn rerun(
     // best-effort and logged, never swallowed — the in-memory rerun must not
     // hinge on a disk write succeeding.
     if let Some(incoming) = incoming {
+        let _admission = m.tracked.lock_graph();
         m.tracked.override_task(incoming.clone());
         // Keep the observable meta honest (the Chat head shows harness·model).
         m.emitter.mutate(|st| {
@@ -342,7 +343,7 @@ pub(super) struct StopReq {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SpawnReq {
+pub(super) struct SingleSpawnReq {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -356,7 +357,7 @@ pub(super) struct SpawnReq {
     #[serde(default)]
     out: Option<String>,
     #[serde(default)]
-    after: Vec<String>,
+    after: Option<Vec<String>>,
     #[serde(default)]
     reviews: Option<String>,
     #[serde(default)]
@@ -365,6 +366,38 @@ pub(super) struct SpawnReq {
     permission_mode: Option<crate::config::PermissionMode>,
     #[serde(default)]
     reason: Option<String>,
+}
+
+/// Agent-authored fields only. Trusted Fleet presets are expanded after decoding.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BatchTaskReq {
+    id: String,
+    #[serde(rename = "in")]
+    task_text: String,
+    husky: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    out: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    reviews: Option<String>,
+    #[serde(default)]
+    optional: bool,
+    permission_mode: Option<crate::config::PermissionMode>,
+    #[serde(default)]
+    skills: Vec<String>,
+    team_context: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum SpawnReq {
+    Batch {
+        tasks: Vec<BatchTaskReq>,
+        reason: Option<String>,
+    },
+    Single(SingleSpawnReq),
 }
 
 #[derive(Deserialize)]
@@ -400,15 +433,17 @@ fn caller_agent(extensions: &axum::http::Extensions) -> Option<&crate::control::
 }
 
 fn orchestration_error(error: crate::runner::OrchestrationError) -> ApiError {
-    let status = if error.conflict {
-        StatusCode::CONFLICT
-    } else {
-        StatusCode::BAD_REQUEST
+    use crate::runner::OrchestrationError;
+    let status = match error {
+        OrchestrationError::Conflict(_) => StatusCode::CONFLICT,
+        OrchestrationError::Forbidden(_) => StatusCode::FORBIDDEN,
+        OrchestrationError::Invalid(_) => StatusCode::BAD_REQUEST,
+        OrchestrationError::Persistence(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     ApiError(status, error.to_string())
 }
 
-fn generated_spawn_id(m: &RunHandle, req: &SpawnReq) -> String {
+fn generated_spawn_id(m: &RunHandle, req: &SingleSpawnReq) -> String {
     let raw = req
         .id
         .clone()
@@ -432,8 +467,17 @@ fn generated_spawn_id(m: &RunHandle, req: &SpawnReq) -> String {
     if let Some(explicit) = req.id.as_ref() {
         return explicit.trim().to_string();
     }
-    let existing: std::collections::HashSet<String> =
+    let mut existing: std::collections::HashSet<String> =
         m.tracked.tasks().into_iter().map(|t| t.id).collect();
+    for action in m
+        .emitter
+        .snapshot()
+        .pending_actions
+        .iter()
+        .filter(|a| a.is_pending())
+    {
+        existing.extend(action.proposed_tasks().iter().map(|t| t.id.clone()));
+    }
     if !existing.contains(&base) {
         return base;
     }
@@ -446,200 +490,68 @@ fn generated_spawn_id(m: &RunHandle, req: &SpawnReq) -> String {
     format!("{base}-{}", epoch_secs())
 }
 
-fn spawn_task_from_request(
-    m: &RunHandle,
-    claims: Option<&crate::control::AgentClaims>,
-    req: &SpawnReq,
-) -> Result<Task, ApiError> {
-    if req.task_text.trim().is_empty() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "spawn task text is empty".into(),
-        ));
-    }
-    let flow = m.tracked.effective_flow();
-    let orch = crate::config::ResolvedOrchestration::from_flow(&flow);
-    let caller_id = claims.map(|c| c.node_id.as_str());
-    let mut after: Vec<String> = req.after.clone();
-    if after.is_empty() {
-        if let Some(caller) = caller_id {
-            after.push(caller.to_string());
+impl BatchTaskReq {
+    fn into_task(self) -> Task {
+        Task {
+            id: self.id,
+            harness: self.harness.unwrap_or_default(),
+            husky: self.husky,
+            model: self.model,
+            in_field: self.task_text,
+            out: self.out,
+            depends_on: self.depends_on,
+            reviews: self.reviews,
+            optional: self.optional,
+            permission_mode: self.permission_mode,
+            skills: self.skills,
+            team_context: self.team_context,
+            spawned_by: None,
+            continues: None,
+            view: None,
+            cwd: None,
+            workspace: None,
+            check: None,
+            timeout_secs: None,
+            args: Vec::new(),
+            env: Default::default(),
+            pos: None,
+            chat: None,
+            watchdog: None,
         }
     }
-    for dep in &mut after {
-        if dep == "self" {
-            let Some(caller) = caller_id else {
-                return Err(ApiError(
-                    StatusCode::BAD_REQUEST,
-                    "the 'self' alias is only available to an agent caller".into(),
-                ));
-            };
-            *dep = caller.to_string();
-        }
-    }
-    let mut reviews = req.reviews.clone();
-    if reviews.as_deref() == Some("self") {
-        let Some(caller) = caller_id else {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "the 'self' alias is only available to an agent caller".into(),
-            ));
-        };
-        reviews = Some(caller.to_string());
-    }
-    if let Some(target) = reviews.as_ref() {
-        if !after.iter().any(|d| d == target) {
-            after.push(target.clone());
-        }
-    }
-    let mut seen_after = std::collections::HashSet::new();
-    after.retain(|dep| seen_after.insert(dep.clone()));
-    let mut permission_mode = req.permission_mode;
-
-    if let Some(claims) = claims {
-        if !orch.allowed_huskies.is_empty() {
-            let Some(husky) = req.husky.as_ref() else {
-                return Err(ApiError(
-                    StatusCode::FORBIDDEN,
-                    "orchestration.allowed_huskies is set: spawn requires an allowed --husky"
-                        .into(),
-                ));
-            };
-            if !orch.allowed_huskies.iter().any(|h| h == husky) {
-                return Err(ApiError(
-                    StatusCode::FORBIDDEN,
-                    format!("husky '{husky}' is not in orchestration.allowed_huskies"),
-                ));
-            }
-        }
-        if let Some(husky_name) = req.husky.as_ref() {
-            let table = crate::husky::effective(crate::fleet::load_all().huskies);
-            let Some(husky) = table.get(husky_name) else {
-                return Err(ApiError(
-                    StatusCode::BAD_REQUEST,
-                    format!("unknown husky '{husky_name}'"),
-                ));
-            };
-            if let (Some(fixed), Some(requested)) = (&husky.harness, &req.harness) {
-                if fixed != requested {
-                    return Err(ApiError(
-                        StatusCode::FORBIDDEN,
-                        format!("husky '{husky_name}' fixes harness '{fixed}'; overriding it is forbidden"),
-                    ));
-                }
-            }
-            if let (Some(fixed), Some(requested)) = (&husky.model, &req.model) {
-                if fixed != requested {
-                    return Err(ApiError(
-                        StatusCode::FORBIDDEN,
-                        format!("husky '{husky_name}' fixes model '{fixed}'; overriding it is forbidden"),
-                    ));
-                }
-            }
-        }
-        // Permission non-escalation: the child may ask for less privilege,
-        // never more than the effective mode of the node minting the request.
-        let caller_effective = m
-            .tracked
-            .task(&claims.node_id)
-            .and_then(|task| crate::runner::effective_permission_mode(&flow, &task))
-            .unwrap_or(crate::config::PermissionMode::Bypass);
-        if let Some(requested) = req.permission_mode {
-            if requested.privilege_rank() > caller_effective.privilege_rank() {
-                return Err(ApiError(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "spawn cannot escalate permission_mode from {} to {}",
-                        caller_effective.as_str(),
-                        requested.as_str()
-                    ),
-                ));
-            }
-        } else {
-            // An omitted mode is not neutral: harnesses otherwise fall back to
-            // their own default (normally bypass). Clamp the implicit mode to
-            // the caller's privilege so omission cannot silently escalate.
-            let implicit = flow
-                .permission_mode
-                .unwrap_or(crate::config::PermissionMode::Bypass);
-            if implicit.privilege_rank() > caller_effective.privilege_rank() {
-                permission_mode = Some(caller_effective);
-            }
-        }
-    }
-
-    let id = generated_spawn_id(m, req);
-    let mut task = Task {
-        id,
-        harness: req.harness.clone().unwrap_or_default(),
-        husky: req.husky.clone(),
-        view: None,
-        model: req.model.clone(),
-        in_field: req.task_text.clone(),
-        out: req.out.clone(),
-        depends_on: after,
-        spawned_by: caller_id.map(str::to_string),
-        reviews,
-        continues: None,
-        optional: false,
-        cwd: None,
-        workspace: None,
-        permission_mode,
-        check: None,
-        timeout_secs: None,
-        args: Vec::new(),
-        env: Default::default(),
-        pos: None,
-        chat: None,
-        watchdog: None,
-        skills: req.skills.clone(),
-        team_context: None,
-    };
-    crate::husky::expand_tasks(std::slice::from_mut(&mut task))
-        .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
-    if task.harness.trim().is_empty() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "spawn requires --harness or a husky that supplies one".into(),
-        ));
-    }
-    if orch.mode != crate::config::OrchestrationMode::Manual
-        && !flow.skills.iter().any(|s| s == "zori-team")
-        && !task.skills.iter().any(|s| s == "zori-team")
-    {
-        task.skills.push("zori-team".to_string());
-    }
-    let conn = crate::connectors::resolve(&task.harness, flow.harnesses.get(&task.harness))
-        .map_err(|e| {
-            ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("unknown harness '{}': {e:#}", task.harness),
-            )
-        })?;
-    if !(conn.is_agent || conn.id == "echo") {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            format!("harness '{}' is not an agent harness", conn.id),
-        ));
-    }
-    if task.model.is_some() && !conn.supports_model {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("harness '{}' cannot set a model per run", conn.id),
-        ));
-    }
-    if let Some(error) = missing_task_harness(&task) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, error));
-    }
-    let resolver = crate::skills::Resolver::for_flow(&flow);
-    let skill_names = crate::skills::effective(&flow, &task);
-    resolver
-        .sections(&skill_names)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(task)
 }
 
-/// Persist a graph mutation and launch each newly added node through the
+impl SingleSpawnReq {
+    fn into_task(self, m: &RunHandle, caller: Option<&str>) -> Result<Task, ApiError> {
+        let id = generated_spawn_id(m, &self);
+        // The single-task wire shape stays the same: omission is the legacy
+        // default, while an explicit empty list is the CLI's --independent.
+        let mut after = self
+            .after
+            .unwrap_or_else(|| caller.into_iter().map(str::to_owned).collect());
+        // Single spawn historically accepts reviews without a matching --after.
+        if let Some(target) = &self.reviews {
+            after.push(target.clone());
+        }
+        Ok(BatchTaskReq {
+            id,
+            task_text: self.task_text,
+            harness: self.harness,
+            husky: self.husky,
+            model: self.model,
+            out: self.out,
+            depends_on: after,
+            reviews: self.reviews,
+            optional: false,
+            permission_mode: self.permission_mode,
+            skills: self.skills,
+            team_context: None,
+        }
+        .into_task())
+    }
+}
+
+/// Launch each newly committed and persisted node through the
 /// server-wide driver registry. Every dynamic topology admission uses this
 /// one path so shutdown waits for exactly the same workers as boot-time nodes.
 pub(super) fn launch_added_nodes(
@@ -651,7 +563,6 @@ pub(super) fn launch_added_nodes(
     if added.is_empty() {
         return;
     }
-    persist_run_flow(m);
     for node in added {
         let (tracked, emitter) = (m.tracked.clone(), m.emitter.clone());
         state.spawn_driver(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
@@ -685,6 +596,7 @@ pub(super) async fn stop(
     let m = lookup(&state, &id)?;
     match req.node {
         None => {
+            let _admission = m.tracked.lock_graph();
             m.tracked.stop_run();
             cancel_pending_actions(&m.emitter, "run stopped");
         }
@@ -742,7 +654,7 @@ pub(super) async fn patch_graph(
 }
 
 /// Narrow dynamic-graph mutation available to scoped agents: propose or
-/// commit exactly one new node. Unlike raw `/patch`, this request carries no
+/// commit one task or an atomic subgraph. Unlike raw `/patch`, this request carries no
 /// argv/env/cwd/workspace escape hatches and every guardrail is re-checked in
 /// the runner's admission critical section.
 pub(super) async fn spawn_node(
@@ -780,40 +692,44 @@ pub(super) async fn spawn_node(
     } else {
         crate::runner::OrchestrationCaller::Operator
     };
-    let task = spawn_task_from_request(&m, claims.as_ref(), &req)?;
     let epoch = m.tracked.epoch();
-    let outcome = m
-        .tracked
-        .orchestrated_spawn(&m.emitter, caller, task, req.reason.clone())
-        .map_err(orchestration_error)?;
-    if let Some(action) = outcome.action {
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "status": "pending_approval",
-                "action_id": action.id,
-                "run_id": id,
-                "node_id": outcome.node_id,
-                "depth": outcome.depth,
-                "held_downstream": outcome.held_downstream,
-                "action": action,
-            })),
-        )
-            .into_response());
+    let is_batch = matches!(req, SpawnReq::Batch { .. });
+    let outcome = match req {
+        SpawnReq::Single(mut req) => {
+            let reason = req.reason.take();
+            let task = req.into_task(&m, caller.node_id())?;
+            m.tracked
+                .orchestrated_spawn(&m.emitter, caller, task, reason)
+        }
+        SpawnReq::Batch { tasks, reason } => {
+            let tasks = tasks.into_iter().map(BatchTaskReq::into_task).collect();
+            m.tracked
+                .orchestrated_spawn_batch(&m.emitter, caller, tasks, reason)
+        }
     }
-    launch_added_nodes(&state, &m, epoch, outcome.added.clone());
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "status": "spawned",
-            "run_id": id,
-            "node_id": outcome.node_id,
-            "depth": outcome.depth,
-            "held_downstream": outcome.held_downstream,
-            "state": m.emitter.snapshot(),
-        })),
-    )
-        .into_response())
+    .map_err(orchestration_error)?;
+    let mut body = json!({
+        "run_id": id,
+        "depth": outcome.depth,
+        "held_downstream": outcome.held_downstream,
+    });
+    if is_batch {
+        body["node_ids"] = json!(outcome.node_ids);
+    } else {
+        body["node_id"] = json!(outcome.node_ids[0]);
+    }
+    let status = if let Some(action) = outcome.action {
+        body["status"] = json!("pending_approval");
+        body["action_id"] = json!(action.id);
+        body["action"] = json!(action);
+        StatusCode::ACCEPTED
+    } else {
+        launch_added_nodes(&state, &m, epoch, outcome.added);
+        body["status"] = json!("spawned");
+        body["state"] = json!(m.emitter.snapshot());
+        StatusCode::CREATED
+    };
+    Ok((status, Json(body)).into_response())
 }
 
 /// Submit the formal review verdict of the authenticated reviewer node. The
@@ -856,6 +772,7 @@ pub(super) async fn submit_verdict(
         )
         .map_err(orchestration_error)?;
     if !outcome.added.is_empty() {
+        persist_run_flow(&m);
         launch_added_nodes(&state, &m, epoch, outcome.added.clone());
     }
     let state_now = m.emitter.snapshot();
@@ -949,6 +866,20 @@ pub(super) async fn approve_action(
             req.note.as_deref(),
         )
         .map_err(orchestration_error)?;
+    if !outcome.added.is_empty()
+        && matches!(
+            outcome.action.payload,
+            crate::state::PendingActionKind::FeedbackIteration { .. }
+                | crate::state::PendingActionKind::ReviewEscalation { .. }
+        )
+    {
+        persist_run_flow(&m);
+    }
+    let node_ids = matches!(
+        outcome.action.payload,
+        crate::state::PendingActionKind::SpawnBatch { .. }
+    )
+    .then(|| outcome.added.clone());
     launch_added_nodes(&state, &m, epoch, outcome.added);
     let snap = m.emitter.snapshot();
     let action = snap
@@ -957,11 +888,11 @@ pub(super) async fn approve_action(
         .find(|a| a.id == action_id)
         .cloned()
         .unwrap_or(outcome.action);
-    Ok(Json(json!({
-        "status": "approved",
-        "action": action,
-        "state": snap,
-    })))
+    let mut body = json!({"status": "approved", "action": action, "state": snap});
+    if let Some(ids) = node_ids {
+        body["node_ids"] = json!(ids);
+    }
+    Ok(Json(body))
 }
 
 pub(super) async fn reject_action(
@@ -1015,12 +946,7 @@ pub(super) async fn team_context(
 }
 
 fn run_flow_yaml(flow: &Flow) -> Result<String, ApiError> {
-    if flow.tasks.iter().all(|task| task.husky.is_none()) {
-        return spec_to_yaml(flow);
-    }
-    let mut flow = flow.clone();
-    merge_ref_deps(&mut flow);
-    crate::husky::snapshot_yaml(&flow).map_err(|e| {
+    crate::husky::snapshot_yaml(flow).map_err(|e| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("serialising flow: {e}"),
@@ -1029,6 +955,7 @@ fn run_flow_yaml(flow: &Flow) -> Result<String, ApiError> {
 }
 
 fn persist_run_flow(m: &RunHandle) {
+    let _admission = m.tracked.lock_graph();
     let Some(dir) = m.emitter.snapshot().out_dir else {
         return;
     };
@@ -1036,7 +963,8 @@ fn persist_run_flow(m: &RunHandle) {
     let written = run_flow_yaml(&m.tracked.effective_flow())
         .map_err(|e| e.1)
         .and_then(|yaml| {
-            std::fs::write(&path, yaml).map_err(|e| format!("writing {}: {e}", path.display()))
+            crate::artifacts::write_atomic(&path, yaml.as_bytes())
+                .map_err(|e| format!("writing {}: {e}", path.display()))
         });
     match written {
         Ok(()) => m.emitter.mutate(|st| st.flow_path = path.clone()),

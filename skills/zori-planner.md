@@ -102,6 +102,12 @@ states and read the relevant attempt artifacts. Answer in plain text.
   otherwise a "fan-out" of identical agents gives nothing.
 - `echo`/`prompt` are not agents, don't call them into a working graph (they
   are for smoke checks).
+- **You propose the initial flow only.** This skill ends in a single
+  ` ```zori-flow ` block for the Planner chat. You never write a
+  `subgraph.yml` and never call `zori spawn --file` — that is the runtime
+  `zori-subplanner` protocol for a `planner` node inside a live run, a
+  different job. If the job wants mid-run delegation, place a `husky: planner`
+  node (per the Huskies note below) and let it delegate once the run is live.
 
 Use `husky: <name>` for a named preset from the **Huskies** brief. Task fields
 override its defaults, including its optional `view:`. The built-in
@@ -109,7 +115,13 @@ override its defaults, including its optional `view:`. The built-in
 `model` from the Fleet. `husky: derby` sets `view: derby` for blind judging of
 several arms that did the same work; it likewise needs an explicit harness and
 model, and can carry one `check:` shell command. For either judgement node,
-wire the nodes to compare into it with `depends_on`.
+wire the nodes to compare into it with `depends_on`. The built-in
+`husky: planner` is a *runtime* subplanner, also harness-less (explicit harness
+and model from the Fleet): you place one when a chunk of the job is best
+decomposed by an agent inside the live run — it will split its own scope into a
+small subgraph and commit it atomically with `zori spawn --file` under the
+`zori-subplanner` skill. Wire it like any node and give it a scope brief, not
+the whole job; its budget comes from the flow's `orchestration` block.
 
 ## Before handing over the graph
 

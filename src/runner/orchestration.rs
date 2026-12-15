@@ -3,11 +3,13 @@
 //! iteration chains. All graph transformations happen under the run's
 //! `admission` lock and are validated as one acyclic graph before commit.
 
+use std::collections::{BTreeSet, HashSet};
+
 use super::graph::valid_id;
 use super::run::upstream_ids;
 use super::*;
 use crate::state::{
-    PendingAction, PendingActionKind, PendingActionStatus, ReviewFinding, ReviewVerdict,
+    PendingAction, PendingActionKind, PendingActionStatus, ReviewFinding, ReviewVerdict, TaskNode,
     VerdictKind,
 };
 
@@ -33,38 +35,39 @@ impl<'a> OrchestrationCaller<'a> {
 /// A refused orchestration mutation. The kind is decided where the refusal is
 /// raised, so the HTTP layer never has to infer a status from message wording.
 #[derive(Debug, Clone)]
-pub(crate) struct OrchestrationError {
-    pub(crate) conflict: bool,
-    message: String,
+pub(crate) enum OrchestrationError {
+    Invalid(String),
+    Forbidden(String),
+    Conflict(String),
+    Persistence(String),
 }
 
 impl OrchestrationError {
     pub(crate) fn conflicting(message: impl Into<String>) -> Self {
-        Self {
-            conflict: true,
-            message: message.into(),
-        }
+        Self::Conflict(message.into())
     }
 }
 
 impl std::fmt::Display for OrchestrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        match self {
+            Self::Invalid(message)
+            | Self::Conflict(message)
+            | Self::Forbidden(message)
+            | Self::Persistence(message) => f.write_str(message),
+        }
     }
 }
 
 impl From<String> for OrchestrationError {
     fn from(message: String) -> Self {
-        Self {
-            conflict: false,
-            message,
-        }
+        Self::Invalid(message)
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct SpawnOutcome {
-    pub node_id: String,
+    pub node_ids: Vec<String>,
     pub depth: u32,
     pub held_downstream: Vec<String>,
     pub added: Vec<String>,
@@ -103,26 +106,14 @@ fn reviewer_chain_base(id: &str) -> &str {
     }
 }
 
-fn unique_node_id_in_graph(graph: &BTreeMap<String, Task>, base: &str) -> String {
-    let mut candidate = base.to_string();
-    if !graph.contains_key(&candidate) {
-        return candidate;
+fn unique_node_id(taken: &HashSet<String>, base: &str) -> String {
+    if !taken.contains(base) {
+        return base.to_owned();
     }
-    for n in 2..=9999 {
-        candidate = format!("{base}-{n}");
-        if !graph.contains_key(&candidate) {
-            return candidate;
-        }
-    }
-    format!("{base}-{}", artifacts::next_millis())
-}
-
-fn action_node_count(action: &PendingAction) -> usize {
-    match &action.payload {
-        PendingActionKind::Spawn { .. } => 1,
-        PendingActionKind::FeedbackIteration { tasks, .. } => tasks.len(),
-        PendingActionKind::ReviewEscalation { proposed_tasks, .. } => proposed_tasks.len(),
-    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| !taken.contains(id))
+        .expect("finite graph")
 }
 
 fn next_action_id(actions: &[PendingAction]) -> String {
@@ -144,25 +135,39 @@ fn timeout_exceeded(
     })
 }
 
+fn can_rewire(node: &TaskNode) -> bool {
+    node.status == TaskStatus::Pending
+        || (node.status == TaskStatus::Stale && node.recovered_at.is_some())
+}
+
 fn node_is_active_or_pending(status: TaskStatus) -> bool {
     status.is_active() || status == TaskStatus::Pending
 }
 
-fn formal_reviewer_exists(
-    snap: &crate::state::RunState,
-    target: &str,
-    excluding: Option<&str>,
-) -> bool {
-    snap.nodes.values().any(|n| {
-        Some(n.id.as_str()) != excluding
-            && n.reviews.as_deref() == Some(target)
-            && node_is_active_or_pending(n.status)
-    }) || snap.pending_actions.iter().any(|action| {
-        action.is_pending()
-            && matches!(&action.payload,
-                PendingActionKind::Spawn { task, .. }
-                    if task.reviews.as_deref() == Some(target))
-    })
+/// Check reachability in the candidate graph, including uncommitted review edges.
+fn depends_on(graph: &BTreeMap<String, Task>, id: &str, ancestor: &str) -> bool {
+    let mut pending = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if seen.insert(node) {
+            for dep in &graph[node].depends_on {
+                if dep == ancestor {
+                    return true;
+                }
+                pending.push(dep);
+            }
+        }
+    }
+    false
+}
+
+struct SpawnGraph {
+    before: BTreeMap<String, Task>,
+    graph: BTreeMap<String, Task>,
+    ids: Vec<String>,
+    levels: Vec<Vec<String>>,
+    depth: u32,
+    held: Vec<String>,
 }
 
 fn unresolved_verdict_action(snap: &crate::state::RunState, verdict: &ReviewVerdict) -> bool {
@@ -259,11 +264,12 @@ fn downstream_to_hold(
         .nodes
         .values()
         .filter(|n| {
-            n.status == TaskStatus::Pending
-                && n.reviews.is_none()
+            can_rewire(n)
+                && n.id != reviewer
                 && !exclude.iter().any(|x| x == &n.id)
                 && (n.depends_on.iter().any(|d| d == reviewer)
-                    || target.is_some_and(|t| n.depends_on.iter().any(|d| d == t)))
+                    || (n.reviews.is_none()
+                        && target.is_some_and(|t| n.depends_on.iter().any(|d| d == t))))
         })
         .map(|n| n.id.clone())
         .collect();
@@ -285,13 +291,11 @@ fn rewire_feedback_downstream(
         let Some(task) = graph.get_mut(id) else {
             continue;
         };
-        if snap.nodes.get(id).is_some_and(|n| {
-            n.status != TaskStatus::Pending
-                && !(n.status == TaskStatus::Stale && n.recovered_at.is_some())
-        }) {
+        if snap.nodes.get(id).is_some_and(|n| !can_rewire(n)) {
             continue;
         }
-        let references_old_target = task.in_field.contains(&format!("${{steps.{old_target}."))
+        let references_old_target = task.reviews.as_deref() == Some(old_target)
+            || task.in_field.contains(&format!("${{steps.{old_target}."))
             || task
                 .out
                 .as_deref()
@@ -299,6 +303,11 @@ fn rewire_feedback_downstream(
         let mut deps = Vec::new();
         for dep in &task.depends_on {
             if dep == old_reviewer {
+                // A downstream formal reviewer retains its declared target
+                // even when a new iteration becomes its scheduling gate.
+                if task.reviews.as_ref() == Some(dep) && !deps.contains(dep) {
+                    deps.push(dep.clone());
+                }
                 if !deps.iter().any(|d| d == new_reviewer) {
                     deps.push(new_reviewer.to_string());
                 }
@@ -359,10 +368,7 @@ impl TrackedRun {
                 .get(id)
                 .is_some_and(|b| b.depends_on != task.depends_on)
                 && !added.iter().any(|a| a == id)
-                && snap.nodes.get(id).is_some_and(|n| {
-                    n.status != TaskStatus::Pending
-                        && !(n.status == TaskStatus::Stale && n.recovered_at.is_some())
-                })
+                && snap.nodes.get(id).is_some_and(|n| !can_rewire(n))
             {
                 return Err(OrchestrationError::conflicting(format!(
                     "node '{id}' is already executing or terminal — only pending or restart-stale downstream nodes can be rewired"
@@ -417,8 +423,16 @@ impl TrackedRun {
         }
         mutate(&mut graph);
         let levels = self.validate_graph_mutation(&snap, &before, &graph, &added)?;
-        let rewired =
-            self.commit_graph_changes(emitter, &before, &graph, &added, &[], levels, &runtime_meta);
+        let rewired = self.commit_graph_changes(
+            emitter,
+            &before,
+            &graph,
+            &added,
+            &[],
+            levels,
+            &runtime_meta,
+            |_| {},
+        );
         Ok((added, rewired))
     }
 
@@ -426,7 +440,7 @@ impl TrackedRun {
         snap.pending_actions
             .iter()
             .filter(|a| a.is_pending())
-            .map(action_node_count)
+            .map(|a| a.proposed_tasks().len())
             .sum()
     }
 
@@ -436,7 +450,10 @@ impl TrackedRun {
     fn attach_orchestration_skill(&self, task: &mut Task) {
         if self.resolved_orchestration().mode == crate::config::OrchestrationMode::Manual
             || self.flow.skills.iter().any(|s| s == "zori-team")
-            || task.skills.iter().any(|s| s == "zori-team")
+            || task
+                .skills
+                .iter()
+                .any(|s| s == "zori-team" || s == "zori-subplanner")
         {
             return;
         }
@@ -449,8 +466,6 @@ impl TrackedRun {
         orch: &crate::config::ResolvedOrchestration,
         depth: u32,
         additional_nodes: usize,
-        reviews: Option<&str>,
-        excluding_reviewer: Option<&str>,
     ) -> std::result::Result<(), OrchestrationError> {
         if depth > orch.max_depth {
             return Err(OrchestrationError::conflicting(format!(
@@ -470,13 +485,6 @@ impl TrackedRun {
             return Err(OrchestrationError::conflicting(
                 "orchestration timeout budget exhausted".to_string(),
             ));
-        }
-        if let Some(target) = reviews {
-            if formal_reviewer_exists(snap, target, excluding_reviewer) {
-                return Err(OrchestrationError::conflicting(format!(
-                    "an active reviewer for '{target}' already exists"
-                )));
-            }
         }
         Ok(())
     }
@@ -512,7 +520,7 @@ impl TrackedRun {
             x: base_x,
             y: base_y,
         };
-        for _ in 0..64 {
+        for _ in 0..=graph.len() {
             let collision = graph.values().any(|t| {
                 t.pos
                     .is_some_and(|p| (p.x - pos.x).abs() < 1.0 && (p.y - pos.y).abs() < 1.0)
@@ -525,151 +533,430 @@ impl TrackedRun {
         Some(pos)
     }
 
-    /// Commit or queue an agent/operator spawn request. The task is expected
-    /// to be fully expanded and endpoint-validated; this method owns graph
-    /// guardrails, downstream holding and atomic topology mutation.
     pub(crate) fn orchestrated_spawn(
         &self,
         emitter: &Emitter,
         caller: OrchestrationCaller<'_>,
-        mut task: Task,
+        task: Task,
         reason: Option<String>,
-    ) -> std::result::Result<SpawnOutcome, OrchestrationError> {
-        let _admission = self.admission.lock().expect("admission lock");
+    ) -> Result<SpawnOutcome, OrchestrationError> {
+        self.spawn_tasks(emitter, caller, vec![task], reason, false)
+    }
+
+    pub(crate) fn orchestrated_spawn_batch(
+        &self,
+        emitter: &Emitter,
+        caller: OrchestrationCaller<'_>,
+        tasks: Vec<Task>,
+        reason: Option<String>,
+    ) -> Result<SpawnOutcome, OrchestrationError> {
+        self.spawn_tasks(emitter, caller, tasks, reason, true)
+    }
+
+    fn spawn_tasks(
+        &self,
+        emitter: &Emitter,
+        caller: OrchestrationCaller<'_>,
+        mut tasks: Vec<Task>,
+        reason: Option<String>,
+        batch: bool,
+    ) -> Result<SpawnOutcome, OrchestrationError> {
+        let _admission = self.lock_graph();
         let snap = emitter.snapshot();
         let orch = self.resolved_orchestration();
-        let caller_node = caller.node_id().and_then(|id| snap.nodes.get(id));
-        if let Some(caller_id) = caller.node_id() {
-            if caller_node.is_none() {
-                return Err(OrchestrationError::from(format!(
-                    "calling node '{caller_id}' does not exist"
-                )));
+        if caller.is_agent() && orch.mode == crate::config::OrchestrationMode::Manual {
+            return Err(OrchestrationError::Forbidden(
+                "orchestration mode is manual".into(),
+            ));
+        }
+        tasks = self.expand_spawn_huskies(caller, tasks)?;
+        let caller_mode = caller
+            .node_id()
+            .and_then(|id| self.task(id))
+            .map(|t| self.spawn_permission(&t));
+        for task in &mut tasks {
+            task.spawned_by = caller.node_id().map(str::to_owned);
+            for reference in task.depends_on.iter_mut().chain(&mut task.reviews) {
+                if reference == "self" {
+                    *reference = caller
+                        .node_id()
+                        .ok_or_else(|| {
+                            "the 'self' alias is only available to an agent caller".to_string()
+                        })?
+                        .to_owned();
+                }
+            }
+            let mut seen = HashSet::new();
+            task.depends_on.retain(|dep| seen.insert(dep.clone()));
+            self.attach_orchestration_skill(task);
+            // A missing mode can inherit bypass from either the harness or flow.
+            if let Some(ceiling) = caller_mode {
+                if task.permission_mode.is_none()
+                    && self.spawn_permission(task).privilege_rank() > ceiling.privilege_rank()
+                {
+                    task.permission_mode = Some(ceiling);
+                }
             }
         }
-        if task.spawned_by.is_none() {
-            task.spawned_by = caller.node_id().map(str::to_string);
-        }
-        self.attach_orchestration_skill(&mut task);
-        let depth = caller_node
-            .map(|n| n.depth + 1)
-            .or_else(|| {
-                task.depends_on
-                    .iter()
-                    .filter_map(|id| snap.nodes.get(id))
-                    .map(|n| n.depth + 1)
-                    .max()
-            })
-            .unwrap_or(0);
-        let review_round = u32::from(task.reviews.is_some());
-        let target = task.reviews.clone();
-        self.check_spawn_guardrails(&snap, &orch, depth, 1, target.as_deref(), Some(&task.id))?;
-
-        let held = target
-            .as_deref()
-            .map(|t| downstream_to_hold(&snap, &task.id, Some(t), std::slice::from_ref(&task.id)))
-            .unwrap_or_default();
-        let graph = self.graph_now();
-        // Validate the proposal before queueing it for assisted approval too:
-        // the operator inbox should contain actionable mutations, not requests
-        // already known to be malformed or duplicates. Approval repeats the
-        // same checks against the then-current graph because it may have changed.
-        if !valid_id(&task.id) {
-            return Err(OrchestrationError::from(format!(
-                "node id '{}' must be letters, digits, '-', '_' or '.'",
-                task.id
-            )));
-        }
-        if graph.contains_key(&task.id) || snap.nodes.contains_key(&task.id) {
-            return Err(OrchestrationError::conflicting(format!(
-                "a node named '{}' already exists",
-                task.id
-            )));
-        }
-        let conn = connectors::resolve(&task.harness, self.flow.harnesses.get(&task.harness))
-            .map_err(|e| format!("node '{}': {e:#}", task.id))?;
-        if task.model.is_some() && !conn.supports_model {
-            return Err(OrchestrationError::from(format!(
-                "node '{}': harness '{}' cannot set a model per run",
-                task.id, task.harness
-            )));
-        }
-        let mut proposed = graph.clone();
-        proposed.insert(task.id.clone(), task.clone());
-        graph::validate_added_relations(&proposed, std::slice::from_ref(&task.id))?;
-        for dep in &task.depends_on {
-            if !proposed.contains_key(dep) {
-                return Err(OrchestrationError::from(format!(
-                    "node '{}' depends on a node that does not exist",
-                    task.id
-                )));
-            }
-        }
-        let pairs: Vec<(String, Vec<String>)> = proposed
-            .values()
-            .map(|t| (t.id.clone(), t.depends_on.clone()))
-            .collect();
-        build_plan(&pairs).map_err(|e| format!("{e}"))?;
-        if task.pos.is_none() {
-            task.pos = self.auto_position(&graph, &task);
-        }
-
-        let requested_by = caller.node_id().unwrap_or("operator").to_string();
-        let assisted_agent =
-            caller.is_agent() && orch.mode == crate::config::OrchestrationMode::Assisted;
-        if assisted_agent {
-            let action = PendingAction {
+        let plan = self.plan_spawn(&snap, caller, &tasks)?;
+        let depth = plan.depth;
+        let node_ids = plan.ids.clone();
+        let held_downstream = plan.held.clone();
+        let mut action = None;
+        let mut added = Vec::new();
+        if caller.is_agent() && orch.mode == crate::config::OrchestrationMode::Assisted {
+            let payload = if batch {
+                PendingActionKind::SpawnBatch {
+                    tasks,
+                    depth,
+                    held_downstream: plan.held,
+                }
+            } else {
+                let task = tasks.pop().expect("single-node proposal");
+                PendingActionKind::Spawn {
+                    review_round: u32::from(task.reviews.is_some()),
+                    task: Box::new(task),
+                    depth,
+                    held_downstream: plan.held,
+                }
+            };
+            let pending = PendingAction {
                 id: next_action_id(&snap.pending_actions),
                 status: PendingActionStatus::Pending,
-                requested_by,
+                requested_by: caller.node_id().expect("assisted agent").to_owned(),
                 reason,
                 created_at: now_secs(),
                 resolved_at: None,
                 resolution: None,
-                payload: PendingActionKind::Spawn {
-                    task: Box::new(task.clone()),
-                    depth,
-                    review_round,
-                    held_downstream: held.clone(),
-                },
+                payload,
             };
-            emitter.mutate(|st| st.pending_actions.push(action.clone()));
-            return Ok(SpawnOutcome {
-                node_id: task.id,
-                depth,
-                held_downstream: held,
-                added: Vec::new(),
-                action: Some(action),
-            });
+            emitter.mutate(|st| st.pending_actions.push(pending.clone()));
+            action = Some(pending);
+        } else {
+            added = self.commit_spawn(emitter, plan, None)?;
         }
+        Ok(SpawnOutcome {
+            node_ids,
+            depth,
+            held_downstream,
+            added,
+            action,
+        })
+    }
 
-        let mut runtime_meta = HashMap::new();
-        runtime_meta.insert(
-            task.id.clone(),
-            graph::NodeRuntimeMeta {
-                depth,
-                iteration: None,
-                review_round,
-            },
-        );
-        let task_id = task.id.clone();
-        let held_for_rewire = held.clone();
-        let (added, _) =
-            self.commit_graph_mutation_locked(emitter, vec![task], runtime_meta, move |graph| {
-                for downstream in &held_for_rewire {
-                    if let Some(d) = graph.get_mut(downstream) {
-                        if !d.depends_on.iter().any(|dep| dep == &task_id) {
-                            d.depends_on.push(task_id.clone());
-                        }
+    fn expand_spawn_huskies(
+        &self,
+        caller: OrchestrationCaller<'_>,
+        tasks: Vec<Task>,
+    ) -> Result<Vec<Task>, OrchestrationError> {
+        if tasks.iter().all(|t| t.husky.is_none()) {
+            return Ok(tasks);
+        }
+        let presets = crate::husky::effective(crate::fleet::load_all().huskies);
+        let mut flow = self.flow.clone();
+        flow.tasks = tasks;
+        crate::husky::expand_with(&mut flow, &presets).map_err(|errors| errors.join("; "))?;
+        if caller.is_agent() {
+            for task in &flow.tasks {
+                let Some(name) = &task.husky else { continue };
+                let preset = &presets[name];
+                for (field, fixed, expanded) in [
+                    (
+                        "harness",
+                        preset.harness.as_deref(),
+                        Some(task.harness.as_str()),
+                    ),
+                    ("model", preset.model.as_deref(), task.model.as_deref()),
+                ] {
+                    if let Some(value) = fixed.filter(|_| fixed != expanded) {
+                        return Err(OrchestrationError::Forbidden(format!(
+                            "husky '{name}' fixes {field} '{value}'; overriding it is forbidden"
+                        )));
                     }
                 }
-            })?;
-        Ok(SpawnOutcome {
-            node_id: added.first().cloned().unwrap_or_default(),
+            }
+        }
+        Ok(flow.tasks)
+    }
+
+    fn spawn_permission(&self, task: &Task) -> crate::config::PermissionMode {
+        effective_permission_mode(&self.flow, task).unwrap_or(crate::config::PermissionMode::Bypass)
+    }
+
+    fn validate_spawn_task(
+        &self,
+        task: &Task,
+        parent: Option<&Task>,
+        orch: &crate::config::ResolvedOrchestration,
+    ) -> Result<(), OrchestrationError> {
+        if let Some(parent) = parent {
+            if !orch.allowed_huskies.is_empty()
+                && !task
+                    .husky
+                    .as_ref()
+                    .is_some_and(|h| orch.allowed_huskies.contains(h))
+            {
+                return Err(OrchestrationError::Forbidden(format!(
+                    "node '{}': spawn requires a husky in orchestration.allowed_huskies",
+                    task.id
+                )));
+            }
+            let ceiling = self.spawn_permission(parent);
+            let requested = self.spawn_permission(task);
+            if requested.privilege_rank() > ceiling.privilege_rank() {
+                return Err(OrchestrationError::Forbidden(format!(
+                    "spawn cannot escalate permission_mode from {} to {}",
+                    ceiling.as_str(),
+                    requested.as_str()
+                )));
+            }
+        }
+        if task.in_field.trim().is_empty() {
+            return Err(format!("node '{}': spawn task text is empty", task.id).into());
+        }
+        if task.continues.is_some() {
+            return Err("continues is reserved for system-generated iterations"
+                .to_string()
+                .into());
+        }
+        let conn =
+            connector_for(&self.flow, task).map_err(|e| format!("node '{}': {e:#}", task.id))?;
+        if !(conn.is_agent || conn.id == "echo") {
+            return Err(OrchestrationError::Forbidden(format!(
+                "harness '{}' is not an agent harness",
+                conn.id
+            )));
+        }
+        if task.model.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(format!("node '{}': model must not be empty", task.id).into());
+        }
+        connectors::plan_with_mode(
+            &conn,
+            task,
+            "",
+            None,
+            effective_permission_mode(&self.flow, task),
+        )
+        .map_err(|e| format!("node '{}': {e:#}", task.id))?;
+        skill_block(&self.flow, task).map_err(|e| format!("node '{}': {e:#}", task.id))?;
+        Ok(())
+    }
+
+    /// Plan the complete mutation on a private graph. Approval calls this again
+    /// with the stored, expanded tasks and its own reservation removed.
+    fn plan_spawn(
+        &self,
+        snap: &crate::state::RunState,
+        caller: OrchestrationCaller<'_>,
+        tasks: &[Task],
+    ) -> Result<SpawnGraph, OrchestrationError> {
+        if tasks.is_empty() {
+            return Err("spawn requires at least one task".to_string().into());
+        }
+        let orch = self.resolved_orchestration();
+        let before = self.graph_now();
+        let mut graph = before.clone();
+        let parent = caller
+            .node_id()
+            .map(|id| {
+                before
+                    .get(id)
+                    .zip(snap.nodes.get(id))
+                    .ok_or_else(|| format!("calling node '{id}' does not exist"))
+            })
+            .transpose()?;
+        let depth = match parent {
+            Some((_, node)) => node.depth + 1,
+            None => tasks
+                .iter()
+                .flat_map(|t| &t.depends_on)
+                .filter_map(|dep| snap.nodes.get(dep))
+                .map(|n| n.depth + 1)
+                .max()
+                .unwrap_or(0),
+        };
+        self.check_spawn_guardrails(snap, &orch, depth, tasks.len())?;
+        let reserved: Vec<_> = snap
+            .pending_actions
+            .iter()
+            .filter(|a| a.is_pending())
+            .flat_map(PendingAction::proposed_tasks)
+            .collect();
+        let mut active_targets: HashSet<_> = snap
+            .nodes
+            .values()
+            .filter(|n| node_is_active_or_pending(n.status))
+            .filter_map(|n| n.reviews.as_deref())
+            .chain(reserved.iter().filter_map(|t| t.reviews.as_deref()))
+            .collect();
+        let mut ids = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if graph.contains_key(&task.id)
+                || snap.nodes.contains_key(&task.id)
+                || reserved.iter().any(|t| t.id == task.id)
+            {
+                return Err(OrchestrationError::conflicting(format!(
+                    "a node named '{}' already exists or is pending",
+                    task.id
+                )));
+            }
+            if let Some(target) = &task.reviews {
+                if !active_targets.insert(target) {
+                    return Err(OrchestrationError::conflicting(format!(
+                        "an active reviewer for '{target}' already exists"
+                    )));
+                }
+            }
+            self.validate_spawn_task(task, parent.map(|(t, _)| t), &orch)?;
+            graph.insert(task.id.clone(), task.clone());
+            ids.push(task.id.clone());
+        }
+        let levels = self.validate_graph_mutation(snap, &before, &graph, &ids)?;
+        let held = Self::wire_spawn_reviews(snap, &before, &mut graph, tasks, &levels)?;
+        let levels = self.validate_graph_mutation(snap, &before, &graph, &ids)?;
+        for id in levels
+            .iter()
+            .flatten()
+            .filter(|id| !before.contains_key(*id))
+        {
+            let pos = self.auto_position(&graph, &graph[id]);
+            graph.get_mut(id).unwrap().pos = pos;
+        }
+        Ok(SpawnGraph {
+            before,
+            graph,
+            ids,
+            levels,
             depth,
-            held_downstream: held,
-            added,
-            action: None,
+            held,
         })
+    }
+
+    fn wire_spawn_reviews(
+        snap: &crate::state::RunState,
+        before: &BTreeMap<String, Task>,
+        graph: &mut BTreeMap<String, Task>,
+        tasks: &[Task],
+        levels: &[Vec<String>],
+    ) -> Result<Vec<String>, OrchestrationError> {
+        let mut held = BTreeSet::new();
+        let pending_verdicts: HashSet<_> = snap
+            .pending_actions
+            .iter()
+            .filter(|a| a.is_pending())
+            .filter_map(|a| match &a.payload {
+                PendingActionKind::FeedbackIteration { reviewer, .. }
+                | PendingActionKind::ReviewEscalation { reviewer, .. } => Some(reviewer),
+                _ => None,
+            })
+            .collect();
+        let existing_reviewers = before.values().filter(|t| {
+            t.reviews.is_some()
+                && (pending_verdicts.contains(&t.id)
+                    || snap
+                        .nodes
+                        .get(&t.id)
+                        .is_some_and(|n| node_is_active_or_pending(n.status)))
+        });
+        let reviewers: Vec<_> = tasks
+            .iter()
+            .chain(existing_reviewers)
+            .filter_map(|t| t.reviews.as_ref().map(|target| (&t.id, target)))
+            .collect();
+        // Adding one review gate can create consumers of another review target
+        // (a reviewer may itself be reviewed). Close those edges regardless of
+        // the order of entries in the file. Each pass adds edges or terminates.
+        loop {
+            let mut changed = false;
+            for &(reviewer, target) in &reviewers {
+                for id in levels.iter().flatten() {
+                    if let Some(node) = snap.nodes.get(id) {
+                        // A committed reviewer already gates its original branch.
+                        // Only new reviewers may change existing consumers.
+                        if before.contains_key(reviewer)
+                            || node.reviews.is_some()
+                            || !can_rewire(node)
+                        {
+                            continue;
+                        }
+                    }
+                    if id == reviewer || !depends_on(graph, id, target) {
+                        continue;
+                    }
+                    if !depends_on(graph, id, reviewer) {
+                        if depends_on(graph, reviewer, id) {
+                            return Err(format!("cyclic review dependencies: '{reviewer}' requires downstream node '{id}'").into());
+                        }
+                        graph.get_mut(id).unwrap().depends_on.push(reviewer.clone());
+                        changed = true;
+                    }
+                    held.insert(id.clone());
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(held.into_iter().collect())
+    }
+
+    fn commit_spawn(
+        &self,
+        emitter: &Emitter,
+        plan: SpawnGraph,
+        approval: Option<(&str, &str)>,
+    ) -> Result<Vec<String>, OrchestrationError> {
+        let meta = plan
+            .ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    graph::NodeRuntimeMeta {
+                        depth: plan.depth,
+                        iteration: None,
+                        review_round: u32::from(plan.graph[id].reviews.is_some()),
+                    },
+                )
+            })
+            .collect();
+        // Publish the run-owned graph before exposing any nodes or launching drivers.
+        // An I/O failure leaves the old graph and the pending decision intact.
+        let path = self.out_dir.join("flow.yml");
+        let mut flow = self.effective_flow();
+        flow.tasks = flow
+            .tasks
+            .iter()
+            .map(|t| plan.graph[&t.id].clone())
+            .chain(plan.ids.iter().map(|id| plan.graph[id].clone()))
+            .collect();
+        let yaml = crate::husky::snapshot_yaml(&flow)
+            .map_err(|e| OrchestrationError::Persistence(format!("serializing run flow: {e}")))?;
+        artifacts::write_atomic(&path, yaml.as_bytes())
+            .map_err(|e| OrchestrationError::Persistence(format!("persisting run flow: {e:#}")))?;
+        self.commit_graph_changes(
+            emitter,
+            &plan.before,
+            &plan.graph,
+            &plan.ids,
+            &[],
+            plan.levels,
+            &meta,
+            |st| {
+                st.flow_path = path;
+                if let Some((action_id, resolution)) = approval {
+                    let action = st
+                        .pending_actions
+                        .iter_mut()
+                        .find(|a| a.id == action_id)
+                        .expect("action validated under admission lock");
+                    action.status = PendingActionStatus::Approved;
+                    action.resolved_at = Some(now_secs());
+                    action.resolution = Some(resolution.to_owned());
+                }
+            },
+        );
+        Ok(plan.ids)
     }
 
     /// Submit a structured verdict and, for requested changes, either spawn
@@ -686,7 +973,7 @@ impl TrackedRun {
         next_task: Option<String>,
         caller: OrchestrationCaller<'_>,
     ) -> std::result::Result<VerdictOutcome, OrchestrationError> {
-        let _admission = self.admission.lock().expect("admission lock");
+        let _admission = self.lock_graph();
         let snap = emitter.snapshot();
         let orch = self.resolved_orchestration();
         let reviewer_node = snap
@@ -775,15 +1062,25 @@ impl TrackedRun {
             .ok_or_else(|| format!("no task '{reviewer_id}'"))?;
         let target_iteration = target_node.iteration.unwrap_or(1);
         let next_iteration = target_iteration.saturating_add(1);
-        let mut graph = self.graph_now();
+        let graph = self.graph_now();
         let target_base = reviewer_chain_base(&target);
         let reviewer_base = reviewer_chain_base(reviewer_id);
         let preferred_target = format!("{target_base}-v{next_iteration}");
         let preferred_reviewer = format!("{reviewer_base}-v{next_iteration}");
-        let new_target_id = unique_node_id_in_graph(&graph, &preferred_target);
-        graph.insert(new_target_id.clone(), target_task.clone());
-        let new_reviewer_id = unique_node_id_in_graph(&graph, &preferred_reviewer);
-        graph.remove(&new_target_id);
+        let mut taken: HashSet<_> = graph
+            .keys()
+            .cloned()
+            .chain(
+                snap.pending_actions
+                    .iter()
+                    .filter(|a| a.is_pending())
+                    .flat_map(PendingAction::proposed_tasks)
+                    .map(|t| t.id.clone()),
+            )
+            .collect();
+        let new_target_id = unique_node_id(&taken, &preferred_target);
+        taken.insert(new_target_id.clone());
+        let new_reviewer_id = unique_node_id(&taken, &preferred_reviewer);
 
         let mut new_target = target_task.clone();
         new_target.id = new_target_id.clone();
@@ -1012,8 +1309,8 @@ impl TrackedRun {
         resolution: Option<&str>,
         _note: Option<&str>,
     ) -> std::result::Result<ActionOutcome, OrchestrationError> {
-        let _admission = self.admission.lock().expect("admission lock");
-        let snap = emitter.snapshot();
+        let _admission = self.lock_graph();
+        let mut snap = emitter.snapshot();
         let index = snap
             .pending_actions
             .iter()
@@ -1027,45 +1324,18 @@ impl TrackedRun {
         }
         let mut added = Vec::new();
         match &action.payload {
-            PendingActionKind::Spawn {
-                task,
-                depth,
-                review_round,
-                held_downstream,
-            } => {
-                let mut runtime_meta = HashMap::new();
-                runtime_meta.insert(
-                    task.id.clone(),
-                    graph::NodeRuntimeMeta {
-                        depth: *depth,
-                        iteration: None,
-                        review_round: *review_round,
-                    },
-                );
-                let task_id = task.id.clone();
-                let held = held_downstream.clone();
-                let snap_for_rewire = snap.clone();
-                let (ids, _) = self.commit_graph_mutation_locked(
+            PendingActionKind::Spawn { .. } | PendingActionKind::SpawnBatch { .. } => {
+                snap.pending_actions.remove(index);
+                let caller = OrchestrationCaller::Agent {
+                    node_id: &action.requested_by,
+                };
+                let plan = self.plan_spawn(&snap, caller, action.proposed_tasks())?;
+                let added = self.commit_spawn(
                     emitter,
-                    vec![task.as_ref().clone()],
-                    runtime_meta,
-                    move |graph| {
-                        for downstream in &held {
-                            if snap_for_rewire.nodes.get(downstream).is_some_and(|n| {
-                                n.status != TaskStatus::Pending
-                                    && !(n.status == TaskStatus::Stale && n.recovered_at.is_some())
-                            }) {
-                                continue;
-                            }
-                            if let Some(d) = graph.get_mut(downstream) {
-                                if !d.depends_on.iter().any(|dep| dep == &task_id) {
-                                    d.depends_on.push(task_id.clone());
-                                }
-                            }
-                        }
-                    },
+                    plan,
+                    Some((action_id, resolution.unwrap_or("approved"))),
                 )?;
-                added = ids;
+                return Ok(ActionOutcome { action, added });
             }
             PendingActionKind::FeedbackIteration {
                 reviewer,
@@ -1159,7 +1429,7 @@ impl TrackedRun {
         target: &str,
         round: u32,
         tasks: Vec<Task>,
-        held: Vec<String>,
+        mut held: Vec<String>,
     ) -> std::result::Result<Vec<String>, OrchestrationError> {
         if tasks.len() != 2 {
             return Err(OrchestrationError::from(
@@ -1221,6 +1491,9 @@ impl TrackedRun {
                 },
             );
         }
+        held.extend(downstream_to_hold(snap, reviewer, Some(target), &[]));
+        held.sort();
+        held.dedup();
         let old_reviewer = reviewer.to_string();
         let old_target = target.to_string();
         let snap_clone = snap.clone();
@@ -1248,7 +1521,7 @@ impl TrackedRun {
         action_id: &str,
         reason: Option<&str>,
     ) -> std::result::Result<ActionOutcome, OrchestrationError> {
-        let _admission = self.admission.lock().expect("admission lock");
+        let _admission = self.lock_graph();
         let snap = emitter.snapshot();
         let action = snap
             .pending_actions
@@ -1297,14 +1570,16 @@ impl TrackedRun {
                 return true;
             }
             match &action.payload {
-                PendingActionKind::Spawn { task, .. } => {
-                    if let Some(target) = task.reviews.as_deref() {
-                        if upstream.contains(target)
-                            && id != task.id
-                            && snap.nodes.get(id).and_then(|n| n.reviews.as_deref()) != Some(target)
-                        {
-                            return true;
-                        }
+                PendingActionKind::Spawn { .. } | PendingActionKind::SpawnBatch { .. } => {
+                    if action.proposed_tasks().iter().any(|task| {
+                        task.reviews.as_deref().is_some_and(|target| {
+                            upstream.contains(target)
+                                && id != task.id
+                                && snap.nodes.get(id).and_then(|n| n.reviews.as_deref())
+                                    != Some(target)
+                        })
+                    }) {
+                        return true;
                     }
                 }
                 PendingActionKind::FeedbackIteration { reviewer, .. }
@@ -1349,7 +1624,7 @@ impl TrackedRun {
         {
             return ReviewGate::None;
         }
-        let _admission = self.admission.lock().expect("admission lock");
+        let _admission = self.lock_graph();
         let snap = emitter.snapshot();
         let Some(node) = snap.nodes.get(&task.id) else {
             return ReviewGate::None;

@@ -3,6 +3,7 @@ import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
   useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun, approveAction, rejectAction } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
+import { isBatchAction, batchActionView } from './store.js';
 import { nearestOut, freeSpot } from './graph.js';
 import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
 import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, runSecs, firstLine } from './icons.js';
@@ -767,6 +768,7 @@ export function Reply({ n, q }) {
     <button class="ib" onClick=${(e) => { e.stopPropagation(); v && answer(n.id, v, q.id); }}><${Icon} n="send" /></button></div>`;
 }
 function actionTitle(action) {
+  if (isBatchAction(action)) return `${batchActionView(action).requester} proposes a subgraph of ${batchActionView(action).count} node${batchActionView(action).count === 1 ? '' : 's'}`;
   if (action.kind === 'spawn') return `${action.requested_by} proposes spawning ${action.task?.id || 'a node'}`;
   if (action.kind === 'feedback-iteration') return `${action.reviewer} proposes another iteration of ${action.target}`;
   return `${action.reviewer || action.requested_by} escalated a review gate`;
@@ -774,12 +776,21 @@ function actionTitle(action) {
 function ActionCard({ a }) {
   const action = a.action;
   const task = action.task;
+  const batch = isBatchAction(action) ? batchActionView(action) : null;
   const findings = action.verdict?.findings || [];
-  const proposed = action.tasks || action.proposed_tasks || [];
-  const held = action.held_downstream || [];
+  // `tasks` is the batch payload on spawn-batch; elsewhere it lists extra nodes for a review escalation.
+  const proposed = batch ? [] : (action.tasks || action.proposed_tasks || []);
+  const held = batch ? batch.held : (action.held_downstream || []);
   const decide = (e, fn) => { e.stopPropagation(); fn(); };
   return html`<div>
     <div class="ib-t"><${Icon} n="shield" s=${14} /> <b>${action.id}</b> ${actionTitle(action)}</div>
+    ${batch && html`<div class="action-batch">
+      ${batch.reason && html`<div class="action-detail">${batch.reason}</div>`}
+      ${batch.count === 0 && html`<div class="action-detail">no proposed nodes</div>`}
+      <ul class="action-tasks">${batch.rows.map((r) => html`<li key=${r.id}><b>${r.id}</b>${r.independent ? html` <span class="action-tag">independent</span>` : null} <span class="dim">${r.spec}</span>${r.summary ? html`<div class="action-detail">${r.summary}</div>` : null}</li>`)}</ul>
+      ${batch.relations.length > 0 && html`<div class="action-detail"><span class="dim">relations:</span> ${batch.relations.join(' · ')}</div>`}
+      ${batch.depth != null && html`<div class="action-detail"><span class="dim">depth:</span> ${batch.depth}</div>`}
+    </div>`}
     ${action.kind === 'spawn' && html`<div class="action-detail">${task?.husky ? `husky ${task.husky} · ` : ''}${task?.harness || 'harness?'}${task?.reviews ? ` · reviews ${task.reviews}` : ''}<br />${firstLine(task?.in || '')}</div>`}
     ${action.kind === 'feedback-iteration' && html`<div class="action-detail">round ${action.round} verdict: ${action.verdict?.verdict}${action.verdict?.summary ? ` — ${action.verdict.summary}` : ''}</div>`}
     ${action.kind === 'review-escalation' && html`<div class="action-detail">${action.reason || 'review escalation'}</div>`}
@@ -787,8 +798,8 @@ function ActionCard({ a }) {
     ${proposed.length > 0 && html`<div class="action-detail">proposed: ${proposed.map((t) => t.id).join(', ')}</div>`}
     ${held.length > 0 && html`<div class="action-held">holding: ${held.join(', ')}</div>`}
     <div class="row-in">
-      ${action.kind !== 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Approve iteration' : 'Approve'}</button>
-        <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Accept anyway' : 'Reject'}</button>`}
+      ${action.kind !== 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id))}>${batch ? `Approve all ${batch.count}` : action.kind === 'feedback-iteration' ? 'Approve iteration' : 'Approve'}</button>
+        <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id))}>${batch ? 'Reject batch' : action.kind === 'feedback-iteration' ? 'Accept anyway' : 'Reject'}</button>`}
       ${action.kind === 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'continue_downstream' }))}>Continue downstream</button>
         ${proposed.length > 0 && html`<button class="btn" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'spawn_extra_round' }))}>Run extra round</button>`}
         <button class="btn danger" onClick=${(e) => decide(e, () => rejectAction(action.id, 'review gate rejected by operator'))}>Stop branch</button>`}

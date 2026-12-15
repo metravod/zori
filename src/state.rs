@@ -625,6 +625,11 @@ pub enum PendingActionKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         held_downstream: Vec<String>,
     },
+    SpawnBatch {
+        tasks: Vec<crate::config::Task>,
+        depth: u32,
+        held_downstream: Vec<String>,
+    },
     FeedbackIteration {
         reviewer: String,
         target: String,
@@ -670,9 +675,21 @@ impl PendingAction {
         self.status == PendingActionStatus::Pending
     }
 
+    pub(crate) fn proposed_tasks(&self) -> &[crate::config::Task] {
+        match &self.payload {
+            PendingActionKind::Spawn { task, .. } => std::slice::from_ref(task),
+            PendingActionKind::SpawnBatch { tasks, .. }
+            | PendingActionKind::FeedbackIteration { tasks, .. } => tasks,
+            PendingActionKind::ReviewEscalation { proposed_tasks, .. } => proposed_tasks,
+        }
+    }
+
     pub fn held_downstream(&self) -> &[String] {
         match &self.payload {
             PendingActionKind::Spawn {
+                held_downstream, ..
+            }
+            | PendingActionKind::SpawnBatch {
                 held_downstream, ..
             }
             | PendingActionKind::FeedbackIteration {

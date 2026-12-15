@@ -11,7 +11,7 @@ You are one member of a multi-agent Zori workflow. Your runtime prompt includes 
 - **Avoid conflicting edits.** Parallel peers run in separate worktrees and merge downstream via patches; keep your edits scoped to the files your task owns.
 
 ## Inspecting live workflow state via Zori CLI
-Zori injects `ZORI_RUN_ID`, `ZORI_NODE_ID`, `ZORI_ENDPOINT`, and a scoped `ZORI_TOKEN` into your environment. You can run these read-only commands directly from your shell (all support `--json`):
+Zori injects `ZORI_RUN_ID`, `ZORI_NODE_ID`, `ZORI_ENDPOINT`, `ZORI_TASK_WORK`, and a scoped `ZORI_TOKEN` into your environment. You can run these read-only commands directly from your shell (all support `--json`):
 - `zori whoami` — your node id, role, harness, model, workspace, and dependencies.
 - `zori team` — current status and ownership of every node in this run.
 - `zori context` — refresh your full live `# Zori team context` snapshot.
@@ -23,13 +23,16 @@ Use `zori team` or `zori output <node>` when you need fresh context from a colle
 ## Dynamic orchestration & review loops
 Some runs enable agent-driven orchestration (`assisted` or `autonomous`). Your `# Zori team context` (or `zori whoami --json`) tells you whether these mutation commands are available to you; in `manual` runs they are not.
 
-- **Calling a reviewer.** After completing and checking your implementation, call exactly one reviewer, for example:
+- **Spawning a single node.** Single-node `zori spawn --task ...` depends on `self` by default when no `--after` is given, so it waits until you finish. Pass `--independent` (cannot be combined with `--after`) when a helper does not need your result and should start as soon as it is committed. To call a formal reviewer after completing and checking your work:
   `zori spawn --husky reviewer --after self --reviews self --task "Review the implementation, error handling, and verification evidence" --reason "Independent review before downstream merge"`
-  Then finish your turn normally. Do **not** run `zori wait` for a node spawned `--after self`: it cannot start while you are still running, and waiting would block both the scheduler and a parallelism slot.
+- **Spawning a subgraph batch.** To delegate multiple nodes atomically, write valid subgraph YAML (top-level optional `reason`, required `tasks` list) to `"$ZORI_TASK_WORK/subgraph.yml"` and run:
+  `zori spawn --file "$ZORI_TASK_WORK/subgraph.yml" --reason "…"`
+  `--file` only pairs with `--reason`, `--run`, and `--json` (not single-node task flags), and `--reason` overrides a top-level `reason` in the file. Inside a batch there is **no implicit dependency on `self`**: empty or omitted `depends_on` starts immediately after commit; list `self`, existing nodes, or batch siblings explicitly in `depends_on`, and always include a `reviews` target in `depends_on`. Batch admission is atomic — invalid fields (`spawned_by`, `continues`, `env`, `args`, `cwd`, `workspace`, `check`, etc.), collisions, or cycles commit nothing.
+- **Never wait behind `self`.** Do **not** wait or poll for any node that depends on `self` (whether spawned with `--after self`, default single-node spawn, or `depends_on: [self]` in a batch): it cannot start while you are still running, and waiting blocks both the scheduler and a parallelism slot. Finish your turn normally.
 - **Acting as a reviewer.** If your context says `Reviewing: <target>`, inspect the target's patch/output and submit exactly one structured verdict before ending:
   - `zori verdict approve --summary "…"`
   - `zori verdict request-changes --summary "…" --finding "high:path/to/file.rs:123:concrete issue"`
   - `zori verdict blocked --summary "…"`
   `zori feedback <target> --message "…"` is an equivalent shorthand for one finding. A reviewer that exits without a verdict is escalated to the operator.
 - **Continuing an iteration.** If your context says `Continues: <previous> (iteration vN)`, work only in your current `cwd`. Zori created a fresh worktree for this iteration and already applied the previous iteration's patch there. Close every relevant finding, run the checks, and report precisely what changed.
-- **Assisted mode.** If a command returns `pending_approval`, do not retry it in a loop. Record the action id if one is printed, finish your turn, and wait for the human operator to approve or reject it.
+- **Assisted mode.** If a single or batch spawn returns `pending_approval` (one approval action covers an entire batch), do not retry or poll in a loop. Record the action id if one is printed, finish your turn, and wait for the human operator to approve or reject it.

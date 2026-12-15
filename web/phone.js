@@ -6,6 +6,7 @@ import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyPropo
   useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet, logout } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
+import { isBatchAction, batchActionView } from './store.js';
 import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
 import { Version } from './version.js';
@@ -304,33 +305,36 @@ function StaleCard({ a }) {
 function PhoneActionCard({ a, s }) {
   const action = a.action;
   const task = action.task;
+  const batch = isBatchAction(action) ? batchActionView(action) : null;
   const findings = action.verdict?.findings || [];
-  const proposed = action.tasks || action.proposed_tasks || [];
-  const held = action.held_downstream || [];
+  const proposed = batch ? [] : (action.tasks || action.proposed_tasks || []);
+  const held = batch ? batch.held : (action.held_downstream || []);
   const decide = (e, fn) => { e.stopPropagation(); fn(); };
-  const title = action.kind === 'spawn'
+  const title = batch ? `${batch.requester} proposes ${batch.count} node${batch.count === 1 ? '' : 's'}` : action.kind === 'spawn'
     ? `${action.requested_by} proposes ${task?.id || 'a spawn'}`
     : action.kind === 'feedback-iteration'
       ? `${action.reviewer} proposes iteration ${action.round + 1}`
       : 'Review gate escalation';
   return html`<article class="pib-card k-action">
     <div class="pib-title"><i class="dot st-waiting" /><b>Approval</b><span>${runName(s)}</span></div>
-    <div class="pib-meta">${action.id} · ${title}</div>
-    ${task?.in && html`<div class="pib-text">${firstLine(task.in)}</div>`}
+    <div class="pib-meta">${action.id} · ${title}${batch?.depth != null ? ` · depth ${batch.depth}` : ''}</div>
+    ${batch && html`<ul class="pib-tasks">${batch.rows.map((r) => html`<li key=${r.id}><b>${r.id}</b>${r.independent ? ' · independent' : ''} <span class="dim">${r.spec}</span>${r.summary ? html`<div class="clip">${r.summary}</div>` : null}</li>`)}</ul>
+      ${batch.relations.length > 0 && html`<div class="pib-meta">${batch.relations.join(' · ')}</div>`}`}
+    ${!batch && task?.in && html`<div class="pib-text">${firstLine(task.in)}</div>`}
     ${action.reason && html`<div class="pib-text">${action.reason}</div>`}
     ${findings.length > 0 && html`<div class="pib-text">${findings.slice(0, 3).map((f) => `[${f.severity}] ${f.message}`).join('\n')}</div>`}
     ${proposed.length > 0 && html`<div class="pib-meta dim">proposed: ${proposed.map((t) => t.id).join(', ')}</div>`}
     ${held.length > 0 && html`<div class="pib-meta dim">holding: ${held.join(', ')}</div>`}
     <div class="pib-actions">
-      ${action.kind !== 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Approve iteration' : 'Approve'}</button>
-        <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id))}>${action.kind === 'feedback-iteration' ? 'Accept anyway' : 'Reject'}</button>`}
+      ${action.kind !== 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id))}>${batch ? `Approve all ${batch.count}` : action.kind === 'feedback-iteration' ? 'Approve iteration' : 'Approve'}</button>
+        <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id))}>${batch ? 'Reject batch' : action.kind === 'feedback-iteration' ? 'Accept anyway' : 'Reject'}</button>`}
       ${action.kind === 'review-escalation' && html`<button class="btn pri" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'continue_downstream' }))}>Continue downstream</button>
         ${proposed.length > 0 && html`<button class="btn" onClick=${(e) => decide(e, () => approveAction(action.id, { resolution: 'spawn_extra_round' }))}>Extra round</button>`}
         <button class="btn" onClick=${(e) => decide(e, () => rejectAction(action.id, 'review gate rejected by operator'))}>Stop branch</button>`}
     </div>
   </article>`;
 }
-function PhoneInbox({ s }) {
+export function PhoneInbox({ s }) {
   const sum = inboxSummary(s), items = orderedAttention(attention());
   return html`<section class="phone-inbox">
     <h1>Inbox</h1>

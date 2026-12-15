@@ -1593,6 +1593,22 @@ tasks:
             },
         });
     }
+    let mut tasks = vec![*spawn_task("batch-root"), *spawn_task("batch-child")];
+    tasks[0].depends_on.clear();
+    tasks[1].depends_on = vec!["batch-root".into()];
+    for task in &mut tasks {
+        task.spawned_by = Some("finished".into());
+    }
+    snapshot.pending_actions.push(crate::state::PendingAction {
+        id: "act-batch".into(),
+        requested_by: "finished".into(),
+        payload: crate::state::PendingActionKind::SpawnBatch {
+            tasks,
+            depth: 1,
+            held_downstream: vec![],
+        },
+        ..snapshot.pending_actions[1].clone()
+    });
     std::fs::write(
         run_dir.join("state.json"),
         serde_json::to_vec(&snapshot).unwrap(),
@@ -1636,6 +1652,25 @@ tasks:
         crate::state::PendingActionStatus::Pending,
         "a proposal from an already terminal node survives for the operator"
     );
+    let handle = lookup(&state, &loaded).unwrap();
+    let batch = handle
+        .tracked
+        .approve_action(&handle.emitter, "act-batch", None, None)
+        .expect("approve persisted batch");
+    assert_eq!(batch.added, ["batch-root", "batch-child"]);
+    let approved = handle.emitter.snapshot();
+    assert_eq!(
+        approved.nodes["batch-root"].spawned_by.as_deref(),
+        Some("finished")
+    );
+    assert_eq!(approved.nodes["batch-child"].depends_on, ["batch-root"]);
+    assert!(approved
+        .pending_actions
+        .iter()
+        .find(|a| a.id == "act-done")
+        .unwrap()
+        .is_pending());
+    drop(handle);
     let persister = runs_guard(&state.runs)
         .remove(&loaded)
         .map(|mr| mr.persister);
@@ -1972,6 +2007,18 @@ tasks:
         })
     };
 
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{run}/spawn"),
+        Some(&token),
+        serde_json::json!({"tasks":[
+            {"id":"allowed","in":"inspect","husky":"compare","harness":"echo"},
+            {"id":"denied","in":"inspect","husky":"derby","harness":"echo"}
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(m.emitter.snapshot().pending_actions.is_empty());
     let (status, body) = post_json(
         &base,
         &format!("/api/runs/{run}/spawn"),
@@ -3112,4 +3159,152 @@ async fn agent_token_enforces_run_scope_and_revokes_on_drop() {
     .unwrap();
 
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn agent_batch_wire_rejects_forbidden_and_missing_fields() {
+    use super::control::SpawnReq;
+    use serde_json::json;
+    let task = json!({"id":"helper","in":"inspect","harness":"echo"});
+    for key in [
+        "spawned_by",
+        "continues",
+        "env",
+        "args",
+        "cwd",
+        "workspace",
+        "check",
+        "watchdog",
+        "pos",
+        "chat",
+        "timeout_secs",
+        "view",
+        "after",
+        "independent",
+        "task",
+    ] {
+        let mut bad = task.clone();
+        bad[key] = json!(null);
+        assert!(
+            serde_json::from_value::<SpawnReq>(json!({"tasks":[bad]})).is_err(),
+            "{key}"
+        );
+    }
+    for payload in [
+        json!({"tasks":[task],"task":"both"}),
+        json!({"tasks":[task],"unknown":null}),
+        json!({"tasks":[{"id":"a"}]}),
+        json!({"tasks":[{"in":"a"}]}),
+        json!({"task":"single","spawned_by":"forged"}),
+    ] {
+        assert!(
+            serde_json::from_value::<SpawnReq>(payload.clone()).is_err(),
+            "{payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn assisted_spawn_batch_http_launches_independent_helper_while_requester_runs() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("batch-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let release = dir.join("release");
+    let yaml = format!(
+        r#"
+name: batch-http
+orchestration: {{mode: assisted, max_nodes: 6, max_depth: 1}}
+permission_mode: plan
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 30
+harnesses:
+  probe:
+    command: [sh, -c, 'while test ! -f "$1"; do sleep 0.02; done; echo done', sh, {}]
+    prompt_via: stdin
+cwd: __CWD__
+tasks:
+  - {{id: caller, harness: probe, in: delegate}}
+"#,
+        release.display()
+    );
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(state.clone(), &dir, &yaml).await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "caller", TaskStatus::Running).await;
+    let base = format!("http://{}", spawn_test_server(state.clone()).await);
+    let path = format!("/api/runs/{run}/spawn");
+    let issued = state
+        .agent_tokens
+        .issue(orchestration_claims(&run, "caller", 0))
+        .unwrap();
+    let token = Some(issued.token());
+    let helper =
+        json!({"id":"helper","harness":"echo","in":"inspect","optional":true,"team_context":false});
+    for bad in [
+        json!({"id":"x","harness":"echo","in":"bad","model":"fake"}),
+        json!({"id":"x","harness":"prompt","in":"bad"}),
+        json!({"id":"x","harness":"echo","in":"bad","permission_mode":"bypass"}),
+        json!({"id":"x","harness":"echo","in":"bad","reviews":"self"}),
+    ] {
+        let (status, _) = post_json(&base, &path, token, json!({"tasks":[helper,bad]})).await;
+        assert!((400..500).contains(&status));
+        assert_eq!(m.tracked.tasks().len(), 1);
+        assert!(m.emitter.snapshot().pending_actions.is_empty());
+    }
+    let batch = json!({"reason":"split","tasks":[helper,{"id":"later","harness":"echo","in":"finish","depends_on":["self","helper"]}]});
+    let (status, _) = post_json(&base, &path, None, batch.clone()).await;
+    assert_eq!(status, 400, "operator cannot use self");
+    let (status, body) = post_json(&base, &path, token, batch).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["node_ids"], json!(["helper", "later"]));
+    assert!(body.get("node_id").is_none());
+    assert_eq!(body["action"]["kind"], "spawn-batch");
+    assert_eq!(body["action"]["held_downstream"], json!([]));
+    assert_eq!(body["action"]["requested_by"], "caller");
+    assert_eq!(body["action"]["reason"], "split");
+    assert_eq!(m.tracked.tasks().len(), 1);
+    let decision = format!(
+        "/api/runs/{run}/actions/{}/approve",
+        body["action_id"].as_str().unwrap()
+    );
+    let (status, approval) = post_json(&base, &decision, None, json!({})).await;
+    assert_eq!(status, 200, "{approval}");
+    assert_eq!(approval["node_ids"], body["node_ids"]);
+    wait_node_status(&m, "helper", TaskStatus::Done).await;
+    assert_eq!(
+        m.emitter.snapshot().nodes["caller"].status,
+        TaskStatus::Running
+    );
+    let helper = m.tracked.task("helper").unwrap();
+    assert!(helper.optional && helper.depends_on.is_empty());
+    assert_eq!(helper.team_context, Some(false));
+    assert_eq!(helper.spawned_by.as_deref(), Some("caller"));
+    assert_eq!(
+        m.emitter.snapshot().nodes["later"].status,
+        TaskStatus::Pending
+    );
+
+    for (id, extra, deps) in [
+        ("implicit", json!({}), json!(["caller"])),
+        ("independent", json!({"after":[]}), json!(null)),
+    ] {
+        let mut req = json!({"id":id,"task":"single","harness":"echo"});
+        req.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, single) = post_json(&base, &path, token, req).await;
+        assert_eq!(status, 202, "{single}");
+        assert_eq!(single["node_id"], id);
+        assert!(single.get("node_ids").is_none());
+        assert_eq!(single["action"]["task"]["depends_on"], deps);
+        let reject = format!(
+            "/api/runs/{run}/actions/{}/reject",
+            single["action_id"].as_str().unwrap()
+        );
+        assert_eq!(post_json(&base, &reject, None, json!({})).await.0, 200);
+    }
+    std::fs::write(release, "go").unwrap();
+    wait_node_status(&m, "later", TaskStatus::Done).await;
+    drop(issued);
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
 }

@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-12-14
+updated: 2026-12-15
 verified: 2026-12-08
 dreamed: 2026-12-08
 by: agy/gemini-4-neon-high
@@ -18,6 +18,8 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.1 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-14
 
 ## Now
+**In progress on `integration/planner-subgraph-orchestration`:** runtime subgraph spawn (`zori spawn --file`, single-node `--independent`, atomic `POST /api/runs/:id/spawn` batch admission/review-holds/rewiring, `spawn-batch` Inbox cards on desktop/phone) and built-in harness-less `planner` husky (`zori-subplanner` skill, updated `zori-team`/`zori-config`/`zori-planner`, docs and examples). Full Rust + web gate green (446 lib + 8/9 ACP + 16 CLI, 12 web suites); awaits isolated live assisted agent smoke (`validate`) and independent review (`review`). [Thread](threads/planner-subgraph-orchestration.md)
+
 **Latest release: v0.7.1** on `main` (`f2c53cb`, tag `v0.7.1`, CI + 4 native targets + GitHub release + Homebrew tap green): Stages 3–4 dynamic orchestration — `orchestration` modes (manual/assisted/autonomous) with guardrails, agent `zori spawn`/`verdict`/`feedback`, versioned review-fix iterations with session continuation, operator approvals in the desktop/phone Inbox and via `zori runs actions|approve|reject`; independently reviewed (two review fix commits: test fixtures kept out of the host repo, typed orchestration refusals). [Thread](threads/orchestration-feedback-loop.md)
 
 **Previous release: v0.7.0** on `main` (`6ac1dcb`, tag `v0.7.0`, CI + 4 native targets + GitHub release + Homebrew tap green). Recent shipped capabilities:

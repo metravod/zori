@@ -106,7 +106,8 @@ pub struct ColleagueInfo {
 
 /// Decide whether a task should receive the `# Zori team context` block at
 /// launch. Task-level `team_context` overrides flow-level `team_context`; when
-/// unset on both, attaching the `zori-team` skill opts the node in.
+/// unset on both, attaching `zori-team` or `zori-subplanner` (or enabling
+/// dynamic orchestration) opts the node in.
 pub fn should_inject_team_context(flow: &Flow, task: &Task, effective_skills: &[String]) -> bool {
     if let Some(flag) = task.team_context {
         return flag;
@@ -114,7 +115,9 @@ pub fn should_inject_team_context(flow: &Flow, task: &Task, effective_skills: &[
     if let Some(flag) = flow.team_context {
         return flag;
     }
-    effective_skills.iter().any(|s| s == "zori-team")
+    effective_skills
+        .iter()
+        .any(|s| s == "zori-team" || s == "zori-subplanner")
         || flow
             .orchestration
             .as_ref()
@@ -288,6 +291,9 @@ pub fn build_team_context_with_control(
         available_actions.push(format!(
             "zori spawn --husky {husky} --after self --reviews self --task \"<review task>\""
         ));
+        available_actions.push(
+            "zori spawn --file \"$ZORI_TASK_WORK/subgraph.yml\" --reason \"<reason>\"".to_string(),
+        );
     }
     if live_control
         && orch.mode != crate::config::OrchestrationMode::Manual
@@ -654,6 +660,11 @@ tasks:
             &task,
             &["zori-team".to_string()]
         ));
+        assert!(should_inject_team_context(
+            &flow,
+            &task,
+            &["zori-subplanner".to_string()]
+        ));
 
         flow.team_context = Some(true);
         assert!(should_inject_team_context(&flow, &task, &[]));
@@ -715,6 +726,10 @@ tasks:
         let ctx = build_team_context(&state, &flow, "reviewer", None).unwrap();
         assert_eq!(ctx.orchestration.as_ref().unwrap().mode, "autonomous");
         assert_eq!(ctx.identity.reviews.as_deref(), Some("backend"));
+        assert!(ctx
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori spawn --file")));
         assert!(ctx
             .available_actions
             .iter()

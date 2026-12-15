@@ -33,6 +33,7 @@ Instead of juggling terminals and copy-pasting between tabs, wire agents into re
 - **Parallel implementation derby** — hand the same spec to several agents in isolated Git worktrees, run your test suite in each, and have a blind judge score the patches.
 - **Multi-agent research & review** — fan out an architecture question or code review across different model families and map where they agree and diverge.
 - **Staged pipelines** — chain planning, implementation, cross-family review and fixes with outputs and Git patches flowing downstream automatically.
+- **Dynamic orchestration** — let a running agent pull in its own formal reviewer and drive a bounded fix loop, or hand a slice of work to a runtime **planner** that writes a subgraph YAML file and commits it atomically with `zori spawn --file` — one Approve/Reject for the whole batch in assisted runs.
 
 ### Why not just N terminals?
 
@@ -66,6 +67,7 @@ zori run examples/smoke-echo.yml
 - **Live telemetry:** each card shows status, elapsed time, turns, output size, token/cost totals where reported, and the agent's current activity line — including print-mode agents that keep their pipes quiet until the end.
 - **Watchdog & human-in-the-loop:** extends a deadline when there is real progress, retries what fails, nudges a stalled reply, and surfaces agent questions in **need you** instead of letting the run hang.
 - **Live steering & editable graphs:** open a node to read its transcript or send a follow-up in that agent's own session. A changed answer marks downstream nodes stale, and **Rerun stale** refreshes them. A live run stays editable: add a node and it starts once its inputs are done; wire, unwire or remove anything not currently running.
+- **Agent-driven expansion with a veto:** in `assisted` orchestration runs, when an agent requests a reviewer or a whole subgraph, the proposal parks in **Inbox** as a single Approve/Reject card — node ids, harness/husky/model, dependency and review relations, and held downstream nodes — and nothing launches until you approve. `autonomous` commits within your configured budgets. [Dynamic orchestration guide](docs/guide.md#dynamic-orchestration--review-loops)
 - **Per-node permission modes:** pick `bypass`, `accept-edits`, `plan` or `default` per flow or per node right in the Brief tab — for example, read-only `plan` for reviewers and `bypass` for implementers.
 
 Every run keeps its prompts, outputs, patches, diffstats and attempt metadata under `zori-runs/`.

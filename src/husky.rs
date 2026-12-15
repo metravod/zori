@@ -27,7 +27,7 @@ pub struct Husky {
     pub view: Option<String>,
 }
 
-pub fn builtins() -> [Husky; 2] {
+pub fn builtins() -> [Husky; 3] {
     [
         Husky {
             name: "compare".into(),
@@ -55,6 +55,19 @@ pub fn builtins() -> [Husky; 2] {
                     .into(),
             ),
             view: Some("derby".into()),
+            ..Husky::default()
+        },
+        Husky {
+            name: "planner".into(),
+            description: Some(
+                "Decomposes a delegated task into a small subgraph and spawns it atomically via zori spawn --file"
+                    .into(),
+            ),
+            skills: vec!["zori-subplanner".into()],
+            out: Some(
+                "Concise summary of the delegated subgraph, the spawned node IDs or pending approval action ID returned by zori spawn --file, and any key assumptions (never a ```zori-flow block)."
+                    .into(),
+            ),
             ..Husky::default()
         },
     ]
@@ -332,18 +345,23 @@ mod tests {
 
     #[test]
     fn validation_explains_harnessless_tasks_and_lists_known_presets() {
-        let mut bare = flow("  - {id: a, husky: compare, in: read}\n  - {id: b, in: read}");
+        let mut bare = flow(
+            "  - {id: a, husky: compare, in: read}\n  \
+             - {id: p, husky: planner, in: plan}\n  \
+             - {id: b, in: read}",
+        );
         let table = effective(vec![reviewer()]);
         expand_with(&mut bare, &table).unwrap();
         let errors = crate::ui::validate_flow_spec(&bare).unwrap_err();
         assert_eq!(errors, [
             "task 'a': husky 'compare' has no harness — put a harness on it (pick a harness + model from your Fleet)",
+            "task 'p': husky 'planner' has no harness — put a harness on it (pick a harness + model from your Fleet)",
             "task 'b': needs a harness",
         ]);
         let mut unknown = flow("  - {id: c, husky: unknown, in: read}");
         assert_eq!(
             expand_with(&mut unknown, &table).unwrap_err(),
-            ["task 'c': unknown husky 'unknown' (known: compare, derby, reviewer)"]
+            ["task 'c': unknown husky 'unknown' (known: compare, derby, planner, reviewer)"]
         );
     }
 
@@ -355,5 +373,61 @@ mod tests {
             "**compare** (built-in) — NO harness: set `harness:` and `model:` from the fleet"
         ));
         assert!(text.contains("view compare"));
+        assert!(text.contains(
+            "**planner** (built-in) — NO harness: set `harness:` and `model:` from the fleet"
+        ));
+        assert!(text.contains("skills zori-subplanner"));
+    }
+
+    #[test]
+    fn builtins_are_valid_and_reference_resolvable_builtin_skills() {
+        let personal = BTreeMap::new();
+        let resolver = crate::skills::Resolver::with_dirs(vec![]);
+        for husky in builtins() {
+            validate(&husky, &personal).unwrap_or_else(|e| {
+                panic!("built-in husky '{}' failed validation: {e:#}", husky.name)
+            });
+            for skill in &husky.skills {
+                let resolved = resolver.resolve(skill).unwrap().unwrap_or_else(|| {
+                    panic!("skill '{skill}' on husky '{}' did not resolve", husky.name)
+                });
+                assert!(matches!(
+                    resolved.source,
+                    crate::skills::SkillSource::BuiltIn
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn planner_builtin_expands_harnessless_with_subplanner_skill() {
+        let table = effective(vec![]);
+        let planner = &table["planner"];
+        assert_eq!(planner.harness, None);
+        assert_eq!(planner.model, None);
+        assert_eq!(planner.view, None);
+        assert_eq!(planner.skills, ["zori-subplanner"]);
+        assert!(!planner.skills.iter().any(|s| s == "zori-planner"));
+
+        let mut flow = flow(
+            "  - {id: subplan, husky: planner, harness: codex, model: gpt, in: decompose}\n  \
+             - {id: custom, husky: planner, harness: codex, in: decompose, out: Custom out, skills: [zori-team]}",
+        );
+        expand_with(&mut flow, &table).unwrap();
+
+        let subplan = &flow.tasks[0];
+        assert_eq!(subplan.husky.as_deref(), Some("planner"));
+        assert_eq!(subplan.harness, "codex");
+        assert_eq!(subplan.model.as_deref(), Some("gpt"));
+        assert_eq!(subplan.view, None);
+        assert_eq!(subplan.skills, ["zori-subplanner"]);
+        assert!(subplan
+            .out
+            .as_deref()
+            .is_some_and(|o| o.contains("zori spawn --file")));
+
+        let custom = &flow.tasks[1];
+        assert_eq!(custom.out.as_deref(), Some("Custom out"));
+        assert_eq!(custom.skills, ["zori-subplanner", "zori-team"]);
     }
 }
