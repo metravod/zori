@@ -498,6 +498,16 @@ function VerdictBox({ n }) {
     ${v.findings?.length > 0 && html`<ul>${v.findings.map((f) => html`<li><b>${f.severity}</b> ${f.file ? `${f.file}${f.line ? ':' + f.line : ''} — ` : ''}${f.message}</li>`)}</ul>`}
   </div>`;
 }
+function NodeMessages({ n, messages }) {
+  const list = (messages || []).filter((m) => m.to === n.id || m.from === n.id);
+  if (!list.length) return null;
+  return html`<div class="verdict-box node-messages" aria-label="Messages">
+    <div><b>Messages</b> <span class="dim">(${list.length})</span></div>
+    <ul>${list.map((m) => html`<li key=${m.id}>
+      <b>${m.from} → ${m.to}</b> <span class="dim">${m.read_at != null ? 'read' : 'unread'}</span> — ${m.body}
+    </li>`)}</ul>
+  </div>`;
+}
 // `phone`: full-screen node screen — no prev/next/✕, Transcript/Output/Brief
 // order, node actions above a one-line composer.
 export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onOpenDerby = openDerby }) {
@@ -545,6 +555,7 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onO
       ${note && html`<span title=${note.title}>${note.text}</span>`}</div>
     <${Provenance} n=${n} />
     <${VerdictBox} n=${n} />
+    <${NodeMessages} n=${n} messages=${s.snap?.messages} />
     <div class="tabs">${(phone ? ['Transcript', 'Output', 'Brief'] : ['Transcript', 'Brief', 'Output']).map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
     ${tab === 'Transcript' && n.task?.view === 'derby' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenDerby(id)}><${Icon} n="derby" /> Open derby</button></div>`}

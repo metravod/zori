@@ -770,7 +770,7 @@ zori node add <run_id> --husky reviewer --after impl --prompt "Review changes" [
 
 ### Agent commands & scoped tokens
 
-Spawned nodes always receive `ZORI_RUN_ID` and `ZORI_NODE_ID`. Under `zori ui`, each live attempt also receives `ZORI_ENDPOINT` and an ephemeral per-node scoped Bearer token (`ZORI_TOKEN`, prefix `zori_node_`) that is revoked automatically as soon as the attempt finishes or stops; revocation also closes SSE streams already opened with that token. In `manual` (default) runs, agent tokens are read-only and restricted to their own run's read endpoints (`/api/agent/whoami`, `/api/runs/:id`, `/api/runs/:id/flow`, `/api/runs/:id/events`, `/api/runs/:id/actions`, `/api/runs/:id/transcript/:node`, `/api/runs/:id/team-context/:node`) and read-only catalog endpoints (`/api/fleet`, `/api/skills`, `/api/harnesses`, `/api/catalog`). In `assisted` and `autonomous` runs, non-chat/non-Derby nodes additionally receive the narrow `Spawn` (when `depth < max_depth`) and `Feedback` scopes for `/api/runs/:id/spawn` and `/api/runs/:id/verdict`. Raw `/api/runs/:id/patch`, operator action approvals (`/api/runs/:id/actions/:aid/approve|reject`), run/node control endpoints, console-admin endpoints, and other-run endpoints remain strictly operator-only (`403`) for all `zori_node_*` tokens even when console auth is off.
+Spawned nodes always receive `ZORI_RUN_ID` and `ZORI_NODE_ID`. Under `zori ui`, each live attempt also receives `ZORI_ENDPOINT` and an ephemeral per-node scoped Bearer token (`ZORI_TOKEN`, prefix `zori_node_`) that is revoked automatically as soon as the attempt finishes or stops; revocation also closes SSE streams already opened with that token. In `manual` (default) runs, agent tokens are restricted to their own run's read endpoints (`/api/agent/whoami`, `/api/runs/:id`, `/api/runs/:id/flow`, `/api/runs/:id/events`, `/api/runs/:id/actions`, `/api/runs/:id/transcript/:node`, `/api/runs/:id/team-context/:node`), lightweight inter-agent messaging (`/api/runs/:id/messages`), and read-only catalog endpoints (`/api/fleet`, `/api/skills`, `/api/harnesses`, `/api/catalog`). In `assisted` and `autonomous` runs, non-chat/non-Derby nodes additionally receive the narrow `Spawn` (when `depth < max_depth`) and `Feedback` scopes for `/api/runs/:id/spawn` and `/api/runs/:id/verdict`. Raw `/api/runs/:id/patch`, operator action approvals (`/api/runs/:id/actions/:aid/approve|reject`), run/node control endpoints, console-admin endpoints, and other-run endpoints remain strictly operator-only (`403`) for all `zori_node_*` tokens even when console auth is off.
 
 This scope is a credential boundary, not a sandbox: when console authentication is disabled, a local process that simply omits the agent token can still call the unauthenticated operator API by design. Do not treat scoped tokens as protection against a malicious already-local agent without OS/environment isolation and an appropriate permission mode.
 
@@ -780,7 +780,11 @@ zori team [--json]          # all nodes in the current run and their live status
 zori context [--json]       # live "# Zori team context" snapshot
 zori output <node> [--json] # read a colleague node's output in the current run
 zori fleet [--json]         # configured Fleet models and available Huskies
+zori message <node> "<text>" [--json] # leave a lightweight message for a colleague (no steer/restart/stale)
+zori messages [--unread] [--all] [--mark-read] [--json] # read messages in the current run
 ```
+
+Unread messages addressed to a node are also injected into its `# Zori team context` under `## Unread messages` on start or continuation.
 
 ### Situational Team Context & `zori-team` skill
 

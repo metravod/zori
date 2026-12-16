@@ -921,6 +921,19 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// One lightweight inter-agent (or operator-to-agent) message stored on the run
+/// without steering, restarting, or invalidating the recipient node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub body: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+}
+
 /// The whole run: metadata, the level plan, and a node per task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunState {
@@ -942,6 +955,9 @@ pub struct RunState {
     /// Operator-confirmation actions created by assisted mode or escalations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_actions: Vec<PendingAction>,
+    /// Lightweight inter-agent messages addressed to nodes in this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<AgentMessage>,
     /// Latest cumulative USD cost reported by an ACP session, keyed first by
     /// harness and then by session id. Agents such as OpenCode report a
     /// session total rather than a per-turn amount; keeping the baseline here
@@ -986,6 +1002,7 @@ impl RunState {
             nodes,
             orchestration: None,
             pending_actions: Vec::new(),
+            messages: Vec::new(),
             acp_session_costs: BTreeMap::new(),
             created_at: now,
             updated_at: now,

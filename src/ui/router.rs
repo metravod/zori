@@ -1,3 +1,4 @@
+use super::control::{list_messages, send_message};
 use super::*;
 
 /// The console: native ES modules with no build step, embedded so the binary
@@ -256,6 +257,10 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs/:id/patch", post(patch_graph))
         .route("/api/runs/:id/spawn", post(spawn_node))
         .route("/api/runs/:id/verdict", post(submit_verdict))
+        .route(
+            "/api/runs/:id/messages",
+            get(list_messages).post(send_message),
+        )
         .route("/api/runs/:id/actions", get(list_actions))
         .route(
             "/api/runs/:id/actions/:action_id/approve",

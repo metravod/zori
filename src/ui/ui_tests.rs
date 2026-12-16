@@ -3308,3 +3308,204 @@ tasks:
     drop(issued);
     teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
+
+#[tokio::test]
+async fn messages_endpoint_scoping_filtering_mark_read_and_non_invalidation() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("messages-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = r#"
+name: messages-http
+watchdog: {retry: 0, nudges: 0, ask: false}
+default_timeout_secs: 20
+cwd: __CWD__
+tasks:
+  - {id: alpha, harness: echo, in: first task}
+  - {id: beta, harness: echo, in: second task, depends_on: [alpha]}
+"#;
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(state.clone(), &dir, yaml).await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "alpha", TaskStatus::Done).await;
+    wait_node_status(&m, "beta", TaskStatus::Done).await;
+    let beta_attempts_before = m.emitter.snapshot().nodes["beta"].attempts.len();
+
+    let base = format!("http://{}", spawn_test_server(state.clone()).await);
+    let msg_path = format!("/api/runs/{run}/messages");
+
+    // Issue read-only scoped tokens for alpha and beta in `run`, and a token for another run.
+    let alpha_tok = state
+        .agent_tokens
+        .issue(crate::control::AgentClaims {
+            run_id: run.clone(),
+            node_id: "alpha".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+    let beta_tok = state
+        .agent_tokens
+        .issue(crate::control::AgentClaims {
+            run_id: run.clone(),
+            node_id: "beta".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+    let other_run_tok = state
+        .agent_tokens
+        .issue(crate::control::AgentClaims {
+            run_id: "other-run".into(),
+            node_id: "alpha".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+
+    // Validation errors: empty body, oversized body, unknown target.
+    let (status, _) = post_json(
+        &base,
+        &msg_path,
+        Some(alpha_tok.token()),
+        json!({"to": "beta", "body": "   "}),
+    )
+    .await;
+    assert_eq!(status, 400, "empty body must be rejected");
+    let (status, _) = post_json(
+        &base,
+        &msg_path,
+        Some(alpha_tok.token()),
+        json!({"to": "beta", "body": "x".repeat(16_385)}),
+    )
+    .await;
+    assert_eq!(status, 400, "oversized body must be rejected");
+    let (status, _) = post_json(
+        &base,
+        &msg_path,
+        Some(alpha_tok.token()),
+        json!({"to": "ghost", "body": "hello"}),
+    )
+    .await;
+    assert_eq!(status, 400, "unknown target must be rejected");
+
+    // Cross-run token is strictly forbidden (403).
+    let (status, _) = post_json(
+        &base,
+        &msg_path,
+        Some(other_run_tok.token()),
+        json!({"to": "beta", "body": "cross-run"}),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, _) = get_json(&base, &msg_path, Some(other_run_tok.token())).await;
+    assert_eq!(status, 403);
+
+    // Agent sends a message to beta; spoofed `from` is ignored in favor of token's `node_id`.
+    let (status, sent1) = post_json(
+        &base,
+        &msg_path,
+        Some(alpha_tok.token()),
+        json!({"to": "beta", "from": "operator", "body": "check interface v2"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{sent1}");
+    assert_eq!(sent1["message"]["id"], "msg-1");
+    assert_eq!(sent1["message"]["from"], "alpha");
+    assert_eq!(sent1["message"]["to"], "beta");
+    assert_eq!(sent1["message"]["body"], "check interface v2");
+    assert!(sent1["message"].get("read_at").is_none());
+
+    // Operator sends a message to alpha (default `from` is "operator").
+    let (status, sent2) = post_json(
+        &base,
+        &msg_path,
+        None,
+        json!({"to": "alpha", "body": "operator note"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{sent2}");
+    assert_eq!(sent2["message"]["id"], "msg-2");
+    assert_eq!(sent2["message"]["from"], "operator");
+    assert_eq!(sent2["message"]["to"], "alpha");
+
+    // Target node beta must NOT be invalidated, staled, or restarted.
+    let snap = m.emitter.snapshot();
+    assert_eq!(snap.nodes["beta"].status, TaskStatus::Done);
+    assert_eq!(snap.nodes["beta"].attempts.len(), beta_attempts_before);
+    assert_eq!(snap.messages.len(), 2);
+
+    // Listing as beta defaults to `to=beta`.
+    let (status, beta_inbox) = get_json(&base, &msg_path, Some(beta_tok.token())).await;
+    assert_eq!(status, 200, "{beta_inbox}");
+    assert_eq!(beta_inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(beta_inbox["messages"][0]["id"], "msg-1");
+
+    // Listing with `all=true` returns all messages in the run.
+    let (status, all_msgs) = get_json(
+        &base,
+        &format!("{msg_path}?all=true"),
+        Some(beta_tok.token()),
+    )
+    .await;
+    assert_eq!(status, 200, "{all_msgs}");
+    assert_eq!(all_msgs["messages"].as_array().unwrap().len(), 2);
+
+    // `mark_read=true` as beta marks only beta's unread messages, leaving alpha's unread.
+    let (status, marked) = get_json(
+        &base,
+        &format!("{msg_path}?unread=true&mark_read=true"),
+        Some(beta_tok.token()),
+    )
+    .await;
+    assert_eq!(status, 200, "{marked}");
+    assert_eq!(marked["messages"].as_array().unwrap().len(), 1);
+    assert!(marked["messages"][0]["read_at"].as_u64().is_some());
+
+    // Subsequent unread query for beta is now empty, while alpha's message is still unread.
+    let (status, beta_unread) = get_json(
+        &base,
+        &format!("{msg_path}?unread=true"),
+        Some(beta_tok.token()),
+    )
+    .await;
+    assert_eq!(status, 200, "{beta_unread}");
+    assert!(beta_unread["messages"].as_array().unwrap().is_empty());
+
+    let (status, alpha_unread) = get_json(
+        &base,
+        &format!("{msg_path}?unread=true"),
+        Some(alpha_tok.token()),
+    )
+    .await;
+    assert_eq!(status, 200, "{alpha_unread}");
+    assert_eq!(alpha_unread["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(alpha_unread["messages"][0]["id"], "msg-2");
+
+    // State persistence reflects messages and read_at.
+    wait_for_persisted_snapshot(&m.emitter).await;
+    let persisted: RunState = serde_json::from_slice(
+        &std::fs::read(dir.join("runs").join(&run).join("state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(persisted.messages.len(), 2);
+    assert!(persisted.messages[0].read_at.is_some());
+    assert!(persisted.messages[1].read_at.is_none());
+
+    // Revoked token returns 401.
+    let revoked_raw = beta_tok.token().to_string();
+    drop(beta_tok);
+    let (status, _) = get_json(&base, &msg_path, Some(&revoked_raw)).await;
+    assert_eq!(status, 401);
+    let (status, _) = post_json(
+        &base,
+        &msg_path,
+        Some(&revoked_raw),
+        json!({"to": "alpha", "body": "after revoke"}),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    drop(alpha_tok);
+    drop(other_run_tok);
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
+}

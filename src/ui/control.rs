@@ -425,6 +425,29 @@ pub(super) struct ActionDecisionReq {
     reason: Option<String>,
 }
 
+const MAX_MESSAGE_BODY_BYTES: usize = 16_384;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SendMessageReq {
+    to: String,
+    body: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct MessagesQuery {
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    unread: Option<bool>,
+    #[serde(default)]
+    all: Option<bool>,
+    #[serde(default)]
+    mark_read: Option<bool>,
+}
+
 fn caller_agent(extensions: &axum::http::Extensions) -> Option<&crate::control::AgentClaims> {
     match extensions.get::<super::auth::CallerIdentity>() {
         Some(super::auth::CallerIdentity::Agent(claims)) => Some(claims),
@@ -840,6 +863,139 @@ pub(super) async fn submit_verdict(
         })),
     )
         .into_response())
+}
+
+pub(super) async fn send_message(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: axum::http::Extensions,
+    Json(req): Json<SendMessageReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let snap = m.emitter.snapshot();
+    if snap.is_chat {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "messages are not supported in planner chats".into(),
+        ));
+    }
+    let to = req.to.trim();
+    if to.is_empty() || !snap.nodes.contains_key(to) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unknown target node '{to}'"),
+        ));
+    }
+    if req.body.trim().is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "message body cannot be empty".into(),
+        ));
+    }
+    if req.body.len() > MAX_MESSAGE_BODY_BYTES {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("message body exceeds {MAX_MESSAGE_BODY_BYTES} bytes"),
+        ));
+    }
+    let from = if let Some(claims) = caller_agent(&extensions) {
+        claims.node_id.clone()
+    } else {
+        req.from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("operator")
+            .to_string()
+    };
+    let to = to.to_string();
+    let body = req.body;
+    let created_at = epoch_secs();
+    let message = m.emitter.mutate(|st| {
+        let mut next = st.messages.len() + 1;
+        let msg_id = loop {
+            let candidate = format!("msg-{next}");
+            if !st.messages.iter().any(|existing| existing.id == candidate) {
+                break candidate;
+            }
+            next += 1;
+        };
+        let msg = crate::state::AgentMessage {
+            id: msg_id,
+            from,
+            to,
+            body,
+            created_at,
+            read_at: None,
+        };
+        st.messages.push(msg.clone());
+        msg
+    });
+    Ok(Json(json!({ "message": message })))
+}
+
+pub(super) async fn list_messages(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Query(query): Query<MessagesQuery>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let agent = caller_agent(&extensions);
+    let explicit_to = query
+        .to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_to = if query.all == Some(true) {
+        explicit_to
+    } else if let Some(to) = explicit_to {
+        Some(to)
+    } else {
+        agent.map(|c| c.node_id.clone())
+    };
+    let only_unread = query.unread == Some(true);
+    let mark_read = query.mark_read == Some(true);
+
+    let needs_mark = mark_read && {
+        let snap = m.emitter.snapshot();
+        snap.messages.iter().any(|msg| {
+            msg.read_at.is_none()
+                && effective_to.as_deref().is_none_or(|t| msg.to == t)
+                && agent.is_none_or(|c| msg.to == c.node_id)
+        })
+    };
+
+    let messages: Vec<crate::state::AgentMessage> = if needs_mark {
+        let now = epoch_secs();
+        m.emitter.mutate(|st| {
+            let mut out = Vec::new();
+            for msg in &mut st.messages {
+                let matches_filter = effective_to.as_deref().is_none_or(|t| msg.to == t)
+                    && (!only_unread || msg.read_at.is_none());
+                if matches_filter {
+                    if msg.read_at.is_none() && agent.is_none_or(|c| msg.to == c.node_id) {
+                        msg.read_at = Some(now);
+                    }
+                    out.push(msg.clone());
+                }
+            }
+            out
+        })
+    } else {
+        m.emitter
+            .snapshot()
+            .messages
+            .into_iter()
+            .filter(|msg| {
+                effective_to.as_deref().is_none_or(|t| msg.to == t)
+                    && (!only_unread || msg.read_at.is_none())
+            })
+            .collect()
+    };
+
+    Ok(Json(json!({ "messages": messages })))
 }
 
 pub(super) async fn list_actions(

@@ -17,7 +17,7 @@ use crate::config::{Flow, Task};
 use crate::control::{self, ENV_ENDPOINT, ENV_NODE_ID, ENV_RUN_ID, ENV_TOKEN};
 use crate::fleet::FleetEntry;
 use crate::husky::Husky;
-use crate::state::{RunState, RunStatus, TaskNode, TaskStatus};
+use crate::state::{AgentMessage, RunState, RunStatus, TaskNode, TaskStatus};
 use crate::team::{self, TeamContext, TeamMember};
 
 /// Shared connection/output options for runtime CLI commands.
@@ -260,6 +260,76 @@ impl RuntimeClient {
     ) -> Result<serde_json::Value> {
         validate_path_segment("run id", run_id)?;
         self.post_json(&format!("/api/runs/{run_id}/verdict"), body)
+    }
+
+    pub fn send_message(&self, run_id: &str, to: &str, body: &str) -> Result<AgentMessage> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("node id", to)?;
+        let resp: serde_json::Value = self.post_json(
+            &format!("/api/runs/{run_id}/messages"),
+            &json!({ "to": to, "body": body }),
+        )?;
+        let msg = resp
+            .get("message")
+            .cloned()
+            .ok_or_else(|| anyhow!("missing 'message' field in server response"))?;
+        serde_json::from_value(msg).context("parsing message from server response")
+    }
+
+    pub fn list_messages(
+        &self,
+        run_id: &str,
+        to: Option<&str>,
+        unread: bool,
+        all: bool,
+        mark_read: bool,
+    ) -> Result<Vec<AgentMessage>> {
+        validate_path_segment("run id", run_id)?;
+        if let Some(t) = to {
+            validate_path_segment("node id", t)?;
+        }
+        if self.endpoint.is_some() {
+            let mut params = Vec::new();
+            if let Some(t) = to {
+                params.push(format!("to={t}"));
+            }
+            if unread {
+                params.push("unread=true".to_string());
+            }
+            if all {
+                params.push("all=true".to_string());
+            }
+            if mark_read {
+                params.push("mark_read=true".to_string());
+            }
+            let path = if params.is_empty() {
+                format!("/api/runs/{run_id}/messages")
+            } else {
+                format!("/api/runs/{run_id}/messages?{}", params.join("&"))
+            };
+            match self.get_json::<serde_json::Value>(&path) {
+                Ok(resp) => {
+                    let list = resp.get("messages").cloned().unwrap_or_else(|| json!([]));
+                    return serde_json::from_value(list)
+                        .context("parsing messages from server response");
+                }
+                Err(e) if self.explicit_endpoint_error(&e) || mark_read => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if mark_read {
+            bail!(
+                "--mark-read requires a live zori console (checked --endpoint, {ENV_ENDPOINT}, and {})",
+                control::control_file_path(&self.runs_root).display()
+            );
+        }
+        let state = load_run_from_disk(&self.runs_root, run_id)?;
+        let effective_to = if all { None } else { to };
+        Ok(state
+            .messages
+            .into_iter()
+            .filter(|m| effective_to.is_none_or(|t| m.to == t) && (!unread || m.read_at.is_none()))
+            .collect())
     }
 
     pub fn list_actions(&self, run_id: &str) -> Result<Vec<serde_json::Value>> {
@@ -582,6 +652,7 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
         is_chat: false,
         orchestration: None,
         pending_actions: Vec::new(),
+        messages: Vec::new(),
         acp_session_costs: BTreeMap::new(),
         created_at: 0,
         updated_at: 0,
@@ -2003,6 +2074,63 @@ pub fn cmd_fleet(opts: &RuntimeOpts) -> Result<()> {
 pub fn cmd_agent_output(opts: &RuntimeOpts, node_id: &str, run_id: Option<&str>) -> Result<()> {
     let run_id = resolve_agent_run_id(run_id)?;
     cmd_node_output(opts, &run_id, node_id)
+}
+
+pub fn cmd_message(opts: &RuntimeOpts, to: &str, text: &str, run_id: Option<&str>) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    let client = RuntimeClient::new(opts);
+    let msg = client.send_message(&run_id, to, text)?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "message": msg }))?
+        );
+    } else {
+        println!("sent {} to {} (from {})", msg.id, msg.to, msg.from);
+    }
+    Ok(())
+}
+
+pub fn cmd_messages(
+    opts: &RuntimeOpts,
+    unread: bool,
+    all: bool,
+    mark_read: bool,
+    run_id: Option<&str>,
+    node_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    let to = if all {
+        None
+    } else {
+        node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| non_empty_env(ENV_NODE_ID))
+    };
+    let client = RuntimeClient::new(opts);
+    let messages = client.list_messages(&run_id, to.as_deref(), unread, all, mark_read)?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "messages": messages }))?
+        );
+        return Ok(());
+    }
+    if messages.is_empty() {
+        println!("no messages");
+        return Ok(());
+    }
+    for m in &messages {
+        let status = if m.read_at.is_some() {
+            "read"
+        } else {
+            "unread"
+        };
+        println!("[{}] {} -> {} ({}): {}", m.id, m.from, m.to, status, m.body);
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------------------

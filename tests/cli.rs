@@ -1863,3 +1863,160 @@ tasks:
     signal(server_pid, "-TERM");
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await;
 }
+
+#[test]
+fn cli_message_and_messages_live_and_offline_fallback() {
+    use std::process::Command;
+
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("runs");
+    let run_dir = runs_root.join("demo-msg-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    // 1. Live `zori message` and `zori messages` via mock HTTP endpoint.
+    let (send_url, send_req, send_handle) = mock_http_endpoint(
+        r#"{"message":{"id":"msg-1","from":"alpha","to":"beta","body":"API schema is ready","created_at":1700000001}}"#,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_zori"))
+        .args(["message", "beta", "API schema is ready", "--json"])
+        .env("ZORI_ENDPOINT", &send_url)
+        .env("ZORI_RUN_ID", "demo-msg-1")
+        .env("ZORI_NODE_ID", "alpha")
+        .env("ZORI_TOKEN", "zori_node_test")
+        .output()
+        .unwrap();
+    send_handle.join().unwrap();
+    assert_cli_ok(&out, "zori message --json");
+    let raw_send = send_req.recv().unwrap();
+    assert!(
+        raw_send.starts_with("POST /api/runs/demo-msg-1/messages "),
+        "{raw_send}"
+    );
+    let (_, send_body) = raw_send.split_once('\n').unwrap();
+    let parsed_req: serde_json::Value = serde_json::from_str(send_body).unwrap();
+    assert_eq!(parsed_req["to"], "beta");
+    assert_eq!(parsed_req["body"], "API schema is ready");
+    let parsed_out: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed_out["message"]["id"], "msg-1");
+
+    let (list_url, list_req, list_handle) = mock_http_endpoint(
+        r#"{"messages":[{"id":"msg-1","from":"alpha","to":"beta","body":"API schema is ready","created_at":1700000001,"read_at":1700000002}]}"#,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_zori"))
+        .args(["messages", "--unread", "--mark-read"])
+        .env("ZORI_ENDPOINT", &list_url)
+        .env("ZORI_RUN_ID", "demo-msg-1")
+        .env("ZORI_NODE_ID", "beta")
+        .env("ZORI_TOKEN", "zori_node_test")
+        .output()
+        .unwrap();
+    list_handle.join().unwrap();
+    assert_cli_ok(&out, "zori messages --unread --mark-read");
+    let raw_list = list_req.recv().unwrap();
+    assert!(
+        raw_list
+            .starts_with("GET /api/runs/demo-msg-1/messages?to=beta&unread=true&mark_read=true "),
+        "{raw_list}"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("[msg-1] alpha -> beta (read): API schema is ready"),
+        "{stdout}"
+    );
+
+    // 2. Offline `zori messages` reads persisted `state.json` from disk.
+    let offline_state = serde_json::json!({
+        "run_id": "demo-msg-1",
+        "flow_name": "demo",
+        "is_chat": false,
+        "flow_path": run_dir.join("flow.yml"),
+        "out_dir": run_dir,
+        "status": "completed",
+        "levels": [["alpha"], ["beta"]],
+        "nodes": {},
+        "messages": [
+            {
+                "id": "msg-1",
+                "from": "alpha",
+                "to": "beta",
+                "body": "Unread note for beta",
+                "created_at": 100
+            },
+            {
+                "id": "msg-2",
+                "from": "beta",
+                "to": "alpha",
+                "body": "Read note for alpha",
+                "created_at": 101,
+                "read_at": 105
+            }
+        ],
+        "created_at": 100,
+        "updated_at": 105
+    });
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec_pretty(&offline_state).unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_zori"))
+        .args([
+            "messages",
+            "--runs-root",
+            runs_root.to_str().unwrap(),
+            "--run",
+            "demo-msg-1",
+            "--node",
+            "beta",
+            "--unread",
+            "--json",
+        ])
+        .env_remove("ZORI_ENDPOINT")
+        .env_remove("ZORI_TOKEN")
+        .output()
+        .unwrap();
+    assert_cli_ok(&out, "offline zori messages --unread --json");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["messages"][0]["id"], "msg-1");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_zori"))
+        .args([
+            "messages",
+            "--runs-root",
+            runs_root.to_str().unwrap(),
+            "--run",
+            "demo-msg-1",
+            "--all",
+            "--json",
+        ])
+        .env_remove("ZORI_ENDPOINT")
+        .env_remove("ZORI_TOKEN")
+        .output()
+        .unwrap();
+    assert_cli_ok(&out, "offline zori messages --all --json");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["messages"].as_array().unwrap().len(), 2);
+
+    // Offline `--mark-read` must fail cleanly rather than pretending to mark read.
+    let out = Command::new(env!("CARGO_BIN_EXE_zori"))
+        .args([
+            "messages",
+            "--runs-root",
+            runs_root.to_str().unwrap(),
+            "--run",
+            "demo-msg-1",
+            "--node",
+            "beta",
+            "--mark-read",
+        ])
+        .env_remove("ZORI_ENDPOINT")
+        .env_remove("ZORI_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected offline --mark-read to fail"
+    );
+}

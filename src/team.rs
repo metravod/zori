@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Flow, Task, Workspace};
-use crate::state::{ReviewVerdict, RunState, TaskNode};
+use crate::state::{AgentMessage, ReviewVerdict, RunState, TaskNode};
 
 /// Structured situational context for one node inside a multi-agent workflow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,8 @@ pub struct TeamContext {
     pub colleagues: Vec<ColleagueInfo>,
     pub responsibilities: Vec<String>,
     pub available_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_messages: Vec<AgentMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestration: Option<OrchestrationSummary>,
 }
@@ -276,6 +278,10 @@ pub fn build_team_context_with_control(
         "zori output <node>".to_string(),
         "zori fleet".to_string(),
     ];
+    if live_control && !state.is_chat {
+        available_actions.push("zori message <node> \"<text>\"".to_string());
+        available_actions.push("zori messages".to_string());
+    }
     if live_control
         && orch.mode != crate::config::OrchestrationMode::Manual
         && !state.is_chat
@@ -307,6 +313,13 @@ pub fn build_team_context_with_control(
         available_actions.push("zori verdict blocked --summary \"<why blocked>\"".to_string());
     }
 
+    let unread_messages = state
+        .messages
+        .iter()
+        .filter(|m| m.to == node_id && m.read_at.is_none())
+        .cloned()
+        .collect();
+
     Some(TeamContext {
         run_id: state.run_id.clone(),
         flow_name: state.flow_name.clone(),
@@ -315,6 +328,7 @@ pub fn build_team_context_with_control(
         colleagues,
         responsibilities,
         available_actions,
+        unread_messages,
         orchestration,
     })
 }
@@ -416,6 +430,13 @@ impl TeamContext {
             out.push_str("\n## Your responsibilities\n");
             for item in &self.responsibilities {
                 out.push_str(&format!("- {item}\n"));
+            }
+        }
+
+        if !self.unread_messages.is_empty() {
+            out.push_str("\n## Unread messages\n");
+            for m in &self.unread_messages {
+                out.push_str(&format!("- [{}] from {}: {}\n", m.id, m.from, m.body));
             }
         }
 
@@ -790,5 +811,84 @@ tasks:
             !headless_md.contains("zori verdict approve"),
             "{headless_md}"
         );
+    }
+
+    #[test]
+    fn team_context_includes_unread_messages_and_live_messaging_actions() {
+        let flow = sample_flow();
+        let meta = flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut state = RunState::new(
+            "msg-1".into(),
+            flow.name.clone(),
+            std::path::PathBuf::from("flow.yml"),
+            None,
+            vec![
+                vec!["architect".into()],
+                vec!["backend".into(), "peer".into()],
+                vec!["reviewer".into()],
+            ],
+            &meta,
+        );
+        state.messages.push(AgentMessage {
+            id: "msg-1".into(),
+            from: "architect".into(),
+            to: "backend".into(),
+            body: "Use trait Foo for the ACP adapter".into(),
+            created_at: 100,
+            read_at: None,
+        });
+        state.messages.push(AgentMessage {
+            id: "msg-2".into(),
+            from: "peer".into(),
+            to: "backend".into(),
+            body: "Already read note".into(),
+            created_at: 101,
+            read_at: Some(102),
+        });
+        state.messages.push(AgentMessage {
+            id: "msg-3".into(),
+            from: "architect".into(),
+            to: "peer".into(),
+            body: "Note for peer only".into(),
+            created_at: 103,
+            read_at: None,
+        });
+
+        let live = build_team_context_with_control(&state, &flow, "backend", None, true).unwrap();
+        assert_eq!(live.unread_messages.len(), 1);
+        assert_eq!(live.unread_messages[0].id, "msg-1");
+        assert!(live
+            .available_actions
+            .iter()
+            .any(|a| a == "zori message <node> \"<text>\""));
+        assert!(live.available_actions.iter().any(|a| a == "zori messages"));
+        let md = live.to_markdown();
+        assert!(md.contains("## Unread messages"), "{md}");
+        assert!(
+            md.contains("- [msg-1] from architect: Use trait Foo for the ACP adapter"),
+            "{md}"
+        );
+        assert!(!md.contains("Already read note"), "{md}");
+        assert!(!md.contains("Note for peer only"), "{md}");
+
+        let headless =
+            build_team_context_with_control(&state, &flow, "backend", None, false).unwrap();
+        assert_eq!(headless.unread_messages.len(), 1);
+        assert!(!headless
+            .available_actions
+            .iter()
+            .any(|a| a.starts_with("zori message")));
     }
 }

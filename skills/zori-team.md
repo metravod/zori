@@ -17,8 +17,10 @@ Zori injects `ZORI_RUN_ID`, `ZORI_NODE_ID`, `ZORI_ENDPOINT`, `ZORI_TASK_WORK`, a
 - `zori context` — refresh your full live `# Zori team context` snapshot.
 - `zori output <node>` — read the latest completed output of another node in this run.
 - `zori fleet` — inspect available Fleet models and Huskies.
+- `zori message <node> "<text>"` — leave a lightweight note for a colleague in this run without steering, restarting, or invalidating them.
+- `zori messages [--unread] [--all] [--mark-read]` — read messages addressed to your node (or all nodes in this run); unread messages also appear in `# Zori team context` on start/continuation.
 
-Use `zori team` or `zori output <node>` when you need fresh context from a colleague that completed while you were working; avoid polling in tight loops.
+Use `zori team`, `zori output <node>`, or `zori messages` when you need fresh context from a colleague; avoid polling in tight loops.
 
 ## Dynamic orchestration & review loops
 Some runs enable agent-driven orchestration (`assisted` or `autonomous`). Your `# Zori team context` (or `zori whoami --json`) tells you whether these mutation commands are available to you; in `manual` runs they are not.

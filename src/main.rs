@@ -300,6 +300,38 @@ enum Command {
         #[arg(long = "run")]
         run_id: Option<String>,
     },
+    /// Send a lightweight message to a colleague node in the current run (uses ZORI_RUN_ID).
+    Message {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Target node id in the run.
+        to: String,
+        /// Message text to leave for the target node.
+        text: String,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// List inter-agent messages in the current run (uses ZORI_RUN_ID / ZORI_NODE_ID).
+    Messages {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Only show unread messages.
+        #[arg(long)]
+        unread: bool,
+        /// Show messages for all nodes in the run.
+        #[arg(long)]
+        all: bool,
+        /// Mark returned unread messages addressed to you as read.
+        #[arg(long)]
+        mark_read: bool,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+        /// Override ZORI_NODE_ID.
+        #[arg(long = "node")]
+        node_id: Option<String>,
+    },
 }
 
 #[derive(Args, Clone, Default)]
@@ -1036,6 +1068,33 @@ async fn real() -> Result<()> {
         Command::Output { conn, node, run_id } => {
             let opts: RuntimeOpts = conn.into();
             cli_runtime::cmd_agent_output(&opts, &node, run_id.as_deref())
+        }
+        Command::Message {
+            conn,
+            to,
+            text,
+            run_id,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_message(&opts, &to, &text, run_id.as_deref())
+        }
+        Command::Messages {
+            conn,
+            unread,
+            all,
+            mark_read,
+            run_id,
+            node_id,
+        } => {
+            let opts: RuntimeOpts = conn.into();
+            cli_runtime::cmd_messages(
+                &opts,
+                unread,
+                all,
+                mark_read,
+                run_id.as_deref(),
+                node_id.as_deref(),
+            )
         }
     }
 }
