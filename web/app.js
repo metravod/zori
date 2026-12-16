@@ -2,7 +2,8 @@ import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.j
 import { Login, authGateState } from './auth.js';
 import { Analysis } from './compare.js';
 import { Derby } from './derby.js';
-import { S, set, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { S, set, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, hasPlannerNode, setOrchestration, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import { effectiveHuskies } from './husky.js';
 import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
 import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
 import { Icon, clock } from './icons.js';
@@ -75,6 +76,96 @@ function FolderPicker({ cwd, onSave, onClose }) {
         ${onClose && html`<button class="btn" disabled=${saving} onClick=${close}>Cancel</button>`}</div>
     </div></div>`;
 }
+const ORCH_MODES = [
+  ['manual', 'Manual', 'Static graph only. Agents cannot spawn sub-tasks.'],
+  ['assisted', 'Assisted', 'Agents propose sub-tasks; you approve them in Inbox.'],
+  ['autonomous', 'Autonomous', 'Agents spawn and review automatically within guardrails.'],
+];
+const ORCH_LIMITS = [
+  ['max_nodes', 'Max nodes', '12'],
+  ['max_depth', 'Max depth', '3'],
+  ['max_review_rounds', 'Review rounds', '2'],
+  ['max_parallel', 'Max parallel', 'flow'],
+  ['timeout_minutes', 'Timeout (min)', 'none'],
+];
+function OrchestrationMenu({ s }) {
+  const [open, setOpen] = useState(false);
+  const [showGuard, setShowGuard] = useState(false);
+  const [huskyInput, setHuskyInput] = useState('');
+  const orch = s.flow?.orchestration || {};
+  const mode = orch.mode || 'manual';
+  const allowed = orch.allowed_huskies || [];
+  const hasGuardrails = ORCH_LIMITS.some(([k]) => orch[k] != null) || allowed.length > 0;
+  const needsOrch = hasPlannerNode(s) && mode === 'manual';
+  const modeInfo = ORCH_MODES.find(([m]) => m === mode) || ORCH_MODES[0];
+  const knownHuskies = effectiveHuskies(s.huskies || [], s.builtinHuskies || []);
+  const toggleOpen = () => {
+    if (!open) {
+      setHuskyInput(allowed.join(', '));
+      setShowGuard(mode !== 'manual' || hasGuardrails);
+    }
+    setOpen(!open);
+  };
+  const pickMode = (m) => {
+    setOrchestration({ mode: m });
+    if (m !== 'manual') setShowGuard(true);
+  };
+  const toggleHusky = (name) => {
+    const next = allowed.includes(name) ? allowed.filter((x) => x !== name) : [...allowed, name];
+    setOrchestration({ allowed_huskies: next });
+    setHuskyInput(next.join(', '));
+  };
+  const clearGuardrails = () => {
+    setOrchestration({ max_nodes: '', max_depth: '', max_review_rounds: '', max_parallel: '', timeout_minutes: '', allowed_huskies: [] });
+    setHuskyInput('');
+  };
+  return html`<span class="menu-wrap">
+    <button class=${'btn orch-btn m-' + mode + (needsOrch ? ' needs-orch' : '')}
+      title=${needsOrch ? 'Planner node detected — enable Assisted or Autonomous mode so zori spawn is allowed' : 'Orchestration mode & guardrails'}
+      aria-expanded=${open}
+      onClick=${toggleOpen}>
+      <${Icon} n="branch" s=${12} /> ${modeInfo[1]}${needsOrch && html`<i class="orch-dot" aria-hidden="true" />`} <${Icon} n="chevD" s=${11} />
+    </button>
+    ${open && html`<div class="menu-scrim" onPointerDown=${() => setOpen(false)} />
+      <div class="dropdown orch-pop" role="dialog" aria-label="Orchestration settings" onKeyDown=${(e) => e.key === 'Escape' && setOpen(false)}>
+        <div class="dd-h"><${Icon} n="branch" s=${13} /> Orchestration<span class="grow" />
+          ${hasGuardrails && html`<button class="orch-reset" onClick=${clearGuardrails}>Reset limits</button>`}</div>
+        <div class="orch-modes" role="group" aria-label="Orchestration mode">
+          ${ORCH_MODES.map(([m, label, desc]) => html`<button class=${'orch-pill m-' + m + (mode === m ? ' on' : '')}
+            title=${desc} aria-pressed=${mode === m} onClick=${() => pickMode(m)}>${label}</button>`)}
+        </div>
+        <div class="orch-desc">${modeInfo[2]}</div>
+        ${needsOrch && html`<div class="orch-hint">
+          <span>Planner node needs Assisted or Autonomous mode for <code>zori spawn</code>.</span>
+          <button class="btn pri" onClick=${() => pickMode('assisted')}>Enable Assisted</button>
+        </div>`}
+        <button class="orch-toggle" aria-expanded=${showGuard} onClick=${() => setShowGuard(!showGuard)}>
+          <${Icon} n=${showGuard ? 'chevD' : 'chevR'} s=${11} /> Guardrails${hasGuardrails ? ' · active' : ''}
+        </button>
+        ${showGuard && html`<div class="orch-guard">
+          <div class="orch-grid">
+            ${ORCH_LIMITS.map(([key, label, ph]) => html`<label class="orch-field">
+              <span>${label}</span>
+              <input class="inp" type="number" min="1" step="1" placeholder=${ph}
+                value=${orch[key] ?? ''}
+                onInput=${(e) => setOrchestration({ [key]: e.target.value })} />
+            </label>`)}
+          </div>
+          <div class="orch-huskies">
+            <div class="orch-h-lbl"><span>Allowed huskies</span><span class="dim">empty = any</span></div>
+            ${knownHuskies.length > 0 && html`<div class="orch-chips">
+              ${knownHuskies.map((h) => html`<button type="button" class=${'orch-chip' + (allowed.includes(h.name) ? ' on' : '')}
+                aria-pressed=${allowed.includes(h.name)} onClick=${() => toggleHusky(h.name)}>${h.name}</button>`)}
+            </div>`}
+            <input class="inp" type="text" placeholder="comma-separated husky names…"
+              value=${huskyInput}
+              onInput=${(e) => { setHuskyInput(e.target.value); setOrchestration({ allowed_huskies: e.target.value }); }}
+              onBlur=${() => setHuskyInput((S.flow?.orchestration?.allowed_huskies || []).join(', '))} />
+          </div>
+        </div>`}
+      </div>`}
+  </span>`;
+}
 function Top({ s }) {
   const now = useNow(s.snap?.status === 'running');
   const { ns, done, elapsed } = runMeta(s, now);
@@ -89,6 +180,7 @@ function Top({ s }) {
       <span class="sep" /><span><${Icon} n="clock" s=${13} /> ${clock(Math.max(0, elapsed))}</span>
       <span class="sep" /><span class=${'conn c-' + s.conn}>● ${s.conn}</span></div>`}
     <span class="grow" />
+    ${!s.runId && html`<${OrchestrationMenu} s=${s} />`}
     <button class="btn" title="Project folder" onClick=${() => setShowPicker(true)}><${Icon} n="folder" s=${12} /> ${cwd || 'Choose project folder'}</button>
     ${dr > 0 && html`<button class="btn go" onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     ${!s.runId && dr > 0 && html`<button class="btn" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /> Save</button>`}

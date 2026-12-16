@@ -1,4 +1,4 @@
-import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot } from './store.js';
+import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll } from './panels.js';
 
@@ -310,6 +310,43 @@ eq('pending orchestration actions are urgent', urgent(), 1);
     const s3 = text(html`<${comp} />`);
     ok(`${name} review-escalation card is unchanged`, ['act-e', 'disagree', 'proposed: extra', 'Continue downstream', name === 'desktop' ? 'Run extra round' : 'Extra round', 'Stop branch'].every((w) => s3.includes(w)), s3);
   }
+}
+
+// ── orchestration controls & planner detection ─────────────────────────────
+{
+  reset();
+  eq('blank flow starts without orchestration', 'orchestration' in S.flow, false);
+  setOrchestration({ mode: 'assisted' });
+  eq('setting assisted mode creates flow.orchestration', S.flow.orchestration, { mode: 'assisted' });
+  setOrchestration({ mode: 'autonomous', max_nodes: '16', max_depth: 4, max_review_rounds: '3', max_parallel: 2.9, timeout_minutes: '45' });
+  eq('numeric guardrails parse positive integers cleanly', S.flow.orchestration, {
+    mode: 'autonomous', max_nodes: 16, max_depth: 4, max_review_rounds: 3, max_parallel: 2, timeout_minutes: 45,
+  });
+  setOrchestration({ max_nodes: '', max_depth: 0, max_review_rounds: -2, max_parallel: 'abc', timeout_minutes: Number.NaN });
+  eq('empty, zero, negative, and NaN guardrails are removed', S.flow.orchestration, { mode: 'autonomous' });
+  setOrchestration({ allowed_huskies: [' backend ', '', 'reviewer', 'backend'] });
+  eq('allowed_huskies trims, deduplicates, and drops blanks', S.flow.orchestration, { mode: 'autonomous', allowed_huskies: ['backend', 'reviewer'] });
+  setOrchestration({ allowed_huskies: ' planner , researcher, ' });
+  eq('allowed_huskies accepts comma-separated strings', S.flow.orchestration, { mode: 'autonomous', allowed_huskies: ['planner', 'researcher'] });
+  setOrchestration({ mode: 'manual' });
+  eq('switching to manual preserves explicit guardrails', S.flow.orchestration, { mode: 'manual', allowed_huskies: ['planner', 'researcher'] });
+  setOrchestration({ allowed_huskies: [] });
+  eq('clearing guardrails in manual mode deletes flow.orchestration', 'orchestration' in S.flow, false);
+  setOrchestration({ mode: 'invalid-mode' });
+  eq('invalid mode normalizes to manual and leaves flow.orchestration unset', 'orchestration' in S.flow, false);
+
+  reset();
+  eq('empty canvas has no planner node', hasPlannerNode(), false);
+  set({ flow: { name: 'x', tasks: [{ id: 'a', harness: 'codex', husky: 'backend', skills: ['testing'] }] } });
+  eq('regular task is not a planner node', hasPlannerNode(), false);
+  set({ flow: { name: 'x', tasks: [{ id: 'p', harness: 'codex', husky: 'planner' }] } });
+  eq('flow task with planner husky is detected', hasPlannerNode(), true);
+  set({ flow: { name: 'x', tasks: [{ id: 'p', harness: 'codex', skills: ['zori-subplanner'] }] } });
+  eq('flow task with zori-subplanner skill is detected', hasPlannerNode(), true);
+  set({ flow: { name: 'x', tasks: [] }, drafts: { d1: { id: 'd1', harness: 'codex', husky: 'planner', x: 0, y: 0 } } });
+  eq('draft node with planner husky is detected', hasPlannerNode(), true);
+  set({ flow: { name: 'x', tasks: [] }, drafts: { d2: { id: 'd2', harness: 'codex', skills: ['zori-subplanner'], x: 0, y: 0 } } });
+  eq('draft node with zori-subplanner skill is detected', hasPlannerNode(), true);
 }
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }

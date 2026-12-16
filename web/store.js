@@ -206,6 +206,10 @@ export function edges(ns = nodes()) {
   return out;
 }
 export const draftCount = () => Object.keys(S.drafts).length + (S.runId ? 0 : (S.flow?.tasks.length || 0));
+export function hasPlannerNode(s = S) {
+  const all = [...(s?.flow?.tasks || []), ...Object.values(s?.drafts || {})];
+  return all.some((t) => t && (t.husky === 'planner' || (Array.isArray(t.skills) && t.skills.includes('zori-subplanner'))));
+}
 export function openQuestions() {
   const out = [];
   for (const n of Object.values(S.snap?.nodes || {})) {
@@ -632,6 +636,39 @@ function editTask(id, fn) {
   return null;
 }
 export function updateDraft(id, patch) { editTask(id, (t) => ({ ...t, ...patch })); }
+const ORCH_MODES = ['manual', 'assisted', 'autonomous'];
+const ORCH_INT_FIELDS = ['max_nodes', 'max_depth', 'max_review_rounds', 'max_parallel', 'timeout_minutes'];
+export function setOrchestration(patch = {}) {
+  const prev = S.flow?.orchestration || {};
+  const raw = { ...prev, ...(patch || {}) };
+  const mode = ORCH_MODES.includes(raw.mode) ? raw.mode : 'manual';
+  const next = { mode };
+  let hasGuardrails = false;
+  for (const key of ORCH_INT_FIELDS) {
+    const v = raw[key];
+    if (v === '' || v == null || typeof v === 'boolean') continue;
+    const n = typeof v === 'number' ? v : Number(String(v).trim());
+    if (Number.isFinite(n) && Math.floor(n) > 0) {
+      next[key] = Math.floor(n);
+      hasGuardrails = true;
+    }
+  }
+  const rawHuskies = Array.isArray(raw.allowed_huskies)
+    ? raw.allowed_huskies
+    : (typeof raw.allowed_huskies === 'string' ? raw.allowed_huskies.split(',') : []);
+  const allowed = [...new Set(rawHuskies.map((h) => (typeof h === 'string' ? h.trim() : '')).filter(Boolean))];
+  if (allowed.length) {
+    next.allowed_huskies = allowed;
+    hasGuardrails = true;
+  }
+  const flow = { ...S.flow };
+  if (mode === 'manual' && !hasGuardrails) {
+    delete flow.orchestration;
+  } else {
+    flow.orchestration = next;
+  }
+  set({ flow });
+}
 const isLocal = (id) => !!S.drafts[id] || !S.runId;
 
 export function addNode({ harness, model, husky, x, y, from, depends_on, id }) {

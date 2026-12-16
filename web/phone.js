@@ -3,7 +3,7 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus, approveAction, rejectAction,
-  useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, stopRun, saveSettings, editFleet, logout } from './store.js';
+  useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, hasPlannerNode, setOrchestration, stopRun, saveSettings, editFleet, logout } from './store.js';
 import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
 import { Card } from './canvas.js';
 import { isBatchAction, batchActionView } from './store.js';
@@ -369,6 +369,20 @@ function RunSheet({ s, onClose, onFolder }) {
       <button class="btn" onClick=${onClose}>Cancel</button>
     </div></div>`;
 }
+const PHONE_ORCH_MODES = [['manual', 'Manual'], ['assisted', 'Assisted'], ['autonomous', 'Autonomous']];
+function PhoneOrchBar({ s }) {
+  const mode = s.flow?.orchestration?.mode || 'manual';
+  const needsOrch = hasPlannerNode(s) && mode === 'manual';
+  return html`<div class=${'phone-orch' + (needsOrch ? ' needs-orch' : '')}>
+    <div class="phone-orch-seg" role="group" aria-label="Orchestration mode">
+      ${PHONE_ORCH_MODES.map(([m, label]) => html`<button type="button"
+        class=${'orch-pill m-' + m + (mode === m ? ' on' : '')}
+        aria-pressed=${mode === m}
+        onClick=${() => setOrchestration({ mode: m })}>${label}</button>`)}
+    </div>
+    ${needsOrch && html`<div class="phone-orch-hint">Planner needs Assisted or Autonomous for <code>zori spawn</code>.</div>`}
+  </div>`;
+}
 function PhoneRun({ s, parts }) {
   const [sheet, setSheet] = useState(false), [folder, setFolder] = useState(false);
   const ns = nodes(s), rows = flowRows(ns), dr = draftCount(), m = runMeta(s), rst = runStatus(s);
@@ -385,6 +399,7 @@ function PhoneRun({ s, parts }) {
         ${s.runId && m.live && html`<button class="btn stop" onClick=${() => stopRun()}>Stop run</button>`}
         <button class="ib pr-more" aria-label="More run actions" onClick=${() => setSheet(true)}>···</button>
       </div>
+      ${!s.runId && html`<${PhoneOrchBar} s=${s} />`}
       ${dr > 0 && html`<button class="btn go run-flow" onClick=${() => runDrafts()}><${Icon} n="play" s=${13} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     </div>
     <div class="pf-scroll">
