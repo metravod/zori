@@ -4,7 +4,7 @@
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
-import { W, H, relationEdges } from './graph.js';
+import { W, H, relationEdges, foldedGraph } from './graph.js';
 
 export { W, H };
 export const canvasApi = { el: null };
@@ -65,7 +65,7 @@ export function activityOf(n) {
 
 // `flow` renders the card statically in a phone level row: no position, drag,
 // ports or tool bar; a tap calls `onTap`. Desktop callers leave it off.
-export function Card({ n, sel, single, target, spark, onDown, onPort, flow = false, onTap }) {
+export function Card({ n, sel, single, target, spark, onDown, onPort, flow = false, onTap, onPickVersion, onToggleChain }) {
   const st = STATUS[n.status] || STATUS.pending;
   const view = n.task?.view, viewIcon = view === 'compare' || view === 'derby' ? view : 'fleet';
   const huskyTag = n.task?.husky
@@ -116,6 +116,19 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
     <${Spark} v=${spark || []} st=${n.status} />
     ${!flow && html`<div class="port in" />
     <div class="port out" title="Drag to connect" onPointerDown=${(e) => onPort(e, n)} />`}
+    ${n.chain && !flow && html`<div class="card-versions" onPointerDown=${(e) => e.stopPropagation()}>
+      ${n.chain.versions.map((ver) => html`<button
+        key=${ver.id}
+        class=${`ver-pill st-${ver.status}${ver.id === n.chain.currentId ? ' on' : ''}`}
+        title=${`${ver.id} (${STATUS[ver.status]?.label || ver.status}${ver.verdict ? ` · ${ver.verdict}` : ''})`}
+        onClick=${(e) => { e.stopPropagation(); onPickVersion?.(n.chain.rootId, ver.id); }}
+      ><i />v${ver.iteration}</button>`)}
+      <button
+        class="ver-toggle"
+        title=${n.chain.expanded ? 'Fold iterations into one card' : 'Expand all iterations on canvas'}
+        onClick=${(e) => { e.stopPropagation(); onToggleChain?.(n.chain.rootId); }}
+      >${n.chain.expanded ? '⊟ Fold' : '⊞ All'}</button>
+    </div>`}
   </div>`;
 }
 
@@ -123,6 +136,9 @@ export function Canvas({ s }) {
   const ref = useRef();
   const [link, setLink] = useState(null);
   const [moving, setMoving] = useState(false);
+  const [expanded, setExpanded] = useState(() => new Set());
+  const [picked, setPicked] = useState({});
+  useEffect(() => { setExpanded(new Set()); setPicked({}); }, [s.runId]);
   useEffect(() => {
     canvasApi.el = ref.current;
     const wheel = (e) => {
@@ -136,6 +152,23 @@ export function Canvas({ s }) {
       if (canvasApi.el === ref.current) canvasApi.el = null;
     };
   }, []);
+
+  const rawNs = nodes(s), rawEs = edges(rawNs), rawRels = relationEdges(rawNs);
+  const { nodes: ns, edges: es, rels } = foldedGraph(rawNs, rawEs, rawRels, { expanded, picked });
+  const byId = Object.fromEntries(ns.map((n) => [n.id, n])), v = s.view;
+
+  const pickVersion = (rootId, verId) => {
+    setPicked((prev) => ({ ...prev, [rootId]: verId }));
+    select(verId);
+  };
+  const toggleChain = (rootId) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(rootId)) next.delete(rootId);
+      else next.add(rootId);
+      return next;
+    });
+  };
 
   const bgDown = (e) => {
     if (e.button !== 0 || e.target.closest('.card, .cv-ui')) return;
@@ -154,10 +187,14 @@ export function Canvas({ s }) {
     set({ quick: { x: w.x - W / 2, y: w.y - H / 2, cx: e.clientX, cy: e.clientY } });
   };
   const cardDown = (e, n) => {
-    if (e.button !== 0 || e.target.closest('button, .port')) return;
+    if (e.button !== 0 || e.target.closest('button, .port, .card-versions')) return;
     e.stopPropagation();
     const add = e.shiftKey || e.metaKey;
-    const ids = S.sel.includes(n.id) && !add ? S.sel : [n.id];
+    const selIds = S.sel.includes(n.id) && !add ? S.sel : [n.id];
+    const ids = [...new Set(selIds.flatMap((id) => {
+      const card = byId[id];
+      return card?.chain && !card.chain.expanded ? card.chain.ids : [id];
+    }))];
     let last = [e.clientX, e.clientY], moved = false, first = true;
     track((ev) => {
       const dx = (ev.clientX - last[0]) / S.view.k, dy = (ev.clientY - last[1]) / S.view.k;
@@ -174,7 +211,7 @@ export function Canvas({ s }) {
     let tgt = null;
     track((ev) => {
       const w = toWorld(ev.clientX, ev.clientY);
-      tgt = hitNode(nodes(), w.x, w.y, n.id);
+      tgt = hitNode(ns, w.x, w.y, n.id);
       setLink({ from: n.id, x: w.x, y: w.y, target: tgt?.id });
     }, async (ev) => {
       setLink(null);
@@ -188,7 +225,6 @@ export function Canvas({ s }) {
     });
   };
 
-  const ns = nodes(s), byId = Object.fromEntries(ns.map((n) => [n.id, n])), v = s.view, es = edges(ns), rels = relationEdges(ns);
   const single = s.sel.length === 1 && !moving && !link ? s.sel[0] : null;
   const now = Date.now();
   const snap = s.drag?.over && s.drag.snap && byId[s.drag.snap];
@@ -202,7 +238,9 @@ export function Canvas({ s }) {
           <marker id=${'ar-' + k} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0,1 L9,5 L0,9 z" class=${'ah st-' + k} /></marker>`)}</defs>
         ${es.map(([a, b]) => {
-          const A = byId[a], B = byId[b], bz = bez(outP(A), inP(B));
+          const A = byId[a], B = byId[b];
+          if (!A || !B) return null;
+          const bz = bez(outP(A), inP(B));
           const isSel = s.selEdge && s.selEdge[0] === a && s.selEdge[1] === b;
           const fresh = (B.newEdge?.from === a && now - B.newEdge.at < 900) || (B.born && now - B.born < 900) || (A.born && now - A.born < 900);
           const flow = B.status === 'running' && A.status === 'done';
@@ -213,13 +251,15 @@ export function Canvas({ s }) {
         })}
         ${rels.map((r) => {
           const A = byId[r.from], B = byId[r.to];
+          if (!A || !B) return null;
           return html`<path key=${r.kind + r.from + '>' + r.to} class=${'edge rel-' + (r.kind === 'continues' ? 'continues' : 'spawned')} d=${d(bez(outP(A), inP(B)))} />`;
         })}
-        ${link && html`<path class=${'edge live' + (link.target ? ' ok' : '')} d=${d(bez(outP(byId[link.from]), link.target ? inP(byId[link.target]) : [link.x, link.y]))} />`}
+        ${link && byId[link.from] && html`<path class=${'edge live' + (link.target ? ' ok' : '')} d=${d(bez(outP(byId[link.from]), link.target && byId[link.target] ? inP(byId[link.target]) : [link.x, link.y]))} />`}
         ${snap && html`<path class="edge live ok" d=${d(bez(outP(snap), [s.drag.wx, s.drag.wy + H / 2]))} />`}
       </svg>
       ${ns.map((n) => html`<${Card} key=${n.id} n=${n} sel=${s.sel.includes(n.id)} single=${single === n.id} spark=${s.spark[n.id]}
-          target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${portDown} />`)}
+          target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${portDown}
+          onPickVersion=${pickVersion} onToggleChain=${toggleChain} />`)}
     </div>
     ${!empty && html`<div class="cv-head cv-ui">
       <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span>

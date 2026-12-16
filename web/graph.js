@@ -55,7 +55,7 @@ export function uniqueId(base, taken) {
 // The task as the server's `Task` expects it: canvas-only keys dropped,
 // everything else (skills, env, args, cwd, …) kept verbatim.
 export function serverTask(t) {
-  const { feeds, born, newEdge, x, y, ...task } = t;
+  const { feeds, born, newEdge, x, y, chain, ...task } = t;
   if (x != null && y != null) task.pos = { x: Math.round(x), y: Math.round(y) };
   if (task.model == null || task.model === '') delete task.model;
   if (task.cwd == null || task.cwd === '') delete task.cwd;
@@ -115,4 +115,136 @@ export function relationEdges(ns) {
     }
   }
   return out;
+}
+
+// Detect `continues` iteration chains (v1 -> v2 -> ...) among `ns`, guarding
+// against missing parents and cycles. Returns `{ chains, byNode }` where each
+// chain has length >= 2 in chronological order and `byNode` maps nodeId -> chain.
+export function iterationChains(ns) {
+  const list = ns || [];
+  const byId = new Map(list.map((n) => [n.id, n]));
+  const parentOf = new Map();
+  const children = new Map();
+  for (const n of list) {
+    const p = n.continues;
+    if (p && p !== n.id && byId.has(p)) {
+      parentOf.set(n.id, p);
+      if (!children.has(p)) children.set(p, []);
+      children.get(p).push(n.id);
+    }
+  }
+  for (const kids of children.values()) {
+    if (kids.length > 1) {
+      kids.sort((a, b) => (byId.get(a)?.iteration ?? Infinity) - (byId.get(b)?.iteration ?? Infinity));
+    }
+  }
+  const chains = [];
+  const byNode = new Map();
+  const visited = new Set();
+  for (const n of list) {
+    if (parentOf.has(n.id) || visited.has(n.id)) continue;
+    const ids = [];
+    const stack = [n.id];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      ids.push(cur);
+      const kids = children.get(cur) || [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+    if (ids.length >= 2) {
+      const chain = { rootId: ids[0], ids, latestId: ids[ids.length - 1] };
+      chains.push(chain);
+      for (const id of ids) byNode.set(id, chain);
+    }
+  }
+  return { chains, byNode };
+}
+
+// Fold `continues` chains into single representative cards unless their `rootId`
+// is in `opts.expanded`. Representative defaults to `latestId` or `opts.picked[rootId]`,
+// positioned at the chain root's (x, y) so switching versions never jumps on canvas.
+export function foldedGraph(ns, es = [], rels = [], opts = {}) {
+  const list = ns || [];
+  const exp = opts?.expanded instanceof Set ? opts.expanded : new Set(opts?.expanded || []);
+  const pick = opts?.picked || {};
+  const { chains, byNode } = iterationChains(list);
+  const nodeMap = new Map(list.map((n) => [n.id, n]));
+  const metaByRoot = new Map();
+  const remap = new Map();
+
+  for (const ch of chains) {
+    const versions = ch.ids.map((id, i) => {
+      const m = nodeMap.get(id);
+      return {
+        id,
+        iteration: m?.iteration ?? (i + 1),
+        status: m?.status ?? 'pending',
+        verdict: m?.review_verdict?.verdict ?? null,
+      };
+    });
+    const isExpanded = exp.has(ch.rootId);
+    const pickedId = pick[ch.rootId];
+    const repId = pickedId && ch.ids.includes(pickedId) ? pickedId : ch.latestId;
+    metaByRoot.set(ch.rootId, { chain: ch, versions, isExpanded, repId });
+    if (!isExpanded) {
+      for (const id of ch.ids) remap.set(id, repId);
+    }
+  }
+
+  const outNodes = [];
+  for (const n of list) {
+    const ch = byNode.get(n.id);
+    if (!ch) {
+      outNodes.push(n);
+      continue;
+    }
+    const meta = metaByRoot.get(ch.rootId);
+    if (meta.isExpanded) {
+      outNodes.push({
+        ...n,
+        chain: { rootId: ch.rootId, ids: ch.ids, currentId: n.id, expanded: true, versions: meta.versions },
+      });
+    } else if (n.id === ch.rootId) {
+      const rep = nodeMap.get(meta.repId);
+      const folded = {
+        ...rep,
+        chain: { rootId: ch.rootId, ids: ch.ids, currentId: meta.repId, expanded: false, versions: meta.versions },
+      };
+      if (n.x != null) folded.x = n.x;
+      if (n.y != null) folded.y = n.y;
+      outNodes.push(folded);
+    }
+  }
+
+  const mapId = (id) => remap.get(id) ?? id;
+  const outEdges = [];
+  const seenEdges = new Set();
+  for (const [a, b] of es || []) {
+    const ma = mapId(a), mb = mapId(b);
+    if (ma === mb) continue;
+    const key = `${ma}\0${mb}`;
+    if (seenEdges.has(key)) continue;
+    seenEdges.add(key);
+    outEdges.push([ma, mb]);
+  }
+
+  const outRels = [];
+  const seenRels = new Set();
+  for (const r of rels || []) {
+    const chFrom = byNode.get(r.from);
+    const chTo = byNode.get(r.to);
+    if (r.kind === 'continues' && chFrom && chTo && chFrom.rootId === chTo.rootId && !exp.has(chFrom.rootId)) {
+      continue;
+    }
+    const mf = mapId(r.from), mt = mapId(r.to);
+    if (mf === mt) continue;
+    const key = `${r.kind}\0${mf}\0${mt}`;
+    if (seenRels.has(key)) continue;
+    seenRels.add(key);
+    outRels.push({ ...r, from: mf, to: mt });
+  }
+
+  return { nodes: outNodes, edges: outEdges, rels: outRels, chains, byNode };
 }

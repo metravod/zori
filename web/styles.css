@@ -1071,3 +1071,13 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .phone-orch.needs-orch .phone-orch-seg { border-color: color-mix(in srgb, var(--amber) 65%, var(--line-2)); }
 .phone-orch-hint { font-size: 11px; color: var(--amber); line-height: 1.4; }
 .phone-orch-hint code { color: var(--text); background: var(--bg-3); padding: 1px 4px; border-radius: 3px; }
+
+/* Iteration folding */
+.card-versions { position: absolute; left: 0; right: 0; top: calc(100% + 4px); display: flex; align-items: center; gap: 3px; padding: 2px 4px; border: 1px solid var(--line-2); border-radius: 6px; background: color-mix(in srgb, var(--bg-2) 94%, transparent); box-shadow: 0 4px 12px rgba(0, 0, 0, .35); cursor: default; overflow-x: auto; scrollbar-width: none; }
+.card-versions::-webkit-scrollbar { display: none; }
+.ver-pill { display: inline-flex; align-items: center; gap: 4px; flex: none; height: 18px; padding: 0 6px; border: 1px solid transparent; border-radius: 4px; font-size: 10px; line-height: 1; color: var(--dim); background: transparent; transition: background .12s, border-color .12s, color .12s; }
+.ver-pill i { width: 5px; height: 5px; border-radius: 50%; background: var(--c, var(--dim)); flex: none; }
+.ver-pill:hover { background: var(--bg-3); color: var(--text); }
+.ver-pill.on { border-color: color-mix(in srgb, var(--c, var(--blue)) 65%, transparent); background: color-mix(in srgb, var(--c, var(--blue)) 14%, var(--bg-3)); color: var(--text); font-weight: 600; }
+.ver-toggle { margin-left: auto; flex: none; height: 18px; padding: 0 5px; border: 1px solid var(--line-2); border-radius: 4px; font-size: 10px; line-height: 1; color: var(--faint); background: var(--bg-1); white-space: nowrap; transition: border-color .12s, color .12s, background .12s; }
+.ver-toggle:hover { border-color: var(--blue); color: var(--text); background: var(--bg-3); }
