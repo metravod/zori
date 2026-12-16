@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 updated: 2026-12-16
 by: coddy/qwen3.8-27b
 ---
@@ -29,5 +29,5 @@ Independent `review` returned `request-changes`; all findings were verified agai
 `cargo fmt --check` clean, `cargo clippy --locked --all-targets -- -D warnings` clean (only the pre-existing cargo `unused-dependencies` manifest warning on `tower-http`), `cargo test --locked` → **448 lib + 8/9 ACP + 16 CLI** pass. No `web/` files touched by these fixes; Node is not installed on this host, so the 12 `web/*.test.mjs` suites run in CI (they were green at `validate`/`integrate` and are unaffected).
 
 ## Next
-- Cut release `v0.7.2` (bump `Cargo.toml`/`Cargo.lock`, land on `main`, tag, push; CI runs the 4-target matrix + GitHub release + Homebrew tap).
+Shipped in **v0.7.2** (`4ee76e7` on `main`, tag `v0.7.2`, CI + 4-target release matrix + GitHub release + Homebrew tap green, 2026-12-16). No open follow-ups.
 
