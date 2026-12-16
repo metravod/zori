@@ -5602,3 +5602,66 @@ async fn spawn_batch_failures_preserve_graph_budget_and_pending_decision() {
     .expect("rejection releases reservations");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn spawn_batch_allows_reviewer_depending_on_its_own_inputs() {
+    // implement -> test (depends on implement) -> review (depends on implement
+    // AND test, formally reviews implement). `test` is an *input* to the review,
+    // not a downstream consumer, so it must not be rewired behind the reviewer
+    // and must not trip the cyclic-review guard.
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("batch-review-input"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Autonomous).await;
+    let caller = OrchestrationCaller::Agent {
+        node_id: "executor",
+    };
+    let mut review = reviewer_task("review", "implement");
+    review.depends_on = vec!["implement".into(), "test".into()];
+    let tasks = vec![
+        echo_task("implement", &[]),
+        echo_task("test", &["implement"]),
+        review,
+    ];
+    let queued = tr
+        .orchestrated_spawn_batch(&em, caller, tasks, Some("implement, test, review".into()))
+        .expect("reviewer may depend on its own review inputs");
+    assert!(queued.action.is_none(), "autonomous commits immediately");
+    assert_eq!(queued.added, ["implement", "test", "review"]);
+    assert!(
+        !queued.held_downstream.contains(&"test".to_string()),
+        "a review input must not be gated behind the reviewer: {:?}",
+        queued.held_downstream
+    );
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["review"].reviews.as_deref(), Some("implement"));
+    let review_deps = &snap.nodes["review"].depends_on;
+    assert!(review_deps.contains(&"implement".to_string()));
+    assert!(review_deps.contains(&"test".to_string()));
+    assert_eq!(
+        snap.nodes["test"].depends_on,
+        ["implement".to_string()],
+        "test must run before the reviewer, not be rewired behind it"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn spawn_batch_rejects_node_named_self() {
+    // 'self' is the reserved alias for the caller, so a node literally named
+    // 'self' could never be referenced by that alias and must be refused.
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("batch-self-name"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Autonomous).await;
+    let caller = OrchestrationCaller::Agent {
+        node_id: "executor",
+    };
+    let err = tr
+        .orchestrated_spawn_batch(&em, caller, vec![echo_task("self", &[])], None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("'self'"),
+        "node named 'self' must be refused, got: {err}"
+    );
+    assert!(em.snapshot().pending_actions.is_empty());
+    assert_eq!(tr.tasks().len(), 2, "rejected spawn adds no node");
+    std::fs::remove_dir_all(dir).unwrap();
+}

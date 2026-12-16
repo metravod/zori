@@ -561,6 +561,15 @@ impl TrackedRun {
         reason: Option<String>,
         batch: bool,
     ) -> Result<SpawnOutcome, OrchestrationError> {
+        // Read the Fleet from disk *before* taking the admission lock: the husky
+        // presets only fill in task fields (harness/model/etc.), so loading them
+        // outside the lock keeps a synchronous file read off the hot admission
+        // path. When no task names a husky, skip the read entirely.
+        let husky_presets = if tasks.iter().any(|t| t.husky.is_some()) {
+            Some(crate::husky::effective(crate::fleet::load_all().huskies))
+        } else {
+            None
+        };
         let _admission = self.lock_graph();
         let snap = emitter.snapshot();
         let orch = self.resolved_orchestration();
@@ -569,7 +578,7 @@ impl TrackedRun {
                 "orchestration mode is manual".into(),
             ));
         }
-        tasks = self.expand_spawn_huskies(caller, tasks)?;
+        tasks = self.expand_spawn_huskies(caller, tasks, husky_presets)?;
         let caller_mode = caller
             .node_id()
             .and_then(|id| self.task(id))
@@ -648,11 +657,13 @@ impl TrackedRun {
         &self,
         caller: OrchestrationCaller<'_>,
         tasks: Vec<Task>,
+        presets: Option<crate::husky::Table>,
     ) -> Result<Vec<Task>, OrchestrationError> {
-        if tasks.iter().all(|t| t.husky.is_none()) {
+        // `presets` is None when no task names a husky (the Fleet was never read);
+        // in that case husky expansion is a no-op.
+        let Some(presets) = presets else {
             return Ok(tasks);
-        }
-        let presets = crate::husky::effective(crate::fleet::load_all().huskies);
+        };
         let mut flow = self.flow.clone();
         flow.tasks = tasks;
         crate::husky::expand_with(&mut flow, &presets).map_err(|errors| errors.join("; "))?;
@@ -791,6 +802,15 @@ impl TrackedRun {
             .collect();
         let mut ids = Vec::with_capacity(tasks.len());
         for task in tasks {
+            // 'self' is a reserved alias for the caller (see self-resolution above),
+            // so a node literally named 'self' could never be referenced by that
+            // alias and would shadow it. Reject it here, the single admission path.
+            if task.id == "self" {
+                return Err(OrchestrationError::Forbidden(
+                    "a spawned node may not be named 'self'; it is reserved for the caller alias"
+                        .into(),
+                ));
+            }
             if graph.contains_key(&task.id)
                 || snap.nodes.contains_key(&task.id)
                 || reserved.iter().any(|t| t.id == task.id)
@@ -885,7 +905,18 @@ impl TrackedRun {
                     }
                     if !depends_on(graph, id, reviewer) {
                         if depends_on(graph, reviewer, id) {
-                            return Err(format!("cyclic review dependencies: '{reviewer}' requires downstream node '{id}'").into());
+                            // The reviewer itself reaches `id`, so rewiring `id`
+                            // behind the reviewer would close a cycle. If `id` was
+                            // added by this batch it is an *input* to the review
+                            // (e.g. implement -> test -> review, where the reviewer
+                            // depends on `test`): it must run *before* the reviewer,
+                            // so leave it untouched and ungated. Only a pre-existing
+                            // committed consumer of the target that the reviewer also
+                            // needs is a genuine ordering contradiction.
+                            if before.contains_key(id) {
+                                return Err(format!("cyclic review dependencies: '{reviewer}' requires downstream node '{id}'").into());
+                            }
+                            continue;
                         }
                         graph.get_mut(id).unwrap().depends_on.push(reviewer.clone());
                         changed = true;

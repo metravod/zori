@@ -57,7 +57,12 @@ tasks:
     harness: coddy
     model: neuraldeep/qwen3.8-27b
     depends_on: [planner]
-    # Runs after the planner returns; reads the delegated subgraph via the run
-    # flow / node outputs to report how each part landed.
-    in: "Summarize what the planner delegated and the outcome of each node."
-    out: "A short report: delegated nodes, their results, anything left open."
+    # Runs the moment the PLANNER returns — NOT after the delegated batch.
+    # The batch nodes are children of `planner`, not upstream of `wrap-up`, so
+    # this node cannot see their outcomes: they may still be running, and in
+    # assisted mode the batch may not even be approved yet. It summarizes the
+    # planner's own delegation record only. To report how each delegated part
+    # actually landed, put that report node INSIDE the batch behind its terminal
+    # nodes (see `finalize` in examples/planner-subgraph.tasks.yml).
+    in: "Summarize what the planner delegated: the node ids, their roles, and the approval action id."
+    out: "A short delegation record: what was handed off and the action id awaiting approval."

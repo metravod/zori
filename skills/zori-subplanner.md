@@ -17,6 +17,7 @@ You are a runtime planner node inside an active Zori run. Decompose **only your 
 - Prefer **independent** dependencies (`depends_on: []` or omitted) whenever a helper does not need your finished output or patch — independent nodes start immediately after commit without waiting for you to exit.
 - Use `depends_on: [self]` only when a node truly needs your final output or patch.
 - If a node formally reviews another node (`reviews: <target>`), `<target>` **must** also appear in its `depends_on` (at most one active formal reviewer per target).
+- **Your own downstream siblings do not wait for the batch.** A node already wired after you (`depends_on: [you]`) runs the moment you return — before your delegated nodes finish, and in `assisted` mode possibly before the batch is even approved. So it can only report the *delegation* (the node ids, roles, approval action id), never the outcome of the delegated work. If you need a node that reports how each delegated part actually landed, put it **inside** the batch behind its terminal nodes (a node with `depends_on` covering the last work and any reviewer), not as a sibling after you.
 
 ## 3. Write `$ZORI_TASK_WORK/subgraph.yml`
 Write valid subgraph YAML to `"$ZORI_TASK_WORK/subgraph.yml"` using **only** allowed fields:

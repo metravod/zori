@@ -1025,6 +1025,9 @@ fn validate_subgraph_batch(value: &serde_json::Value) -> Result<()> {
         if !valid_batch_node_id(id) {
             bail!("subgraph task '{id}': id must use only letters, digits, '-', '_' or '.'");
         }
+        if id == "self" {
+            bail!("subgraph task id 'self' is reserved for the caller alias; pick another id");
+        }
         if !ids.insert(id.to_string()) {
             bail!("subgraph YAML duplicates task id '{id}'");
         }
