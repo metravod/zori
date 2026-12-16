@@ -958,14 +958,13 @@ pub(super) async fn list_messages(
     let only_unread = query.unread == Some(true);
     let mark_read = query.mark_read == Some(true);
 
-    let needs_mark = mark_read && {
-        let snap = m.emitter.snapshot();
-        snap.messages.iter().any(|msg| {
+    let initial_snap = m.emitter.snapshot();
+    let needs_mark = mark_read
+        && initial_snap.messages.iter().any(|msg| {
             msg.read_at.is_none()
                 && effective_to.as_deref().is_none_or(|t| msg.to == t)
                 && agent.is_none_or(|c| msg.to == c.node_id)
-        })
-    };
+        });
 
     let messages: Vec<crate::state::AgentMessage> = if needs_mark {
         let now = epoch_secs();
@@ -984,8 +983,7 @@ pub(super) async fn list_messages(
             out
         })
     } else {
-        m.emitter
-            .snapshot()
+        initial_snap
             .messages
             .into_iter()
             .filter(|msg| {

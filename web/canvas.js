@@ -7,7 +7,7 @@ import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonB
 import { W, H, relationEdges, foldedGraph } from './graph.js';
 
 export { W, H };
-export const canvasApi = { el: null };
+export const canvasApi = { el: null, nodes: null };
 export function toWorld(cx, cy) {
   const r = canvasApi.el.getBoundingClientRect(), v = S.view;
   return { x: (cx - r.left - v.x) / v.k, y: (cy - r.top - v.y) / v.k };
@@ -25,7 +25,7 @@ function hitNode(ns, wx, wy, except) {
   return ns.find((n) => n.id !== except && wx >= n.x - 28 && wx <= n.x + W && wy >= n.y - 10 && wy <= n.y + H + 10);
 }
 export function fitView() {
-  const ns = nodes(), r = canvasApi.el?.getBoundingClientRect();
+  const ns = canvasApi.nodes ?? nodes(), r = canvasApi.el?.getBoundingClientRect();
   if (!r) return;
   if (!ns.length) return set({ view: { x: r.width / 2 - W / 2, y: r.height / 2 - H / 2, k: 1 } });
   const x0 = Math.min(...ns.map((n) => n.x)), y0 = Math.min(...ns.map((n) => n.y));
@@ -149,12 +149,13 @@ export function Canvas({ s }) {
     ref.current.addEventListener('wheel', wheel, { passive: false });
     return () => {
       ref.current?.removeEventListener('wheel', wheel);
-      if (canvasApi.el === ref.current) canvasApi.el = null;
+      if (canvasApi.el === ref.current) { canvasApi.el = null; canvasApi.nodes = null; }
     };
   }, []);
 
   const rawNs = nodes(s), rawEs = edges(rawNs), rawRels = relationEdges(rawNs);
   const { nodes: ns, edges: es, rels } = foldedGraph(rawNs, rawEs, rawRels, { expanded, picked });
+  canvasApi.nodes = ns;
   const byId = Object.fromEntries(ns.map((n) => [n.id, n])), v = s.view;
 
   const pickVersion = (rootId, verId) => {
@@ -265,7 +266,7 @@ export function Canvas({ s }) {
       <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span>
       ${s.snap?.orchestration?.mode && s.snap.orchestration.mode !== 'manual' && html`<span class=${'orch-badge m-' + s.snap.orchestration.mode}>${s.snap.orchestration.mode === 'assisted' ? 'ASSISTED' : 'AUTO'}</span>`}<span>·</span>
       ${Object.entries(counts).map(([k, c]) => html`<span class=${'cnt st-' + k}><i />${c} ${STATUS[k]?.label || k}</span>`)}
-      ${s.runId && ns.some((n) => liveNode(n.status)) && html`<button class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
+      ${s.runId && rawNs.some((n) => liveNode(n.status)) && html`<button class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
     </div>`}
     ${empty && html`<div class="cv-empty cv-ui"><div class="ce-t">An empty canvas</div>
       <div>Drag a model from <b>Fleet</b> (⌥3) and write its brief — or describe the job to the <b>Planner</b> (⌥8).</div>

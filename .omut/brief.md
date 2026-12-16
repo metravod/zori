@@ -1,9 +1,9 @@
 ---
 status: active
-updated: 2026-12-15
+updated: 2026-12-16
 verified: 2026-12-08
 dreamed: 2026-12-08
-by: agy/gemini-4-neon-high
+by: agy/gemini-4-neon-medium
 ---
 ## Why
 From running agents to engineering workflows: design, execute, observe and compare AI coding workflows across local CLI agents without juggling terminals. The design grows from real tasks.
@@ -18,7 +18,7 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.1 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-14
 
 ## Now
-Released **v0.7.2** (see Latest release). No open work on this thread; the planner-subgraph-orchestration capability shipped. [Thread](threads/planner-subgraph-orchestration.md)
+**Ready for merge on `feat/v0.7.3-canvas-orch-messages` (Task 1 of v0.8.0):** draft canvas orchestration controls (desktop + phone), canvas `continues` iteration folding (`v1 | v2` switcher + expand/fold), and lightweight inter-agent messaging (`zori message` / `zori messages`, scoped `/api/runs/:id/messages`, `# Zori team context` unread messages, `NodePanel` display). Independently reviewed (3 medium/low fixes applied); Rust gate green (450 lib + 8/9 ACP + 17 CLI); web suites run in CI. Next: merge/push and start Task 2 (headless dynamic `zori run` + Workflow Capture «Save as workflow» → `v0.8.0`). [Thread](threads/v0.8-autonomous-finish.md)
 
 **Latest release: v0.7.2** on `main` (`4ee76e7`, tag `v0.7.2`, CI + 4 native targets + GitHub release green): runtime subgraph spawn and Planner Husky v1 — `zori spawn --file` batch subgraphs and single-node `--independent` spawns, atomic `POST /api/runs/:id/spawn` (per-task husky/permission/depth/cycle/reviewer admission, review-holds with downstream rewiring, on-disk `flow.yml` commit), `spawn-batch` Inbox cards on desktop/phone, and a built-in harness-less `planner` husky with the `zori-subplanner` skill. Independent `review` returned `request-changes`; all findings fixed before release (downstream-siblings-don't-wait documented in guide/skill/example, `wire_spawn_reviews` no longer rejects a valid `implement → test → review` batch, `self`-named node rejected, Fleet read hoisted out of the admission lock, indirect-rewiring documented). Gate in an isolated target: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --locked` → **448 lib + 8/9 ACP + 16 CLI** green; no `web/` files touched (the 12 web suites run in CI). [Thread](threads/planner-subgraph-orchestration.md)
 
