@@ -643,6 +643,11 @@ pub enum PendingActionKind {
         reviewer: String,
         target: String,
         round: u32,
+        // Serialized as `escalation_reason`: the flattened payload used to collide
+        // with the outer `PendingAction::reason`, writing two `reason` keys and
+        // making the run unloadable (`duplicate field reason`). The custom
+        // `Deserialize` impl on `PendingAction` still reads both legacy keys.
+        #[serde(rename = "escalation_reason")]
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verdict: Option<ReviewVerdict>,
@@ -654,7 +659,7 @@ pub enum PendingActionKind {
 }
 
 /// One operator-confirmation request persisted with the run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PendingAction {
     pub id: String,
     pub status: PendingActionStatus,
@@ -668,6 +673,100 @@ pub struct PendingAction {
     pub resolution: Option<String>,
     #[serde(flatten)]
     pub payload: PendingActionKind,
+}
+
+// Legacy snapshots written before v0.7.x serialized `PendingAction` with a
+// flattened payload, so a `review-escalation` entry carried two `reason` keys
+// (the outer operator-facing one first, then the escalation cause) and serde
+// refused to load the whole run with `duplicate field reason`. The payload key
+// is now `escalation_reason`; this implementation keeps reading both shapes:
+// two `reason` occurrences map to outer+escalation, a single occurrence on a
+// `review-escalation` entry is the escalation cause (the outer reason is
+// skipped when absent), and on every other kind it is the outer reason.
+impl<'de> Deserialize<'de> for PendingAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PendingActionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PendingActionVisitor {
+            type Value = PendingAction;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a pending action object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<PendingAction, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = serde_json::Map::new();
+                let mut reasons: Vec<serde_json::Value> = Vec::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    let value: serde_json::Value = access.next_value()?;
+                    if key == "reason" {
+                        reasons.push(value);
+                    } else {
+                        obj.insert(key, value);
+                    }
+                }
+
+                let is_escalation =
+                    obj.get("kind").and_then(|k| k.as_str()) == Some("review-escalation");
+                let mut outer_reason: Option<serde_json::Value> = None;
+                if is_escalation {
+                    if obj.contains_key("escalation_reason") {
+                        outer_reason = reasons.into_iter().next();
+                    } else {
+                        if let Some(cause) = reasons.last() {
+                            obj.insert("escalation_reason".into(), cause.clone());
+                        }
+                        if reasons.len() >= 2 {
+                            outer_reason = reasons.first().cloned();
+                        }
+                    }
+                } else {
+                    outer_reason = reasons.into_iter().next();
+                }
+                if let Some(reason) = outer_reason {
+                    obj.insert("reason".into(), reason);
+                }
+
+                #[derive(Deserialize)]
+                struct PendingActionFields {
+                    id: String,
+                    status: PendingActionStatus,
+                    requested_by: String,
+                    #[serde(default)]
+                    reason: Option<String>,
+                    created_at: u64,
+                    #[serde(default)]
+                    resolved_at: Option<u64>,
+                    #[serde(default)]
+                    resolution: Option<String>,
+                }
+
+                let value = serde_json::Value::Object(obj);
+                let fields: PendingActionFields =
+                    serde_json::from_value(value.clone()).map_err(serde::de::Error::custom)?;
+                let payload: PendingActionKind =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(PendingAction {
+                    id: fields.id,
+                    status: fields.status,
+                    requested_by: fields.requested_by,
+                    reason: fields.reason,
+                    created_at: fields.created_at,
+                    resolved_at: fields.resolved_at,
+                    resolution: fields.resolution,
+                    payload,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PendingActionVisitor)
+    }
 }
 
 impl PendingAction {
@@ -1608,5 +1707,135 @@ mod tests {
         );
         let back: ReviewVerdict = serde_json::from_value(value).unwrap();
         assert_eq!(back, verdict);
+    }
+    fn escalation_action(reason: Option<&str>) -> PendingAction {
+        PendingAction {
+            id: "act-1".into(),
+            status: PendingActionStatus::Pending,
+            requested_by: "reviewer".into(),
+            reason: reason.map(str::to_string),
+            created_at: 1,
+            resolved_at: None,
+            resolution: None,
+            payload: PendingActionKind::ReviewEscalation {
+                reviewer: "reviewer".into(),
+                target: "executor".into(),
+                round: 1,
+                reason: "orchestration timeout budget exhausted".into(),
+                verdict: None,
+                proposed_tasks: vec![],
+                held_downstream: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn escalation_action_serializes_reason_keys_without_collision() {
+        let action = escalation_action(Some("operator note"));
+        let json = serde_json::to_string(&action).unwrap();
+        assert_eq!(
+            json.matches("\"reason\"").count(),
+            1,
+            "exactly one outer reason key: {json}"
+        );
+        assert!(
+            json.contains("\"escalation_reason\":\"orchestration timeout budget exhausted\""),
+            "{json}"
+        );
+        let back: PendingAction = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.reason.as_deref(), Some("operator note"));
+        match back.payload {
+            PendingActionKind::ReviewEscalation { reason, .. } => {
+                assert_eq!(reason, "orchestration timeout budget exhausted")
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_duplicate_reason_keys_decode_to_outer_and_escalation() {
+        // Written by v0.7.x before the fix: outer `reason` first, then the
+        // flattened escalation `reason` — serde rejected the whole run.
+        let legacy = r#"{
+            "id": "act-3",
+            "status": "cancelled",
+            "requested_by": "review-compact-ui-stream",
+            "reason": "orchestration timeout budget exhausted",
+            "created_at": 1797579963,
+            "resolved_at": 1797580201,
+            "resolution": "run interrupted by shutdown",
+            "kind": "review-escalation",
+            "reviewer": "review-compact-ui-stream",
+            "target": "compact-ui-stream",
+            "round": 1,
+            "reason": "orchestration timeout budget exhausted",
+            "verdict": null
+        }"#;
+        let back: PendingAction = serde_json::from_str(legacy).unwrap();
+        assert_eq!(back.id, "act-3");
+        assert_eq!(
+            back.reason.as_deref(),
+            Some("orchestration timeout budget exhausted")
+        );
+        assert_eq!(
+            back.resolution.as_deref(),
+            Some("run interrupted by shutdown")
+        );
+        match back.payload {
+            PendingActionKind::ReviewEscalation { reason, round, .. } => {
+                assert_eq!(reason, "orchestration timeout budget exhausted");
+                assert_eq!(round, 1);
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_distinct_duplicate_reasons_keep_their_positions() {
+        let legacy = r#"{
+            "id": "act-9",
+            "status": "pending",
+            "requested_by": "reviewer",
+            "reason": "outer operator reason",
+            "created_at": 5,
+            "kind": "review-escalation",
+            "reviewer": "reviewer",
+            "target": "executor",
+            "round": 2,
+            "reason": "inner escalation cause"
+        }"#;
+        let back: PendingAction = serde_json::from_str(legacy).unwrap();
+        assert_eq!(back.reason.as_deref(), Some("outer operator reason"));
+        match back.payload {
+            PendingActionKind::ReviewEscalation { reason, .. } => {
+                assert_eq!(reason, "inner escalation cause")
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_single_reason_on_escalation_is_the_cause() {
+        // The outer reason is skipped when absent, so one `reason` key on a
+        // legacy review-escalation entry is the escalation cause.
+        let legacy = r#"{
+            "id": "act-2",
+            "status": "pending",
+            "requested_by": "reviewer",
+            "created_at": 5,
+            "kind": "review-escalation",
+            "reviewer": "reviewer",
+            "target": "executor",
+            "round": 1,
+            "reason": "timeout budget exhausted"
+        }"#;
+        let back: PendingAction = serde_json::from_str(legacy).unwrap();
+        assert_eq!(back.reason, None);
+        match back.payload {
+            PendingActionKind::ReviewEscalation { reason, .. } => {
+                assert_eq!(reason, "timeout budget exhausted")
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
     }
 }

@@ -804,7 +804,7 @@ function ActionCard({ a }) {
     </div>`}
     ${action.kind === 'spawn' && html`<div class="action-detail">${task?.husky ? `husky ${task.husky} · ` : ''}${task?.harness || 'harness?'}${task?.reviews ? ` · reviews ${task.reviews}` : ''}<br />${firstLine(task?.in || '')}</div>`}
     ${action.kind === 'feedback-iteration' && html`<div class="action-detail">round ${action.round} verdict: ${action.verdict?.verdict}${action.verdict?.summary ? ` — ${action.verdict.summary}` : ''}</div>`}
-    ${action.kind === 'review-escalation' && html`<div class="action-detail">${action.reason || 'review escalation'}</div>`}
+    ${action.kind === 'review-escalation' && html`<div class="action-detail">${action.escalation_reason || action.reason || 'review escalation'}</div>`}
     ${findings.length > 0 && html`<ul class="action-findings">${findings.slice(0, 5).map((f) => html`<li><b>${f.severity}</b> ${f.file ? `${f.file}${f.line ? ':' + f.line : ''} — ` : ''}${f.message}</li>`)}</ul>`}
     ${proposed.length > 0 && html`<div class="action-detail">proposed: ${proposed.map((t) => t.id).join(', ')}</div>`}
     ${held.length > 0 && html`<div class="action-held">holding: ${held.join(', ')}</div>`}
