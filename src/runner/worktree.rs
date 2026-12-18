@@ -221,10 +221,17 @@ impl Worktrees {
 }
 
 fn add_args<'a>(branch: &'a str, path: &'a Path, base: &'a str) -> [&'a OsStr; 6] {
+    // `-B`, not `-b`: when a checkout is lost or corrupted out from under a
+    // run (operator cleanup, a crash mid-recovery), its branch survives in
+    // the repository. Re-initialization must be able to recreate the
+    // worktree instead of dying on "branch already exists" — the branch is
+    // recreated at the pinned base either way, and a fresh initialization
+    // resets everything underneath it regardless. Git still refuses if the
+    // branch is genuinely checked out in another worktree.
     [
         "worktree".as_ref(),
         "add".as_ref(),
-        "-b".as_ref(),
+        "-B".as_ref(),
         branch.as_ref(),
         path.as_os_str(),
         base.as_ref(),

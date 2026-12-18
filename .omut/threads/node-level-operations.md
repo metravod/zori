@@ -208,6 +208,54 @@ Gates: fmt, clippy green (only the pre-existing tower-http manifest warning),
 `cargo test --locked` 483 lib + 8/9 ACP + 17 CLI, all 12 web suites (184 store
 cases — no web changes this round), `node --check`, `git diff --check`.
 
+
+Iteration v5 (round-4 finding) — fixed, one commit pending on top of the v4
+commit:
+
+- HIGH workspace-recovery trust (`src/runner/paths.rs`, `worktree.rs`), two
+  mechanisms exactly as the reviewer prescribed:
+  1. Write-ahead stamping: initialization now records `mode: "incomplete"`
+     and deletes the stale `post-deps.tree` *before* touching the checkout.
+     A crash/kill anywhere in the reset/re-apply window (or a hard death
+     inside `prepare` itself, which no conflict handler reaches) now leaves
+     positive evidence instead of the stale fully-prepared record. Every
+     non-worktree outcome still overwrites the stamp via `record_legacy`.
+  2. Corroboration of legacy records: a saved `mode: worktree` record is
+     trusted only when `post-deps.tree` exists. v0.7.4 wrote the record at
+     allocation time, before applying patches, while the post-dependency
+     tree has only ever been written after all patches applied cleanly —
+     a record without the tree means the preparation never completed, so
+     the workspace is rebuilt (edits preserved by the reset's
+     before-reset backup) instead of running with a subset of the
+     mandatory patches.
+  Plus a recovery robustness fix the new test exposed: worktree re-creation
+  after the checkout was lost/corrupted uses `git worktree add -B`, because
+  the stale branch otherwise blocks re-initialization permanently. Git still
+  refuses if the branch is checked out in another worktree.
+- Regressions (both verified to FAIL on pre-fix code, then pass):
+  `continue_rebuilds_a_v074_workspace_whose_record_outlived_its_preparation`
+  — hand-damaged v0.7.4-style run (record present, tree absent, only the
+  first of two patches in the checkout) is rebuilt on continue with both
+  mandatory patches; `interrupted_repreparation_stamps_incomplete_before_touching_the_checkout`
+  — a re-initialization dying inside `prepare` (clobbered checkout) leaves
+  `mode: "incomplete"` and recovers into a fresh worktree once the debris
+  is cleared. Shared fixture extracted as `patch_chain_fixture`/
+  `patch_chain_run` with explicit `workspace: worktree` on the consumer.
+- Known limitation documented for the reviewer: a run directory already
+  damaged by a v4 crash mid-repreparation (stale record *and* stale tree,
+  both internally consistent) is not forensically distinguishable from a
+  healthy one without content verification, which would false-positive on
+  agents legitimately editing patched lines — v5 prevents all new cases
+  and rebuilds the v0.7.4-detectable ones. Adjacent observation, out of
+  scope: in auto workspace mode a *corruption* error inside `prepare`
+  (as opposed to the base not being a git repository at all) still falls
+  back to scratch, where mandatory patches can never apply.
+
+Gates: fmt, clippy green (only the pre-existing tower-http manifest
+warning), `cargo test --locked` 485 lib + 8/9 ACP + 17 CLI, all 12 web
+suites (184 store cases — no web changes this round), `node --check`,
+`git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent

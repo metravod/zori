@@ -185,7 +185,22 @@ impl RunArtifacts {
         // success it destroyed must not count as a resumable workspace. The
         // "incomplete" stamp the rollback leaves behind is what keeps a
         // continue from falling back into the operator's original cwd here.
-        let preparation_incomplete = saved.as_ref().is_some_and(|mode| mode.mode == "incomplete");
+        // A saved `worktree` record is only proof of completed preparation
+        // when the post-dependency tree corroborates it: v0.7.4 wrote
+        // `worktree.json` at allocation time, before the patches were
+        // applied, so a run whose preparation died to a patch conflict back
+        // then carries the record without the evidence. `post-deps.tree` is
+        // written only after every dependency patch applied cleanly, in
+        // every version that has the record at all — a missing tree means
+        // the preparation never completed and the workspace content (partial
+        // patches at best) must not be trusted. Rebuilding is safe by the
+        // same argument as the conflict rollback: the agent never ran in a
+        // correctly prepared workspace, and whatever partial state exists is
+        // archived by the reset's preserve-before-reset backup.
+        let uncorroborated = saved.as_ref().is_some_and(|mode| mode.mode == "worktree")
+            && !task_dir.join("post-deps.tree").exists();
+        let preparation_incomplete =
+            uncorroborated || saved.as_ref().is_some_and(|mode| mode.mode == "incomplete");
         let had_prior_workspace = !preparation_incomplete
             && (saved.is_some()
                 || (!fresh
@@ -212,6 +227,26 @@ impl RunArtifacts {
         let mut fallback = saved.and_then(|mode| mode.fallback);
         if use_worktree {
             let base = base_dir(flow_cwd, task);
+            if initialize_workspace {
+                // Write-ahead stamping: initialization is about to reset the
+                // checkout and re-apply the patches, and until the final
+                // provenance write completes the workspace is by definition
+                // not prepared. Stamping first — before touching the
+                // checkout — means a crash or kill anywhere in that window
+                // leaves positive evidence instead of the stale record of a
+                // preparation whose content the reset already destroyed. The
+                // stale post-dependency tree goes with it: until the patches
+                // are re-applied there is no tree they were applied into.
+                // Every non-worktree outcome below overwrites the stamp
+                // through `record_legacy`.
+                std::fs::create_dir_all(&task_dir)?;
+                worktree::record_incomplete(&task_dir).context("stamping workspace preparation")?;
+                match std::fs::remove_file(task_dir.join("post-deps.tree")) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
             let checkout = match self.worktrees.probe(&base) {
                 Ok(Some(repo)) => self
                     .worktrees

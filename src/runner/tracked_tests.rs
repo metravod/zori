@@ -6333,6 +6333,293 @@ tasks:
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Build the two-producer/consumer fixture shared by the workspace-trust
+/// regression tests: head rewrites line 1, tail appends a line, consumer
+/// prints pwd and the file.
+fn patch_chain_fixture(dir: &std::path::Path) -> Flow {
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        dir.join("file.txt"),
+        "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "file.txt"])
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Zori Test",
+            "-c",
+            "user.email=zori-test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ])
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let head_script = dir.join("head.sh");
+    std::fs::write(
+        &head_script,
+        "#!/bin/sh
+cat >/dev/null
+{ printf 'HEAD-EDIT\\n'; tail -n +2 file.txt; } > file.txt.new
+mv file.txt.new file.txt
+printf 'head done\\n'
+",
+    )
+    .unwrap();
+    let tail_script = dir.join("tail.sh");
+    std::fs::write(
+        &tail_script,
+        "#!/bin/sh
+cat >/dev/null
+printf 'TAIL-EDIT\\n' >> file.txt
+printf 'tail done\\n'
+",
+    )
+    .unwrap();
+    let consumer_script = dir.join("consumer.sh");
+    std::fs::write(
+        &consumer_script,
+        "#!/bin/sh
+cat >/dev/null
+pwd
+printf '%s\n' '--file--'
+cat file.txt
+",
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"
+name: patch-chain-trust
+cwd: {cwd}
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+harnesses:
+  headcli:
+    command: [sh, "{head}"]
+    prompt_via: stdin
+  tailcli:
+    command: [sh, "{tail}"]
+    prompt_via: stdin
+  consumercli:
+    command: [sh, "{consumer}"]
+    prompt_via: stdin
+tasks:
+  - {{id: head, harness: headcli, cwd: {cwd}, in: rewrite head}}
+  - {{id: tail, harness: tailcli, cwd: {cwd}, in: rewrite tail}}
+  - {{id: consumer, harness: consumercli, cwd: {cwd}, workspace: worktree, in: inspect, depends_on: [head, tail]}}
+"#,
+        cwd = dir.display(),
+        head = head_script.display(),
+        tail = tail_script.display(),
+        consumer = consumer_script.display(),
+    );
+    serde_yaml::from_str(&yaml).unwrap()
+}
+
+fn patch_chain_run(dir: &std::path::Path, flow: &Flow) -> (TrackedRun, std::sync::Arc<Emitter>) {
+    let plan = plan(flow).unwrap();
+    let out_dir = dir.join("run");
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    let state = RunState::new(
+        "patch-chain-trust".into(),
+        flow.name.clone(),
+        "patch-chain-trust.yml".into(),
+        Some(out_dir),
+        plan.levels.clone(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let em = Emitter::new(state);
+    (tr, std::sync::Arc::new(em))
+}
+
+#[tokio::test]
+async fn continue_rebuilds_a_v074_workspace_whose_record_outlived_its_preparation() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("legacy-record-trust"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = patch_chain_run(&dir, &flow);
+
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+    assert!(em.snapshot().nodes["consumer"].output.contains("TAIL-EDIT"));
+
+    // Damage the run exactly the way v0.7.4 left conflicted workspaces: the
+    // allocation-time `worktree.json` says "worktree", no post-dependency
+    // tree was ever written, and the checkout carries only the patches that
+    // applied before the conflict — here the first of the two mandatory
+    // ones.
+    let task_dir = tr.art.dirs.task_dir("consumer");
+    std::fs::remove_file(task_dir.join("post-deps.tree")).unwrap();
+    let worktree = tr.art.dirs.worktree_dir("consumer");
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-list", "--max-parents=0", "HEAD"])
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let base = base.trim();
+    assert!(std::process::Command::new("git")
+        .args(["reset", "--hard", base])
+        .current_dir(&worktree)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args(["clean", "-fdx"])
+        .current_dir(&worktree)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        worktree.join("file.txt"),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    )
+    .unwrap();
+
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("done node can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.ok();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "the uncorroborated record must not skip the mandatory patches — \
+         before the fix the continuation trusted it and finished with only \
+         the first of the two: {}",
+        node.output
+    );
+    assert!(
+        task_dir.join("post-deps.tree").exists(),
+        "the re-initialization re-applied the patches and rewrote the evidence"
+    );
+    let worktree = tr.art.dirs.worktree_dir("consumer").canonicalize().unwrap();
+    assert_eq!(
+        node.output.lines().next().unwrap_or_default(),
+        worktree.to_string_lossy(),
+        "the continuation still executes inside the isolated worktree: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn interrupted_repreparation_stamps_incomplete_before_touching_the_checkout() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("preparation-writeahead"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = patch_chain_run(&dir, &flow);
+
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+
+    // Clobber the checkout with a plain directory, so the re-initialization
+    // dies inside `prepare` itself — before any patch handling. Only the
+    // write-ahead stamp can record that the workspace is no longer prepared:
+    // nothing downstream of the failure rewrites the provenance.
+    let worktree = tr.art.dirs.worktree_dir("consumer");
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    std::fs::remove_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join("stray"), "not a checkout").unwrap();
+
+    let _ = tr.rerun(&em, "consumer").await;
+    assert_eq!(
+        em.snapshot().nodes["consumer"].status,
+        TaskStatus::Failed,
+        "the clobbered checkout fails the re-initialization"
+    );
+    let provenance: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tr.art.dirs.task_dir("consumer").join("worktree.json"))
+            .expect("the write-ahead stamp leaves a record"),
+    )
+    .unwrap();
+    assert_eq!(
+        provenance["mode"].as_str(),
+        Some("incomplete"),
+        "a preparation that dies before the patch stage must not leave the \
+         stale fully-prepared record behind"
+    );
+
+    // Clearing the debris lets the next continuation initialize a fresh
+    // worktree instead of erroring out behind a trusted-but-dead record.
+    std::fs::remove_dir_all(&worktree).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.ok();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "the recovered continuation carries both mandatory patches: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn autonomous_iteration_chains_worktree_delta_patches_without_conflicts() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-worktree"));
