@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 updated: 2026-12-18
 by: devin/swe-2.1-medium
 ---
@@ -22,4 +22,4 @@ by: devin/swe-2.1-medium
 
 **Verification:** `cargo fmt --check` clean; `cargo clippy --locked --all-targets -- -D warnings` clean; full `cargo test --locked` green (incl. the monotonic-lag regression and impossible-cursor HTTP cases); 12 web suites green (`store` 161 cases incl. five new regression blocks); `node --check web/*.js` clean.
 
-**Next step:** integration — merge order: `fix/pending-action-reason` (unloadable-run serde fix, off main) first, then this branch; then re-review by an independent reviewer, ideally in a zori run whose orchestration budget allows it.
+**Done:** merged into `main` and released as **v0.7.4** (`94ddc55`, tag `v0.7.4`) together with `fix/pending-action-reason` (5e3421b) — the escalation `reason`/`escalation_reason` duplicate-key fix with backward-compatible legacy decoding. The merge conflict was confined to the `src/state.rs` test module; both test suites kept, full gates green on the integration tree (462 lib + 8/9 ACP + 17 CLI + 12 web suites). Independent re-review not yet done; browser e2e still untested. Remaining P1 items from the workhorse analysis (tool_calls/stderr artifact offload, zori-owned scratch/build dirs, run retention/gc, container-per-task isolation) are not part of this thread.
