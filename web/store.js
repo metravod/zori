@@ -220,6 +220,7 @@ function mergeDetailResponse(prev, r) {
     stderr_len: r.stderr_len,
     _tail_len: tailLen,
     _rev: r.rev,
+    _instance: r.instance,
     _detail_loaded: true,
   };
 }
@@ -227,26 +228,42 @@ function mergeDetailResponse(prev, r) {
 const detailInflight = new Map(), detailFailed = new Map();
 function compactFor(runId, nodeId) {
   const snap = S.runId === runId ? S.snap : S.chat === runId ? S.chatSnap : null;
-  return { rev: snap?.rev, node: snap?.nodes?.[nodeId] || null };
+  return { rev: snap?.rev, instance: snap?.instance, node: snap?.nodes?.[nodeId] || null };
+}
+// Detail cursors belong to one stream instance: across a restart/reload the
+// revision counter and detail epochs restart, so cached byte offsets (and even
+// matching content versions, when the reload is lossless) cannot prove the
+// entry still lines up with the stream.
+function detailValidFor(existing, instance) {
+  if (!existing) return null;
+  if (instance != null && existing._instance != null && existing._instance !== instance) return null;
+  return existing;
 }
 function compactNodeFor(runId, nodeId) {
   return compactFor(runId, nodeId).node;
 }
 async function loadNodeDetail(runId, nodeId) {
-  const { rev: compactRev, node: compact } = compactFor(runId, nodeId);
+  const { rev: compactRev, instance, node: compact } = compactFor(runId, nodeId);
   const version = compact?.detail_version;
   const mainOrigin = S.runId === runId, chatOrigin = S.chat === runId;
   const mainGeneration = openGeneration, chatGen = chatGeneration;
   if (!version) return;
-  const key = detailKey(runId, nodeId), existing = S.details?.[key];
-  if (existing?.detail_version === version || detailInflight.get(key) === version) return;
+  const key = detailKey(runId, nodeId);
+  const existing = detailValidFor(S.details?.[key], instance);
+  if (existing?.detail_version === version || detailInflight.has(key)) return;
   if (existing?._rev != null && compactRev != null && existing._rev > compactRev) return;
   const failedAt = detailFailed.get(`${key}\0${version}`);
   if (failedAt && Date.now() - failedAt < 2000) return;
+  // One fetch per detail key at a time. If the compact frame moves ahead while
+  // a request is in flight, the continuation below fetches the missing suffix
+  // after it lands instead of stacking parallel full reads.
   detailInflight.set(key, version);
+  // Cursors are only sent for a same-instance entry; a cursorless request asks
+  // for the full detail and the response comes back with `reset`.
+  const sentCursors = !!(existing && existing.detail_epoch === compact.detail_epoch);
   try {
     const params = new URLSearchParams();
-    if (existing && existing.detail_epoch === compact.detail_epoch) {
+    if (sentCursors) {
       params.set('epoch', String(existing.detail_epoch));
       params.set('turns', String((existing.turns || []).length));
       params.set('tail', String(existing._tail_len || 0));
@@ -255,18 +272,41 @@ async function loadNodeDetail(runId, nodeId) {
     }
     const qs = params.size ? `?${params}` : '';
     const r = await api(`/api/runs/${enc(runId)}/nodes/${enc(nodeId)}/details${qs}`);
-    if (detailInflight.get(key) !== version) return;
     detailInflight.delete(key);
     detailFailed.delete(`${key}\0${version}`);
     // Detail responses are keyed by run, so they cannot render into another
     // run; still drop responses whose owner was switched away and back while
     // the request was in flight. Otherwise a stale large payload would be
     // reintroduced into the freshly cleared overlay cache (and could be older
-    // than the compact frame of the reopened run).
+    // than the compact frame of the reopened run). The drop must not strand
+    // the panel: if the same node is current again (A→B→A), nobody else will
+    // restart the load, so retrigger it here.
     const ownerCurrent = (mainOrigin && mainGeneration === openGeneration && S.runId === runId)
       || (chatOrigin && chatGen === chatGeneration && S.chat === runId);
-    if (!ownerCurrent) return;
-    const merged = mergeDetailResponse(S.details?.[key], r);
+    if (!ownerCurrent) {
+      ensureNodeDetail(runId, nodeId);
+      return;
+    }
+    const prev = detailValidFor(S.details?.[key], instance);
+    if (sentCursors && !r.reset && prev && Array.isArray(r.turn_lens)) {
+      // The suffix protocol can only grow the client's last turn. An ACP
+      // continuation appended to an earlier turn (after a human or watchdog
+      // entry) is invisible to it — detect the edit by comparing the frozen
+      // prefix lengths and restart from a cursorless full read.
+      const held = prev.turns || [];
+      let mismatch = false;
+      for (let i = 0; i < held.length - 1; i++) {
+        if (r.turn_lens[i] !== utf8len(held[i]?.text || '')) { mismatch = true; break; }
+      }
+      if (mismatch) {
+        const details = { ...S.details };
+        delete details[key];
+        set({ details });
+        loadNodeDetail(runId, nodeId);
+        return;
+      }
+    }
+    const merged = mergeDetailResponse(prev, r);
     set({ details: { ...S.details, [key]: merged } });
     const current = compactNodeFor(runId, nodeId);
     const currentRev = compactFor(runId, nodeId).rev;
@@ -292,9 +332,9 @@ async function loadNodeDetail(runId, nodeId) {
 }
 function ensureNodeDetail(runId, nodeId) {
   if (!runId || !nodeId) return;
-  const compact = compactNodeFor(runId, nodeId);
+  const { instance, node: compact } = compactFor(runId, nodeId);
   if (!compact?.detail_version) return;
-  const existing = S.details?.[detailKey(runId, nodeId)];
+  const existing = detailValidFor(S.details?.[detailKey(runId, nodeId)], instance);
   if (existing?.detail_version !== compact.detail_version) loadNodeDetail(runId, nodeId);
 }
 export function runNode(s = S, nodeId) {
@@ -306,9 +346,19 @@ export function plannerNode(s = S) {
   const base = s.chatSnap?.nodes?.chat;
   if (!base) return base;
   const detail = detailFor(s, s.chat, 'chat') || {};
-  const proposal = base.proposal_meta
+  let proposal = base.proposal_meta
     ? { ...(detail.proposal || {}), ...base.proposal_meta }
     : detail.proposal;
+  if (proposal && base.proposal_meta && detail.proposal?.spec
+    && detail.proposal.hash !== base.proposal_meta.hash) {
+    // The compact frame already carries the next proposal's metadata while the
+    // lazy detail still holds the previous spec. Merging them would let Place
+    // or Run apply the old graph under the new hash confirmation — the server
+    // hash guard cannot catch it because the hash itself matches. Without a
+    // spec the actions stay disabled until the matching detail lands.
+    const { spec, preview, ...metaOnly } = proposal;
+    proposal = metaOnly;
+  }
   return { ...detail, ...base, ...(proposal ? { proposal } : {}) };
 }
 

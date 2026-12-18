@@ -578,5 +578,198 @@ eq('pending orchestration actions are urgent', urgent(), 1);
   eq('planner state merges compact progress with lazily loaded chat detail', [plannerNode().progress.activity, plannerNode().turns[0].text, activePlannerProposal()?.hash], ['thinking', 'plan this', 'hp']);
 }
 
+
+// ── compact stream regression coverage (round-1 review findings) ───────────
+{
+  // Detail cursors are scoped to one stream instance: after a restart the same
+  // detail_epoch/version coincidence must not reuse them.
+  reset();
+  const compact = { v: 1, rev: 3, instance: 200, run_id: 'run-inst', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd1',
+    turns_count: 1, output_len: 3, stderr_len: 0,
+  } }, pending_actions: [] };
+  set({
+    runId: 'run-inst',
+    flow: { name: 'inst', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: compact,
+    details: { 'run-inst\0a': {
+      turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: 'out', stderr: '',
+      detail_epoch: 0, detail_version: 'dx', _tail_len: 3, output_len: 3, stderr_len: 0, _rev: 20, _instance: 100, _detail_loaded: true,
+    } },
+  });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify({ node: 'a', rev: 3, instance: 200, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 3, stderr_len: 0,
+      turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: 'out', stderr: '', messages: [] }));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('an entry from a previous stream instance refetches without cursors', paths.length >= 1 && !paths[0].includes('epoch='), true);
+    eq('the regressed revision counter does not block the reload', Object.values(S.details)[0]?.detail_version, 'd1');
+    eq('the reloaded detail is stamped with the new stream instance', Object.values(S.details)[0]?._instance, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  // An ACP append landing on an earlier turn (after a human/watchdog entry) is
+  // invisible to the suffix protocol: turn_lens exposes it and forces a full read.
+  reset();
+  set({
+    runId: 'run-lens',
+    flow: { name: 'lens', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: { v: 1, rev: 2, instance: 7, run_id: 'run-lens', nodes: { a: {
+      id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd2',
+      turns_count: 2, output_len: 3, stderr_len: 0,
+    } }, pending_actions: [] },
+    details: { 'run-lens\0a': {
+      turns: [{ role: 'agent', text: 'abc', ts: 1 }, { role: 'human', text: 'hi', ts: 2 }], output: 'out', stderr: '',
+      detail_epoch: 0, detail_version: 'd1', _tail_len: 2, output_len: 3, stderr_len: 0, _rev: 1, _instance: 7, _detail_loaded: true,
+    } },
+  });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  const responses = [
+    // Incremental response — but turn_lens reveals the frozen first turn grew
+    // (3 → 6 bytes) since the client cached it.
+    { node: 'a', rev: 2, instance: 7, detail_epoch: 0, detail_version: 'd2', reset: false, turn_count: 2, output_len: 3, stderr_len: 0,
+      turn_lens: [6, 2], turns_from: 2, turns: [], tail_turn: null, output_from: 3, output: '', stderr_from: 0, stderr: '', messages: [] },
+    // The cursorless refetch returns the complete transcript.
+    { node: 'a', rev: 2, instance: 7, detail_epoch: 0, detail_version: 'd2', reset: true, turn_count: 2, output_len: 3, stderr_len: 0,
+      turn_lens: [6, 2], turns: [{ role: 'agent', text: 'abcdef', ts: 1 }, { role: 'human', text: 'hi', ts: 2 }], output: 'out', stderr: '', messages: [] },
+  ];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify(responses.shift() || {}));
+  };
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('an edited earlier turn triggers a cursorless full refetch', paths.length, 2);
+    ok('the refetch carries no cursors', paths[1] && !paths[1].includes('epoch='));
+    eq('the full transcript replaces the partially overlaid one', nodes().find((n) => n.id === 'a').turns[0].text, 'abcdef');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  // While one detail request is in flight, newer compact versions must not
+  // stack parallel full reads; the continuation fetches only what is missing.
+  reset();
+  const compact = (rev, version) => ({ v: 1, rev, instance: 5, run_id: 'run-par', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version,
+    turns_count: 1, output_len: 3, stderr_len: 0,
+  } }, pending_actions: [] });
+  set({ runId: 'run-par', flow: { name: 'par', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] }, snap: compact(1, 'd1') });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  let resolveFirst;
+  globalThis.fetch = (path) => {
+    paths.push(path);
+    if (paths.length === 1) return new Promise((resolve) => { resolveFirst = resolve; });
+    return Promise.resolve(new Response(JSON.stringify({ node: 'a', rev: 3, instance: 5, detail_epoch: 0, detail_version: 'd3', reset: false, turn_count: 1, output_len: 3, stderr_len: 0,
+      turn_lens: [3], turns_from: 1, turns: [], tail_turn: { index: 0, text_append: '!', len: 4 }, output_from: 3, output: '', stderr_from: 0, stderr: '', messages: [] })));
+  };
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    await applySnapshot('run-par', compact(2, 'd2'));
+    await applySnapshot('run-par', compact(3, 'd3'));
+    await flush();
+    eq('newer revisions do not stack parallel detail reads while one is in flight', paths.length, 1);
+    resolveFirst(new Response(JSON.stringify({ node: 'a', rev: 1, instance: 5, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 3, stderr_len: 0,
+      turn_lens: [3], turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: 'out', stderr: '', messages: [] })));
+    await flush();
+    eq('the continuation catches up with exactly one incremental read', paths.length, 2);
+    ok('the continuation read carries append cursors', paths[1].includes('epoch='));
+    eq('the final overlay reflects the newest version', Object.values(S.details)[0]?.detail_version, 'd3');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  // A switched-away detail response whose owner returns (A→B→A) must not
+  // strand the panel: the dropped response re-triggers the load.
+  reset();
+  const originalFetch = globalThis.fetch, originalEventSource = globalThis.EventSource, originalRaf = globalThis.requestAnimationFrame;
+  const sources = [];
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = {}; sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
+  const detailPaths = [];
+  let resolveFirst;
+  let firstUsed = false;
+  globalThis.fetch = (path) => {
+    if (path.includes('/details')) {
+      detailPaths.push(path);
+      if (!firstUsed) {
+        firstUsed = true;
+        return new Promise((resolve) => { resolveFirst = resolve; });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ node: 'a', rev: 1, instance: 9, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 0, stderr_len: 0,
+        turn_lens: [3], turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: '', stderr: '', messages: [] })));
+    }
+    return Promise.resolve(new Response(JSON.stringify({ name: 'aba', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] })));
+  };
+  const frame = (run) => JSON.stringify({ v: 1, rev: 1, instance: 9, run_id: run, nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd1', turns_count: 1, output_len: 0, stderr_len: 0,
+  } }, pending_actions: [] });
+  // Frame batching waits 150 ms, so flushes here span a full batching window.
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 12)); };
+  try {
+    await openRun('run-aba');
+    sources[sources.length - 1].listeners.run({ data: frame('run-aba') });
+    await flush();
+    select('a');
+    await flush();
+    eq('the first detail read is in flight', detailPaths.length, 1);
+    await openRun('run-other');
+    await openRun('run-aba');
+    sources[sources.length - 1].listeners.run({ data: frame('run-aba') });
+    await flush();
+    eq('the stale in-flight read blocks a duplicate while pending', detailPaths.length, 1);
+    resolveFirst(new Response(JSON.stringify({ node: 'a', rev: 1, instance: 9, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 0, stderr_len: 0,
+      turn_lens: [3], turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: '', stderr: '', messages: [] })));
+    await flush();
+    eq('the dropped A→B→A response re-triggers the load instead of stranding the panel', detailPaths.length, 2);
+    await flush();
+    eq('the panel detail finally lands', nodes().find((n) => n.id === 'a')?.turns?.[0]?.text, 'abc');
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.EventSource = originalEventSource;
+    globalThis.requestAnimationFrame = originalRaf;
+  }
+}
+
+{
+  // The planner never combines the next proposal's compact hash with the
+  // previous proposal's lazy spec: the merged actions would apply the old
+  // graph under a matching new hash.
+  reset();
+  set({
+    chat: 'chat-hash',
+    chatSnap: { rev: 5, nodes: { chat: { id: 'chat', status: 'waiting', detail_epoch: 0, detail_version: 'hh2', proposal_meta: { hash: 'hp-new', status: 'proposed', valid: true, ts: 9 } } } },
+    details: { 'chat-hash\0chat': { turns: [], output: '', stderr: '', proposal: { hash: 'hp-old', status: 'proposed', valid: true, spec: { tasks: [{ id: 'x' }] }, preview: [{ id: 'x' }] }, detail_version: 'hh1', _detail_loaded: true } },
+  });
+  const mixed = plannerNode()?.proposal;
+  eq('a hash ahead of the lazy spec hides the stale spec', [mixed?.hash, mixed?.spec, mixed?.preview], ['hp-new', undefined, undefined]);
+  set({
+    details: { 'chat-hash\0chat': { turns: [], output: '', stderr: '', proposal: { hash: 'hp-new', status: 'proposed', valid: true, spec: { tasks: [{ id: 'x' }] } }, detail_version: 'hh2', _detail_loaded: true } },
+  });
+  eq('once the matching detail lands the spec is actionable again', plannerNode()?.proposal?.spec?.tasks?.length, 1);
+}
+
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`store: ${passed} cases passed`);

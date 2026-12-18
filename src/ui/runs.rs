@@ -194,9 +194,26 @@ pub(super) async fn ui_events(
     let token_active =
         move || agent_digest.is_none_or(|digest| token_store.is_digest_active(&digest));
     let shutdown = state.shutdown.clone();
-    let stream = async_stream::stream! {
+    let stream = futures_util::StreamExt::map(
+        compact_sse_stream(emitter, rx, current, token_active, shutdown),
+        |frame| frame.map(|frame| compact_event(&frame)),
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// Frame forwarding loop of one compact browser subscription. Factored out of
+/// the handler so tests can drive a receiver they deliberately starved into a
+/// lag before the first poll.
+pub(crate) fn compact_sse_stream(
+    emitter: crate::state::Emitter,
+    rx: broadcast::Receiver<std::sync::Arc<str>>,
+    current: std::sync::Arc<str>,
+    token_active: impl Fn() -> bool + Send + 'static,
+    shutdown: crate::runner::StopFlag,
+) -> impl Stream<Item = Result<std::sync::Arc<str>, Infallible>> {
+    async_stream::stream! {
         if token_active() {
-            yield Ok(compact_event(&current));
+            yield Ok(current);
             let mut rx = rx;
             let mut revocation_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -213,7 +230,7 @@ pub(super) async fn ui_events(
                             if !token_active() {
                                 break;
                             }
-                            yield Ok(compact_event(&frame));
+                            yield Ok(frame);
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             if !token_active() {
@@ -223,16 +240,22 @@ pub(super) async fn ui_events(
                             // client that missed revisions only needs the
                             // authoritative current one; this also guarantees
                             // that a terminal frame is not lost behind a lag.
+                            // Re-subscribe first: the old queue still holds
+                            // stale revisions that would otherwise be delivered
+                            // after the fresh snapshot (rev 34 followed by 19),
+                            // and subscribing before the read cannot skip a
+                            // newer frame — duplicates are harmless because
+                            // every frame is self-contained.
+                            rx = emitter.subscribe_compact();
                             let frame = emitter.compact_frame();
-                            yield Ok(compact_event(&frame));
+                            yield Ok(frame);
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
         }
-    };
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    }
 }
 
 /// One-shot compact state for compatibility checks and tests. The browser
@@ -305,10 +328,15 @@ pub(super) async fn node_details(
         }
         let tail_index = client_turns.checked_sub(1);
         if let Some(idx) = tail_index {
-            // `client_turns <= n.turns.len()` was checked above, so this index exists.
-            let turn = &n.turns[idx];
-            if client_tail > turn.text.len() || suffix_from(&turn.text, client_tail).is_none() {
-                reset = true;
+            // A stale cursor must degrade to a reset, never to a panic: the
+            // state lock is held here and a poisoned mutex takes the whole run
+            // offline. `client_turns > len` reaches this point because the
+            // reset flag above does not early-return.
+            match n.turns.get(idx) {
+                Some(turn)
+                    if client_tail <= turn.text.len()
+                        && suffix_from(&turn.text, client_tail).is_some() => {}
+                _ => reset = true,
             }
         }
 
@@ -353,6 +381,7 @@ pub(super) async fn node_details(
         Some(serde_json::json!({
             "node": node,
             "rev": st.rev,
+            "instance": m.emitter.stream_instance(),
             "harness": n.harness,
             "model": n.model,
             "status": n.status,
@@ -364,6 +393,10 @@ pub(super) async fn node_details(
             "output_version": compact["output_version"],
             "stderr_version": compact["stderr_version"],
             "turn_count": n.turns.len(),
+            // Per-turn byte lengths let the client detect an ACP append to an
+            // earlier turn (after a human/watchdog entry), which the suffix
+            // protocol cannot express: only the client's last turn can grow.
+            "turn_lens": n.turns.iter().map(|t| t.text.len()).collect::<Vec<_>>(),
             "output_len": n.output.len(),
             "stderr_len": n.stderr.len(),
             "reset": reset,

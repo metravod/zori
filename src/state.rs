@@ -1419,10 +1419,11 @@ pub(crate) fn compact_node_json(state: &RunState, node: &TaskNode) -> serde_json
 /// none of the append-only transcript/output payloads. `rev` identifies the
 /// authoritative state revision; per-node versions identify lazily loaded
 /// detail payloads.
-pub(crate) fn compact_state_json(state: &RunState) -> serde_json::Value {
+pub(crate) fn compact_state_json(state: &RunState, instance: u64) -> serde_json::Value {
     serde_json::json!({
         "v": 1,
         "rev": state.rev,
+        "instance": instance,
         "run_id": state.run_id,
         "flow_name": state.flow_name,
         "is_chat": state.is_chat,
@@ -1436,6 +1437,30 @@ pub(crate) fn compact_state_json(state: &RunState) -> serde_json::Value {
         "created_at": state.created_at,
         "updated_at": state.updated_at,
     })
+}
+
+/// Compact stream instance identifier. `rev` restarts whenever a run state is
+/// (re)loaded — process restart, but also any in-process emitter replacement —
+/// so revision numbers alone cannot order frames across those boundaries.
+/// Combining a process-boot stamp with a per-emitter serial gives every
+/// emitter a unique stream instance; browsers invalidate their detail cursors
+/// when it changes instead of trusting regressed revisions.
+fn next_stream_instance() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static BOOT: OnceLock<u64> = OnceLock::new();
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let boot = *BOOT.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        mix(nanos, u64::from(std::process::id()))
+    });
+    mix(
+        boot,
+        SERIAL.fetch_add(1, Ordering::SeqCst).saturating_add(1),
+    )
 }
 
 type QuestionSignature = (usize, bool, bool);
@@ -1481,6 +1506,7 @@ struct EmitterInner {
     compact_cache: Mutex<(u64, Arc<str>)>,
     compact_encodings: std::sync::atomic::AtomicU64,
     compact_pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stream_instance: u64,
 }
 
 fn compact_frame_inner(inner: &EmitterInner) -> Arc<str> {
@@ -1494,7 +1520,7 @@ fn compact_frame_inner(inner: &EmitterInner) -> Arc<str> {
     if cache.0 == state.rev && !cache.1.is_empty() {
         return cache.1.clone();
     }
-    let compact = compact_state_json(&state);
+    let compact = compact_state_json(&state, inner.stream_instance);
     let encoded: Arc<str> = serde_json::to_string(&compact)
         .unwrap_or_else(|_| "{}".to_owned())
         .into();
@@ -1587,6 +1613,7 @@ impl Emitter {
                 compact_cache: Mutex::new((u64::MAX, Arc::from(""))),
                 compact_encodings: std::sync::atomic::AtomicU64::new(0),
                 compact_pump: Mutex::new(None),
+                stream_instance: next_stream_instance(),
             }),
             event_handler: None,
         }
@@ -1642,6 +1669,12 @@ impl Emitter {
     /// The current compact UI frame, encoded at most once per revision on this run.
     pub(crate) fn compact_frame(&self) -> Arc<str> {
         compact_frame_inner(&self.inner)
+    }
+
+    /// Stream instance of this emitter: changes across restarts/reloads, so
+    /// browsers can invalidate detail cursors when revision numbers restart.
+    pub(crate) fn stream_instance(&self) -> u64 {
+        self.inner.stream_instance
     }
 
     /// Number of compact JSON encodings performed on this run. Frames are
@@ -2183,7 +2216,7 @@ mod tests {
                 ts: 7,
             });
         }
-        let compact = compact_state_json(&st);
+        let compact = compact_state_json(&st, 7);
         let encoded = serde_json::to_string(&compact).unwrap();
         assert!(!encoded.contains("transcript-secret"));
         assert!(!encoded.contains("output-secret"));
@@ -2216,7 +2249,7 @@ mod tests {
             text: "more".into(),
             ts: 2,
         });
-        let after = compact_state_json(&st);
+        let after = compact_state_json(&st, 7);
         assert_ne!(before, after["nodes"]["a"]["detail_version"]);
     }
 
@@ -2463,7 +2496,12 @@ mod tests {
         let legacy_sse_overhead = "event: state\ndata: ".len() + "\n\n".len();
         let compact_sse_overhead = "event: run\ndata: ".len() + "\n\n".len();
         let old_initial_per_subscriber = full_len + (full_len + legacy_sse_overhead);
-        let old_progress_per_subscriber = CHANGES * (full_len + legacy_sse_overhead);
+        // The counter inside every legacy frame grows from one digit to four
+        // over the run (2,493 extra bytes per subscriber at 1,200 changes), so
+        // the flat multiplication slightly underestimates the legacy cost.
+        let counter_growth: usize = (1..=CHANGES).map(|i| i.to_string().len() - 1).sum();
+        let old_progress_per_subscriber =
+            CHANGES * (full_len + legacy_sse_overhead) + counter_growth;
         let old_total_per_subscriber = old_initial_per_subscriber + old_progress_per_subscriber;
         let new_initial_per_subscriber = initial_len + compact_sse_overhead;
         let new_progress_per_subscriber = progress_body_bytes + count * compact_sse_overhead;

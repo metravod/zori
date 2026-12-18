@@ -2589,6 +2589,109 @@ fn test_http_agent() -> ureq::Agent {
 }
 
 #[tokio::test]
+async fn compact_sse_stream_recovers_monotonically_after_lag() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("compact-lag"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: compact-lag
+cwd: __CWD__
+tasks:
+  - {id: a, harness: echo, in: hi}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "a", TaskStatus::Done).await;
+    let emitter = m.emitter.clone();
+    // Subscribe before the initial frame — the same dance the handler does —
+    // then never poll the stream while revisions pile up: the capacity-16
+    // compact channel overflows and the first recv is a lag.
+    let rx = emitter.subscribe_compact();
+    let initial = emitter.compact_frame();
+    let initial_rev = serde_json::from_str::<serde_json::Value>(&initial).unwrap()["rev"]
+        .as_u64()
+        .unwrap();
+    let mut published = emitter.compact_encoding_count();
+    for i in 0..20u32 {
+        emitter.mutate(|st| {
+            let n = st.nodes.get_mut("a").unwrap();
+            // Urgent semantic flips skip the coalescing window, and waiting for
+            // the encoding counter keeps exactly one revision per frame.
+            n.status = if i % 2 == 0 {
+                TaskStatus::Running
+            } else {
+                TaskStatus::Done
+            };
+        });
+        let target = published + 1;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while emitter.compact_encoding_count() < target {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pump publishes one frame per urgent revision");
+        published = target;
+    }
+    let latest_rev = emitter.read(|st| st.rev);
+    assert!(
+        latest_rev >= initial_rev + 20,
+        "twenty revisions went out while the subscriber was starved"
+    );
+
+    // A nested scope drops the stream, its receiver and the extra emitter
+    // clone before the fixture teardown expects the persister to exit.
+    let revs = {
+        use futures_util::StreamExt;
+        let stream = super::runs::compact_sse_stream(
+            emitter.clone(),
+            rx,
+            initial,
+            || true,
+            crate::runner::StopFlag::default(),
+        );
+        tokio::pin!(stream);
+        let mut revs = Vec::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await
+        {
+            let frame = frame.unwrap();
+            revs.push(
+                serde_json::from_str::<serde_json::Value>(&frame).unwrap()["rev"]
+                    .as_u64()
+                    .unwrap(),
+            );
+            if revs.len() > 40 {
+                panic!("lag recovery kept producing frames: {revs:?}");
+            }
+        }
+        revs
+    };
+    drop(emitter);
+    assert_eq!(revs.first(), Some(&(initial_rev)), "initial frame first");
+    assert!(
+        revs.windows(2).all(|pair| pair[0] <= pair[1]),
+        "revisions are monotonic across the lag recovery: {revs:?}"
+    );
+    assert!(
+        !revs
+            .iter()
+            .skip(1)
+            .any(|rev| *rev < latest_rev && *rev > initial_rev),
+        "no stale queued revision may follow the resync frame: {revs:?} (latest {latest_rev})"
+    );
+    assert!(
+        revs.contains(&latest_rev),
+        "the resync delivers the authoritative current revision: {revs:?}"
+    );
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
+}
+
+#[tokio::test]
 async fn compact_ui_state_and_lazy_node_details_keep_heavy_payloads_scoped() {
     let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("compact-ui-http"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2778,6 +2881,72 @@ tasks:
     .await
     .unwrap();
 
+    // Stale cursors must degrade to a reset, never panic under the state lock:
+    // a poisoned mutex would take down every later read of this run. `turns`
+    // beyond the transcript end and a `tail` beyond the last turn both count.
+    for impossible in [
+        format!("epoch={detail_epoch}&turns=99&tail=0&output=4&stderr=3"),
+        format!("epoch={detail_epoch}&turns=2&tail=9999&output=4&stderr=3"),
+    ] {
+        tokio::task::spawn_blocking({
+            let base = base.clone();
+            let run = run.clone();
+            let impossible = impossible.clone();
+            let bearer = bearer.clone();
+            move || {
+                let agent = test_http_agent();
+                let mut resp = agent
+                    .get(&format!(
+                        "{base}/api/runs/{run}/nodes/a/details?{impossible}"
+                    ))
+                    .header("Authorization", &bearer)
+                    .call()
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                let detail: serde_json::Value =
+                    serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+                assert_eq!(
+                    detail["reset"], true,
+                    "impossible cursors reset: {impossible}"
+                );
+                assert_eq!(detail["turns"].as_array().unwrap().len(), 2);
+                assert_eq!(detail["output"], "out-++");
+                assert_eq!(
+                    detail["turn_lens"],
+                    serde_json::json!([2, 4]),
+                    "per-turn byte lengths ride every detail response"
+                );
+                assert!(
+                    detail["instance"].as_u64().unwrap() != 0,
+                    "detail responses carry the stream instance"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+    // The run still serves consistent state after the impossible-cursor
+    // requests above: the mutex was not poisoned by a panic.
+    let consistent = m.emitter.read(|st| st.nodes["a"].output.clone());
+    assert_eq!(consistent, "out-++");
+
+    // Compact frames and detail responses share one stream instance, and a
+    // re-created emitter (process restart or in-process reload) gets a fresh
+    // one so browsers can invalidate their cursors.
+    let frame_instance: u64 = serde_json::from_str::<serde_json::Value>(&m.emitter.compact_frame())
+        .unwrap()["instance"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(frame_instance, 0);
+    let detail_instance = m.emitter.stream_instance();
+    assert_eq!(frame_instance, detail_instance);
+    let reloaded = crate::state::Emitter::new(m.emitter.snapshot());
+    assert_ne!(
+        reloaded.stream_instance(),
+        detail_instance,
+        "a replacement emitter starts a new stream instance"
+    );
+
     tokio::task::spawn_blocking({
         let base = base.clone();
         let run = run.clone();
@@ -2889,7 +3058,7 @@ tasks:
     .await
     .unwrap();
     let full = m.emitter.snapshot();
-    let expected_compact = crate::state::compact_state_json(&full);
+    let expected_compact = crate::state::compact_state_json(&full, m.emitter.stream_instance());
     assert!(
         reconnected_compact["rev"].as_u64().unwrap() > first_compact["rev"].as_u64().unwrap(),
         "reconnect observes a newer revision"
