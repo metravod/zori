@@ -292,6 +292,13 @@ pub struct OutFile {
 /// Additional attempt facts. Optional fields preserve reads of existing runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AttemptDetails {
+    /// Per-task insertion order, assigned by `record_attempt` at write time.
+    /// `ended_at` is second-granular, so fast sequences (a failed preparation
+    /// and its successful recovery within one second) are genuinely
+    /// unordered without it — and ordering decides whether a workspace is
+    /// trusted or rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -487,10 +494,18 @@ impl ManifestStore {
         optional: bool,
         depends_on: &[String],
         nonce: &str,
-        record: AttemptRecord,
+        mut record: AttemptRecord,
     ) {
         let mut guard = self.inner.lock().unwrap();
         let entry = guard.tasks.entry(task_id.to_string()).or_default();
+        let next_seq = entry
+            .attempts
+            .values()
+            .filter_map(|attempt| attempt.details.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        record.details.seq = Some(next_seq);
         // Review (minor): refresh the summary on EVERY attempt, not just the
         // first. A rerun/steer that changed harness or model used to leave the
         // summary stamped with the original configuration forever; the entry

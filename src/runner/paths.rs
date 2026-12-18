@@ -215,34 +215,39 @@ impl RunArtifacts {
         let failed_preparation = |attempt: &artifacts::AttemptRecord| {
             attempt.status == "failed" && attempt.error.is_some() && !execution_evidence(attempt)
         };
+        // Ordering: sequenced attempts (everything this version writes) are
+        // exactly ordered by insertion, and always newer than sequence-less
+        // ones, which belong to older versions. Among sequence-less attempts
+        // only second-granular `ended_at` exists; a same-second tie there is
+        // genuinely unordered, so it prefers the execution — wrongly trusting
+        // a workspace wastes a run on missing patches, which a repair can
+        // fix, while wrongly distrusting one resets and cleans files no
+        // backup carries (the before-reset archive does not include ignored
+        // files). A tie can no longer occur once the attempts are written by
+        // this version.
+        let ordering_key = |attempt: &artifacts::AttemptRecord| match attempt.details.seq {
+            Some(seq) => (1u8, seq, 0u8),
+            None => (
+                0u8,
+                attempt.ended_at.unwrap_or_default(),
+                u8::from(execution_evidence(attempt)),
+            ),
+        };
         let latest_preparation_failed =
             self.manifest
                 .snapshot()
                 .tasks
                 .get(&task.id)
                 .is_some_and(|entry| {
-                    let mut latest_end = 0u64;
-                    let mut failed = false;
-                    for attempt in entry
+                    entry
                         .attempts
                         .values()
                         .filter(|attempt| attempt.ended_at.is_some())
                         .filter(|attempt| {
                             execution_evidence(attempt) || failed_preparation(attempt)
                         })
-                    {
-                        let end = attempt.ended_at.unwrap_or_default();
-                        if end > latest_end {
-                            latest_end = end;
-                            failed = failed_preparation(attempt);
-                        } else if end == latest_end {
-                            // Same-second ordering is unknowable; distrust wins,
-                            // because a reinitialization only ever discards a
-                            // workspace whose preparation is in doubt.
-                            failed = failed || failed_preparation(attempt);
-                        }
-                    }
-                    failed
+                        .max_by_key(|attempt| ordering_key(attempt))
+                        .is_some_and(failed_preparation)
                 });
         let preparation_incomplete = uncorroborated
             || latest_preparation_failed

@@ -6348,8 +6348,9 @@ fn patch_chain_fixture(dir: &std::path::Path) -> Flow {
         "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
     )
     .unwrap();
+    std::fs::write(dir.join(".gitignore"), "*.local\n").unwrap();
     assert!(std::process::Command::new("git")
-        .args(["add", "file.txt"])
+        .args(["add", "file.txt", ".gitignore"])
         .current_dir(dir)
         .status()
         .unwrap()
@@ -6725,6 +6726,77 @@ async fn continue_of_a_v074_run_rebuilds_the_workspace_when_the_last_preparation
         node.output.lines().next().unwrap_or_default(),
         worktree.to_string_lossy(),
         "the recovered continuation executes inside the isolated worktree: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn continue_after_a_same_second_failure_and_recovery_keeps_the_prepared_workspace() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("same-second-recovery"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = patch_chain_run(&dir, &flow);
+
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+
+    // A conflicted restart fails the preparation, then the upstream repair
+    // lets the very next continue recover the workspace. In this fast
+    // fixture the failure and the recovery land in the same second — the
+    // ordering must still prefer the recovery, because it is genuinely
+    // later, or the continue after it will reinitialize a healthy workspace.
+    std::fs::write(dir.join("conflict"), "").unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let _ = tr.rerun(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Failed);
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.ok();
+    assert_eq!(
+        em.snapshot().nodes["consumer"].status,
+        TaskStatus::Done,
+        "the recovery prepares the workspace again"
+    );
+
+    // An ignored file the worktree accumulates after a successful
+    // preparation — a local cache, a credentials stub, a build artifact — is
+    // invisible to every backup mechanism: `git clean -fdx` deletes it and
+    // the before-reset archive never carries it.
+    let worktree = tr.art.dirs.worktree_dir("consumer");
+    std::fs::write(worktree.join("cache.local"), "expensive local state\n").unwrap();
+
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("done node can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.ok();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("cache.local"))
+            .ok()
+            .as_deref(),
+        Some("expensive local state\n"),
+        "the stale same-second failure must not flip the recovered workspace \
+         into reinitialization — before the fix the continue reset and \
+         cleaned it away"
+    );
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "the reused workspace still carries both patches: {}",
         node.output
     );
     let _ = std::process::Command::new("git")

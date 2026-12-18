@@ -296,6 +296,40 @@ warning), `cargo test --locked` 486 lib + 8/9 ACP + 17 CLI, all 12 web
 suites (184 store cases — no web changes this round), `node --check`,
 `git diff --check`.
 
+
+Iteration v7 (round-6 finding) — fixed, one commit pending on top of the v6
+commit:
+
+- HIGH same-second data loss (`src/artifacts.rs`, `src/runner/paths.rs`,
+  `src/runner/run.rs`): v6's conservative tie-break treated a same-second
+  preparation failure as authoritative even when the recovery execution was
+  genuinely later — the next continue reinitialized the healthy workspace,
+  and `git clean -fdx` deleted ignored files no backup mechanism carries.
+  Fixed exactly along the reviewer's second hint (unambiguous attempt
+  ordering): `record_attempt` now stamps every record with a per-task
+  insertion sequence (`details.seq`, serde-optional). The trust ordering is
+  then exact for everything this version writes — insertion order, no ties.
+  Sequenced attempts always order after sequence-less legacy ones (correct:
+  they are written after the upgrade). Among sequence-less legacy attempts,
+  where a same-second tie is genuinely unordered, the tie now prefers the
+  execution — the error direction that destroys nothing: wrongly trusting a
+  workspace wastes a run on missing patches (repairable), wrongly
+  distrusting one wipes files irreversibly.
+- Regression `continue_after_a_same_second_failure_and_recovery_keeps_the_prepared_workspace`
+  — verified to FAIL on pre-fix code: conflicted restart → same-second
+  recovery → planted `cache.local` (gitignored, invisible to the before-reset
+  archive) → the pre-fix continue deleted it (`left: None`), the fixed one
+  reuses the workspace and the file survives with both patches intact. The
+  shared `patch_chain_fixture` now commits a `.gitignore` (`*.local`) at base.
+- The five `AttemptDetails` construction sites in `run.rs` that enumerate
+  every field gained `..Default::default()`; `record_attempt` owns the seq
+  assignment under the manifest lock, so callers never set it.
+
+Gates: fmt, clippy green (only the pre-existing tower-http manifest
+warning), `cargo test --locked` 487 lib + 8/9 ACP + 17 CLI, all 12 web
+suites (184 store cases — no web changes this round), `node --check`,
+`git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent

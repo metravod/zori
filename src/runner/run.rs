@@ -2531,6 +2531,7 @@ impl TrackedRun {
                             queued_at,
                             verdict: Some(workspace_error_verdict(&error).into()),
                             process: None,
+                            ..Default::default()
                         },
                     },
                 );
@@ -2774,6 +2775,7 @@ impl TrackedRun {
                         queued_at,
                         verdict: Some(verdict_label(&verdict).into()),
                         process: None,
+                        ..Default::default()
                     },
                     runtime: Some(artifacts::AttemptRuntime::current()),
                 },
@@ -3121,6 +3123,7 @@ Continue the task from this exchange and the work already in this directory.",
                         queued_at,
                         verdict: Some("stopped".into()),
                         process: None,
+                        ..Default::default()
                     },
                     runtime: Some(artifacts::AttemptRuntime::current()),
                 },
@@ -3305,6 +3308,7 @@ Continue the task from this exchange and the work already in this directory.",
                             queued_at,
                             verdict: Some("driver-error".into()),
                             process: None,
+                            ..Default::default()
                         },
                         runtime: Some(artifacts::AttemptRuntime::current()),
                     },
@@ -3619,6 +3623,7 @@ Continue the task from this exchange and the work already in this directory.",
                     queued_at,
                     verdict: Some(verdict_label(&verdict).into()),
                     process: out.process,
+                    ..Default::default()
                 },
                 runtime: Some(artifacts::AttemptRuntime::current()),
             },
