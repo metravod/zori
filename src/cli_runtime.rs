@@ -656,6 +656,7 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
         acp_session_costs: BTreeMap::new(),
         created_at: 0,
         updated_at: 0,
+        rev: 0,
     };
     state.recompute_status();
     state

@@ -2241,25 +2241,33 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let mut updates = em.subscribe();
+    let saw_retry_queue = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let monitor = {
+        let em = em.clone();
+        let saw_retry_queue = saw_retry_queue.clone();
+        tokio::spawn(async move {
+            while let Ok(_notice) = updates.recv().await {
+                let snapshot = em.snapshot();
+                let node = &snapshot.nodes["a"];
+                if node.status == TaskStatus::Queued && node.attempts.len() == 1 {
+                    saw_retry_queue.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(node.started_at, None);
+                }
+                if node.status.is_terminal() {
+                    assert_eq!(
+                        node.attempts.len(),
+                        2,
+                        "the first verdict cannot settle the node"
+                    );
+                } else {
+                    assert_eq!(node.finished_at, None);
+                }
+            }
+        })
+    };
     tr.run_all(&em).await;
-    let mut saw_retry_queue = false;
-    while let Ok(snapshot) = updates.try_recv() {
-        let node = &snapshot.nodes["a"];
-        if node.status == TaskStatus::Queued && node.attempts.len() == 1 {
-            saw_retry_queue = true;
-            assert_eq!(node.started_at, None);
-        }
-        if node.status.is_terminal() {
-            assert_eq!(
-                node.attempts.len(),
-                2,
-                "the first verdict cannot settle the node"
-            );
-        } else {
-            assert_eq!(node.finished_at, None);
-        }
-    }
-    assert!(saw_retry_queue);
+    monitor.abort();
+    assert!(saw_retry_queue.load(std::sync::atomic::Ordering::SeqCst));
 
     let s = em.snapshot();
     assert_eq!(s.nodes["a"].status, TaskStatus::Failed);

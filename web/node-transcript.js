@@ -60,11 +60,12 @@ export const atBottom = ({ scrollHeight, scrollTop, clientHeight }) => scrollHei
 // Header figures. The size is the output, or what has streamed so far while
 // the node is live — the figure the canvas card shows.
 export function nodeMetrics(n) {
+  const bytes = n.output?.length || n.output_len || n.progress?.bytes || 0;
   return {
     elapsed: dur(runSecs(n)),
-    turns: (n.turns || []).length,
-    size: size(n.output?.length || n.progress?.bytes || 0),
-    attempts: (n.attempts || []).length,
+    turns: n.turns?.length ?? n.turns_count ?? 0,
+    size: size(bytes),
+    attempts: n.attempts?.length ?? n.attempts_count ?? 0,
   };
 }
 
@@ -72,7 +73,7 @@ export function nodeMetrics(n) {
 // resumes alike — so the header keeps the plain count; the tooltip adds the
 // watchdog's from-scratch retry budget (task over flow, default 1).
 export function attemptNote(n, flow) {
-  const k = (n.attempts || []).length;
+  const k = n.attempts?.length ?? n.attempts_count ?? 0;
   if (k < 2) return null;
   const retry = n.task?.watchdog?.retry ?? flow?.watchdog?.retry ?? RETRY_DEFAULT;
   return { text: `${k} attempts`, title: `${k} attempts so far, session resumes included · watchdog retry budget ${retry}` };

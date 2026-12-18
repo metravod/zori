@@ -1,7 +1,7 @@
 import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
-  useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, stopRun, approveAction, rejectAction } from './store.js';
+  useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, plannerNode, stopRun, approveAction, rejectAction } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { isBatchAction, batchActionView } from './store.js';
 import { nearestOut, freeSpot } from './graph.js';
@@ -296,12 +296,12 @@ export function Fleet({ s }) {
 
 // ── left: Artifacts ────────────────────────────────────────────────────────
 export function Artifacts({ s }) {
-  const ns = Object.values(s.snap?.nodes || {}).filter((n) => n.output);
+  const ns = Object.values(s.snap?.nodes || {}).filter((n) => (n.output_len ?? n.output?.length ?? 0) > 0);
   return html`<${Head} title="Artifacts" />
     ${s.snap?.out_dir && html`<div class="pad"><div class="row-s path" title="click to copy" onClick=${() => { navigator.clipboard?.writeText(s.snap.out_dir); toast('Run dir copied'); }}>${s.snap.out_dir}</div></div>`}
     <div class="list">${ns.map((n) => html`<div class="row" onClick=${() => focusNode(n.id)}>
       <div class="row-t"><${Icon} n="artifacts" s=${13} /> ${n.id}</div>
-      <div class="row-s">${size(n.output.length)} · ${firstLine(n.output).slice(0, 60)}</div></div>`)}
+      <div class="row-s">${size(n.output_len ?? n.output?.length ?? 0)} · ${firstLine(n.output || n.output_preview).slice(0, 60)}</div></div>`)}
       ${!ns.length && html`<div class="empty">${s.runId ? 'no outputs yet' : 'open a run to see its outputs'}</div>`}</div>`;
 }
 
@@ -519,7 +519,10 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onO
   const bodyRef = useRef();
   // The transcript follows its end; the other tabs open at their top.
   const progress = n?.status === 'running' ? n.progress : null;
-  const signature = [n?.turns?.length, n?.status, n?.stderr?.length, progress?.bytes, progress?.activity].join(':');
+  const turnCount = n?.turns?.length ?? n?.turns_count ?? 0;
+  const stderrLen = n?.stderr?.length ?? n?.stderr_len ?? 0;
+  const detailsPending = !!n?.detail_version && !n?._detail_loaded;
+  const signature = [turnCount, n?.status, stderrLen, progress?.bytes, progress?.activity, n?.detail_version].join(':');
   const [away, tail] = useFollowTail(bodyRef, [id, tab, signature]);
   if (!n) return html`<${Head} title="Node"><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="empty big">Select a card on the canvas.</div>`;
   const ids = nodes(s).map((x) => x.id), i = ids.indexOf(id);
@@ -555,15 +558,19 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onO
       ${note && html`<span title=${note.title}>${note.text}</span>`}</div>
     <${Provenance} n=${n} />
     <${VerdictBox} n=${n} />
-    <${NodeMessages} n=${n} messages=${s.snap?.messages} />
+    <${NodeMessages} n=${n} messages=${n.messages || s.snap?.messages} />
     <div class="tabs">${(phone ? ['Transcript', 'Output', 'Brief'] : ['Transcript', 'Brief', 'Output']).map((t) => html`<button class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${t}</button>`)}</div>
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
     ${tab === 'Transcript' && n.task?.view === 'derby' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenDerby(id)}><${Icon} n="derby" /> Open derby</button></div>`}
     <div class="np-scroll">
       <div class=${'np-body' + (tab === 'Transcript' ? ' np-log' : '')} ref=${bodyRef} onScroll=${tail.onScroll}>
-        ${tab === 'Transcript' && html`<${Transcript} n=${n} compact=${phone} failActions=${phone ? null : html`<${RerunMenu} n=${n} split />`} />`}
+        ${tab === 'Transcript' && (detailsPending
+          ? html`<div class="empty" role="status">Loading transcript…</div>`
+          : html`<${Transcript} n=${n} compact=${phone} failActions=${phone ? null : html`<${RerunMenu} n=${n} split />`} />`)}
         ${tab === 'Brief' && html`<${Brief} key=${n.id + ":" + n.draft} n=${n} />`}
-        ${tab === 'Output' && (n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
+        ${tab === 'Output' && (detailsPending
+          ? html`<div class="empty" role="status">Loading output…</div>`
+          : n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
       </div>
       ${away && html`<button class="np-jump" onClick=${tail.jump}>↓ new output</button>`}
     </div>
@@ -694,17 +701,18 @@ export function Planner({ s, onPlaceProposal = applyProposal, onOpenRun = openRu
   const picks = s.fleet.filter((f) => f.model && agents.some((a) => a.id === f.harness));
   const pick = picks.find((f) => f.harness === s.plannerPick?.harness && f.model === s.plannerPick?.model) || picks[0];
   const ref = useRef();
-  const node = s.chatSnap?.nodes?.chat;
+  const node = plannerNode(s);
   const p = node?.proposal, active = activePlannerProposal(s);
   const chatTitle = node?.turns?.find((t) => t.role === 'human')?.text.trim().replace(/\s+/g, ' ').slice(0, 48) || s.chat;
   const { entries, cardTurn } = useMemo(() => plannerTranscript(node?.turns, p), [node?.turns, p]);
   const progress = plannerProgress[node?.status];
-  const busy = sending || !!progress || (!!s.chat && !node);
+  const detailsPending = !!node?.detail_version && !node?._detail_loaded;
+  const busy = sending || !!progress || (!!s.chat && (!node || detailsPending));
   const canSend = !busy && (s.chat || pick) && !!v.trim();
   const canRepair = !busy && (node?.status === 'waiting' || (!!node?.session && ['done', 'stopped'].includes(node.status)));
   useEffect(() => {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [s.chat, node?.turns?.length, node?.status, p?.hash, p?.turn, p?.status, p?.run_id]);
+  }, [s.chat, node?.turns?.length ?? node?.turns_count, node?.status, p?.hash, p?.turn, p?.status, p?.run_id]);
 
   const send = async () => {
     if (!canSend) return;
@@ -747,7 +755,7 @@ export function Planner({ s, onPlaceProposal = applyProposal, onOpenRun = openRu
     </div>
     <div class="np-body planner-log" ref=${ref}>
       ${!s.chat && html`<div class="empty">Describe a task or ask about the current run.</div>`}
-      ${s.chat && !node && html`<div class="empty" role="status">Loading chat…</div>`}
+      ${s.chat && (!node || detailsPending) && html`<div class="empty" role="status">Loading chat…</div>`}
       ${entries.map((turn) => html`<div class="planner-entry" key=${turn.i}>
         <${PlannerTurn} turn=${turn} model=${node.model} />
         ${turn.i === cardTurn ? card : (turn.hasFlow || turn.incomplete) && html`<div class="prop prop-note row-in">
@@ -825,7 +833,7 @@ export function InboxList({ s }) {
     ${a.kind === 'question' && html`<div class="ib-t"><${Icon} n="user" s=${14} /> <b>${a.node.id}</b> asks: ${a.q.text}</div>
       ${a.q.options?.length > 0 && html`<div class="opts">${a.q.options.map((o) => html`<button class="chip btn-chip" onClick=${(e) => { e.stopPropagation(); answer(a.node.id, o, a.q.id); }}>${o}</button>`)}</div>`}<${Reply} n=${a.node} q=${a.q} />`}
     ${a.kind === 'failed' && html`<div class="ib-t"><${Icon} n="x" s=${14} /> <b>${a.node.id}</b> failed${a.node.exit_code != null ? ` · exit ${a.node.exit_code}` : ''}${a.node.optional ? html` <span class="dim">(optional)</span>` : ''}</div>
-      <div class="dim clip">${firstLine(a.node.stderr)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}
+      <div class="dim clip">${firstLine(a.node.stderr || a.node.stderr_preview)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}
     ${a.kind === 'stale' && html`<div class="ib-t"><${Icon} n="clock" s=${14} /> ${a.nodes.map((n) => n.id).join(', ')} ${a.nodes.length > 1 ? 'are' : 'is'} stale</div>
       <div class="row-in"><button class="btn" onClick=${(e) => { e.stopPropagation(); rerunStale(); }}>Rerun stale</button></div>`}
   </div>`)}</div>`;

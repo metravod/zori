@@ -8,8 +8,8 @@ pub(super) struct ManagedRun {
 }
 
 /// A flush request to a run's persistence writer. The writer drains every
-/// snapshot already queued in its broadcast receiver before acknowledging, so
-/// shutdown can persist the final interrupted state deterministically instead
+/// revision notice already queued in its broadcast receiver before acknowledging,
+/// so shutdown can persist the final interrupted state deterministically instead
 /// of racing the asynchronous writer.
 #[derive(Clone)]
 pub(super) struct PersisterHandle {

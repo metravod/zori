@@ -917,6 +917,7 @@ impl TrackedRun {
             n.session = None;
             n.compare = None;
             n.derby = None;
+            n.detail_epoch = n.detail_epoch.saturating_add(1);
             if transcript_reset {
                 n.turns.clear();
             }
@@ -978,8 +979,10 @@ impl TrackedRun {
                     }
                     if let Err(e) = claim_node(emitter, &id, NodeAction::Rerun) {
                         emitter.mutate(|st| {
-                            st.nodes.get_mut(&id).expect("stale node").stderr =
-                                format!("rerun-stale held back: {e}");
+                            st.nodes
+                                .get_mut(&id)
+                                .expect("stale node")
+                                .replace_stderr(format!("rerun-stale held back: {e}"));
                         });
                         continue;
                     }
@@ -1061,20 +1064,28 @@ impl TrackedRun {
                     q.closed = true;
                 }
                 if let Some(error) = error {
+                    let workspace_fallback = n
+                        .metrics
+                        .as_ref()
+                        .and_then(|metrics| metrics.workspace_fallback.clone());
+                    crate::state::TaskNode::replace_detail_text(
+                        &mut n.stderr,
+                        paths::workspace_stderr(
+                            format!("driver error: {error:#}"),
+                            workspace_fallback.as_deref(),
+                        ),
+                        &mut n.detail_epoch,
+                    );
                     let metrics = n.metrics_mut();
                     metrics.verdict = Some(workspace_error_verdict(error).into());
-                    n.stderr = paths::workspace_stderr(
-                        format!("driver error: {error:#}"),
-                        metrics.workspace_fallback.as_deref(),
-                    );
                 } else if status == TaskStatus::Stopped {
                     // Name the real cause — an operator stop or a supervisor
                     // shutdown — and keep whatever the child already printed.
                     let reason = self.stop_reason();
                     if n.stderr.is_empty() {
-                        n.stderr = reason.into();
+                        n.replace_stderr(reason.into());
                     } else if !n.stderr.starts_with(reason) {
-                        n.stderr = format!("{reason}\n{}", n.stderr);
+                        n.replace_stderr(format!("{reason}\n{}", n.stderr));
                     }
                 }
                 let detail = match status {
@@ -1994,7 +2005,7 @@ impl TrackedRun {
                     n.ask = Some(format!("ASK: {}", q.text));
                     let expired = timeout_secs > 0
                         && deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
-                    n.stderr = if self.operator_input_closed.load(Ordering::Relaxed) {
+                    let stderr = if self.operator_input_closed.load(Ordering::Relaxed) {
                         "watchdog: operator input closed before an answer".into()
                     } else if expired {
                         timed_out = true;
@@ -2002,6 +2013,11 @@ impl TrackedRun {
                     } else {
                         return;
                     };
+                    crate::state::TaskNode::replace_detail_text(
+                        &mut n.stderr,
+                        stderr,
+                        &mut n.detail_epoch,
+                    );
                     failed = true;
                 } else {
                     response = Some(if open.len() == 1 && !open[0].inline {
@@ -2413,8 +2429,8 @@ impl TrackedRun {
                         text: reply.clone(),
                         ts: now_secs(),
                     });
-                    n.output = reply.clone();
-                    n.stderr = stderr;
+                    n.replace_output(reply.clone());
+                    n.replace_stderr(stderr);
                     let metrics = n.metrics_mut();
                     metrics.retries += u32::from(is_retry);
                     metrics.asks = metrics.asks.saturating_add(unattended_asks);
@@ -3253,6 +3269,9 @@ Continue the task from this exchange and the work already in this directory.",
                 }
                 if streamed_turn {
                     if let Some(last) = n.turns.iter_mut().rev().find(|t| t.role == Role::Agent) {
+                        if !agent_reply.starts_with(last.text.as_str()) {
+                            n.detail_epoch = n.detail_epoch.saturating_add(1);
+                        }
                         last.text = agent_reply.clone();
                     } else {
                         n.turns.push(crate::state::Turn {
@@ -3273,8 +3292,8 @@ Continue the task from this exchange and the work already in this directory.",
                         text: format!("[watchdog] Final answer accepted. OpenCode reported after the step finished: {warning}"),
                         ts: now_secs() });
                 }
-                n.output = agent_reply.clone();
-                n.stderr = stderr_final.clone();
+                n.replace_output(agent_reply.clone());
+                n.replace_stderr(stderr_final.clone());
                 n.exit_code = out.exit_code;
                 let metrics = n.metrics_mut();
                 metrics.retries += u32::from(is_retry);

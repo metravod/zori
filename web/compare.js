@@ -1,5 +1,5 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
-import { S, set, closeAnalysis, fetchCompare, sendAnalysisMessage } from './store.js';
+import { S, set, closeAnalysis, fetchCompare, sendAnalysisMessage, runNode } from './store.js';
 import { canSteerNode, Transcript } from './panels.js';
 import { phoneBack, pushPhone } from './phone.js';
 import { Icon, dur, liveNode, runSecs } from './icons.js';
@@ -57,7 +57,7 @@ export function askText({ quote, source, question, output = !/ (analysis|chat)$/
 export function metricsLine(source, live) {
   const { secs, turns, attempts } = source.metrics;
   const time = live?.started_at != null || live?.attempts?.length ? runSecs(live) : secs;
-  const t = live?.turns?.length ?? turns, a = live?.attempts?.length ?? attempts;
+  const t = live?.turns?.length ?? live?.turns_count ?? turns, a = live?.attempts?.length ?? attempts;
   return `${dur(time)} · ${t} turn${t === 1 ? '' : 's'} · ${a} attempt${a === 1 ? '' : 's'}`;
 }
 
@@ -136,7 +136,7 @@ function Composer({ n, chat, toggle, root, phone }) {
   const selection = useAskSelection(root);
   const parked = n.questions?.find((q) => !q.closed && q.answer == null);
   const enabled = canSteerNode(n, parked);
-  const turns = n.turns?.length || 0;
+  const turns = n.turns?.length ?? n.turns_count ?? 0;
   useEffect(() => { if (transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight; }, [chat, turns]);
   const send = async () => {
     if (!enabled || !question.trim() || sending.current) return;
@@ -175,7 +175,7 @@ function Composer({ n, chat, toggle, root, phone }) {
 }
 
 export function Analysis({ s, phone = false }) {
-  const a = s.analysis, report = s.analysisData, n = s.snap?.nodes?.[a.node];
+  const a = s.analysis, report = s.analysisData, n = runNode(s, a.node);
   const root = useRef();
   const change = (patch) => set({ analysis: { ...S.analysis, ...patch } });
   const back = phone ? phoneBack : closeAnalysis;
@@ -187,7 +187,7 @@ export function Analysis({ s, phone = false }) {
   useEffect(() => {
     if (n) fetchCompare(a.node);
     else closeAnalysis();
-  }, [s.runId, a.node, n?.status, n?.turns?.length, n?.compare?.turn]);
+  }, [s.runId, a.node, n?.status, n?.turns?.length ?? n?.turns_count, n?.compare?.turn]);
   const idea = a.view === 'idea' && report?.ideas.find((item) => item.id === a.idea);
   const source = a.view === 'report' && report?.sources.find((src) => src.id === a.report);
   const selectIdea = (id) => {

@@ -1,5 +1,5 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
-import { S, set, useNow, closeDerby,fetchDerby, fetchPatch, openDerbyCompare, focusNode } from './store.js';
+import { S, set, useNow, closeDerby, fetchDerby, fetchPatch, openDerbyCompare, focusNode, runNode } from './store.js';
 import { segments } from './compare.js';
 import { phoneBack, pushPhone, openPhoneNode } from './phone.js';
 import { Icon, STATUS, nowSecs, clock, runSecs } from './icons.js';
@@ -686,7 +686,7 @@ function Timeline({ s, report, phone }) {
 }
 
 export function Derby({ s, phone = false }) {
-  const d = s.derby, n = s.snap?.nodes?.[d.node];
+  const d = s.derby, n = runNode(s, d.node);
   const root = useRef();
   const change = (patch) => S.derby && set({ derby: { ...S.derby, ...patch } });
   const back = () => {
@@ -699,7 +699,7 @@ export function Derby({ s, phone = false }) {
   useEffect(() => {
     if (n) fetchDerby(d.node);
     else if (s.snap) closeDerby();
-  }, [s.runId, d.node, n?.status, n?.turns?.length, n?.derby?.turn]);
+  }, [s.runId, d.node, n?.status, n?.turns?.length ?? n?.turns_count, n?.derby?.turn]);
   const report = useMemo(() => normalizeReport(s.derbyData), [s.derbyData]);
   const tab = DERBY_TABS.some(([key]) => key === d.tab) ? d.tab : 'overview';
   const jump = ({ arm, file, lines }) => {

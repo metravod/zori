@@ -906,6 +906,26 @@ sleep 5
         stop_epoch: Arc::new(AtomicU64::new(0)),
         shutdown: StopFlag::default(),
     };
+    let saw_line = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_counters = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let monitor = {
+        let emitter = emitter.clone();
+        let saw_line = saw_line.clone();
+        let saw_counters = saw_counters.clone();
+        tokio::spawn(async move {
+            while let Ok(_notice) = rx.recv().await {
+                let snap = emitter.snapshot();
+                if let Some(n) = snap.nodes.get("live") {
+                    if n.progress.activity == "edit web/panels.js" {
+                        saw_line.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if n.progress.bytes == 16 && n.progress.lines == 3 {
+                        saw_counters.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        })
+    };
     let out = tokio::time::timeout(
         Duration::from_secs(30),
         spawn_captured(
@@ -933,18 +953,14 @@ sleep 5
     );
 
     // The live tick (3 s) ran before the child exited (5 s): one of the
-    // broadcast snapshots must carry the session view.
-    let mut saw_line = false;
-    let mut saw_counters = false;
-    while let Ok(snap) = rx.try_recv() {
-        if let Some(n) = snap.nodes.get("live") {
-            saw_line |= n.progress.activity == "edit web/panels.js";
-            saw_counters |= n.progress.bytes == 16 && n.progress.lines == 3;
-        }
-    }
-    assert!(saw_line, "no snapshot carried the coddy activity line");
+    // revision notices must have observed the session view.
+    monitor.abort();
     assert!(
-        saw_counters,
+        saw_line.load(std::sync::atomic::Ordering::SeqCst),
+        "no snapshot carried the coddy activity line"
+    );
+    assert!(
+        saw_counters.load(std::sync::atomic::Ordering::SeqCst),
         "no snapshot carried the coddy transcript counters (bytes/lines)"
     );
     // The quiet final push must not wipe the line the card already shows.

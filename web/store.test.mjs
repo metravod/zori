@@ -1,4 +1,4 @@
-import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode } from './store.js';
+import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll } from './panels.js';
 
@@ -8,7 +8,7 @@ const eq = (name, a, b) => ok(name, JSON.stringify(a) === JSON.stringify(b), `\n
 
 const reset = () => set({
   runId: null, snap: null, flow: { name: 'x', tasks: [] }, pos: {}, drafts: {},
-  settings: { default_cwd: '/tmp/A' }, chat: null, chatSnap: null, sel: [], right: null, toast: null,
+  settings: { default_cwd: '/tmp/A' }, chat: null, chatSnap: null, sel: [], right: null, toast: null, details: {},
 });
 
 reset();
@@ -347,6 +347,214 @@ eq('pending orchestration actions are urgent', urgent(), 1);
   eq('draft node with planner husky is detected', hasPlannerNode(), true);
   set({ flow: { name: 'x', tasks: [] }, drafts: { d2: { id: 'd2', harness: 'codex', skills: ['zori-subplanner'], x: 0, y: 0 } } });
   eq('draft node with zori-subplanner skill is detected', hasPlannerNode(), true);
+}
+
+
+// ── compact run stream and lazy node details ───────────────────────────────
+{
+  reset();
+  const originalFetch = globalThis.fetch, originalEventSource = globalThis.EventSource, originalRaf = globalThis.requestAnimationFrame;
+  const opened = [], fetches = [], sources = [];
+  class MockEventSource {
+    constructor(url) { this.url = url; this.listeners = {}; this.closed = false; opened.push(url); sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  }
+  globalThis.EventSource = MockEventSource;
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
+  globalThis.fetch = async (path) => {
+    fetches.push(path);
+    return new Response(JSON.stringify({ name: 'compact', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] }));
+  };
+  try {
+    await openRun('run-a');
+    eq('opening a run subscribes to the compact UI stream', opened, ['/api/runs/run-a/ui-events']);
+    eq('opening a run no longer fetches the full state copy', fetches, ['/api/runs/run-a/flow']);
+    sources[0].listeners.run({ data: JSON.stringify({ v: 1, rev: 1, run_id: 'run-a', nodes: { a: { id: 'a', status: 'running', questions: [], depends_on: [], detail_version: 'd1' } }, pending_actions: [] }) });
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    eq('the first compact SSE frame becomes the initial synchronization', S.snap?.rev, 1);
+
+    const staleA = sources[0];
+    await openRun('run-b');
+    const firstB = sources[1];
+    await openRun('run-a');
+    staleA.listeners.run({ data: JSON.stringify({ v: 1, rev: 9, run_id: 'run-a', nodes: {}, pending_actions: [] }) });
+    firstB.listeners.run({ data: JSON.stringify({ v: 1, rev: 9, run_id: 'run-b', nodes: {}, pending_actions: [] }) });
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    eq('stale A→B→A stream events cannot overwrite the reopened run', S.snap?.rev, undefined);
+    ok('the first A stream was closed on switching', staleA.closed);
+    ok('the B stream was closed on switching back', firstB.closed);
+    sources[2].listeners.run({ data: JSON.stringify({ v: 1, rev: 2, run_id: 'run-a', nodes: { a: { id: 'a', status: 'done', questions: [], depends_on: [], detail_version: 'd2' } }, pending_actions: [] }) });
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    eq('the newest A stream still applies after A→B→A switching', [S.runId, S.snap?.rev, S.snap?.nodes?.a?.status], ['run-a', 2, 'done']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.EventSource = originalEventSource;
+    globalThis.requestAnimationFrame = originalRaf;
+  }
+}
+
+{
+  reset();
+  const compact = (version, extra = {}) => ({ v: 1, rev: version === 'd1' ? 1 : 2, run_id: 'run-detail', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version,
+    turns_count: 2, output_len: version === 'd1' ? 6 : 8, stderr_len: 3, ...extra,
+  } }, pending_actions: [] });
+  set({
+    runId: 'run-detail',
+    flow: { name: 'detail', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: compact('d1'),
+  });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  const responses = [
+    { node: 'a', detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 2, output_len: 6, stderr_len: 3,
+      turns: [{ role: 'human', text: 'hi', ts: 1 }, { role: 'agent', text: 'abé', ts: 2 }], output: 'out-é', stderr: 'err', messages: [] },
+    { node: 'a', detail_epoch: 0, detail_version: 'd2', reset: false, turn_count: 2, output_len: 8, stderr_len: 3,
+      turns_from: 2, turns: [], tail_turn: { index: 1, text_append: '!', len: 5 }, output_from: 6, output: '++', stderr_from: 3, stderr: '', messages: [] },
+  ];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify(responses.shift() || {}));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('selecting a compact node lazily fetches only that node detail', paths[0], '/api/runs/run-detail/nodes/a/details');
+    let shown = nodes().find((n) => n.id === 'a');
+    eq('the initial detail response overlays transcript and output', [shown.turns.length, shown.turns[1].text, shown.output, shown.stderr], [2, 'abé', 'out-é', 'err']);
+    eq('compact status and versions stay authoritative after the overlay merge', [shown.status, shown.detail_version, shown.turns_count], ['running', 'd1', 2]);
+
+    await applySnapshot('run-detail', compact('d2'));
+    await flush();
+    const url = new URL(paths[1], 'http://zori.test');
+    eq('the incremental detail request carries append cursors', [
+      url.pathname,
+      url.searchParams.get('epoch'), url.searchParams.get('turns'), url.searchParams.get('tail'),
+      url.searchParams.get('output'), url.searchParams.get('stderr'),
+    ], ['/api/runs/run-detail/nodes/a/details', '0', '2', '4', '6', '3']);
+    shown = nodes().find((n) => n.id === 'a');
+    eq('tail text and output append onto the cached detail instead of refetching it', [shown.turns[1].text, shown.output, shown.stderr], ['abé!', 'out-é++', 'err']);
+    eq('the detail overlay tracks the newer compact detail version', shown.detail_version, 'd2');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+
+
+{
+  reset();
+  const compact = (rev, version) => ({ v: 1, rev, run_id: 'run-race', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version,
+    turns_count: 1, output_len: 4, stderr_len: 0,
+  } }, pending_actions: [] });
+  set({ runId: 'run-race', flow: { name: 'race', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] }, snap: compact(1, 'd1') });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify({ node: 'a', rev: 2, detail_epoch: 0, detail_version: 'd2', reset: true, turn_count: 1, output_len: 4, stderr_len: 0,
+      turns: [{ role: 'agent', text: 'newer', ts: 2 }], output: 'out!', stderr: '', messages: [] }));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('a detail response that raced ahead of compact is still accepted monotonically', [Object.values(S.details)[0]?.detail_version, nodes()[0].turns[0].text], ['d2', 'newer']);
+    eq('a newer detail response does not trigger a backwards refetch', paths.length, 1);
+    await applySnapshot('run-race', compact(2, 'd2'));
+    await flush();
+    eq('when compact catches up the raced detail is already current', paths.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
+  const originalEventSource = globalThis.EventSource;
+  const sources = [];
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = {}; sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  };
+  const originalFetch = globalThis.fetch;
+  const detailFetches = [];
+  globalThis.fetch = async (path) => {
+    detailFetches.push(path);
+    return new Response(JSON.stringify({ node: 'chat', rev: 1, detail_epoch: 0, detail_version: 'cd1', reset: true, turn_count: 0, output_len: 0, stderr_len: 0, turns: [], output: '', stderr: '', messages: [] }));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  const frame = (version) => JSON.stringify({ v: 1, rev: version === 'cd1' ? 1 : 2, run_id: 'chat-1', nodes: { chat: { id: 'chat', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version, turns_count: 0, output_len: 0, stderr_len: 0 } }, pending_actions: [] });
+  try {
+    openChat('chat-1');
+    eq('planner opens a compact chat stream', [sources.length, sources[0].url], [1, '/api/runs/chat-1/ui-events']);
+    toggle('right', 'node');
+    eq('leaving the planner panel keeps the lightweight indicator stream open', [sources[0].closed, S.chat, S.right], [false, 'chat-1', 'node']);
+    sources[0].listeners.run({ data: frame('cd1') });
+    await flush();
+    eq('hidden planner frames do not fetch transcript detail', detailFetches.length, 0);
+    toggle('right', 'planner');
+    await flush();
+    eq('showing the planner lazily fetches the current chat detail once', [detailFetches.length, sources.length], [1, 1]);
+    toggle('right', 'node');
+    sources[0].listeners.run({ data: frame('cd2') });
+    await flush();
+    eq('later hidden planner revisions still avoid heavy detail traffic', detailFetches.length, 1);
+  } finally {
+    globalThis.EventSource = originalEventSource;
+    globalThis.fetch = originalFetch;
+  }
+}
+
+
+{
+  reset();
+  const originalEventSource = globalThis.EventSource;
+  const sources = [];
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = {}; sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  };
+  try {
+    set({ narrow: true, m: { tab: 'planner', stacks: { inbox: [], runs: [], launch: [], planner: [], fleet: [] } } });
+    openChat('chat-mobile');
+    eq('mobile planner opens its compact chat stream', sources.length, 1);
+    set({ m: { ...S.m, tab: 'runs' } });
+    await Promise.resolve();
+    eq('leaving the mobile planner tab keeps the lightweight stream without losing the chat', [sources[0].closed, S.chat], [false, 'chat-mobile']);
+    set({ m: { ...S.m, tab: 'planner' } });
+    await Promise.resolve();
+    await Promise.resolve();
+    eq('returning to the mobile planner tab reuses the same stream', sources.length, 1);
+  } finally {
+    globalThis.EventSource = originalEventSource;
+  }
+}
+
+
+{
+  reset();
+  set({
+    chat: 'chat-hidden',
+    right: 'node',
+    chatSnap: { rev: 4, nodes: { chat: { id: 'chat', status: 'waiting', detail_epoch: 0, detail_version: 'hd1', proposal_meta: { hash: 'hp-hidden', status: 'proposed', valid: true, ts: 8 } } } },
+  });
+  eq('hidden planner keeps the proposal indicator from compact metadata alone', [activePlannerProposal()?.hash, activePlannerProposal()?.valid], ['hp-hidden', true]);
+}
+
+{
+  reset();
+  set({
+    chat: 'chat-1',
+    chatSnap: { rev: 3, nodes: { chat: { id: 'chat', status: 'waiting', detail_epoch: 0, detail_version: 'cd1', progress: { activity: 'thinking' } } } },
+    details: { 'chat-1\0chat': { turns: [{ role: 'human', text: 'plan this', ts: 1 }], output: '', stderr: '', proposal: { hash: 'hp', status: 'proposed', valid: true, spec: { tasks: [] } }, detail_version: 'cd1', _detail_loaded: true } },
+  });
+  eq('planner state merges compact progress with lazily loaded chat detail', [plannerNode().progress.activity, plannerNode().turns[0].text, activePlannerProposal()?.hash], ['thinking', 'plan this', 'hp']);
 }
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }

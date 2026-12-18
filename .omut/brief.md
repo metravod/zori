@@ -20,6 +20,8 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 ## Now
 **Latest release: v0.7.3** on `main` (`67a4848`, tag `v0.7.3`, CI + 4 native targets + GitHub release + Homebrew tap green): Task 1 of the v0.8.0 autonomous agents finish plan — draft canvas `orchestration` controls on desktop & phone (mode pills, guardrails, planner hint), canvas `continues` iteration folding (`v1 | v2` switcher + expand/fold), and lightweight inter-agent messaging (`zori message` / `zori messages`, scoped `/api/runs/:id/messages`, `# Zori team context` unread messages, `NodePanel` display). Independently reviewed (3 medium/low fixes applied); full Rust (450 lib + 8/9 ACP + 17 CLI) and CI web suites green. Next: Task 2 for **v0.8.0** — headless dynamic orchestration in `zori run` + Workflow Capture («Save as workflow»). [Thread](threads/v0.8-autonomous-finish.md)
 
+**In progress outside the release line:** the optimization run's isolated `compact-ui-stream` worktree implements compact browser state synchronization and lazy node details with legacy CLI/state compatibility; it is ready for independent review and integration rather than released. [Thread](threads/compact-ui-stream.md)
+
 **Recent releases** (details in [log.md](log.md)):
 - **v0.7.2** (`4ee76e7`): runtime subgraph spawn (`zori spawn --file`, `--independent`, atomic `spawn-batch` admission/review-holds/rewiring, Inbox cards) and built-in harness-less `planner` husky (`zori-subplanner`). [Thread](threads/planner-subgraph-orchestration.md)
 - **v0.7.1** (`f2c53cb`): Stages 3–4 dynamic orchestration (`manual`/`assisted`/`autonomous` modes, guardrails, `zori spawn`/`verdict`/`feedback`, versioned review-fix iterations, Inbox approvals). [Thread](threads/orchestration-feedback-loop.md)

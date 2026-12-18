@@ -246,6 +246,9 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs", get(list_runs).post(boot))
         .route("/api/runs/:id", get(get_run))
         .route("/api/runs/:id/events", get(events))
+        .route("/api/runs/:id/ui-events", get(ui_events))
+        .route("/api/runs/:id/ui-state", get(ui_state))
+        .route("/api/runs/:id/nodes/:node/details", get(node_details))
         .route("/api/runs/:id/transcript/:node", get(transcript))
         .route("/api/runs/:id/compare/:node", get(get_compare))
         .route("/api/runs/:id/derby/:node", get(get_derby))
@@ -392,7 +395,7 @@ async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
                     for q in &mut n.questions {
                         q.closed = true;
                     }
-                    n.stderr = format!("interrupted by zori shutdown\n{}", n.stderr);
+                    n.replace_stderr(format!("interrupted by zori shutdown\n{}", n.stderr));
                     n.finished_at = Some(now);
                 }
             });

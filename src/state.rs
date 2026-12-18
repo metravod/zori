@@ -2,13 +2,13 @@
 //! carries its result, session handle, and transcript. The console persists
 //! snapshots to `state.json` and streams them to the browser.
 //!
-//! Design notes for the MVP:
-//!   * Flows are tiny (a handful of nodes), so instead of fine-grained events
-//!     we broadcast a whole [`RunState`] snapshot on every mutation. The SSE
-//!     layer just forwards the latest snapshot and the SPA re-renders. Cheap,
-//!     correct, and it makes the browser a pure function of the state.
-//!   * `RunState` is `Serialize`/`Deserialize` so the exact same shape feeds
-//!     `GET /api/runs/:id`, the SSE stream, and `state.json` on disk.
+//! Publication is split by consumer. Mutations publish lightweight revision
+//! notices instead of cloning the whole run. Legacy CLI/API consumers still read
+//! complete [`RunState`] snapshots, while browser SSE uses a compact projection
+//! coalesced before serialization and shared by equally scoped subscribers.
+//! `RunState` remains `Serialize`/`Deserialize` so the exact same full shape
+//! feeds `GET /api/runs/:id`, legacy `/events`, saved-run recovery, artifacts,
+//! and the terminal `state.json` on disk.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -775,6 +775,10 @@ pub struct TaskNode {
     pub stderr: String,
     pub exit_code: Option<i32>,
     pub progress: Progress,
+    /// Runtime-only epoch incremented when the heavy detail fields are reset.
+    /// It is intentionally not persisted: a reload always starts a fresh UI sync.
+    #[serde(skip)]
+    pub detail_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<u64>,
     pub started_at: Option<u64>,
@@ -808,6 +812,24 @@ pub struct TaskNode {
 }
 
 impl TaskNode {
+    /// Replace append-oriented detail text, invalidating lazy UI cursors when
+    /// the old bytes are not a strict prefix of the replacement. Mutations that
+    /// only append keep the epoch stable and can be fetched incrementally.
+    pub(crate) fn replace_detail_text(current: &mut String, next: String, epoch: &mut u64) {
+        if !next.starts_with(current.as_str()) {
+            *epoch = epoch.saturating_add(1);
+        }
+        *current = next;
+    }
+
+    pub(crate) fn replace_output(&mut self, next: String) {
+        Self::replace_detail_text(&mut self.output, next, &mut self.detail_epoch);
+    }
+
+    pub(crate) fn replace_stderr(&mut self, next: String) {
+        Self::replace_detail_text(&mut self.stderr, next, &mut self.detail_epoch);
+    }
+
     /// A fresh node from a flow task's metadata, in `Pending`.
     pub fn new(
         id: &str,
@@ -840,6 +862,7 @@ impl TaskNode {
             stderr: String::new(),
             exit_code: None,
             progress: Progress::default(),
+            detail_epoch: 0,
             queued_at: None,
             started_at: None,
             finished_at: None,
@@ -967,6 +990,10 @@ pub struct RunState {
     pub acp_session_costs: BTreeMap<String, BTreeMap<String, f64>>,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Runtime-only publication revision. It is not part of the persisted or
+    /// legacy API representation; every mutation increments it under the state lock.
+    #[serde(skip)]
+    pub rev: u64,
 }
 
 /// One flow task's metadata as passed to [`RunState::new`]:
@@ -1006,6 +1033,7 @@ impl RunState {
             acp_session_costs: BTreeMap::new(),
             created_at: now,
             updated_at: now,
+            rev: 0,
         }
     }
 
@@ -1080,29 +1108,486 @@ impl fmt::Display for RunEvent<'_> {
 
 type EventHandler = dyn Fn(RunEvent<'_>) + Send + Sync;
 
+/// One lightweight state-publication notice. The heavy state remains behind
+/// the emitter lock; consumers coalesce these notices before reading or
+/// serializing a representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateChange {
+    pub(crate) rev: u64,
+    /// Semantic transitions (status, questions, graph shape, approvals) skip
+    /// the UI coalescing window. High-frequency progress/text updates do not.
+    pub(crate) urgent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DetailVersions {
+    pub(crate) detail: u64,
+    pub(crate) transcript: u64,
+    pub(crate) output: u64,
+    pub(crate) stderr: u64,
+}
+
+fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// A cheap structural fingerprint for append-oriented detail text. It never
+/// scans the whole payload: length plus edge/middle samples catch appends,
+/// replacements and resets in practice, while a 26 MiB tool/history buffer can
+/// be projected at UI frame rate without another O(size) pass.
+fn text_fingerprint(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv1a(h, &bytes.len().to_le_bytes());
+    let edge = 64usize.min(bytes.len());
+    h = fnv1a(h, &bytes[..edge]);
+    if bytes.len() > edge {
+        h = fnv1a(h, &bytes[bytes.len() - edge..]);
+    }
+    if bytes.len() > 192 {
+        let mid = bytes.len() / 2;
+        let start = mid.saturating_sub(32).min(bytes.len() - 64);
+        h = fnv1a(h, &bytes[start..start + 64]);
+    }
+    h
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    let mut x = h ^ v
+        .wrapping_add(0x9e3779b97f4a7c15)
+        .wrapping_add(h << 6)
+        .wrapping_add(h >> 2);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    x ^ (x >> 33)
+}
+
+pub(crate) fn detail_versions(node: &TaskNode) -> DetailVersions {
+    let mut transcript = node.turns.len() as u64;
+    for turn in &node.turns {
+        transcript = mix(transcript, turn.ts);
+        transcript = mix(transcript, text_fingerprint(&turn.text));
+        transcript = mix(transcript, turn.role as u8 as u64);
+    }
+    let output = text_fingerprint(&node.output);
+    let stderr = text_fingerprint(&node.stderr);
+    let mut detail = mix(transcript, output);
+    detail = mix(detail, stderr);
+    detail = mix(detail, node.detail_epoch);
+    // Raw ACP thoughts/tool-call payloads remain available through the legacy
+    // full state and artifacts, but no browser panel renders them. They are
+    // deliberately outside this detail version: otherwise a high-frequency
+    // tool-call append would make the selected node refetch detail it cannot
+    // display. Their counts still ride the compact frame as metadata.
+    DetailVersions {
+        detail,
+        transcript,
+        output,
+        stderr,
+    }
+}
+
+fn preview_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text[..end].to_owned()
+}
+
+fn compact_task_json(task: &crate::config::Task) -> serde_json::Value {
+    // Pending spawn decisions need the same configuration metadata the legacy
+    // snapshot exposed. Only the free-form brief is capped: it is the one
+    // potentially large field, while harness/model/deps/cwd/check/guardrail
+    // settings are all decision-bearing.
+    let mut value = serde_json::to_value(task).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("in".into(), preview_text(&task.in_field, 800).into());
+    }
+    value
+}
+
+fn compact_action_json(action: &PendingAction) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "id": action.id,
+        "status": action.status,
+        "requested_by": action.requested_by,
+        "reason": action.reason.as_deref().map(|r| preview_text(r, 800)),
+        "created_at": action.created_at,
+        "resolved_at": action.resolved_at,
+        "resolution": action.resolution,
+    });
+    let obj = value.as_object_mut().expect("action object");
+    match &action.payload {
+        PendingActionKind::Spawn {
+            task,
+            depth,
+            review_round,
+            held_downstream,
+        } => {
+            obj.insert("kind".into(), "spawn".into());
+            obj.insert("task".into(), compact_task_json(task));
+            obj.insert("depth".into(), (*depth).into());
+            obj.insert("review_round".into(), (*review_round).into());
+            obj.insert("held_downstream".into(), serde_json::json!(held_downstream));
+        }
+        PendingActionKind::SpawnBatch {
+            tasks,
+            depth,
+            held_downstream,
+        } => {
+            obj.insert("kind".into(), "spawn-batch".into());
+            obj.insert(
+                "tasks".into(),
+                tasks.iter().map(compact_task_json).collect(),
+            );
+            obj.insert("depth".into(), (*depth).into());
+            obj.insert("held_downstream".into(), serde_json::json!(held_downstream));
+        }
+        PendingActionKind::FeedbackIteration {
+            reviewer,
+            target,
+            round,
+            verdict,
+            tasks,
+            held_downstream,
+        } => {
+            obj.insert("kind".into(), "feedback-iteration".into());
+            obj.insert("reviewer".into(), reviewer.clone().into());
+            obj.insert("target".into(), target.clone().into());
+            obj.insert("round".into(), (*round).into());
+            obj.insert("verdict".into(), serde_json::json!(verdict));
+            obj.insert(
+                "tasks".into(),
+                tasks.iter().map(compact_task_json).collect(),
+            );
+            obj.insert("held_downstream".into(), serde_json::json!(held_downstream));
+        }
+        PendingActionKind::ReviewEscalation {
+            reviewer,
+            target,
+            round,
+            reason,
+            verdict,
+            proposed_tasks,
+            held_downstream,
+        } => {
+            obj.insert("kind".into(), "review-escalation".into());
+            obj.insert("reviewer".into(), reviewer.clone().into());
+            obj.insert("target".into(), target.clone().into());
+            obj.insert("round".into(), (*round).into());
+            obj.insert("reason".into(), preview_text(reason, 800).into());
+            obj.insert("verdict".into(), serde_json::json!(verdict));
+            obj.insert(
+                "proposed_tasks".into(),
+                proposed_tasks.iter().map(compact_task_json).collect(),
+            );
+            obj.insert("held_downstream".into(), serde_json::json!(held_downstream));
+        }
+    }
+    value
+}
+
+fn put<T: Serialize>(obj: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: &T) {
+    obj.insert(
+        key.to_owned(),
+        serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
+    );
+}
+
+pub(crate) fn compact_node_json(state: &RunState, node: &TaskNode) -> serde_json::Value {
+    let versions = detail_versions(node);
+    let node_messages: Vec<_> = state
+        .messages
+        .iter()
+        .filter(|m| m.from == node.id || m.to == node.id)
+        .collect();
+    let messages = node_messages.len() as u64;
+    let mut detail = versions.detail;
+    detail = mix(detail, messages);
+    for message in node_messages {
+        detail = mix(detail, text_fingerprint(&message.id));
+        detail = mix(detail, text_fingerprint(&message.body));
+        detail = mix(detail, message.created_at);
+        detail = mix(detail, message.read_at.unwrap_or(0));
+    }
+    if let Some(proposal) = &node.proposal {
+        detail = mix(detail, text_fingerprint(&proposal.hash));
+        detail = mix(detail, proposal.status as u8 as u64);
+        detail = mix(detail, proposal.turn.unwrap_or(0) as u64);
+        detail = mix(detail, u64::from(proposal.valid));
+        detail = mix(detail, proposal.placed_at.unwrap_or(0));
+        detail = mix(
+            detail,
+            proposal
+                .run_id
+                .as_deref()
+                .map(text_fingerprint)
+                .unwrap_or(0),
+        );
+        detail = mix(detail, u64::from(proposal.fix_rounds));
+        detail = mix(detail, proposal.ts);
+    }
+    let mut obj = serde_json::Map::new();
+    put(&mut obj, "id", &node.id);
+    put(&mut obj, "harness", &node.harness);
+    put(&mut obj, "model", &node.model);
+    put(&mut obj, "optional", &node.optional);
+    put(&mut obj, "permission_mode", &node.permission_mode);
+    put(&mut obj, "depends_on", &node.depends_on);
+    put(&mut obj, "spawned_by", &node.spawned_by);
+    put(&mut obj, "reviews", &node.reviews);
+    put(&mut obj, "continues", &node.continues);
+    put(&mut obj, "depth", &node.depth);
+    put(&mut obj, "iteration", &node.iteration);
+    put(&mut obj, "review_round", &node.review_round);
+    put(&mut obj, "review_verdict", &node.review_verdict);
+    put(&mut obj, "status", &node.status);
+    put(&mut obj, "recovered_at", &node.recovered_at);
+    put(&mut obj, "session", &node.session);
+    put(&mut obj, "exit_code", &node.exit_code);
+    put(&mut obj, "progress", &node.progress);
+    put(&mut obj, "queued_at", &node.queued_at);
+    put(&mut obj, "started_at", &node.started_at);
+    put(&mut obj, "finished_at", &node.finished_at);
+    put(&mut obj, "ask", &node.ask);
+    put(&mut obj, "questions", &node.questions);
+    put(&mut obj, "compare", &node.compare);
+    put(&mut obj, "derby", &node.derby);
+    put(&mut obj, "metrics", &node.metrics);
+    put(&mut obj, "attempts", &node.attempts);
+    put(&mut obj, "nudges", &node.nudges);
+    put(&mut obj, "turns_count", &node.turns.len());
+    put(&mut obj, "thoughts_count", &node.thoughts.len());
+    put(&mut obj, "tool_calls_count", &node.tool_calls.len());
+    put(&mut obj, "output_len", &node.output.len());
+    put(&mut obj, "stderr_len", &node.stderr.len());
+    put(&mut obj, "output_preview", &preview_text(&node.output, 240));
+    put(&mut obj, "stderr_preview", &preview_text(&node.stderr, 500));
+    put(&mut obj, "proposal_present", &node.proposal.is_some());
+    if let Some(proposal) = &node.proposal {
+        // Hidden planner panels need the decision indicator without downloading
+        // the chat history. The heavy raw YAML/spec/errors stay lazy-detail only.
+        put(
+            &mut obj,
+            "proposal_meta",
+            &serde_json::json!({
+                "hash": proposal.hash,
+                "status": proposal.status,
+                "valid": proposal.valid,
+                "turn": proposal.turn,
+                "placed_at": proposal.placed_at,
+                "run_id": proposal.run_id,
+                "fix_rounds": proposal.fix_rounds,
+                "ts": proposal.ts,
+            }),
+        );
+    }
+    put(&mut obj, "messages_count", &messages);
+    put(&mut obj, "detail_epoch", &node.detail_epoch);
+    put(&mut obj, "detail_version", &format!("{detail:016x}"));
+    put(
+        &mut obj,
+        "transcript_version",
+        &format!("{:016x}", versions.transcript),
+    );
+    put(
+        &mut obj,
+        "output_version",
+        &format!("{:016x}", versions.output),
+    );
+    put(
+        &mut obj,
+        "stderr_version",
+        &format!("{:016x}", versions.stderr),
+    );
+    serde_json::Value::Object(obj)
+}
+
+/// The compact UI projection: graph topology and decision-bearing state, but
+/// none of the append-only transcript/output payloads. `rev` identifies the
+/// authoritative state revision; per-node versions identify lazily loaded
+/// detail payloads.
+pub(crate) fn compact_state_json(state: &RunState) -> serde_json::Value {
+    serde_json::json!({
+        "v": 1,
+        "rev": state.rev,
+        "run_id": state.run_id,
+        "flow_name": state.flow_name,
+        "is_chat": state.is_chat,
+        "out_dir": state.out_dir,
+        "status": state.status,
+        "levels": state.levels,
+        "nodes": state.nodes.values().map(|n| (n.id.clone(), compact_node_json(state, n))).collect::<serde_json::Map<String, serde_json::Value>>(),
+        "orchestration": state.orchestration,
+        "pending_actions": state.pending_actions.iter().map(compact_action_json).collect::<Vec<_>>(),
+        "messages_count": state.messages.len(),
+        "created_at": state.created_at,
+        "updated_at": state.updated_at,
+    })
+}
+
+type QuestionSignature = (usize, bool, bool);
+type NodeSignature = (String, TaskStatus, Vec<String>, Vec<QuestionSignature>);
+
+#[derive(PartialEq, Eq)]
+struct SemanticSignature {
+    run_status: RunStatus,
+    nodes: Vec<NodeSignature>,
+    actions: Vec<(String, PendingActionStatus)>,
+}
+
+fn semantic_signature(state: &RunState) -> SemanticSignature {
+    SemanticSignature {
+        run_status: state.status,
+        nodes: state
+            .nodes
+            .iter()
+            .map(|(id, n)| {
+                (
+                    id.clone(),
+                    n.status,
+                    n.depends_on.clone(),
+                    n.questions
+                        .iter()
+                        .map(|q| (q.id, q.answer.is_some(), q.closed))
+                        .collect(),
+                )
+            })
+            .collect(),
+        actions: state
+            .pending_actions
+            .iter()
+            .map(|a| (a.id.clone(), a.status))
+            .collect(),
+    }
+}
+
+struct EmitterInner {
+    state: Arc<Mutex<RunState>>,
+    tx: broadcast::Sender<StateChange>,
+    compact_tx: broadcast::Sender<Arc<str>>,
+    compact_cache: Mutex<(u64, Arc<str>)>,
+    compact_encodings: std::sync::atomic::AtomicU64,
+    compact_pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+fn compact_frame_inner(inner: &EmitterInner) -> Arc<str> {
+    // Serialize the cache check, projection and encoding. Concurrent initial
+    // subscribers otherwise race and encode the same revision twice; equally
+    // important, a slower encoder must not overwrite the cache with a stale
+    // revision after a newer frame. Compact frames omit the heavy payloads, so
+    // holding the state lock for this small serialization is bounded.
+    let mut cache = inner.compact_cache.lock().unwrap();
+    let state = inner.state.lock().unwrap();
+    if cache.0 == state.rev && !cache.1.is_empty() {
+        return cache.1.clone();
+    }
+    let compact = compact_state_json(&state);
+    let encoded: Arc<str> = serde_json::to_string(&compact)
+        .unwrap_or_else(|_| "{}".to_owned())
+        .into();
+    inner
+        .compact_encodings
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *cache = (state.rev, encoded.clone());
+    encoded
+}
+
+async fn compact_pump(
+    weak: std::sync::Weak<EmitterInner>,
+    mut rx: broadcast::Receiver<StateChange>,
+) {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+    loop {
+        let first = match rx.recv().await {
+            Ok(change) => change,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        let mut urgent = first.urgent;
+        let deadline = tokio::time::Instant::now() + WINDOW;
+        while !urgent {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(change)) => urgent |= change.urgent,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+        let mut closed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    closed = true;
+                    break;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+            }
+        }
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        // A disconnected last browser leaves the pump alive so a later
+        // subscriber can reuse it, but there is no revision to publish while
+        // nobody listens. New subscribers read their initial frame directly,
+        // so skipping this encoding cannot create a gap.
+        if inner.compact_tx.receiver_count() == 0 {
+            continue;
+        }
+        let frame = compact_frame_inner(&inner);
+        let _ = inner.compact_tx.send(frame);
+        if closed {
+            break;
+        }
+    }
+}
+
 /// The shared, observable handle to a run: the authoritative `RunState` behind a
-/// lock, plus a broadcast channel carrying whole snapshots for SSE subscribers.
+/// lock, plus a lightweight revision broadcast. Legacy consumers read the full
+/// state after a notice; browser consumers use the compact frame pump, which
+/// coalesces high-frequency progress before serialization.
 ///
 /// `Clone` is cheap. The executing task, the axum
 /// handlers and the persistence layer all hold clones of the same `Emitter`.
 #[derive(Clone)]
 pub struct Emitter {
-    state: Arc<Mutex<RunState>>,
-    tx: broadcast::Sender<RunState>,
+    inner: Arc<EmitterInner>,
     event_handler: Option<Arc<EventHandler>>,
 }
 
 impl Emitter {
-    /// Start an emitter from an initial state. Capacity is bounded; lagging SSE
-    /// subscribers that miss snapshots simply refetch via `GET /api/runs/:id`.
+    /// Start an emitter from an initial state. Capacity is bounded; lagging
+    /// consumers resynchronize from the authoritative state rather than
+    /// queueing full snapshots.
     pub fn new(mut initial: RunState) -> Self {
         for node in initial.nodes.values_mut() {
             node.fill_metrics(now_secs());
         }
-        let (tx, _rx) = broadcast::channel(64);
+        let (tx, _rx) = broadcast::channel(256);
+        let (compact_tx, _compact_rx) = broadcast::channel(16);
         Emitter {
-            state: Arc::new(Mutex::new(initial)),
-            tx,
+            inner: Arc::new(EmitterInner {
+                state: Arc::new(Mutex::new(initial)),
+                tx,
+                compact_tx,
+                compact_cache: Mutex::new((u64::MAX, Arc::from(""))),
+                compact_encodings: std::sync::atomic::AtomicU64::new(0),
+                compact_pump: Mutex::new(None),
+            }),
             event_handler: None,
         }
     }
@@ -1129,21 +1614,67 @@ impl Emitter {
         }
     }
 
-    /// The current snapshot (cloned out of the lock).
+    /// The current snapshot (cloned out of the lock). Legacy CLI/API consumers
+    /// still use this full representation; browser UI consumers do not.
     pub fn snapshot(&self) -> RunState {
-        self.state.lock().unwrap().clone()
+        self.inner.state.lock().unwrap().clone()
     }
 
-    /// Subscribe to snapshots (each SSE client gets one receiver).
-    pub fn subscribe(&self) -> broadcast::Receiver<RunState> {
-        self.tx.subscribe()
+    /// Persistence-only access to the authoritative state. Unlike an `Emitter`
+    /// clone, this handle does not keep the broadcast sender alive, so dropping
+    /// the run still closes subscriptions and lets the writer exit.
+    pub(crate) fn state_handle(&self) -> Arc<Mutex<RunState>> {
+        self.inner.state.clone()
+    }
+
+    /// Read the authoritative state without cloning neighbouring nodes. Keep
+    /// the closure cheap: it runs under the state lock.
+    pub(crate) fn read<F: FnOnce(&RunState) -> T, T>(&self, f: F) -> T {
+        let state = self.inner.state.lock().unwrap();
+        f(&state)
+    }
+
+    /// Subscribe to lightweight revision notices.
+    pub fn subscribe(&self) -> broadcast::Receiver<StateChange> {
+        self.inner.tx.subscribe()
+    }
+
+    /// The current compact UI frame, encoded at most once per revision on this run.
+    pub(crate) fn compact_frame(&self) -> Arc<str> {
+        compact_frame_inner(&self.inner)
+    }
+
+    /// Number of compact JSON encodings performed on this run. Frames are
+    /// shared across subscribers, so this is a per-run counter rather than a
+    /// per-client counter.
+    #[cfg(test)]
+    pub(crate) fn compact_encoding_count(&self) -> u64 {
+        self.inner
+            .compact_encodings
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Subscribe to compact UI frames and lazily start this run's coalescing
+    /// pump. The pump holds only a weak reference, so it cannot keep a run alive.
+    pub(crate) fn subscribe_compact(&self) -> broadcast::Receiver<Arc<str>> {
+        let rx = self.inner.compact_tx.subscribe();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut guard = self.inner.compact_pump.lock().unwrap();
+            if guard.as_ref().is_none_or(|task| task.is_finished()) {
+                let weak = Arc::downgrade(&self.inner);
+                let notices = self.inner.tx.subscribe();
+                *guard = Some(handle.spawn(compact_pump(weak, notices)));
+            }
+        }
+        rx
     }
 
     /// Mutate the state under the lock, stamp `updated_at`, recompute the run
     /// status, then broadcast the fresh snapshot. The closure runs while the
     /// lock is held, so keep it cheap.
     pub fn mutate<F: FnOnce(&mut RunState) -> T, T>(&self, f: F) -> T {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.inner.state.lock().unwrap();
+        let semantic_before = semantic_signature(&st);
         let before: Vec<_> = st
             .nodes
             .iter()
@@ -1196,9 +1727,17 @@ impl Emitter {
         }
         st.recompute_status();
         st.updated_at = now;
+        st.rev = st.rev.saturating_add(1);
+        let change = StateChange {
+            rev: st.rev,
+            urgent: semantic_signature(&st) != semantic_before,
+        };
+        drop(st);
         // A broadcast error only means there are no subscribers right now;
-        // the state is still correct and persisted by the caller.
-        let _ = self.tx.send(st.clone());
+        // the state is still correct and persisted by the caller. Notice that
+        // the mutex guard is released before publishing (RES-1): subscribers
+        // never inherit a priority inversion behind state mutation.
+        let _ = self.inner.tx.send(change);
         result
     }
 
@@ -1340,7 +1879,8 @@ mod tests {
         let em = Emitter::new(state());
         let mut rx = em.subscribe();
         em.start_execution("a", now_secs());
-        let snap = rx.recv().await.expect("a snapshot after execution starts");
+        let _notice = rx.recv().await.expect("a notice after execution starts");
+        let snap = em.snapshot();
         assert_eq!(snap.nodes["a"].status, TaskStatus::Running);
         assert!(
             snap.nodes["a"].started_at.is_some(),
@@ -1348,7 +1888,8 @@ mod tests {
         );
 
         em.append_turn("a", Role::Human, "clarify X");
-        let snap = rx.recv().await.expect("a snapshot after append_turn");
+        let _notice = rx.recv().await.expect("a notice after append_turn");
+        let snap = em.snapshot();
         assert_eq!(snap.nodes["a"].turns.len(), 1);
         assert_eq!(snap.nodes["a"].turns[0].role, Role::Human);
         assert_eq!(snap.nodes["a"].turns[0].text, "clarify X");
@@ -1608,5 +2149,348 @@ mod tests {
         );
         let back: ReviewVerdict = serde_json::from_value(value).unwrap();
         assert_eq!(back, verdict);
+    }
+
+    #[test]
+    fn compact_projection_omits_heavy_detail_but_versions_it() {
+        let mut st = state();
+        st.rev = 41;
+        {
+            let n = st.nodes.get_mut("a").unwrap();
+            n.turns.push(Turn {
+                role: Role::Agent,
+                text: "transcript-secret".into(),
+                ts: 1,
+            });
+            n.output = format!("{}output-secret", "o".repeat(300));
+            n.stderr = format!("{}stderr-secret", "e".repeat(600));
+            n.progress.bytes = 123;
+            n.proposal = Some(FlowProposal {
+                raw: "secret-proposal-yaml".into(),
+                hash: "hp".into(),
+                valid: true,
+                errors: vec![],
+                warnings: vec![],
+                levels: vec![vec!["a".into()]],
+                spec: Some(serde_json::json!({"tasks":[{"id":"secret-spec"}]})),
+                preview: None,
+                turn: Some(0),
+                base: None,
+                placed_at: None,
+                fix_rounds: 0,
+                status: ProposalStatus::Proposed,
+                run_id: None,
+                ts: 7,
+            });
+        }
+        let compact = compact_state_json(&st);
+        let encoded = serde_json::to_string(&compact).unwrap();
+        assert!(!encoded.contains("transcript-secret"));
+        assert!(!encoded.contains("output-secret"));
+        assert!(!encoded.contains("stderr-secret"));
+        assert!(!encoded.contains("secret-proposal-yaml"));
+        assert!(!encoded.contains("secret-spec"));
+        let node = &compact["nodes"]["a"];
+        assert!(node.get("turns").is_none());
+        assert!(node.get("output").is_none());
+        assert!(node.get("stderr").is_none());
+        assert_eq!(node["turns_count"], 1);
+        assert_eq!(node["output_len"], 313);
+        assert_eq!(node["stderr_len"], 613);
+        assert_eq!(node["proposal_meta"]["hash"], "hp");
+        assert_eq!(node["proposal_meta"]["status"], "proposed");
+        assert!(node["proposal_meta"].get("raw").is_none());
+        assert!(node["proposal_meta"].get("spec").is_none());
+        assert_eq!(compact["rev"], 41);
+        let persisted = serde_json::to_string(&st).unwrap();
+        assert!(
+            !persisted.contains("\"rev\"") && !persisted.contains("detail_epoch"),
+            "runtime publication metadata must stay out of state.json compatibility shape"
+        );
+        let reloaded: RunState = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(reloaded.rev, 0);
+        assert_eq!(reloaded.nodes["a"].detail_epoch, 0);
+        let before = node["detail_version"].as_str().unwrap().to_owned();
+        st.nodes.get_mut("a").unwrap().turns.push(Turn {
+            role: Role::Human,
+            text: "more".into(),
+            ts: 2,
+        });
+        let after = compact_state_json(&st);
+        assert_ne!(before, after["nodes"]["a"]["detail_version"]);
+    }
+
+    #[test]
+    fn detail_epoch_invalidates_only_non_append_rewrites() {
+        let mut node = TaskNode::new("a", "echo", None, false, vec![]);
+        node.output = "abcdef".into();
+        node.stderr = "diag".into();
+        let epoch = node.detail_epoch;
+        node.replace_output("abcdef-more".into());
+        assert_eq!(
+            node.detail_epoch, epoch,
+            "a strict append keeps cursors valid"
+        );
+        node.replace_stderr("prefixed\ndiag".into());
+        assert_eq!(
+            node.detail_epoch,
+            epoch + 1,
+            "rewriting existing stderr bytes invalidates lazy cursors"
+        );
+    }
+
+    #[test]
+    fn compact_frame_encoding_is_shared_by_concurrent_readers() {
+        let em = Emitter::new(state());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let em = em.clone();
+            handles.push(std::thread::spawn(move || em.compact_frame()));
+        }
+        let frames: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(em.compact_encoding_count(), 1);
+        assert!(frames.iter().all(|frame| Arc::ptr_eq(frame, &frames[0])));
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 1;
+        });
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let em = em.clone();
+            handles.push(std::thread::spawn(move || em.compact_frame()));
+        }
+        let next: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(em.compact_encoding_count(), 2);
+        assert!(next.iter().all(|frame| Arc::ptr_eq(frame, &next[0])));
+        assert!(!Arc::ptr_eq(&next[0], &frames[0]));
+    }
+
+    #[tokio::test]
+    async fn compact_pump_does_not_encode_without_subscribers() {
+        let em = Emitter::new(state());
+        let mut rx = em.subscribe_compact();
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 1;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("first compact frame")
+            .expect("compact channel open");
+        assert_eq!(em.compact_encoding_count(), 1);
+        drop(rx);
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 2;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(
+            em.compact_encoding_count(),
+            1,
+            "a revision with no compact audience is not serialized"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_frames_coalesce_progress_reuse_encoding_and_keep_urgent_timely() {
+        let em = Emitter::new(state());
+        let mut legacy = em.subscribe();
+        let mut left = em.subscribe_compact();
+        let mut right = em.subscribe_compact();
+
+        for i in 1..=20 {
+            em.mutate(|st| {
+                st.nodes.get_mut("a").unwrap().progress.bytes = i;
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let frame_left = tokio::time::timeout(std::time::Duration::from_secs(1), left.recv())
+            .await
+            .expect("compact progress frame")
+            .expect("compact channel open");
+        let frame_right = tokio::time::timeout(std::time::Duration::from_secs(1), right.recv())
+            .await
+            .expect("compact progress frame")
+            .expect("compact channel open");
+        assert!(
+            Arc::ptr_eq(&frame_left, &frame_right),
+            "subscribers of one run reuse the same encoded frame"
+        );
+        let json: serde_json::Value = serde_json::from_str(&frame_left).unwrap();
+        assert_eq!(json["nodes"]["a"]["progress"]["bytes"], 20);
+        assert!(
+            matches!(left.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "twenty progress mutations inside one window produce one compact frame"
+        );
+        let direct = em.compact_frame();
+        assert!(
+            Arc::ptr_eq(&frame_left, &direct),
+            "a direct compact read reuses the encoding for the same revision"
+        );
+
+        while legacy.try_recv().is_ok() {}
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 21;
+        });
+        let progress_notice = legacy.recv().await.unwrap();
+        assert!(!progress_notice.urgent, "plain progress is coalescible");
+        let started = std::time::Instant::now();
+        em.start_execution("a", now_secs());
+        let urgent_notice = legacy.recv().await.unwrap();
+        assert!(
+            urgent_notice.urgent,
+            "status transitions bypass the progress window"
+        );
+        let urgent_frame = tokio::time::timeout(std::time::Duration::from_millis(200), left.recv())
+            .await
+            .expect("urgent compact frame before the 250 ms progress window")
+            .expect("compact channel open");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(240),
+            "urgent frame was delayed: {:?}",
+            started.elapsed()
+        );
+        let urgent_json: serde_json::Value = serde_json::from_str(&urgent_frame).unwrap();
+        assert_eq!(urgent_json["nodes"]["a"]["status"], "running");
+    }
+    /// Synthetic byte-traffic benchmark for the compact browser path. Ignored
+    /// in the normal suite because it intentionally simulates one wall-clock
+    /// minute of progress traffic; run explicitly with:
+    /// `cargo test --locked --lib compact_ui_stream_benchmark_26mb -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "one-minute synthetic traffic benchmark"]
+    async fn compact_ui_stream_benchmark_26mb() {
+        let mut st = state();
+        {
+            let n = st.nodes.get_mut("a").unwrap();
+            n.status = TaskStatus::Running;
+            n.started_at = Some(now_secs());
+            n.turns.push(Turn {
+                role: Role::Agent,
+                text: "x".repeat(13_000_000),
+                ts: 1,
+            });
+            n.tool_calls.push(ToolCallNode {
+                id: "tc-large".into(),
+                title: Some("large tool history".into()),
+                kind: Some("edit".into()),
+                status: Some("completed".into()),
+                exit_code: Some(0),
+                output: "y".repeat(13_000_000),
+                ts: 1,
+            });
+        }
+        st.recompute_status();
+        let full_json = serde_json::to_string(&st).unwrap();
+        let full_len = full_json.len();
+        assert!(
+            (25_500_000..27_000_000).contains(&full_len),
+            "synthetic full frame should be about 26 MB, got {full_len}"
+        );
+        let em = Emitter::new(st);
+        let mut receivers: Vec<_> = (0..5).map(|_| em.subscribe_compact()).collect();
+        let initial = em.compact_frame();
+        assert_eq!(em.compact_encoding_count(), 1);
+        let initial_len = initial.len();
+        let compact_node = serde_json::from_str::<serde_json::Value>(&initial).unwrap();
+        assert!(compact_node["nodes"]["a"].get("turns").is_none());
+        assert!(compact_node["nodes"]["a"].get("tool_calls").is_none());
+        assert_eq!(compact_node["nodes"]["a"]["turns_count"], 1);
+        assert_eq!(compact_node["nodes"]["a"]["tool_calls_count"], 1);
+
+        const CHANGES: usize = 20 * 60;
+        let mut logs: Vec<Vec<Arc<str>>> = vec![Vec::new(); receivers.len()];
+        let started = std::time::Instant::now();
+        for i in 1..=CHANGES {
+            em.mutate(|st| {
+                st.nodes.get_mut("a").unwrap().progress.bytes = i;
+            });
+            for (rx, log) in receivers.iter_mut().zip(logs.iter_mut()) {
+                while let Ok(frame) = rx.try_recv() {
+                    log.push(frame);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // The final coalescing window closes shortly after the last mutation.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        for (rx, log) in receivers.iter_mut().zip(logs.iter_mut()) {
+            while let Ok(frame) = rx.try_recv() {
+                log.push(frame);
+            }
+        }
+        let elapsed = started.elapsed();
+
+        let count = logs[0].len();
+        assert!(
+            (180..=245).contains(&count),
+            "unexpected frame count {count}"
+        );
+        for log in &logs[1..] {
+            assert_eq!(log.len(), count, "every fast tab receives the same frames");
+            for (idx, frame) in log.iter().enumerate() {
+                assert!(
+                    Arc::ptr_eq(frame, &logs[0][idx]),
+                    "frame {idx} is not shared across subscribers"
+                );
+            }
+        }
+        let progress_body_bytes: usize = logs[0].iter().map(|frame| frame.len()).sum();
+        let encodings = em.compact_encoding_count();
+        assert_eq!(
+            encodings,
+            1 + count as u64,
+            "initial frame plus one encoding per emitted compact revision"
+        );
+        let revs: Vec<u64> = logs[0]
+            .iter()
+            .map(|frame| {
+                serde_json::from_str::<serde_json::Value>(frame).unwrap()["rev"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            revs.windows(2).all(|pair| pair[0] < pair[1]),
+            "compact revisions are unique and ordered: {revs:?}"
+        );
+
+        // SSE framing is small and deterministic for single-line JSON. These
+        // overheads are calculated, while the frame bodies/counts above are measured.
+        let legacy_sse_overhead = "event: state\ndata: ".len() + "\n\n".len();
+        let compact_sse_overhead = "event: run\ndata: ".len() + "\n\n".len();
+        let old_initial_per_subscriber = full_len + (full_len + legacy_sse_overhead);
+        let old_progress_per_subscriber = CHANGES * (full_len + legacy_sse_overhead);
+        let old_total_per_subscriber = old_initial_per_subscriber + old_progress_per_subscriber;
+        let new_initial_per_subscriber = initial_len + compact_sse_overhead;
+        let new_progress_per_subscriber = progress_body_bytes + count * compact_sse_overhead;
+        let new_total_per_subscriber = new_initial_per_subscriber + new_progress_per_subscriber;
+        let report = serde_json::json!({
+            "synthetic_full_frame_bytes": full_len,
+            "compact_initial_frame_bytes": initial_len,
+            "progress_changes": CHANGES,
+            "elapsed_seconds": elapsed.as_secs_f64(),
+            "measured_progress_frames_per_subscriber": count,
+            "measured_progress_frame_rate_per_second": count as f64 / elapsed.as_secs_f64(),
+            "measured_progress_body_bytes_per_subscriber": progress_body_bytes,
+            "measured_new_initial_bytes_per_subscriber": new_initial_per_subscriber,
+            "measured_new_progress_bytes_per_subscriber": new_progress_per_subscriber,
+            "measured_new_total_bytes_per_subscriber": new_total_per_subscriber,
+            "measured_new_total_bytes_five_subscribers": new_total_per_subscriber * 5,
+            "measured_compact_encodings_per_run": encodings,
+            "calculated_old_initial_bytes_per_subscriber": old_initial_per_subscriber,
+            "calculated_old_progress_bytes_per_subscriber": old_progress_per_subscriber,
+            "calculated_old_total_bytes_per_subscriber": old_total_per_subscriber,
+            "calculated_old_total_bytes_five_subscribers": old_total_per_subscriber * 5,
+            "calculated_old_progress_frames_per_subscriber": CHANGES,
+            "calculated_old_encodings_one_subscriber": CHANGES + 2,
+            "calculated_old_encodings_five_subscribers": (CHANGES + 2) * 5,
+            "byte_savings_per_subscriber": 1.0 - (new_total_per_subscriber as f64 / old_total_per_subscriber as f64),
+            "byte_savings_five_subscribers": 1.0 - ((new_total_per_subscriber * 5) as f64 / (old_total_per_subscriber * 5) as f64),
+        });
+        println!("COMPACT_UI_BENCHMARK {report}");
     }
 }
