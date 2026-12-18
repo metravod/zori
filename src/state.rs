@@ -1162,7 +1162,7 @@ impl RunState {
             .any(|n| !n.optional && matches!(n.status, TaskStatus::Failed | TaskStatus::Skipped));
         let hard_stopped = self.nodes.values().any(|n| {
             (!n.optional && n.status == TaskStatus::Stopped)
-                || (n.status == TaskStatus::Stale && n.recovered_at.is_some())
+                || (!n.optional && n.status == TaskStatus::Stale && n.recovered_at.is_some())
         });
         self.status = if hard_failed {
             RunStatus::Failed
@@ -1563,11 +1563,21 @@ fn next_stream_instance() -> u64 {
 }
 
 type QuestionSignature = (usize, bool, bool);
-type NodeSignature = (String, TaskStatus, Vec<String>, Vec<QuestionSignature>);
+type NodeSignature = (
+    String,
+    TaskStatus,
+    Vec<String>,
+    Vec<QuestionSignature>,
+    String,
+    Option<String>,
+    bool,
+    Option<crate::config::PermissionMode>,
+);
 
 #[derive(PartialEq, Eq)]
 struct SemanticSignature {
     run_status: RunStatus,
+    flow_path: PathBuf,
     nodes: Vec<NodeSignature>,
     actions: Vec<(String, PendingActionStatus)>,
 }
@@ -1575,6 +1585,7 @@ struct SemanticSignature {
 fn semantic_signature(state: &RunState) -> SemanticSignature {
     SemanticSignature {
         run_status: state.status,
+        flow_path: state.flow_path.clone(),
         nodes: state
             .nodes
             .iter()
@@ -1587,6 +1598,10 @@ fn semantic_signature(state: &RunState) -> SemanticSignature {
                         .iter()
                         .map(|q| (q.id, q.answer.is_some(), q.closed))
                         .collect(),
+                    n.harness.clone(),
+                    n.model.clone(),
+                    n.optional,
+                    n.permission_mode,
                 )
             })
             .collect(),
@@ -1996,6 +2011,31 @@ mod tests {
         st.nodes.get_mut("b").unwrap().status = TaskStatus::Done;
         st.recompute_status();
         assert_eq!(st.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn optional_crash_recovered_stale_is_not_a_hard_stop() {
+        let mut st = RunState::new(
+            "r".into(),
+            "d".into(),
+            "d.yml".into(),
+            None,
+            vec![vec!["a".into(), "b".into()]],
+            &[
+                ("a".into(), "echo".into(), None, true, vec![]),
+                ("b".into(), "echo".into(), None, false, vec![]),
+            ],
+        );
+        let a = st.nodes.get_mut("a").unwrap();
+        a.status = TaskStatus::Stale;
+        a.recovered_at = Some(10);
+        st.nodes.get_mut("b").unwrap().status = TaskStatus::Done;
+        st.recompute_status();
+        assert_eq!(st.status, RunStatus::Completed);
+
+        st.nodes.get_mut("a").unwrap().optional = false;
+        st.recompute_status();
+        assert_eq!(st.status, RunStatus::Stopped);
     }
 
     #[test]
@@ -2530,6 +2570,46 @@ mod tests {
         assert_eq!(em.compact_encoding_count(), 2);
         assert!(next.iter().all(|frame| Arc::ptr_eq(frame, &next[0])));
         assert!(!Arc::ptr_eq(&next[0], &frames[0]));
+    }
+
+    #[test]
+    fn execution_config_mutations_are_urgent_semantic_changes() {
+        let em = Emitter::new(state());
+        let mut legacy = em.subscribe();
+
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 1;
+        });
+        assert!(
+            !legacy.try_recv().unwrap().urgent,
+            "plain progress stays coalescible"
+        );
+
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().harness = "probe".into();
+        });
+        assert!(
+            legacy.try_recv().unwrap().urgent,
+            "harness edits bypass the progress window and flush persistence"
+        );
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().model = Some("m".into());
+        });
+        assert!(legacy.try_recv().unwrap().urgent);
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().optional = true;
+        });
+        assert!(legacy.try_recv().unwrap().urgent);
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().permission_mode =
+                Some(crate::config::PermissionMode::Plan);
+        });
+        assert!(legacy.try_recv().unwrap().urgent);
+        em.mutate(|st| st.flow_path = PathBuf::from("/run-owned/flow.yml"));
+        assert!(
+            legacy.try_recv().unwrap().urgent,
+            "switching recovery to the run-owned effective flow must flush promptly"
+        );
     }
 
     #[tokio::test]

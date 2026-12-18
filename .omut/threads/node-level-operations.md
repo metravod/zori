@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-11-24
-by: devin/SWE-2
+updated: 2026-12-18
+by: devin/swe-2-1-high
 ---
 # Node-level pipeline operations
 
@@ -10,26 +10,76 @@ configs and restart, or add instructions in the node chat and let the same
 session continue; after a task finishes, supplement it or change and re-run
 with downstream cleanup; optional per-node human approval gate.
 
-**Where we got:** scope agreed with the human 2026-11-24 (simpler than the
-first draft — no add-node, no fork-from-node). Agreed design:
-- `POST /api/runs/:id/cancel {node?}` — kill the process group, node/run
-  lands in a new `Stopped` status; without `node` all Running nodes stop.
-- A stopped node KEEPS its session handle: steer resumes the same session
-  with the added instructions (coddy/codex/opencode/transcript_chat);
-  non-steerable harnesses fall back to rerun.
-- Steer gate widens to `Done | Stopped | Failed` when a session exists.
-- Per-task `approve: true` → after Done the node parks in a review status,
-  the level barrier holds downstream; Approve releases, Reject offers BOTH
-  steer-with-feedback and rerun-with-fix.
-- Downstream stale stays mark-then-`⟳ Rerun stale` (no auto-cascade).
+**Where we got 2026-12-18:** stop/session retention already existed; this
+round implemented and verified the runtime-control slice:
+- rerun/repair correctness: a strict consumer that was `Skipped` after a
+  producer failure becomes `Stale` when that producer is repaired, so
+  `rerun-stale` can refresh it; crash-recovered `Stale` on an optional node
+  no longer hard-stops the whole run; `failed` nodes with a resumable
+  session can be steered like `done`/`stopped` nodes.
+- `POST /api/runs/:id/rerun` now accepts `mode: "continue"`. Continue uses
+  the corrected harness/model in a fresh session but deliberately preserves
+  the node workspace and carries an explicit handoff brief (old/new pair,
+  prior output/stderr, recent transcript, session handle, task/attempt
+  artifact paths). Watchdog retries stay in Handoff mode even after a
+  nudge/resume and carry the immediately failed continuation's evidence;
+  they no longer degenerate into a workspace-resetting first run.
+- Handoff evidence is captured in the same admission transaction as the
+  continuation claim, so a concurrently finishing steer cannot leave the
+  continuation packaging pre-steer output. A continuation task edit that
+  changes `cwd` or `workspace` is rejected before claiming: continuation is
+  workspace-preserving by definition, while restart is the relocation mode.
+- `POST /api/runs/:id/update-node` atomically edits a node only while it is
+  `pending` under the scheduler admission lock. Topology, id and
+  spawn/review/iteration provenance stay immutable; leaf configuration
+  (harness/model, `in`, `out`, cwd/workspace, timeout, args/env,
+  permission, watchdog, skills, optional) can be corrected. Validation
+  covers harness/model support, step edges, Derby checks and unresolved
+  `${inputs.*}` against runtime boot overrides. External source YAML is
+  never rewritten; effective graphs persist atomically to `<run>/flow.yml`.
+- Persistence of task edits is serialized with admission and avoids the
+  external-flow re-entrant mutex deadlock. Dependency validation now keeps
+  the explicit `depends_on` list exactly immutable (its order affects patch
+  application), rejects newly introduced cross-node data references, and
+  recognizes all runner-supported step forms (`.output`, `.dir`, legacy
+  bare); prompt feeding uses the same parser so a bare/`.dir` reference is
+  not duplicated as an edge-fed section.
+- Console: the Brief has “Apply before start” for pending nodes and
+  restart/continue-with-changes actions for terminal nodes; model menus now
+  offer restart or continue on another Fleet pair and refresh the effective
+  flow after edits.
+- Rebase integration with the v0.7.4 compact browser stream: pending
+  execution-config edits and recovery-flow repointing are urgent semantic
+  revisions, so compact publication and state persistence do not lag behind
+  the scheduler; continue reruns invalidate lazy detail cursors through
+  `detail_epoch`/`detail_version`, while pending config edits deliberately
+  leave payload cursors unchanged; legacy full-state control
+  acknowledgements no longer overwrite the browser's compact projection —
+  the compact SSE frame remains authoritative.
+- Docs updated in `docs/guide.md`.
 
-**Verified:** code reading only so far — no cancel endpoint or Stopped
-status exists; steer is gated to `Done` in ui.rs; `Waiting` already parks
-the level barrier (the approve gate copies that shape).
+**Verified 2026-12-18 after the v0.7.4 rebase:** `cargo fmt --check`;
+`cargo clippy --locked --all-targets -- -D warnings` (the pre-existing
+`tower-http` manifest warning still prints but the gate exits green);
+`cargo test --locked` green — 472 lib passed (the one-minute compact-stream
+benchmark remains ignored), 8/9 ACP (`live_devin_acp_two_turn_probe`
+ignored), 17 CLI; all 12 `web/*.test.mjs` suites green (`auth: 21`,
+`store: 172`, `graph: 45`, `md: 50`, `node-transcript: 46`, `phone: 57`,
+`settings: 34`, `version: 35`, compare TAP 6/6, derby TAP 16/16, planner
+TAP 5/5, husky suite green); `node --check` over all `web/*.js` using the
+host's embedded Node v22.23.5; `git diff --check`. The external-flow
+persistence regression initially exposed a test-helper race — it snapshotted
+while the node was still `supervising`; the helper now waits for both the
+corrected output and terminal `done` state. The auth Argon2 regression
+timeout and integration-test waits remain generous because parallel zori
+agent builds on this host made fixed 2–6 second scheduler assumptions
+flaky.
 
-**Open:** none blocking — implementing.
+**Open:** the original per-node `approve: true` review gate is still not
+implemented. Runtime CLI does not yet expose `--mode continue` or pending
+node edit flags (control-plane API and console do). A browser/live-agent
+smoke of the new buttons is still desirable. The rebased compact-stream
+integration has not yet had its formal independent review.
 
-**Next step:** implement in this order — (1) `Stopped` status + cancel
-plumbing through exec_once (kill group, settle status honestly), (2) steer
-gate + session retention, (3) `approve:` flag + review status + barrier
-gate + approve/reject endpoints, (4) console UI (Stop button, review card).
+**Next step:** formally review `feat/node-level-operations` and address any
+findings. After that consider CLI flags and a live browser smoke.

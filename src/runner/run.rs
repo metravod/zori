@@ -85,6 +85,56 @@ pub(crate) struct NodeClaim {
     epoch: u64,
 }
 
+/// Immutable evidence captured BEFORE a continuation reconfigures/resets the
+/// visible node. A cross-harness/model continuation cannot resume the old CLI
+/// process session truthfully, so the runner packages this evidence into the
+/// fresh session's brief instead of silently discarding it.
+#[derive(Clone)]
+pub(crate) struct NodeHandoff {
+    pub status: TaskStatus,
+    pub harness: String,
+    pub model: Option<String>,
+    pub output: String,
+    pub stderr: String,
+    pub session: Option<SessionRef>,
+    pub turns: Vec<crate::state::Turn>,
+}
+
+impl NodeHandoff {
+    pub(crate) fn capture(emitter: &Emitter, id: &str) -> Option<Self> {
+        let snap = emitter.snapshot();
+        let node = snap.nodes.get(id)?;
+        Some(Self {
+            status: node.status,
+            harness: node.harness.clone(),
+            model: node.model.clone(),
+            output: node.output.clone(),
+            stderr: node.stderr.clone(),
+            session: node.session.clone(),
+            turns: node.turns.clone(),
+        })
+    }
+}
+
+fn pair_label(harness: &str, model: Option<&str>) -> String {
+    match model.filter(|m| !m.trim().is_empty()) {
+        Some(model) => format!("{harness}/{model}"),
+        None => format!("{harness}/default"),
+    }
+}
+
+fn tail_text(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(total.saturating_sub(max_chars)).collect();
+    format!(
+        "[… {} earlier characters omitted …]\n{tail}",
+        total - max_chars
+    )
+}
+
 pub(crate) fn rerunnable(status: TaskStatus) -> bool {
     matches!(
         status,
@@ -192,10 +242,10 @@ fn outputs_for<'a>(
         .collect()
 }
 
-fn stale_descendants(state: &mut crate::state::RunState, id: &str) {
+fn stale_descendants(state: &mut crate::state::RunState, id: &str, include_skipped: bool) {
     for child in downstream_ids(state, id) {
         let n = state.nodes.get_mut(&child).expect("descendant");
-        if n.status == TaskStatus::Done {
+        if n.status == TaskStatus::Done || (include_skipped && n.status == TaskStatus::Skipped) {
             n.status = TaskStatus::Stale;
         }
     }
@@ -205,7 +255,10 @@ pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Res
     emitter.mutate(|st| {
         let n = st.nodes.get(id).ok_or_else(|| format!("no node '{id}'"))?;
         let eligible = match action {
-            NodeAction::Steer => matches!(n.status, TaskStatus::Done | TaskStatus::Stopped),
+            NodeAction::Steer => matches!(
+                n.status,
+                TaskStatus::Done | TaskStatus::Stopped | TaskStatus::Failed
+            ),
             NodeAction::Rerun => rerunnable(n.status),
         };
         if !eligible {
@@ -739,6 +792,28 @@ impl TrackedRun {
         })
     }
 
+    /// Claim a manual handoff continuation and capture its evidence in the
+    /// same admission transaction. Otherwise a steer that slips in between the
+    /// control-plane precheck and the claim can finish first, after which the
+    /// continuation would silently package the pre-steer output as its handoff.
+    pub(crate) fn claim_manual_continue(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+    ) -> Result<(NodeClaim, NodeHandoff)> {
+        let _admission = self.admission.lock().expect("admission lock");
+        let prior = NodeHandoff::capture(emitter, id).ok_or_else(|| anyhow!("no node '{id}'"))?;
+        let epoch = self.epoch();
+        claim_node(emitter, id, NodeAction::Rerun).map_err(anyhow::Error::msg)?;
+        Ok((
+            NodeClaim {
+                id: id.to_owned(),
+                epoch,
+            },
+            prior,
+        ))
+    }
+
     /// Steer a finished node: append the human turn, resume the node's session
     /// with it, record the agent's reply, and mark downstream nodes `Stale` so
     /// the human re-runs them (their input just changed). The steering turn is
@@ -790,6 +865,120 @@ impl TrackedRun {
         let task = self.task(&claim.id).expect("claimed task");
         let mode = self.initial_mode_for_task(emitter, &task);
         self.drive(emitter, claim, task, mode, true).await
+    }
+
+    /// Continue a terminal node in a fresh agent session while retaining its
+    /// workspace. This is the cross-harness/model repair path: the new CLI may
+    /// not be able to resume the old process session, so zori transfers the
+    /// final output, diagnostics, recent transcript, and artifact pointers in
+    /// the prompt instead of pretending the sessions are compatible.
+    pub(crate) async fn continue_claimed(
+        &self,
+        emitter: &Emitter,
+        claim: NodeClaim,
+        prior: NodeHandoff,
+    ) -> Result<()> {
+        let task = self.task(&claim.id).expect("claimed task");
+        let context = self.handoff_context(&task, &prior);
+        let mode = ExecMode::Handoff {
+            outputs: self.dependency_outputs(emitter, &task.id),
+            operator_context: Some(context),
+        };
+        self.drive(emitter, claim, task, mode, true).await
+    }
+
+    fn latest_attempt_dir(&self, id: &str) -> Option<(String, PathBuf)> {
+        let manifest = self.art.manifest.snapshot();
+        let (nonce, _) =
+            manifest
+                .tasks
+                .get(id)?
+                .attempts
+                .iter()
+                .max_by_key(|(nonce, attempt)| {
+                    // Attempt timestamps are whole seconds and rapid watchdog
+                    // retries often tie. Use the attempt directory's mtime as the
+                    // tiebreaker rather than BTreeMap's lexical nonce order
+                    // (`r0-10` sorts before `r0-2`).
+                    let modified = std::fs::metadata(self.art.dirs.attempt_dir(id, nonce))
+                        .and_then(|meta| meta.modified())
+                        .ok();
+                    (
+                        attempt.ended_at.or(attempt.started_at).unwrap_or(0),
+                        modified,
+                    )
+                })?;
+        Some((nonce.clone(), self.art.dirs.attempt_dir(id, nonce)))
+    }
+
+    fn handoff_context(&self, task: &Task, prior: &NodeHandoff) -> String {
+        use std::fmt::Write as _;
+
+        let old_pair = pair_label(&prior.harness, prior.model.as_deref());
+        let new_pair = pair_label(&task.harness, task.model.as_deref());
+        let instruction = "Continue the existing work rather than starting over: inspect the current directory first, preserve useful partial changes, finish the assignment, and report what changed.";
+        let mut text = format!(
+            "# Zori continuation handoff\n\
+            This node previously ran as `{old_pair}` and ended `{}`. It is now continuing as `{new_pair}` in the SAME workspace. A fresh agent session is being used because sessions are harness/model-specific; Zori has transferred the prior context explicitly. {instruction}\n\n",
+            prior.status.label(),
+        );
+        text.push_str("## Workspace and artifacts\n");
+        text.push_str("- Current working directory: the preserved workspace for this node. Do not discard or reset existing files.\n");
+        let _ = writeln!(
+            text,
+            "- Task artifact directory: `{}`",
+            self.art.dirs.task_dir(&task.id).display()
+        );
+        if let Some((nonce, dir)) = self.latest_attempt_dir(&task.id) {
+            let _ = writeln!(
+                text,
+                "- Latest prior attempt `{nonce}`: `{}` (`prompt.txt`, `out.txt`, `err.txt`, `meta.json`)",
+                dir.display()
+            );
+        } else {
+            text.push_str("- No prior attempt artifacts were recorded.\n");
+        }
+        if let Some(session) = &prior.session {
+            if let Ok(encoded) = serde_json::to_string(session) {
+                let _ = writeln!(text, "- Prior session handle: `{encoded}`");
+            }
+        }
+
+        text.push_str("\n## Previous final or partial output\n");
+        if prior.output.trim().is_empty() {
+            text.push_str("(no final output was captured)\n");
+        } else {
+            text.push_str(&tail_text(prior.output.trim(), 12_000));
+            text.push('\n');
+        }
+        if !prior.stderr.trim().is_empty() {
+            text.push_str("\n## Previous stderr / diagnostics\n");
+            text.push_str(&tail_text(prior.stderr.trim(), 4_000));
+            text.push('\n');
+        }
+
+        let output = prior.output.trim();
+        let relevant: Vec<_> = prior
+            .turns
+            .iter()
+            .filter(|turn| !turn.text.trim().is_empty() && turn.text.trim() != output)
+            .collect();
+        if !relevant.is_empty() {
+            text.push_str("\n## Recent transcript before continuation\n");
+            let start = relevant.len().saturating_sub(10);
+            if start > 0 {
+                let _ = writeln!(text, "[… {} earlier turns omitted …]", start);
+            }
+            for turn in relevant.iter().skip(start) {
+                let role = match turn.role {
+                    Role::Agent => "agent",
+                    Role::Human => "operator",
+                    Role::System => "zori",
+                };
+                let _ = writeln!(text, "[{role}] {}", tail_text(turn.text.trim(), 1_500));
+            }
+        }
+        text
     }
 
     /// A from-scratch brief: only the task's own upstream outputs, plus any
@@ -1005,7 +1194,7 @@ impl TrackedRun {
     }
 
     pub(super) fn mark_downstream_stale(&self, emitter: &Emitter, id: &str) {
-        emitter.mutate(|st| stale_descendants(st, id));
+        emitter.mutate(|st| stale_descendants(st, id, true));
     }
 
     /// Own the claim through error recovery and publish the terminal state
@@ -1094,7 +1283,7 @@ impl TrackedRun {
                     _ => first_line(&n.output),
                 };
                 if refresh {
-                    stale_descendants(st, &claim.id);
+                    stale_descendants(st, &claim.id, status == TaskStatus::Done);
                 }
                 detail
             })
@@ -1220,6 +1409,13 @@ impl TrackedRun {
             (n.questions.len(), n.turns.len())
         };
         let mut attempt_no: u32 = 0;
+        let handoff_base = match &mode {
+            ExecMode::Handoff {
+                outputs,
+                operator_context,
+            } => Some((outputs.clone(), operator_context.clone())),
+            _ => None,
+        };
         let mut mode = mode;
         let mut verdict_nudged = false;
         let mut continue_fallback_used = false;
@@ -1327,20 +1523,76 @@ impl TrackedRun {
                 Verdict::Retry(reason) if retries_left > 0 => {
                     retries_left -= 1;
                     attempt_no += 1;
+                    let handoff = handoff_base.is_some();
                     Self::watchdog_note(
                         emitter,
                         &task.id,
-                        format!("[watchdog] attempt failed ({reason}) — restarting from scratch, {retries_left} retries left"),
+                        if handoff {
+                            format!("[watchdog] attempt failed ({reason}) — retrying the continuation in the same workspace, {retries_left} retries left")
+                        } else {
+                            format!("[watchdog] attempt failed ({reason}) — restarting from scratch, {retries_left} retries left")
+                        },
                     );
                     // A fresh retry is rebuilt from the task's own upstream
                     // outputs, but keeps what the operator said during this
                     // drive so the correction is not lost (`exec_once` resets
-                    // the node for every FirstRun).
+                    // the node for every fresh execution). Handoff retries are
+                    // different: their whole purpose is workspace/context
+                    // preservation, so they must not degenerate into a
+                    // workspace-resetting FirstRun and lose the handoff brief.
                     let operator_context = Self::operator_context(
                         &n.questions[first_question..],
                         &n.turns[first_turn..],
                     );
-                    mode = self.first_run(emitter, &task.id, operator_context);
+                    mode = match &handoff_base {
+                        Some((outputs, base_context)) => {
+                            // The first handoff brief points at the attempt
+                            // that preceded the continuation. A watchdog retry
+                            // must additionally transfer the continuation
+                            // attempt that just failed: the workspace is shared,
+                            // but its stdout/stderr would otherwise be erased by
+                            // the next fresh execution.
+                            let mut evidence = String::new();
+                            if !n.output.trim().is_empty() || !n.stderr.trim().is_empty() {
+                                evidence.push_str(
+                                    "## Immediately preceding continuation attempt\nThis retry follows another continuation attempt that failed in the same workspace. Preserve its useful work; do not treat the workspace as belonging only to the older run.\n\n",
+                                );
+                                if let Some((nonce, dir)) = self.latest_attempt_dir(&task.id) {
+                                    let _ = std::fmt::Write::write_fmt(
+                                        &mut evidence,
+                                        format_args!(
+                                            "Attempt `{nonce}` artifacts: `{}`\n\n",
+                                            dir.display()
+                                        ),
+                                    );
+                                }
+                                if !n.output.trim().is_empty() {
+                                    evidence.push_str("### Partial output before the failure\n");
+                                    evidence.push_str(&tail_text(n.output.trim(), 8_000));
+                                    evidence.push_str("\n\n");
+                                }
+                                if !n.stderr.trim().is_empty() {
+                                    evidence.push_str("### Diagnostics before the failure\n");
+                                    evidence.push_str(&tail_text(n.stderr.trim(), 4_000));
+                                    evidence.push('\n');
+                                }
+                            }
+                            let merged = [
+                                base_context.clone(),
+                                (!evidence.is_empty()).then_some(evidence),
+                                operator_context,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                            ExecMode::Handoff {
+                                outputs: outputs.clone(),
+                                operator_context: (!merged.is_empty()).then_some(merged),
+                            }
+                        }
+                        _ => self.first_run(emitter, &task.id, operator_context),
+                    };
                     continue;
                 }
                 Verdict::Ask(_)
@@ -2147,8 +2399,17 @@ impl TrackedRun {
         let (attempt_dir, attempt_nonce) = self.art.dirs.claim_attempt(&task.id, nonce)?;
         let is_retry = nonce.starts_with('r') && nonce != "r0";
         let nonce = attempt_nonce;
-        let fresh = matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Continue { .. });
-        let deps = if fresh && paths::inherits_patches(task) {
+        // Continue iterations start in a fresh workspace (the next review
+        // round applies upstream patches cleanly). Handoff continuations are
+        // the opposite: they retain the prior node's workspace so a restarted
+        // agent can pick up its uncommitted/partial work instead of starting
+        // over. Both are fresh *executions* for state/artifact purposes.
+        let fresh_workspace = matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Continue { .. });
+        let fresh_execution = matches!(
+            mode,
+            ExecMode::FirstRun { .. } | ExecMode::Continue { .. } | ExecMode::Handoff { .. }
+        );
+        let deps = if fresh_workspace && paths::inherits_patches(task) {
             let snap = emitter.snapshot();
             collect_patch_deps(&snap, task)
         } else {
@@ -2160,7 +2421,7 @@ impl TrackedRun {
                 self.flow.cwd.clone(),
                 task.clone(),
                 deps,
-                fresh,
+                fresh_workspace,
                 attempt_dir.clone(),
             )
             .await;
@@ -2174,7 +2435,7 @@ impl TrackedRun {
         } = match workspace {
             Ok(workspace) => workspace,
             Err(error) => {
-                if fresh {
+                if fresh_workspace {
                     emitter.mutate(|st| {
                         st.nodes
                             .get_mut(&task.id)
@@ -2310,7 +2571,7 @@ impl TrackedRun {
         // tests assert byte-exact outputs), the prompt block is data.
         if conn.id == "echo" || conn.id == "prompt" {
             let started_at = now_secs();
-            if matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Continue { .. }) {
+            if fresh_execution {
                 self.reset_node(emitter, &task.id);
             }
             emitter.start_execution(&task.id, started_at);
@@ -2327,6 +2588,10 @@ impl TrackedRun {
             )?;
             let reply = match mode {
                 ExecMode::FirstRun {
+                    outputs,
+                    operator_context,
+                }
+                | ExecMode::Handoff {
                     outputs,
                     operator_context,
                 } => match &derby_dossier {
@@ -2450,6 +2715,10 @@ impl TrackedRun {
         let effective_mode = effective_permission_mode(&self.flow, task);
         let (mut sp, harness_session, prompt) = match &mode {
             ExecMode::FirstRun {
+                outputs,
+                operator_context,
+            }
+            | ExecMode::Handoff {
                 outputs,
                 operator_context,
             } => {
@@ -2766,7 +3035,7 @@ Continue the task from this exchange and the work already in this directory.",
             );
             return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
         }
-        if matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Continue { .. }) {
+        if fresh_execution {
             self.reset_node(emitter, &task.id);
         }
 

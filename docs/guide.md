@@ -396,12 +396,34 @@ The server is the single authority on validity: a boot, save or live edit the
 runner would reject comes back as an error. The endpoints are thin, grouped
 as: flow authoring (`/api/flows[/open|/validate|/save|/boot]`,
 `/api/harnesses[/:id/models]`), runs and steering (`/api/runs[/:id/{events,
-transcript/:node,steer,answer,rerun,rerun-stale,patch,flow,run-proposal,
-place-proposal,reject-proposal}]`), planner chat (`POST /api/chats`), and the
-planner's inventories (`/api/catalog`, `/api/skills`, `/api/fleet` — each
-documented under its own heading below). `POST /api/runs/:id/patch` takes
+transcript/:node,steer,answer,rerun,update-node,rerun-stale,patch,flow,
+run-proposal,place-proposal,reject-proposal}]`), planner chat
+(`POST /api/chats`), and the planner's inventories (`/api/catalog`,
+`/api/skills`, `/api/fleet` — each documented under its own heading below).
+`POST /api/runs/:id/patch` takes
 `{add: [Task], wire: [[from, to]], unwire: [[from, to]], remove: [id],
 pos: {id: {x, y}}}` and applies it atomically.
+
+Node repair has two explicit shapes. `POST /api/runs/:id/rerun` accepts
+`{node, task?, mode?}`: the default `restart` is the historical fresh rerun;
+`mode: "continue"` keeps the node's existing workspace and starts the chosen
+harness/model in a fresh session with a handoff brief containing the previous
+output, diagnostics, recent transcript, and attempt-artifact paths. Use
+`continue` when switching harness/model for a repair — CLI sessions are not
+portable across harnesses — and use `restart` when the workspace itself should
+be rebuilt. Because continuation cannot relocate live partial work, changing
+`cwd` or `workspace` in the same request is rejected; restart is the correct
+mode for those corrections. A terminal node with a resumable session can
+still be steered in the same session through `steer` (including after
+`failed` or `stopped`).
+`POST /api/runs/:id/update-node` accepts `{node, task}` and atomically edits a
+node only while it is still `pending`; ids, dependencies, and review/spawn
+relations are immutable, while harness/model, prompt `in`, `out`, cwd,
+workspace, timeout, args/env, permission mode, watchdog settings, skills and
+the optional flag can be corrected before the scheduler resolves the node.
+Both endpoints validate harness/model support and unresolved `${inputs…}`
+references, persist the effective flow for restart recovery, and return the
+current run snapshot.
 
 ## Model selection differs per CLI — read this
 

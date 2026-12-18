@@ -1,6 +1,6 @@
-import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat } from './store.js';
+import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat, updatePendingNode, retryOn } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
-import { syncTimelineScroll } from './panels.js';
+import { syncTimelineScroll, canSteerNode } from './panels.js';
 
 let failed = 0, passed = 0;
 const ok = (name, cond, detail = '') => { if (cond) passed++; else { failed++; console.error(`FAIL ${name} ${detail}`); } };
@@ -79,6 +79,10 @@ try {
 reset();
 set({
   runId: 'run-1',
+  flow: { name: 'steer', tasks: [
+    { id: 'ask', harness: 'echo', in: 'x' },
+    { id: 'done', harness: 'echo', in: 'x' },
+  ] },
   snap: { nodes: {
     ask: { id: 'ask', status: 'waiting', questions: [{ id: 7, text: 'continue?', answer: null, closed: false }] },
     done: { id: 'done', status: 'done', session: {}, questions: [] },
@@ -93,6 +97,9 @@ set({
     return new Response(JSON.stringify({ ok: true }));
   };
   try {
+    const projected = Object.fromEntries(nodes().map((n) => [n.id, n]));
+    eq('the compact session alone enables steering before lazy node details load', canSteerNode(projected.done, null), true);
+    eq('a stale session handle is not steerable without a live-session guarantee', canSteerNode({ status: 'stale', session: {} }, null), false);
     eq('steering a waiting node answers its open question', await steer('ask', 'go'), true);
     eq('the answer goes to the answer endpoint', seenPath, '/api/runs/run-1/answer');
     eq('the answer names the displayed node and question', seenBody, { node: 'ask', text: 'go', question_id: 7 });
@@ -770,6 +777,39 @@ eq('pending orchestration actions are urgent', urgent(), 1);
   });
   eq('once the matching detail lands the spec is actionable again', plannerNode()?.proposal?.spec?.tasks?.length, 1);
 }
+
+// ── live pending edits and handoff continuation requests ───────────────────
+{
+  reset();
+  const compactSnap = { v: 1, rev: 4, instance: 7, run_id: 'run-edit', nodes: { work: { id: 'work', status: 'pending', questions: [], detail_epoch: 0, detail_version: 'wd1' } }, pending_actions: [] };
+  set({
+    runId: 'run-edit',
+    flow: { name: 'edit', tasks: [{ id: 'work', harness: 'codex', model: 'old', in: 'do it' }] },
+    snap: compactSnap,
+  });
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (path, opts) => {
+    calls.push([path, opts?.body ? JSON.parse(opts.body) : null]);
+    if (path.endsWith('/flow')) return new Response(JSON.stringify({ name: 'edit', tasks: [{ id: 'work', harness: 'claude', model: 'new', in: 'changed' }] }));
+    return new Response(JSON.stringify({ run_id: 'run-edit', nodes: {}, pending_actions: [] }));
+  };
+  try {
+    eq('applying a pending edit succeeds', await updatePendingNode('work', { id: 'work', harness: 'claude', model: 'new', in: 'changed' }), true);
+    eq('pending edit hits the scoped update endpoint', calls[0][0], '/api/runs/run-edit/update-node');
+    eq('pending edit posts the full replacement task', calls[0][1], { node: 'work', task: { id: 'work', harness: 'claude', model: 'new', in: 'changed' } });
+    eq('the refreshed flow replaces the canvas task', S.flow.tasks[0].model, 'new');
+    eq('the legacy update acknowledgement cannot downgrade compact browser state', S.snap, compactSnap);
+
+    eq('retry can request handoff continuation', await retryOn('work', 'agy', 'claude-opus', 'continue'), true);
+    eq('continuation hits the rerun endpoint', calls[2][0], '/api/runs/run-edit/rerun');
+    eq('continuation carries mode and corrected pair', [calls[2][1].node, calls[2][1].mode, calls[2][1].task.harness, calls[2][1].task.model], ['work', 'continue', 'agy', 'claude-opus']);
+    eq('the legacy rerun acknowledgement cannot downgrade compact browser state', S.snap, compactSnap);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`store: ${passed} cases passed`);

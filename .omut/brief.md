@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-12-17
+updated: 2026-12-18
 verified: 2026-12-08
 dreamed: 2026-12-08
 by: agy/gemini-4-neon-medium
@@ -18,6 +18,8 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.3 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-17
 
 ## Now
+**In progress on branch `feat/node-level-operations`:** runtime node control — pending-node live edits, cross-harness/model continuation with workspace/artifact handoff, stale/recovery repair fixes, admission/persistence hardening, and console controls — rebased onto v0.7.4, locally verified, and ready for formal review. [Thread](threads/node-level-operations.md)
+
 **Latest release: v0.7.4** on `main` (`94ddc55`, tag `v0.7.4`): the P0 remediation after the workhorse agent-zoo analysis — compact browser state synchronization (lightweight revision notices + shared/coalesced compact SSE + lazy per-node details instead of full-state clones every frame; measured 99.9985% byte savings per subscriber in the 26 MB synthetic benchmark) and the duplicate-`reason` serialization fix that made escalation runs unloadable after restart. All seven independent-review findings fixed before merge (monotonic lag recovery, stream-instance-scoped cursors, panic-free stale-cursor resets, `turn_lens` earlier-turn edit detection, serialized detail reads, Planner hash/spec consistency, benchmark correction); full Rust (462 lib + 8/9 ACP + 17 CLI) and 12 web suites green. Browser e2e still untested (no Chromium libs on the dev hosts). Next: Task 2 for **v0.8.0** — headless dynamic orchestration in `zori run` + Workflow Capture («Save as workflow»); then the P1 resource-management items from the workhorse analysis (tool_calls/stderr artifact offload, zori-owned scratch/build dirs, retention/gc). [Thread](threads/compact-ui-stream.md)
 
 **Previous release: v0.7.3** on `main` (`67a4848`, tag `v0.7.3`): Task 1 of the v0.8.0 autonomous agents finish plan — draft canvas `orchestration` controls, canvas `continues` iteration folding, lightweight inter-agent messaging. [Thread](threads/v0.8-autonomous-finish.md)

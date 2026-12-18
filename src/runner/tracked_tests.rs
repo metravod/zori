@@ -4939,6 +4939,227 @@ tasks:
 }
 
 #[tokio::test]
+async fn handoff_continue_preserves_worktree_and_transfers_context_across_harness() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-handoff"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        dir.join("file.txt"),
+        "base
+",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "file.txt"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Zori Test",
+            "-c",
+            "user.email=zori-test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let failing = dir.join("fail-after-write.sh");
+    std::fs::write(
+        &failing,
+        r#"#!/bin/sh
+cat >/dev/null
+printf 'partial work
+' > handoff.txt
+printf 'partial output
+'
+printf 'boom diagnostic
+' >&2
+exit 7
+"#,
+    )
+    .unwrap();
+    let reporter = dir.join("report-prompt.sh");
+    let nudge_marker = dir.join("reporter-nudged-once");
+    let retry_marker = dir.join("reporter-failed-once");
+    let prompt_copy = dir.join("continuation-prompt.txt");
+    std::fs::write(
+        &reporter,
+        format!(
+            "#!/bin/sh
+if test ! -f '{nudge}'; then
+  cat >/dev/null
+  touch '{nudge}'
+  exit 0
+fi
+if test ! -f '{marker}'; then
+  cat >/dev/null
+  touch '{marker}'
+  printf 'continuation partial output\\n'
+  printf 'continuation boom\\n' >&2
+  exit 9
+fi
+cat > '{copy}'
+cat '{copy}'
+",
+            nudge = nudge_marker.display(),
+            copy = prompt_copy.display(),
+            marker = retry_marker.display(),
+        ),
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+name: handoff-continue
+cwd: {cwd}
+watchdog: {{retry: 1, nudges: 1, ask: false}}
+default_timeout_secs: 10
+harnesses:
+  writer:
+    command: [sh, "{failing}"]
+    prompt_via: stdin
+  reporter:
+    command: [sh, "{reporter}"]
+    model_flag: --model
+    prompt_via: stdin
+    transcript_chat: true
+tasks:
+  - {{id: work, harness: writer, in: finish the repair}}
+"#,
+        cwd = dir.display(),
+        failing = failing.display(),
+        reporter = reporter.display(),
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let plan = plan(&flow).unwrap();
+    let out_dir = dir.join("run");
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    let state = RunState::new(
+        "handoff-1".into(),
+        flow.name.clone(),
+        "handoff.yml".into(),
+        Some(out_dir.clone()),
+        plan.levels.clone(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let em = Emitter::new(state);
+
+    tr.launch(&em, "work").await;
+    let snap = em.snapshot();
+    assert_eq!(
+        snap.nodes["work"].status,
+        TaskStatus::Failed,
+        "stderr: {}",
+        snap.nodes["work"].stderr
+    );
+    let worktree = tr.art.dirs.worktree_dir("work");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("handoff.txt")).unwrap(),
+        "partial work
+",
+        "the failed attempt left partial work in the retained worktree"
+    );
+
+    let mut edited = tr.task("work").unwrap();
+    edited.harness = "reporter".into();
+    edited.model = Some("repair-model".into());
+    tr.override_task(edited);
+    let (claim, prior) = tr
+        .claim_manual_continue(&em, "work")
+        .expect("failed node can be continued");
+    tr.continue_claimed(&em, claim, prior).await.unwrap();
+
+    let snap = em.snapshot();
+    let node = &snap.nodes["work"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("# Zori continuation handoff"),
+        "handoff brief missing: {}",
+        node.output
+    );
+    assert!(
+        node.output.contains("writer/default") && node.output.contains("reporter/repair-model"),
+        "brief names the old and new harness/model pairs: {}",
+        node.output
+    );
+    assert!(
+        node.output.contains("partial output") && node.output.contains("boom diagnostic"),
+        "brief carries prior output and diagnostics: {}",
+        node.output
+    );
+    assert!(
+        node.output.contains("Latest prior attempt") && node.output.contains("prompt.txt"),
+        "brief points at prior artifacts: {}",
+        node.output
+    );
+    assert!(
+        node.output
+            .contains("Immediately preceding continuation attempt")
+            && node.output.contains("continuation partial output")
+            && node.output.contains("continuation boom"),
+        "a watchdog retry carries the failed continuation's evidence forward: {}",
+        node.output
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("handoff.txt")).unwrap(),
+        "partial work
+",
+        "handoff continuation must not reset the existing worktree"
+    );
+    let delta = std::fs::read_to_string(tr.art.dirs.task_dir("work").join("delta.patch"))
+        .expect("successful handoff publishes its adopted work");
+    assert!(
+        delta.contains("handoff.txt") && delta.contains("partial work"),
+        "published delta includes the inherited partial work:
+{delta}"
+    );
+    let manifest = tr.art.manifest.snapshot();
+    assert!(
+        manifest.tasks["work"]
+            .attempts
+            .values()
+            .any(|attempt| attempt.status == "done"),
+        "the retried handoff records a successful attempt: {:?}",
+        manifest.tasks["work"].attempts
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn autonomous_iteration_chains_worktree_delta_patches_without_conflicts() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-worktree"));
     std::fs::create_dir_all(&dir).unwrap();

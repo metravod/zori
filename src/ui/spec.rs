@@ -107,22 +107,11 @@ pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<
     crate::runner::plan(&normalized).map_err(|e| vec![format!("{e:#}")])
 }
 
-/// Extract `${steps.<id>.output}` references from text.
+/// Extract `${steps.<id>...}` data references from text. Kept as the UI
+/// spelling of the shared runner/parser helper used by validation and canvas
+/// auto-wiring.
 pub(super) fn step_refs(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("${steps.") {
-        rest = &rest[i + "${steps.".len()..];
-        let Some(j) = rest.find('}') else { break };
-        let key = &rest[..j];
-        if let Some(id) = key.strip_suffix(".output") {
-            if !id.is_empty() && !out.iter().any(|x| x == id) {
-                out.push(id.to_string());
-            }
-        }
-        rest = &rest[j + 1..];
-    }
-    out
+    crate::config::step_refs(text)
 }
 
 /// Extract `${inputs.<key>}` references from text — the sibling of

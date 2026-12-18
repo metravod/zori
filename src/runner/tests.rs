@@ -421,6 +421,22 @@ fn dep_edges_feed_outputs_into_the_prompt() {
         "unreferenced dep still fed: {p:?}"
     );
 
+    // `.dir` and the legacy bare form count as explicit references too:
+    // the edge-fed `# a` section must not duplicate the hand-placed ref.
+    for template in ["x ${steps.a}", "x ${steps.a.dir}/note.txt"] {
+        let t = Task {
+            skills: vec![],
+            in_field: template.into(),
+            depends_on: vec!["a".into()],
+            ..plain_task("join")
+        };
+        let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
+        assert!(
+            !p.contains("# a\nA-OUT"),
+            "{template} suppresses the duplicate edge-fed section: {p:?}"
+        );
+    }
+
     // Empty `in`: the fed section IS the prompt (the prompt-block case).
     let t = Task {
         depends_on: vec!["a".into()],

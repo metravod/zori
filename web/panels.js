@@ -1,7 +1,7 @@
 import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
-  useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, nodes, openChat, plannerNode, stopRun, approveAction, rejectAction } from './store.js';
+  useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, updatePendingNode, nodes, openChat, plannerNode, stopRun, approveAction, rejectAction } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { isBatchAction, batchActionView } from './store.js';
 import { nearestOut, freeSpot } from './graph.js';
@@ -408,6 +408,7 @@ function Brief({ n }) {
   const selectedMode = t.permission_mode
     ? (modes.some((m) => m.id === t.permission_mode) ? t.permission_mode : activeMode?.id || '')
     : '';
+  const canRerun = ['done', 'failed', 'stale', 'skipped', 'stopped'].includes(n.status);
   const pickHarness = (h, m) => {
     const patch = { harness: h, model: m };
     if (h !== t.harness && t.permission_mode) {
@@ -451,8 +452,12 @@ function Brief({ n }) {
     <label class="ck sw"><input type="checkbox" checked=${!!t.optional} onChange=${() => up({ optional: !t.optional })} /> optional (a failure does not fail the run)</label>
     <div class="row-in">${n.draft
       ? html`<button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run this node</button>`
-      : html`<button class="btn pri" disabled=${!edit} onClick=${async () => { if (await rerun(n.id, t)) setEdit(null); }}><${Icon} n="refresh" s=${12} /> Rerun with changes</button>
-          ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`}</div>
+      : n.status === 'pending'
+        ? html`<button class="btn pri" disabled=${!edit} onClick=${async () => { if (await updatePendingNode(n.id, t)) setEdit(null); }}><${Icon} n="check" s=${12} /> Apply before start</button>
+            ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`
+        : html`<button class="btn pri" disabled=${!edit || !canRerun} title="Restart from scratch with these settings" onClick=${async () => { if (await rerun(n.id, t)) setEdit(null); }}><${Icon} n="refresh" s=${12} /> Rerun with changes</button>
+            <button class="btn" disabled=${!edit || !canRerun} title="Continue in the same workspace with a handoff brief (cwd/workspace edits require restart)" onClick=${async () => { if (await rerun(n.id, t, 'continue')) setEdit(null); }}>Continue with changes</button>
+            ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`}</div>
   </div>`;
 }
 // `split`: a plain Rerun button next to a menu of other fleet models — the
@@ -463,16 +468,18 @@ export function RerunMenu({ n, up = true, current = true, label = 'Rerun', split
   if (split) return html`<button class="btn" onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Rerun</button>
     <span class="menu-wrap"><button class="btn" aria-expanded=${menu} onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}>Rerun on another model</button>
     ${menu && html`<div class="menu-scrim" onClick=${(e) => { e.stopPropagation(); setMenu(false); }} /><div class=${'menu' + (up ? ' up' : '')}>
-      ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>on ${f.harness} · ${f.model}</button>`)}
+      ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>restart on ${f.harness} · ${f.model}</button>`)}
+      ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model, 'continue'); setMenu(false); }}>continue on ${f.harness} · ${f.model}</button>`)}
       ${!alts.length && html`<div class="dim pad">add models to your fleet to retry on them</div>`}</div>`}</span>`;
   return html`<span class="menu-wrap"><button class="btn" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}><${Icon} n="refresh" s=${12} /> ${label} <${Icon} n="chevD" s=${11} /></button>
     ${menu && html`<div class=${'menu' + (up ? ' up' : '')} onMouseLeave=${() => setMenu(false)}>
-      ${current && html`<button onClick=${(e) => { e.stopPropagation(); rerun(n.id); setMenu(false); }}>Rerun on ${n.model || n.harness}</button>`}
-      ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>on ${f.harness} · ${f.model}</button>`)}
+      ${current && html`<button onClick=${(e) => { e.stopPropagation(); rerun(n.id); setMenu(false); }}>restart on ${n.model || n.harness}</button>`}
+      ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model); setMenu(false); }}>restart on ${f.harness} · ${f.model}</button>`)}
+      ${alts.map((f) => html`<button onClick=${(e) => { e.stopPropagation(); retryOn(n.id, f.harness, f.model, 'continue'); setMenu(false); }}>continue on ${f.harness} · ${f.model}</button>`)}
       ${!alts.length && html`<div class="dim pad">add models to your fleet to retry on them</div>`}</div>`}</span>`;
 }
 export function canSteerNode(n, question) {
-  return !!question || (!!n.session && ['done', 'failed', 'stale', 'stopped'].includes(n.status));
+  return !!question || (!!n.session && ['done', 'failed', 'stopped'].includes(n.status));
 }
 // Unsent composer text stays with the run/node/question it was typed on, so
 // switching selection cannot carry a draft onto another node.

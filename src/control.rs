@@ -499,6 +499,11 @@ mod tests {
             "/api/runs/run-a/patch",
             &claims
         ));
+        assert!(!agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/update-node",
+            &claims
+        ));
         assert!(!agent_route_allowed("GET", "/api/settings", &claims));
         assert!(!agent_route_allowed("POST", "/api/update", &claims));
         assert!(!agent_route_allowed("PUT", "/api/fleet", &claims));

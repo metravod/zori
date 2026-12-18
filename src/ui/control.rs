@@ -42,6 +42,30 @@ pub(super) struct RerunReq {
     /// the correction. Validated by [`validate_task_edit`] before applying.
     #[serde(default)]
     pub(super) task: Option<serde_json::Value>,
+    /// `restart` keeps the historical from-scratch rerun semantics (fresh
+    /// workspace in worktree mode). `continue` starts the corrected agent in
+    /// the same workspace and carries an explicit handoff brief with the
+    /// previous output, diagnostics, transcript, and artifact pointers.
+    #[serde(default)]
+    pub(super) mode: RerunMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum RerunMode {
+    #[default]
+    Restart,
+    Continue,
+}
+
+/// Operator edit for a node that has not started yet. The task is a full spec
+/// (same shape as the canvas Brief), not a partial patch: topology is validated
+/// unchanged and every leaf field is explicit, so applying it is atomic and
+/// repeatable.
+#[derive(Deserialize)]
+pub(super) struct UpdateNodeReq {
+    pub(super) node: String,
+    pub(super) task: serde_json::Value,
 }
 
 /// Validate an operator task edit arriving with a rerun: id and topology must
@@ -57,9 +81,23 @@ pub(super) fn validate_task_edit(
 ) -> Result<(), String> {
     if incoming.id.trim() != node {
         return Err(format!(
-            "task id '{}' does not match the re-run node '{node}'",
+            "task id '{}' does not match the edited node '{node}'",
             incoming.id
         ));
+    }
+    // Runtime provenance/review relations are graph facts, not leaf tuning.
+    // They are established by spawn/verdict orchestration and changing them
+    // through a config edit would rewrite history (or bypass review gates).
+    for (field, before, after) in [
+        ("spawned_by", &existing.spawned_by, &incoming.spawned_by),
+        ("reviews", &existing.reviews, &incoming.reviews),
+        ("continues", &existing.continues, &incoming.continues),
+    ] {
+        if before != after {
+            return Err(format!(
+                "task '{node}': changing {field} on a live run is not supported"
+            ));
+        }
     }
     // Empty `in` is allowed when deps feed the prompt (edge-carried data);
     // an edit must still keep the node able to produce a prompt at all.
@@ -68,22 +106,35 @@ pub(super) fn validate_task_edit(
             "task '{node}': prompt (in) is empty (and no dependencies feed it)"
         ));
     }
-    // Effective deps must not move: explicit depends_on plus the ${steps…}
-    // references (the save path auto-wires the same refs into edges).
-    let mut deps: std::collections::BTreeSet<String> =
-        incoming.depends_on.iter().cloned().collect();
-    for r in step_refs(&incoming.in_field)
-        .into_iter()
-        .chain(step_refs(incoming.out.as_deref().unwrap_or("")))
-    {
-        deps.insert(r);
+    if let Err(error) = crate::config::validate_check(incoming) {
+        return Err(error.to_string());
     }
-    let existing_deps: std::collections::BTreeSet<String> =
-        existing.depends_on.iter().cloned().collect();
-    if deps != existing_deps {
+    // Topology must not move. Keep the explicit edge list exactly as booted
+    // (its order also determines dependency patch application); merely relying
+    // on the union with ${steps…} would let a caller drop an explicit edge
+    // while the prompt reference masked that drop. A prompt may start using a
+    // dependency that already exists, but it may not introduce a reference to
+    // a node outside the booted edge set — that is a new data dependency.
+    if incoming.depends_on != existing.depends_on {
         return Err(format!(
             "task '{node}': changing dependencies on a live run is not supported — save it as a new flow instead"
         ));
+    }
+    let existing_refs: std::collections::BTreeSet<String> = step_refs(&existing.in_field)
+        .into_iter()
+        .chain(step_refs(existing.out.as_deref().unwrap_or("")))
+        .collect();
+    let incoming_refs = step_refs(&incoming.in_field)
+        .into_iter()
+        .chain(step_refs(incoming.out.as_deref().unwrap_or("")));
+    for reference in incoming_refs {
+        if !existing_refs.contains(&reference)
+            && !existing.depends_on.iter().any(|d| d == &reference)
+        {
+            return Err(format!(
+                "task '{node}': introducing a reference to '{reference}' would change dependencies on a live run"
+            ));
+        }
     }
     // Resolve against the run's own harness table: a custom harness defined
     // in the flow is a legal fix (e.g. pointing a task at a working command),
@@ -100,6 +151,37 @@ pub(super) fn validate_task_edit(
         ));
     }
     Ok(())
+}
+
+/// Validate the runtime input references of a live task edit. `validate_task_edit`
+/// is deliberately pure about topology/harnesses; this second gate uses the
+/// run's resolved inputs (`inputs:` plus boot-time `--input` overrides), so a
+/// pending edit cannot be committed merely to fail later with `unknown
+/// reference` when the scheduler reaches it.
+fn validate_task_input_refs(
+    node: &str,
+    task: &Task,
+    inputs: &HashMap<String, String>,
+) -> Result<(), String> {
+    let mut missing = Vec::new();
+    for text in [task.in_field.as_str(), task.out.as_deref().unwrap_or("")] {
+        for key in input_refs(text) {
+            if !inputs.contains_key(&key) && !missing.iter().any(|seen| seen == &key) {
+                missing.push(key);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "task '{node}': {}: no value given",
+        missing
+            .iter()
+            .map(|key| format!("${{inputs.{key}}}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 /// Filesystem-safe run-id slug from a flow name.
@@ -140,11 +222,11 @@ pub(super) async fn steer(
     let status = m.emitter.snapshot().nodes.get(&req.node).map(|n| n.status);
     match status {
         Some(TaskStatus::Done) => {}
-        // A stopped node keeps its session handle (D12): steering it resumes
-        // that session. One stopped before it ever ran has no session — the
-        // steer would die inside the worker AFTER the claim flipped the node
-        // to Queued, so refuse here instead.
-        Some(TaskStatus::Stopped)
+        // Stopped/failed nodes keep the session handle from their last attempt
+        // (D12): steering resumes that session. A node stopped before it ever
+        // ran has no session — the steer would die inside the worker AFTER the
+        // claim flipped the node to Queued, so refuse here instead.
+        Some(TaskStatus::Stopped | TaskStatus::Failed)
             if m.emitter.snapshot().nodes.get(&req.node).is_some_and(|n| n.session.is_some()) => {}
         Some(TaskStatus::Waiting) => {
             return Err(ApiError(
@@ -247,75 +329,113 @@ pub(super) async fn rerun(
             })?;
             validate_task_edit(&req.node, &existing, &incoming, &m.tracked.flow)
                 .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+            validate_task_input_refs(&req.node, &incoming, &m.tracked.inputs)
+                .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
             Some(incoming)
         }
     };
 
+    if req.mode == RerunMode::Continue {
+        if let Some(incoming) = &incoming {
+            let existing = m.tracked.task(&req.node).ok_or_else(|| {
+                ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node))
+            })?;
+            if incoming.cwd != existing.cwd || incoming.workspace != existing.workspace {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "task '{}': continue preserves the existing workspace; use restart to change cwd or workspace",
+                        req.node
+                    ),
+                ));
+            }
+        }
+    }
+
     let emitter = m.emitter.clone();
-    let claim = m
-        .tracked
-        .claim_manual(&emitter, &req.node, NodeAction::Rerun)
-        .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
+    let (claim, prior) = if req.mode == RerunMode::Continue {
+        m.tracked
+            .claim_manual_continue(&emitter, &req.node)
+            .map(|(claim, prior)| (claim, Some(prior)))
+            .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?
+    } else {
+        (
+            m.tracked
+                .claim_manual(&emitter, &req.node, NodeAction::Rerun)
+                .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?,
+            None,
+        )
+    };
 
     // Claim won: only now apply the spec mutation. The in-memory parts are
     // infallible here (the edit was validated above); persistence is
     // best-effort and logged, never swallowed — the in-memory rerun must not
     // hinge on a disk write succeeding.
     if let Some(incoming) = incoming {
-        let _admission = m.tracked.lock_graph();
-        m.tracked.override_task(incoming.clone());
-        // Keep the observable meta honest (the Chat head shows harness·model).
-        m.emitter.mutate(|st| {
-            if let Some(n) = st.nodes.get_mut(&req.node) {
-                n.harness = incoming.harness.clone();
-                n.model = incoming.model.clone();
-                n.optional = incoming.optional;
-                n.permission_mode = incoming.permission_mode.or(m.tracked.flow.permission_mode);
-            }
-        });
-        // Persist the corrected flow so a server restart doesn't lose the fix.
-        // Two homes are zori's own to rewrite: the builder's dir, and the run's
-        // graph file (`<run>/flow.yml`, where a live-edited graph persists).
-        // Anything else — a repo example the run was booted from — stays
-        // untouched: rewriting an arbitrary path from a live run would be a
-        // surprise write. (The run-owned file used to be skipped too, so a
-        // patched run's Brief cwd edit reached the process but evaporated on
-        // restart; handoff from the client review, 2026-11-28.)
-        let snap = m.emitter.snapshot();
-        let within = |root: &Path| {
-            snap.flow_path
-                .canonicalize()
-                .ok()
-                .zip(root.canonicalize().ok())
-                .is_some_and(|(f, r)| f.starts_with(&r))
-        };
-        let ours = within(&state.flows_root) || snap.out_dir.as_deref().is_some_and(within);
-        if ours {
-            let flow = m.tracked.effective_flow();
-            let persisted = if snap.out_dir.as_deref().is_some_and(within) {
-                run_flow_yaml(&flow)
-            } else {
-                spec_to_yaml(&flow)
-            }
-            .map_err(|e| format!("serializing flow: {}", e.1))
-            .and_then(|yaml| {
-                std::fs::write(&snap.flow_path, yaml)
-                    .map_err(|e| format!("writing {}: {e}", snap.flow_path.display()))
+        {
+            let _admission = m.tracked.lock_graph();
+            m.tracked.override_task(incoming.clone());
+            // Keep the observable meta honest (the Chat head shows harness·model).
+            m.emitter.mutate(|st| {
+                if let Some(n) = st.nodes.get_mut(&req.node) {
+                    n.harness = incoming.harness.clone();
+                    n.model = incoming.model.clone();
+                    n.optional = incoming.optional;
+                    n.permission_mode = incoming.permission_mode.or(m.tracked.flow.permission_mode);
+                }
             });
-            if let Err(e) = persisted {
-                eprintln!("warning: rerun '{id}' could not persist the flow fix: {e}");
-            }
         }
+        // Persistence takes the same admission mutex internally. It must run
+        // only after the override guard is dropped: the external-source path
+        // snapshots into `<run>/flow.yml` under that mutex, and re-entering the
+        // non-reentrant std mutex here would deadlock the control-plane call.
+        persist_task_edit_flow(&state, &m, "rerun");
     }
 
     let ack = emitter.snapshot();
     // Tracked as a driver so a console shutdown waits for it to settle.
     state.spawn_driver(async move {
-        if let Err(e) = m.tracked.rerun_claimed(&emitter, claim).await {
+        let result = match (req.mode, prior) {
+            (RerunMode::Continue, Some(prior)) => {
+                m.tracked.continue_claimed(&emitter, claim, prior).await
+            }
+            _ => m.tracked.rerun_claimed(&emitter, claim).await,
+        };
+        if let Err(e) = result {
             eprintln!("rerun '{}' failed: {e:#}", req.node);
         }
     });
     Ok(Json(ack))
+}
+
+/// Edit the configuration of a `pending` node after the pipeline has already
+/// started. This deliberately shares rerun-with-fix validation: ids, topology
+/// and provenance relations stay immutable, while prompt/output/model/harness,
+/// cwd, timeout, env, args, permissions, watchdog knobs and utility flags may
+/// be corrected before the scheduler resolves the node.
+pub(super) async fn update_node(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<UpdateNodeReq>,
+) -> Result<Json<RunState>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let mut incoming: crate::config::Task = serde_json::from_value(req.task.clone())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid task spec: {e}")))?;
+    crate::husky::expand_tasks(std::slice::from_mut(&mut incoming))
+        .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
+    let existing = m
+        .tracked
+        .task(&req.node)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node)))?;
+    validate_task_edit(&req.node, &existing, &incoming, &m.tracked.flow)
+        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+    validate_task_input_refs(&req.node, &incoming, &m.tracked.inputs)
+        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+    m.tracked
+        .update_pending_task(&m.emitter, incoming, m.tracked.flow.permission_mode)
+        .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    persist_task_edit_flow(&state, &m, "update-node");
+    Ok(Json(m.emitter.snapshot()))
 }
 
 pub(super) async fn rerun_stale(
@@ -1108,8 +1228,54 @@ fn run_flow_yaml(flow: &Flow) -> Result<String, ApiError> {
     })
 }
 
+/// Persist a live leaf-task correction without ever rewriting arbitrary
+/// user/repo YAML. Builder-owned flow files are zori's own and are updated in
+/// place; every other boot source is snapshotted into `<run>/flow.yml`, which
+/// becomes the durable effective graph across server restarts.
+fn persist_task_edit_flow(state: &AppState, m: &RunHandle, operation: &str) {
+    // Serialize the read-modify-write of the effective flow with task/graph
+    // admissions. Two concurrent node edits can otherwise persist in the wrong
+    // order: the loser may write a snapshot that does not yet contain the
+    // winner's override, so a restart silently reverts one correction.
+    let _admission = m.tracked.lock_graph();
+    let snap = m.emitter.snapshot();
+    let within = |root: &Path| {
+        snap.flow_path
+            .canonicalize()
+            .ok()
+            .zip(root.canonicalize().ok())
+            .is_some_and(|(f, r)| f.starts_with(&r))
+    };
+    let ours = within(&state.flows_root) || snap.out_dir.as_deref().is_some_and(within);
+    if !ours {
+        persist_run_flow_locked(m);
+        return;
+    }
+    let flow = m.tracked.effective_flow();
+    let persisted = if snap.out_dir.as_deref().is_some_and(within) {
+        run_flow_yaml(&flow)
+    } else {
+        spec_to_yaml(&flow)
+    }
+    .map_err(|e| format!("serializing flow: {}", e.1))
+    .and_then(|yaml| {
+        crate::artifacts::write_atomic(&snap.flow_path, yaml.as_bytes())
+            .map_err(|e| format!("writing {}: {e}", snap.flow_path.display()))
+    });
+    if let Err(e) = persisted {
+        eprintln!("warning: {operation} could not persist the flow fix: {e}");
+    }
+}
+
 fn persist_run_flow(m: &RunHandle) {
     let _admission = m.tracked.lock_graph();
+    persist_run_flow_locked(m);
+}
+
+/// Persist `<run>/flow.yml`. Caller must hold the admission lock, which makes
+/// the effective-flow snapshot and the atomic file write one serialization
+/// point with graph/task mutations.
+fn persist_run_flow_locked(m: &RunHandle) {
     let Some(dir) = m.emitter.snapshot().out_dir else {
         return;
     };
@@ -1341,5 +1507,40 @@ mod orchestration_error_tests {
         let plain = orchestration_error(plain);
         assert_eq!(plain.0, StatusCode::BAD_REQUEST);
         assert_eq!(plain.1, "node 'x' depends on a node that does not exist");
+    }
+}
+
+#[cfg(test)]
+mod task_edit_validation_tests {
+    use super::*;
+
+    fn task(yaml: &str) -> crate::config::Task {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    fn flow() -> Flow {
+        serde_yaml::from_str("name: validation\ntasks: []\n").unwrap()
+    }
+
+    #[test]
+    fn edit_cannot_mask_an_explicit_edge_drop_with_a_step_reference() {
+        let existing = task("id: a\nharness: echo\nin: use ${steps.b.output}\ndepends_on: [b]\n");
+        let mut incoming = existing.clone();
+        incoming.depends_on.clear();
+        let err = validate_task_edit("a", &existing, &incoming, &flow()).unwrap_err();
+        assert!(err.contains("changing dependencies"), "{err}");
+    }
+
+    #[test]
+    fn edit_may_use_an_existing_edge_but_not_introduce_a_new_step_edge() {
+        let existing = task("id: a\nharness: echo\nin: hi\ndepends_on: [b]\n");
+        let mut use_existing = existing.clone();
+        use_existing.in_field = "read ${steps.b.dir}".into();
+        validate_task_edit("a", &existing, &use_existing, &flow()).unwrap();
+
+        let mut use_new = existing.clone();
+        use_new.in_field = "read ${steps.c.dir}".into();
+        let err = validate_task_edit("a", &existing, &use_new, &flow()).unwrap_err();
+        assert!(err.contains("introducing a reference to 'c'"), "{err}");
     }
 }

@@ -19,6 +19,16 @@ pub(super) enum ExecMode {
         outputs: HashMap<String, String>,
         operator_context: Option<String>,
     },
+    /// Start a fresh session for the same node while deliberately retaining
+    /// its existing workspace. The prior run's output/session/artifact pointers
+    /// travel in `operator_context`; unlike `Continue`, dependency patches are
+    /// not reapplied and worktrees are not reset. This is the truthful shape of
+    /// "continue with another harness/model": a different CLI generally cannot
+    /// resume the old process-local session, so zori reconstructs a handoff.
+    Handoff {
+        outputs: HashMap<String, String>,
+        operator_context: Option<String>,
+    },
     /// Resume an existing session with this human/system message (the
     /// watchdog's nudges and canned answers take the same path as a steer).
     Resume(SessionRef, String),
@@ -75,7 +85,9 @@ pub(super) fn verdict_label(verdict: &Verdict) -> &'static str {
 /// answer) is the current second — so artifacts never overwrite each other.
 pub(super) fn mode_nonce(mode: &ExecMode, attempt: u32) -> String {
     match mode {
-        ExecMode::FirstRun { .. } | ExecMode::Continue { .. } => format!("r{attempt}"),
+        ExecMode::FirstRun { .. } | ExecMode::Continue { .. } | ExecMode::Handoff { .. } => {
+            format!("r{attempt}")
+        }
         ExecMode::Resume(..) | ExecMode::CoddySummary { .. } => format!("t{}", now_secs()),
     }
 }

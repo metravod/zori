@@ -21,7 +21,8 @@
 //!   GET  /api/runs/:id/team-context/:node   live team context for a node
 //!   POST /api/runs/:id/steer  {node,text}   resume a Done node with a message
 //!   POST /api/runs/:id/answer {node,text}   answer a Waiting node's parked question
-//!   POST /api/runs/:id/rerun  {node}        re-run a node from scratch
+//!   POST /api/runs/:id/rerun  {node,mode}   restart, or continue with a handoff brief
+//!   POST /api/runs/:id/update-node        edit a Pending node before it starts
 //!   POST /api/runs/:id/rerun-stale          re-run every Stale node
 //!   POST /api/runs/:id/patch  {add,wire,unwire,remove,pos}  edit a live graph
 //!   GET  /api/runs/:id/flow                 the run's effective flow spec
@@ -97,11 +98,14 @@ use compare::get_compare;
 #[cfg(test)]
 use control::validate_task_edit;
 #[cfg(test)]
-use control::RerunReq;
+use control::UpdateNodeReq;
 use control::{
     answer, approve_action, boot_flow, epoch_secs, list_actions, patch_graph, reject_action, rerun,
-    rerun_stale, run_flow, slug, spawn_node, steer, stop, submit_verdict, team_context, BootReq,
+    rerun_stale, run_flow, slug, spawn_node, steer, stop, submit_verdict, team_context,
+    update_node, BootReq,
 };
+#[cfg(test)]
+use control::{RerunMode, RerunReq};
 use derby::get_derby;
 #[cfg(test)]
 use guard::normalize_host;
@@ -114,14 +118,14 @@ use runs::{
 };
 #[cfg(test)]
 use runs::{load_run, manifest_run_inputs};
+#[cfg(test)]
+use spec::claim_flow_file;
 pub(crate) use spec::merge_ref_deps;
 use spec::{
-    boot_spec, expand_spec, missing_inputs, missing_inputs_error, missing_inputs_filtered,
-    missing_task_harness, parse_spec, save_flow, spec_to_yaml, step_refs, upstream_closure,
-    validate_flow, validate_spec, write_flow_file,
+    boot_spec, expand_spec, input_refs, missing_inputs, missing_inputs_error,
+    missing_inputs_filtered, missing_task_harness, parse_spec, save_flow, spec_to_yaml, step_refs,
+    upstream_closure, validate_flow, validate_spec, write_flow_file,
 };
-#[cfg(test)]
-use spec::{claim_flow_file, input_refs};
 pub use spec::{missing_input_warnings, validate_flow_spec, validate_harness_presence};
 #[cfg(test)]
 use state::lock_recovering;

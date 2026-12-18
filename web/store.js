@@ -991,12 +991,12 @@ export function duplicate(id) {
 }
 
 // ── run control ────────────────────────────────────────────────────────────
-// A control response may carry the queued snapshot after SSE delivered a
-// later state. Keep the latest snapshot already observed for this run.
+// Control responses embed the legacy full RunState: it has no compact detail
+// versions or stream instance, so applying it would silently downgrade the
+// browser projection and strand lazy-detail cursors. The compact SSE frame is
+// the authoritative follow-up state for every control mutation.
 async function runAction(runId, action, body) {
-  const before = S.snap;
-  const snap = await api(`/api/runs/${enc(runId)}/${action}`, body);
-  if (S.runId === runId && S.snap === before) set({ snap });
+  await api(`/api/runs/${enc(runId)}/${action}`, body);
 }
 async function patch(body, quiet) {
   const runId = S.runId;
@@ -1056,13 +1056,23 @@ export async function savePipeline() {
     refreshPipelines();
   } catch (e) { showLaunchError(e.message, tasks); }
 }
-export async function rerun(id, task) {
+export async function rerun(id, task, mode = 'restart') {
   const runId = S.runId;
   try {
-    await runAction(runId, 'rerun', { node: id, task: task ? serverTask(task) : undefined });
+    await runAction(runId, 'rerun', { node: id, task: task ? serverTask(task) : undefined, mode });
     const flow = await api(`/api/runs/${enc(runId)}/flow`);
     if (S.runId === runId) set({ flow });
-    toast(`${id}: rerunning`);
+    toast(mode === 'continue' ? `${id}: continuing with handoff` : `${id}: rerunning`);
+    return true;
+  } catch (e) { fail(e); return false; }
+}
+export async function updatePendingNode(id, task) {
+  const runId = S.runId;
+  try {
+    await runAction(runId, 'update-node', { node: id, task: serverTask(task) });
+    const flow = await api(`/api/runs/${enc(runId)}/flow`);
+    if (S.runId === runId) set({ flow });
+    toast(`${id}: pending changes applied`);
     return true;
   } catch (e) { fail(e); return false; }
 }
@@ -1104,9 +1114,9 @@ export async function steer(id, text) {
   if (open) return answer(id, text, open.id);
   try { await runAction(S.runId, 'steer', { node: id, text }); return true; } catch (e) { fail(e); return false; }
 }
-export async function retryOn(id, harness, model) {
+export async function retryOn(id, harness, model, mode = 'restart') {
   const task = { ...S.flow.tasks.find((t) => t.id === id), harness, model };
-  return rerun(id, task);
+  return rerun(id, task, mode);
 }
 
 // ── planner (chat with the supermodel) ─────────────────────────────────────

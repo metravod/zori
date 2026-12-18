@@ -189,6 +189,28 @@ pub fn validate_orchestration(flow: &Flow) -> Vec<String> {
     errors
 }
 
+/// Extract `${steps.<id>...}` data references from text. The runner resolves
+/// `<id>.output`, `<id>.dir`, and the legacy bare `<id>` form, so all three
+/// names refer to the same upstream node for validation and prompt feeding.
+pub(crate) fn step_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("${steps.") {
+        rest = &rest[i + "${steps.".len()..];
+        let Some(j) = rest.find('}') else { break };
+        let key = &rest[..j];
+        let id = key
+            .strip_suffix(".output")
+            .or_else(|| key.strip_suffix(".dir"))
+            .unwrap_or(key);
+        if !id.is_empty() && !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+        rest = &rest[j + 1..];
+    }
+    out
+}
+
 /// One node in the DAG: one prompt to one harness+model.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Task {

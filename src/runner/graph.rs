@@ -119,6 +119,41 @@ impl TrackedRun {
         self.admission.lock().expect("admission lock")
     }
 
+    /// Apply a validated operator edit to a node that has not started yet.
+    /// The status check and override share the scheduler's admission lock: if
+    /// this update wins, the scheduler necessarily resolves the corrected
+    /// task; if the scheduler wins first, the node is no longer `Pending` and
+    /// the edit is rejected instead of racing a running process.
+    pub fn update_pending_task(
+        &self,
+        emitter: &Emitter,
+        task: Task,
+        flow_default_permission: Option<crate::config::PermissionMode>,
+    ) -> std::result::Result<(), String> {
+        let _admission = self.lock_graph();
+        let snap = emitter.snapshot();
+        let Some(node) = snap.nodes.get(&task.id) else {
+            return Err(format!("no node '{}'", task.id));
+        };
+        if node.status != TaskStatus::Pending {
+            return Err(format!(
+                "node '{}' is {}, not pending — only pending nodes can be edited in place",
+                task.id,
+                node.status.label()
+            ));
+        }
+        self.override_task(task.clone());
+        emitter.mutate(|st| {
+            if let Some(node) = st.nodes.get_mut(&task.id) {
+                node.harness = task.harness.clone();
+                node.model = task.model.clone();
+                node.optional = task.optional;
+                node.permission_mode = task.permission_mode.or(flow_default_permission);
+            }
+        });
+        Ok(())
+    }
+
     /// Every live task, boot tasks first, then added ones, edits applied.
     pub fn tasks(&self) -> Vec<Task> {
         let topo = self.topology.read().expect("topology lock");

@@ -38,8 +38,9 @@ pub(super) fn render_prompt(
     // result with a comment naming its node"). Deps referenced
     // explicitly are skipped so their output lands exactly once.
     let mut fed = String::new();
+    let referenced = crate::config::step_refs(task.in_text());
     for dep in &task.depends_on {
-        if task.in_text().contains(&format!("${{steps.{dep}.")) {
+        if referenced.iter().any(|id| id == dep) {
             continue; // the prompt places this dependency's result itself
         }
         if let Some(out) = outputs.get(dep) {

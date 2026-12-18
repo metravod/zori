@@ -227,6 +227,14 @@ fn task_edit_accepts_leaf_fixes_but_not_topology() {
     refed.in_field = "take ${steps.c.output}".into();
     assert!(validate_task_edit("a", existing, &refed, &f).is_err());
 
+    // Review/provenance relations are graph facts, not editable leaf config.
+    let mut relation = existing.clone();
+    relation.reviews = Some("b".into());
+    assert!(validate_task_edit("a", existing, &relation, &f).is_err());
+    let mut continuation = existing.clone();
+    continuation.continues = Some("b".into());
+    assert!(validate_task_edit("a", existing, &continuation, &f).is_err());
+
     // Id must match the node being re-run.
     let mut wrong = existing.clone();
     wrong.id = "zz".into();
@@ -249,6 +257,12 @@ fn task_edit_accepts_leaf_fixes_but_not_topology() {
     modelled.model = Some("gpt-9".into());
     let e = validate_task_edit("a", existing, &modelled, &f).unwrap_err();
     assert!(e.contains("model"), "{e}");
+
+    // Leaf validation matches the boot validator for Derby objective checks.
+    let mut bad_check = existing.clone();
+    bad_check.check = Some("   ".into());
+    let e = validate_task_edit("a", existing, &bad_check, &f).unwrap_err();
+    assert!(e.contains("check"), "{e}");
 }
 
 #[test]
@@ -331,10 +345,11 @@ fn step_refs_extracts_referenced_ids() {
         step_refs("see ${steps.a.output} then ${steps.b.output}"),
         vec!["a", "b"]
     );
-    // dedup, and non-.output keys are ignored
+    // `.dir` and the legacy bare form are data references too; dedup, and
+    // non-step keys are ignored.
     assert_eq!(
-        step_refs("${steps.a.output}${steps.a.output}${inputs.x}"),
-        vec!["a"]
+        step_refs("${steps.a.output}${steps.a.output}${steps.b.dir}${steps.c}${inputs.x}"),
+        vec!["a", "b", "c"]
     );
     assert!(step_refs("no refs here").is_empty());
 }
@@ -607,6 +622,7 @@ tasks:
         Json(RerunReq {
             node: "producer".into(),
             task: Some(serde_json::to_value(&flow.tasks[0]).unwrap()),
+            mode: Default::default(),
         })
     };
     let _ack = rerun(State(state.clone()), AxPath(run.clone()), request())
@@ -632,6 +648,494 @@ tasks:
         Some("fixed")
     );
     wait_for_persisted_snapshot(&m.emitter).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn repaired_producer_marks_skipped_consumers_stale_for_refresh() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("skipped-stale"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+    let mut flow = spec(
+        r#"
+name: skipped-stale
+default_timeout_secs: 8
+watchdog: {retry: 0, nudges: 0, ask: false}
+harnesses:
+  probe:
+    command: [sh, -c, 'test "$2" != bad || exit 1; echo result-"$2"', probe]
+    model_flag: --model
+    prompt_via: stdin
+tasks:
+  - {id: producer, harness: probe, model: bad, in: produce}
+  - {id: consumer, harness: echo, in: consume, depends_on: [producer]}
+"#,
+    );
+    for task in &mut flow.tasks {
+        task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
+    }
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let path = dir.join("flows");
+    std::fs::create_dir_all(&path).unwrap();
+    let path = path.join("skipped.yml");
+    std::fs::write(&path, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    let status = |id: &str| m.emitter.snapshot().nodes[id].status;
+    let wait_for = |id: &'static str, wanted| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while status(id) != wanted {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not reach {wanted:?}"));
+    };
+    wait_for("producer", TaskStatus::Failed).await;
+    wait_for("consumer", TaskStatus::Skipped).await;
+
+    flow.tasks[0].model = Some("fixed".into());
+    let _ack = rerun(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(RerunReq {
+            node: "producer".into(),
+            task: Some(serde_json::to_value(&flow.tasks[0]).unwrap()),
+            mode: Default::default(),
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for("producer", TaskStatus::Done).await;
+    assert_eq!(
+        status("consumer"),
+        TaskStatus::Stale,
+        "a consumer skipped by the original failure must become refreshable work"
+    );
+
+    m.tracked.rerun_stale(&m.emitter).await;
+    let snap = m.emitter.snapshot();
+    assert_eq!(snap.nodes["consumer"].status, TaskStatus::Done);
+    assert!(
+        snap.nodes["consumer"].output.contains("result-fixed"),
+        "consumer output: {}",
+        snap.nodes["consumer"].output
+    );
+    wait_for_persisted_snapshot(&m.emitter).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rerun_continue_mode_uses_the_handoff_brief() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("rerun-continue"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+    let mut flow = spec(
+        "name: continue-mode
+watchdog: {retry: 0, nudges: 0, ask: false}
+tasks:
+  - {id: a, harness: echo, in: say a}
+",
+    );
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let path = dir.join("flows");
+    std::fs::create_dir_all(&path).unwrap();
+    let path = path.join("continue.yml");
+    std::fs::write(&path, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(path), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while m.emitter.snapshot().nodes["a"].status != TaskStatus::Done {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial echo node finishes");
+    assert_eq!(m.emitter.snapshot().nodes["a"].output, "say a");
+    let before_continue = m.emitter.read(|st| {
+        let node = &st.nodes["a"];
+        (
+            node.detail_epoch,
+            crate::state::compact_node_json(st, node)["detail_version"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    });
+
+    flow.tasks[0].cwd = Some(dir.join("elsewhere"));
+    let err = rerun(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(RerunReq {
+            node: "a".into(),
+            task: Some(serde_json::to_value(&flow.tasks[0]).unwrap()),
+            mode: RerunMode::Continue,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1.contains("use restart to change cwd or workspace"),
+        "{err:?}"
+    );
+    assert_eq!(
+        m.emitter.snapshot().nodes["a"].status,
+        TaskStatus::Done,
+        "a rejected continuation must not claim or mutate the node"
+    );
+    flow.tasks[0].cwd = None;
+
+    let _ack = rerun(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(RerunReq {
+            node: "a".into(),
+            task: None,
+            mode: RerunMode::Continue,
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while m.emitter.snapshot().nodes["a"].status != TaskStatus::Done {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("continuation echo node finishes");
+    let out = &m.emitter.snapshot().nodes["a"].output;
+    assert!(out.contains("# Zori continuation handoff"), "{out}");
+    assert!(out.contains("Previous final or partial output"), "{out}");
+    assert!(out.contains("say a"), "{out}");
+    let after_continue = m.emitter.read(|st| {
+        let node = &st.nodes["a"];
+        let compact = crate::state::compact_node_json(st, node);
+        (
+            node.detail_epoch,
+            compact["detail_version"].as_str().unwrap().to_owned(),
+            compact["detail_epoch"].as_u64().unwrap(),
+        )
+    });
+    assert!(
+        after_continue.0 > before_continue.0,
+        "a continue rerun rewrites transcript/output and must invalidate lazy detail cursors"
+    );
+    assert_ne!(after_continue.1, before_continue.1);
+    assert_eq!(after_continue.2, after_continue.0);
+    wait_for_persisted_snapshot(&m.emitter).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn update_node_edits_only_pending_config_and_persists_run_flow() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("pending-update"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        // Deliberately NOT the source YAML's directory: an operator edit must
+        // never rewrite arbitrary user/repo flow files, so the durable copy
+        // belongs in the run directory.
+        flows_root: dir.join("builder-flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+    let mut flow = spec(
+        r#"
+name: pending-update
+default_timeout_secs: 8
+watchdog: {retry: 0, nudges: 0, ask: false}
+harnesses:
+  probe:
+    command: [sh, -c, 'while test ! -f "$2"; do sleep 0.02; done; cat; echo result-"$2"', probe]
+    model_flag: --model
+    prompt_via: stdin
+  probe2:
+    command: [sh, -c, 'while test ! -f "$2"; do sleep 0.02; done; cat; echo result-"$2"', probe]
+    model_flag: --model
+    prompt_via: stdin
+tasks:
+  - {id: producer, harness: probe, model: rootblocker, in: produce}
+  - {id: target, harness: probe, model: oldmodel, in: original brief, out: original output, depends_on: [producer]}
+"#,
+    );
+    for task in &mut flow.tasks {
+        task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
+    }
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let source = dir.join("external-pipeline.yml");
+    std::fs::write(&source, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(source.clone()), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    let status = |id: &str| m.emitter.snapshot().nodes[id].status;
+    let wait_for = |id: &'static str, wanted| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while status(id) != wanted {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not reach {wanted:?}"));
+    };
+    wait_for("producer", TaskStatus::Running).await;
+    assert_eq!(status("target"), TaskStatus::Pending);
+
+    let mut invalid_input = flow.tasks[1].clone();
+    invalid_input.in_field = "use ${inputs.missing}".into();
+    let err = update_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(UpdateNodeReq {
+            node: "target".into(),
+            task: serde_json::to_value(&invalid_input).unwrap(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("${inputs.missing}"), "{}", err.1);
+
+    let before_update = m.emitter.read(|st| {
+        let node = &st.nodes["target"];
+        (
+            node.detail_epoch,
+            crate::state::compact_node_json(st, node)["detail_version"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    });
+    let mut edited = flow.tasks[1].clone();
+    edited.harness = "probe2".into();
+    edited.model = Some("fixed".into());
+    edited.in_field = "updated brief".into();
+    edited.out = Some("concise fixed result".into());
+    edited.timeout_secs = Some(7);
+    let edited_json = serde_json::to_value(&edited).unwrap();
+    let mut revisions = m.emitter.subscribe();
+    let Json(ack) = update_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(UpdateNodeReq {
+            node: "target".into(),
+            task: edited_json.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        revisions.try_recv().unwrap().urgent,
+        "pending execution-config edits are semantic compact/persistence changes"
+    );
+    assert!(
+        revisions.try_recv().unwrap().urgent,
+        "repointing recovery at the run-owned flow is also semantic"
+    );
+    assert_eq!(ack.nodes["target"].status, TaskStatus::Pending);
+    assert_eq!(ack.nodes["target"].model.as_deref(), Some("fixed"));
+    assert_eq!(ack.nodes["target"].harness, "probe2");
+    let after_update = m.emitter.read(|st| {
+        let node = &st.nodes["target"];
+        let compact = crate::state::compact_node_json(st, node);
+        (
+            node.detail_epoch,
+            compact["detail_version"].as_str().unwrap().to_owned(),
+            compact["harness"].as_str().unwrap().to_owned(),
+            compact["model"].as_str().unwrap().to_owned(),
+        )
+    });
+    assert_eq!(
+        after_update.0, before_update.0,
+        "editing pending config does not rewrite any lazy transcript/output payload"
+    );
+    assert_eq!(
+        after_update.1, before_update.1,
+        "detail_version is payload-specific; config metadata already rides every compact frame"
+    );
+    assert_eq!(
+        (after_update.2.as_str(), after_update.3.as_str()),
+        ("probe2", "fixed")
+    );
+
+    // Topology is still immutable through this endpoint.
+    let mut topology = edited.clone();
+    topology.depends_on.clear();
+    let err = update_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(UpdateNodeReq {
+            node: "target".into(),
+            task: serde_json::to_value(&topology).unwrap(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+    // The source pipeline is untouched; the effective edit is durable in the
+    // run-owned flow file and the snapshot now points at that copy.
+    assert_eq!(
+        spec(&std::fs::read_to_string(&source).unwrap()).tasks[1]
+            .model
+            .as_deref(),
+        Some("oldmodel"),
+        "external source YAML must not be rewritten"
+    );
+    let snap = m.emitter.snapshot();
+    let run_flow_path = snap.out_dir.as_ref().unwrap().join("flow.yml");
+    assert_eq!(snap.flow_path, run_flow_path);
+    let persisted = spec(&std::fs::read_to_string(&run_flow_path).unwrap());
+    assert_eq!(persisted.tasks[1].harness, "probe2");
+    assert_eq!(persisted.tasks[1].model.as_deref(), Some("fixed"));
+    assert_eq!(persisted.tasks[1].in_field, "updated brief");
+
+    std::fs::write(dir.join("rootblocker"), "").unwrap();
+    wait_for("producer", TaskStatus::Done).await;
+    wait_for("target", TaskStatus::Running).await;
+    let err = update_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(UpdateNodeReq {
+            node: "target".into(),
+            task: edited_json,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT);
+    assert!(err.1.contains("not pending"), "{}", err.1);
+
+    std::fs::write(dir.join("fixed"), "").unwrap();
+    wait_for("target", TaskStatus::Done).await;
+    let out = &m.emitter.snapshot().nodes["target"].output;
+    assert!(out.contains("updated brief"), "output: {out}");
+    assert!(out.contains("concise fixed result"), "output: {out}");
+    assert!(out.contains("result-fixed"), "output: {out}");
+    assert!(!out.contains("original brief"), "output: {out}");
+    wait_for_persisted_snapshot(&m.emitter).await;
+    m.tracked.stop_run();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rerun_fix_from_external_flow_persists_without_deadlocking() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("external-rerun"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        // The boot source deliberately lives outside both zori-owned roots: the
+        // edit must move into `<run>/flow.yml`, which is the path that used to
+        // re-enter the admission mutex while the rerun edit still held it.
+        flows_root: dir.join("builder-flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+    let mut flow = spec(
+        "name: external-rerun\nwatchdog: {retry: 0, nudges: 0, ask: false}\ntasks:\n  - {id: work, harness: echo, in: original brief}\n",
+    );
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let source = dir.join("external-pipeline.yml");
+    std::fs::write(&source, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(source.clone()), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while m.emitter.snapshot().nodes["work"].status != TaskStatus::Done {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial echo node finishes");
+
+    flow.tasks[0].in_field = "corrected brief".into();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rerun(
+            State(state.clone()),
+            AxPath(run.clone()),
+            Json(RerunReq {
+                node: "work".into(),
+                task: Some(serde_json::to_value(&flow.tasks[0]).unwrap()),
+                mode: RerunMode::Restart,
+            }),
+        ),
+    )
+    .await
+    .expect("rerun with an external source must not deadlock on the admission lock")
+    .unwrap();
+    assert_eq!(response.0.nodes["work"].status, TaskStatus::Queued);
+
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while m.emitter.snapshot().nodes["work"].output != "corrected brief"
+            || m.emitter.snapshot().nodes["work"].status != TaskStatus::Done
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("corrected echo rerun finishes");
+    let snap = m.emitter.snapshot();
+    let run_flow = snap.out_dir.as_ref().unwrap().join("flow.yml");
+    assert_eq!(snap.flow_path, run_flow);
+    assert_eq!(
+        spec(&std::fs::read_to_string(&run_flow).unwrap()).tasks[0].in_field,
+        "corrected brief"
+    );
+    assert_eq!(
+        spec(&std::fs::read_to_string(&source).unwrap()).tasks[0].in_field,
+        "original brief",
+        "external source YAML must remain untouched"
+    );
+    wait_for_persisted_snapshot(&m.emitter).await;
+    m.tracked.stop_run();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -712,6 +1216,7 @@ tasks:
             Json(RerunReq {
                 node: node.into(),
                 task: None,
+                mode: Default::default(),
             }),
         )
     };
@@ -916,6 +1421,19 @@ tasks:
     );
     wait_for_persisted_snapshot(&run.emitter).await;
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn claim_gate_steer_accepts_failed_nodes_with_resumable_sessions() {
+    let em = gate_emitter([TaskStatus::Failed, TaskStatus::Failed, TaskStatus::Skipped]);
+    claim_node(&em, "a", NodeAction::Steer).unwrap();
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Queued);
+
+    let em = gate_emitter([TaskStatus::Failed, TaskStatus::Failed, TaskStatus::Skipped]);
+    em.mutate(|st| st.nodes.get_mut("a").unwrap().session = None);
+    let err = claim_node(&em, "a", NodeAction::Steer).unwrap_err();
+    assert!(err.contains("no resumable session"), "{err}");
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Failed);
 }
 
 #[test]
@@ -1432,6 +1950,7 @@ tasks:
         Json(RerunReq {
             node: "work".into(),
             task: Some(fixed),
+            mode: crate::ui::control::RerunMode::Restart,
         }),
     )
     .await
@@ -3432,7 +3951,12 @@ async fn router_aborted_login_connections_still_trigger_rate_limit() {
         // Aborted verification continues off the async runtime; wait for its
         // Argon2 slot so the next sequential attempt is charged rather than
         // rejected as Busy by the concurrency cap.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Five sequential Argon2id verifications share the machine with the
+        // rest of the parallel test process (and, in zori's own development
+        // workflow, often other agents' builds). Two seconds is a scheduler
+        // assumption, not part of the regression; keep the bound generous so
+        // the test fails only when a slot is genuinely leaked.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while auth_state.auth.available_verify_slots_for_test() < 4 {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             }
