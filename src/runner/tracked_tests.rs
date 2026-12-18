@@ -4071,6 +4071,97 @@ async fn rerun_of_a_compare_node_resets_the_fix_budget_and_transcript() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn watchdog_retry_after_compare_transcript_reset_uses_the_new_turn_baseline() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("compare-retry-turn-reset"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("failcli.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh
+cat >/dev/null
+printf 'failing compare attempt\n'
+exit 1
+",
+    )
+    .unwrap();
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "failcli".to_string(),
+        crate::config::HarnessOverride {
+            command: Some(vec!["sh".into(), script.display().to_string()]),
+            prompt_via: Some(PromptVia::Stdin),
+            ..Default::default()
+        },
+    );
+    let mut compare = echo_task("compare", &["a", "b"]);
+    compare.harness = "failcli".into();
+    compare.in_field = "compare these".into();
+    compare.view = Some("compare".into());
+    let flow = Flow {
+        orchestration: None,
+        skills: vec![],
+        skills_dirs: vec![],
+        team_context: None,
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(1),
+            nudges: Some(0),
+            ask: Some(false),
+            ..Default::default()
+        }),
+        name: "compare-retry-reset".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(10),
+        permission_mode: None,
+        max_parallel: Some(1),
+        tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.launch(&em, "a").await;
+    tr.launch(&em, "b").await;
+    assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Done);
+    assert_eq!(em.snapshot().nodes["b"].status, TaskStatus::Done);
+
+    // A manual rerun of compare deliberately keeps the operator-visible
+    // transcript until reset_node. Make that pre-reset history longer than the
+    // short failed retry history: the watchdog must rebase its operator-input
+    // slice after the compare reset instead of indexing by the old length.
+    em.mutate(|st| {
+        let n = st.nodes.get_mut("compare").unwrap();
+        n.status = TaskStatus::Done;
+        n.output = "prior compare report".into();
+        for i in 0..8 {
+            n.turns.push(crate::state::Turn {
+                role: Role::Agent,
+                text: format!("prior turn {i}"),
+                ts: now_secs(),
+            });
+        }
+    });
+
+    tr.rerun(&em, "compare").await.unwrap();
+    let node = &em.snapshot().nodes["compare"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Failed,
+        "the bounded retry settles failed instead of panicking: {}",
+        node.stderr
+    );
+    let attempts = &tr.art.manifest.snapshot().tasks["compare"].attempts;
+    assert!(
+        attempts.contains_key("r0") && attempts.contains_key("r1"),
+        "the watchdog really spent its retry instead of dying after the first attempt: {attempts:?}"
+    );
+    assert!(
+        node.turns.iter().all(|t| !t.text.starts_with("prior turn")),
+        "compare reset must not resurrect the pre-reset transcript: {:?}",
+        node.turns
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf {
     let blind = crate::derby::blinding("sup-1", "derby", &["a".into(), "b".into()]);
     let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
@@ -4119,10 +4210,15 @@ fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf 
     let mut first: serde_json::Value = serde_json::from_str(&valid).unwrap();
     first["approaches"][0]["anchor"]["quote"] = "this passage does not exist".into();
     let path = dir.join("derbycli.sh");
+    let copy_path = dir.join("derby-handoff-prompt.txt");
+    let copy = copy_path.display();
     std::fs::write(
         &path,
         format!(
             r#"#!/bin/sh
+if test ! -f '{copy}' && grep -q 'Zori continuation handoff' "$2"; then
+cp "$2" '{copy}'
+fi
 if grep -q 'FULL corrected' "$2"; then
 cat <<'REPLY'
 corrected analysis
@@ -4148,8 +4244,15 @@ fi
 }
 
 async fn derby_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
+    derby_gate_fixture_mode(dir, false).await
+}
+
+async fn derby_gate_fixture_mode(
+    dir: &std::path::Path,
+    correct_on_fix: bool,
+) -> (TrackedRun, Emitter) {
     std::fs::create_dir_all(dir).unwrap();
-    let script = derby_harness_script(dir, false);
+    let script = derby_harness_script(dir, correct_on_fix);
     let mut harnesses = BTreeMap::new();
     harnesses.insert(
         "derbycli".to_string(),
@@ -4242,6 +4345,47 @@ async fn derby_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
     assert!(node.turns.iter().any(|t| t.role == Role::System
         && t.text.contains("derby block needs fixing")
         && t.text.contains("round 1/2")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn handoff_continue_of_a_derby_judge_keeps_the_blind_dossier() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("derby-handoff-blind"));
+    let (tr, em) = derby_gate_fixture_mode(&dir, true).await;
+    tr.run_all(&em).await;
+    assert_eq!(em.snapshot().nodes["derby"].status, TaskStatus::Done);
+
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "derby")
+            .expect("settled derby judge can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.unwrap();
+
+    let node = &em.snapshot().nodes["derby"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    let prompt = std::fs::read_to_string(dir.join("derby-handoff-prompt.txt"))
+        .expect("the derby fixture captured the fresh-session handoff prompt");
+    assert!(
+        prompt.contains("# Zori continuation handoff"),
+        "handoff brief missing: {prompt}"
+    );
+    assert!(
+        prompt.contains("# Derby evidence") && prompt.contains("## Arm order"),
+        "the fresh judge session must receive the blind evidence dossier: {prompt}"
+    );
+    assert!(
+        !prompt.contains(
+            "
+# a
+"
+        ) && !prompt.contains(
+            "
+# b
+"
+        ),
+        "standard dependency sections would expose participant ids: {prompt}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5094,9 +5238,11 @@ tasks:
     edited.harness = "reporter".into();
     edited.model = Some("repair-model".into());
     tr.override_task(edited);
-    let (claim, prior) = tr
-        .claim_manual_continue(&em, "work")
-        .expect("failed node can be continued");
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "work")
+            .expect("failed node can be continued")
+    };
     tr.continue_claimed(&em, claim, prior).await.unwrap();
 
     let snap = em.snapshot();
@@ -5151,6 +5297,203 @@ tasks:
             .any(|attempt| attempt.status == "done"),
         "the retried handoff records a successful attempt: {:?}",
         manifest.tasks["work"].attempts
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rerun_claim_retires_the_previous_session_before_execution() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("rerun-session-invalidation"));
+    let (tr, em) = tracked_fixture(&dir).await;
+    tr.run_all(&em).await;
+    assert!(em.snapshot().nodes["a"].session.is_some());
+
+    let _claim = tr
+        .claim_manual(&em, "a", NodeAction::Rerun)
+        .expect("settled node can be claimed for rerun");
+    let node = &em.snapshot().nodes["a"];
+    assert_eq!(node.status, TaskStatus::Queued);
+    assert!(
+        node.session.is_none(),
+        "the old handle is retired at claim time, before workspace or prompt preparation"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn handoff_without_prior_workspace_initializes_worktree_and_applies_dependency_patches() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("handoff-first-workspace"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        dir.join("file.txt"),
+        "base
+",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "file.txt"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Zori Test",
+            "-c",
+            "user.email=zori-test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let producer_script = dir.join("producer.sh");
+    std::fs::write(
+        &producer_script,
+        "#!/bin/sh
+cat >/dev/null
+printf 'producer edit\n' > file.txt
+printf 'producer done\n'
+",
+    )
+    .unwrap();
+    let consumer_script = dir.join("consumer.sh");
+    std::fs::write(
+        &consumer_script,
+        "#!/bin/sh
+cat >/dev/null
+pwd
+printf '%s\n' '--file--'
+cat file.txt
+",
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+name: handoff-first-workspace
+cwd: {cwd}
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+harnesses:
+  producercli:
+    command: [sh, "{producer}"]
+    prompt_via: stdin
+  consumercli:
+    command: [sh, "{consumer}"]
+    prompt_via: stdin
+tasks:
+  - {{id: producer, harness: producercli, cwd: {cwd}, in: write the file}}
+  - {{id: consumer, harness: consumercli, cwd: {cwd}, in: inspect the file, depends_on: [producer]}}
+"#,
+        cwd = dir.display(),
+        producer = producer_script.display(),
+        consumer = consumer_script.display(),
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let plan = plan(&flow).unwrap();
+    let out_dir = dir.join("run");
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    let state = RunState::new(
+        "handoff-first".into(),
+        flow.name.clone(),
+        "handoff-first.yml".into(),
+        Some(out_dir.clone()),
+        plan.levels.clone(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let em = Emitter::new(state);
+
+    tr.launch(&em, "producer").await;
+    assert_eq!(em.snapshot().nodes["producer"].status, TaskStatus::Done);
+
+    // Stop the consumer while it is still queued: it has a terminal Stopped
+    // state eligible for Continue, but no workspace provenance or started
+    // attempt exists yet.
+    tr.stop_node("consumer");
+    tr.launch(&em, "consumer").await;
+    let stopped = &em.snapshot().nodes["consumer"];
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    assert!(stopped.stderr.contains("stopped"), "{}", stopped.stderr);
+    assert!(
+        tr.art
+            .manifest
+            .snapshot()
+            .tasks
+            .get("consumer")
+            .is_none_or(|entry| {
+                entry
+                    .attempts
+                    .values()
+                    .all(|attempt| attempt.cwd.is_none() && attempt.started_at.is_none())
+            }),
+        "fixture must not have a prior consumer workspace"
+    );
+
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("stopped node can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.unwrap();
+
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    let worktree = tr.art.dirs.worktree_dir("consumer").canonicalize().unwrap();
+    let first_line = node.output.lines().next().unwrap_or_default();
+    assert_eq!(
+        first_line,
+        worktree.to_string_lossy(),
+        "the first continuation workspace is isolated, not the source cwd; output: {}",
+        node.output
+    );
+    assert!(
+        node.output.contains(
+            "--file--
+producer edit"
+        ),
+        "dependency patches are applied when the handoff initializes the first workspace: {}",
+        node.output
+    );
+    assert!(
+        !node.output.contains(
+            "--file--
+base"
+        ),
+        "the unpatched original cwd contents must not leak into the continuation: {}",
+        node.output
     );
     let _ = std::process::Command::new("git")
         .args(["worktree", "prune", "--expire", "now"])

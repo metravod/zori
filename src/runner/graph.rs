@@ -131,6 +131,18 @@ impl TrackedRun {
         flow_default_permission: Option<crate::config::PermissionMode>,
     ) -> std::result::Result<(), String> {
         let _admission = self.lock_graph();
+        self.update_pending_task_locked(emitter, task, flow_default_permission)
+    }
+
+    /// [`update_pending_task`](Self::update_pending_task) with the admission
+    /// lock already held, so the control plane can validate and mutate in one
+    /// critical section.
+    pub(crate) fn update_pending_task_locked(
+        &self,
+        emitter: &Emitter,
+        task: Task,
+        flow_default_permission: Option<crate::config::PermissionMode>,
+    ) -> std::result::Result<(), String> {
         let snap = emitter.snapshot();
         let Some(node) = snap.nodes.get(&task.id) else {
             return Err(format!("no node '{}'", task.id));

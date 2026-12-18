@@ -75,6 +75,59 @@ timeout and integration-test waits remain generous because parallel zori
 agent builds on this host made fixed 2–6 second scheduler assumptions
 flaky.
 
+**Iteration v2 (round-1 review fixes), verified 2026-12-18:** all nine
+findings closed —
+- HIGH admission atomicity: rerun/update-node now parse and expand outside
+  the lock, then validate topology/provenance/cwd+workspace rules, claim
+  (restart or continue) and apply the override inside ONE admission
+  critical section; `<run>/flow.yml` persistence re-acquires the lock
+  afterwards (non-reentrant mutex), so a concurrent `/patch` can no longer
+  split the check from the write.
+- HIGH continue without a prior workspace: workspace preparation detects
+  the absence of any saved workspace or started attempt and initializes
+  the first isolated worktree instead of running in the original cwd;
+  dependency patches are collected for the first execution of a handoff
+  too, so the continuation sees upstream edits.
+- HIGH recovery isolation: every task edit persists only to the run-owned
+  `<run>/flow.yml` and repoints `flow_path` there; saved/source pipelines
+  are immutable boot templates, so two runs booted from one YAML recover
+  their independent corrections.
+- HIGH Derby judge handoff: the blind dossier is built for handoff
+  continuations as well — reusing the frozen `derby-dossier.json` when
+  present — so the fresh judge session keeps the blinded evidence sections
+  instead of the participant-identifying standard prompt.
+- HIGH watchdog turn indexing: compare/derby transcript resets rebase the
+  watchdog turn window (and a mid-drive shrink re-zeroes it), so a short
+  failed attempt after a long reset history retries instead of panicking.
+- HIGH stale session retirement: a rerun claim clears the previous session
+  handle (and bumps `detail_epoch`) at claim time, so early preparation
+  failure or a queued stop never leaves a failed/stopped node with a
+  handle incompatible with its new harness/model.
+- MEDIUM exact id: edits must match the node id byte-for-byte — overrides
+  are keyed by the untrimmed id, so whitespace-padded ids are rejected
+  instead of silently confirming a correction under a different key.
+- MEDIUM web `/flow` ordering: responses for one run apply in request
+  order, so two quick update-node/rerun round-trips cannot revert the
+  Brief to the first correction.
+- LOW compact-vs-detail session merge: lazy-detail session handles merge
+  into compact frames by revision within one stream instance, so a failed
+  node's steer control does not flicker off while waiting for the next
+  frame.
+
+Regression coverage: `rerun_claim_retires_the_previous_session_before_execution`,
+`handoff_without_prior_workspace_initializes_worktree_and_applies_dependency_patches`,
+`handoff_continue_of_a_derby_judge_keeps_the_blind_dossier`,
+`watchdog_retry_after_compare_transcript_reset_uses_the_new_turn_baseline`,
+`update_node_persists_independent_run_flows_for_one_source_yaml`, exact-id
+assertions in the validate_task_edit suite, updated persistence semantics in
+`corrected_model_rejoins_the_active_level_before_the_join`, plus new web
+store cases for both `/flow` orderings and both compact/detail session
+orderings (`store: 172 → 180`). Two pre-existing test-helper races fixed
+along the way (mid-shutdown snapshot capture; transient `supervising`
+capture). Gates: fmt, clippy green (only the pre-existing tower-http
+manifest warning), `cargo test --locked` 477 lib + 8/9 ACP + 17 CLI, all
+12 web suites, `node --check`, `git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent

@@ -337,10 +337,28 @@ function ensureNodeDetail(runId, nodeId) {
   const existing = detailValidFor(S.details?.[detailKey(runId, nodeId)], instance);
   if (existing?.detail_version !== compact.detail_version) loadNodeDetail(runId, nodeId);
 }
+// Merge a compact node with its lazy detail overlay. The compact frame is
+// authoritative for mutable metadata, with one revision-aware exception: a
+// detail response can legitimately race ahead of the coalesced stream and carry
+// a newer session handle. A later compact frame from the same stream must not
+// erase that handle with its older `session: null` merely because it is spread
+// last. When compact is at the same or newer revision, compact still wins.
+function mergeCompactDetail(s, nodeId, base) {
+  const detail = detailFor(s, s.runId, nodeId);
+  if (!detail) return { ...base };
+  const merged = { ...detail, ...base };
+  const sameInstance = detail._instance == null || s.snap?.instance == null
+    || detail._instance === s.snap.instance;
+  if (sameInstance && detail._rev != null && s.snap?.rev != null && detail._rev > s.snap.rev
+    && Object.prototype.hasOwnProperty.call(detail, 'session')) {
+    merged.session = detail.session;
+  }
+  return merged;
+}
 export function runNode(s = S, nodeId) {
   const base = s.snap?.nodes?.[nodeId];
   if (!base) return base;
-  return { ...(detailFor(s, s.runId, nodeId) || {}), ...base };
+  return mergeCompactDetail(s, nodeId, base);
 }
 export function plannerNode(s = S) {
   const base = s.chatSnap?.nodes?.chat;
@@ -372,7 +390,7 @@ export function nodes(s = S) {
     const n = s.snap?.nodes?.[t.id];
     if (s.runId && !n && s.snap) continue;
     const p = s.pos[t.id] || { x: 0, y: 0 };
-    out.push({ ...(detailFor(s, s.runId, t.id) || {}), ...(n || {}), task: t, id: t.id, harness: n?.harness || t.harness, model: n?.model ?? t.model, depends_on: n?.depends_on || t.depends_on || [],
+    out.push({ ...(n ? mergeCompactDetail(s, t.id, n) : {}), task: t, id: t.id, harness: n?.harness || t.harness, model: n?.model ?? t.model, depends_on: n?.depends_on || t.depends_on || [],
       spawned_by: n?.spawned_by ?? t.spawned_by ?? null, reviews: n?.reviews ?? t.reviews ?? null, continues: n?.continues ?? t.continues ?? null,
       depth: n?.depth ?? 0, iteration: n?.iteration ?? null, review_round: n?.review_round ?? 0, review_verdict: n?.review_verdict ?? null,
       optional: n?.optional ?? !!t.optional, permission_mode: n?.permission_mode ?? t.permission_mode ?? s.flow?.permission_mode ?? null,
@@ -611,6 +629,20 @@ export async function saveFleet() {
 }
 
 // ── opening runs and flows ─────────────────────────────────────────────────
+// /flow reads are independent fetches, but mutations are ordered on the
+// server. When two reads are in flight, only the latest-started read for a run
+// may land in the Brief; otherwise a slow first response can reintroduce a
+// superseded task spec and the next full-Task save silently drops the second
+// correction. Reopening the run starts a newer read and therefore invalidates
+// every earlier one.
+const flowFetchTokens = new Map();
+async function fetchRunFlow(runId, apply = (flow) => set({ flow })) {
+  const token = (flowFetchTokens.get(runId) || 0) + 1;
+  flowFetchTokens.set(runId, token);
+  const flow = await api(`/api/runs/${enc(runId)}/flow`);
+  if (S.runId === runId && flowFetchTokens.get(runId) === token) apply(flow);
+  return flow;
+}
 let es = null, openGeneration = 0;
 function closeStream() {
   if (es) es.close();
@@ -671,9 +703,10 @@ export async function openRun(id) {
   };
 
   try {
-    const flow = await api(`/api/runs/${enc(id)}/flow`);
+    await fetchRunFlow(id, (flow) => {
+      set({ flow, pos: { ...layout(flow.tasks), ...(same || compose ? S.pos : {}) } });
+    });
     if (generation !== openGeneration || S.runId !== id) return;
-    set({ flow, pos: { ...layout(flow.tasks), ...(same || compose ? S.pos : {}) } });
     flowReady = true;
     flushFrame();
     if (!same) requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
@@ -741,8 +774,7 @@ export async function applySnapshot(id, snap) {
   if (S.analysis?.node) ensureNodeDetail(id, S.analysis.node);
   if (S.derby?.node) ensureNodeDetail(id, S.derby.node);
   if (changed) {
-    const flow = await api(`/api/runs/${enc(id)}/flow`).catch(() => null);
-    if (flow && S.runId === id) set({ flow, pos: { ...layout(flow.tasks), ...S.pos } });
+    await fetchRunFlow(id, (flow) => set({ flow, pos: { ...layout(flow.tasks), ...S.pos } })).catch(() => null);
   }
 }
 export function newCanvas() {
@@ -1002,8 +1034,7 @@ async function patch(body, quiet) {
   const runId = S.runId;
   try {
     await runAction(runId, 'patch', body);
-    const flow = await api(`/api/runs/${enc(runId)}/flow`);
-    if (S.runId === runId) set({ flow });
+    await fetchRunFlow(runId);
     return null;
   } catch (e) {
     if (!quiet) return e.message;
@@ -1060,8 +1091,7 @@ export async function rerun(id, task, mode = 'restart') {
   const runId = S.runId;
   try {
     await runAction(runId, 'rerun', { node: id, task: task ? serverTask(task) : undefined, mode });
-    const flow = await api(`/api/runs/${enc(runId)}/flow`);
-    if (S.runId === runId) set({ flow });
+    await fetchRunFlow(runId);
     toast(mode === 'continue' ? `${id}: continuing with handoff` : `${id}: rerunning`);
     return true;
   } catch (e) { fail(e); return false; }
@@ -1070,8 +1100,7 @@ export async function updatePendingNode(id, task) {
   const runId = S.runId;
   try {
     await runAction(runId, 'update-node', { node: id, task: serverTask(task) });
-    const flow = await api(`/api/runs/${enc(runId)}/flow`);
-    if (S.runId === runId) set({ flow });
+    await fetchRunFlow(runId);
     toast(`${id}: pending changes applied`);
     return true;
   } catch (e) { fail(e); return false; }

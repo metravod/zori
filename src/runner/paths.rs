@@ -170,28 +170,51 @@ impl RunArtifacts {
         } else {
             worktree::saved_mode(&task_dir)?
         };
+        // Handoff/continue normally reuses the workspace recorded by the
+        // previous attempt. A node can also reach those modes without ever
+        // having prepared one (stopped in the queue, or failed before the
+        // workspace layer ran): treating that as a legacy resume would send a
+        // worktree/auto task straight back into the operator's cwd and skip
+        // dependency patches. When there is no prior workspace evidence, this
+        // is therefore the first workspace initialization even though the
+        // execution itself is a Handoff.
+        let had_prior_workspace = saved.is_some()
+            || (!fresh
+                && self
+                    .manifest
+                    .snapshot()
+                    .tasks
+                    .get(&task.id)
+                    .is_some_and(|entry| {
+                        entry.attempts.values().any(|attempt| {
+                            attempt.cwd.is_some()
+                                || attempt.started_at.is_some()
+                                || attempt.out.is_some()
+                        })
+                    }));
+        let initialize_workspace = fresh || !had_prior_workspace;
         // Steer pre-worktree runs and fallback attempts in their original cwd.
-        let use_worktree = if fresh {
+        let use_worktree = if initialize_workspace {
             wants_worktree(task)
         } else {
             saved.as_ref().is_some_and(|mode| mode.mode == "worktree")
         };
-        let legacy_resume = !fresh && saved.is_none();
+        let legacy_resume = !initialize_workspace && saved.is_none();
         let mut fallback = saved.and_then(|mode| mode.fallback);
         if use_worktree {
             let base = base_dir(flow_cwd, task);
             let checkout = match self.worktrees.probe(&base) {
                 Ok(Some(repo)) => self
                     .worktrees
-                    .prepare(self, task, repo, fresh, attempt_dir)
+                    .prepare(self, task, repo, initialize_workspace, attempt_dir)
                     .map(Some),
-                Ok(None) if fresh && task.workspace.is_none() => Ok(None),
+                Ok(None) if initialize_workspace && task.workspace.is_none() => Ok(None),
                 Ok(None) => Err(anyhow!("{} is not inside a Git repository", base.display())),
                 Err(error) => Err(error),
             };
             match checkout {
                 Ok(Some(mut checkout)) => {
-                    let skipped_patches = if fresh {
+                    let skipped_patches = if initialize_workspace {
                         checkout.apply_dependencies(&self.dirs, &task_dir, deps)?
                     } else {
                         Vec::new()
@@ -206,7 +229,7 @@ impl RunArtifacts {
                     });
                 }
                 Ok(None) => {}
-                Err(error) if fresh && task.workspace.is_none() => {
+                Err(error) if initialize_workspace && task.workspace.is_none() => {
                     fallback = Some(format!("{error:#}"))
                 }
                 Err(error) => return Err(error),
@@ -225,7 +248,7 @@ impl RunArtifacts {
         } else {
             effective_cwd(flow_cwd, task, Some(&work))?
         };
-        if fresh {
+        if initialize_workspace {
             worktree::record_legacy(&task_dir, mode, fallback.as_deref())?;
             // The previous result still exists under its attempt directory.
             for name in [

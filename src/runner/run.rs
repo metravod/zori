@@ -303,7 +303,18 @@ pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Res
                 busy.join(", ")
             ));
         }
-        st.nodes.get_mut(id).expect("claimed node").status = TaskStatus::Queued;
+        let node = st.nodes.get_mut(id).expect("claimed node");
+        if action == NodeAction::Rerun {
+            // A rerun is always a fresh execution, possibly with a corrected
+            // harness/model. Retire the old handle at claim time rather than
+            // in reset_node after workspace/prompt preparation: an early
+            // preparation failure or a stop while queued must not leave a
+            // failed/stopped node steered through a session that belongs to
+            // the previous configuration.
+            node.session = None;
+            node.detail_epoch = node.detail_epoch.saturating_add(1);
+        }
+        node.status = TaskStatus::Queued;
         Ok(())
     })
 }
@@ -784,6 +795,18 @@ impl TrackedRun {
         action: NodeAction,
     ) -> Result<NodeClaim> {
         let _admission = self.admission.lock().expect("admission lock");
+        self.claim_manual_locked(emitter, id, action)
+    }
+
+    /// [`claim_manual`](Self::claim_manual) with admission already held. The
+    /// control plane uses this to make validation, handoff capture, claiming
+    /// and task-override application one serialization point.
+    pub(crate) fn claim_manual_locked(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        action: NodeAction,
+    ) -> Result<NodeClaim> {
         let epoch = self.epoch();
         claim_node(emitter, id, action).map_err(anyhow::Error::msg)?;
         Ok(NodeClaim {
@@ -796,22 +819,16 @@ impl TrackedRun {
     /// same admission transaction. Otherwise a steer that slips in between the
     /// control-plane precheck and the claim can finish first, after which the
     /// continuation would silently package the pre-steer output as its handoff.
-    pub(crate) fn claim_manual_continue(
+    /// [`claim_manual_continue`](Self::claim_manual_continue) with admission
+    /// already held.
+    pub(crate) fn claim_manual_continue_locked(
         &self,
         emitter: &Emitter,
         id: &str,
     ) -> Result<(NodeClaim, NodeHandoff)> {
-        let _admission = self.admission.lock().expect("admission lock");
         let prior = NodeHandoff::capture(emitter, id).ok_or_else(|| anyhow!("no node '{id}'"))?;
-        let epoch = self.epoch();
-        claim_node(emitter, id, NodeAction::Rerun).map_err(anyhow::Error::msg)?;
-        Ok((
-            NodeClaim {
-                id: id.to_owned(),
-                epoch,
-            },
-            prior,
-        ))
+        let claim = self.claim_manual_locked(emitter, id, NodeAction::Rerun)?;
+        Ok((claim, prior))
     }
 
     /// Steer a finished node: append the human turn, resume the node's session
@@ -1403,10 +1420,20 @@ impl TrackedRun {
         let mut auto_answers_left = crate::watchdog::AUTO_ANSWERS_MAX;
         // The transcript survives manual reruns and task edits. Only carry
         // operator input received during this particular watchdog drive.
-        let (first_question, first_turn) = {
+        // compare/derby executions clear their transcript in reset_node, so
+        // their pre-reset length is not a valid baseline for the new attempt.
+        let transcript_reset = matches!(task.view.as_deref(), Some("compare") | Some("derby"))
+            && matches!(
+                mode,
+                ExecMode::FirstRun { .. } | ExecMode::Continue { .. } | ExecMode::Handoff { .. }
+            );
+        let (first_question, mut first_turn) = {
             let snap = emitter.snapshot();
             let n = &snap.nodes[&task.id];
-            (n.questions.len(), n.turns.len())
+            (
+                n.questions.len(),
+                if transcript_reset { 0 } else { n.turns.len() },
+            )
         };
         let mut attempt_no: u32 = 0;
         let handoff_base = match &mode {
@@ -1540,6 +1567,14 @@ impl TrackedRun {
                     // different: their whole purpose is workspace/context
                     // preservation, so they must not degenerate into a
                     // workspace-resetting FirstRun and lose the handoff brief.
+                    // compare/derby fresh executions clear their transcript in
+                    // reset_node. The baseline captured before the first attempt
+                    // can then be larger than the new history; treat that as a
+                    // reset and count turns from the new transcript's start
+                    // instead of slicing out of bounds.
+                    if n.turns.len() < first_turn {
+                        first_turn = 0;
+                    }
                     let operator_context = Self::operator_context(
                         &n.questions[first_question..],
                         &n.turns[first_turn..],
@@ -2409,7 +2444,12 @@ impl TrackedRun {
             mode,
             ExecMode::FirstRun { .. } | ExecMode::Continue { .. } | ExecMode::Handoff { .. }
         );
-        let deps = if fresh_workspace && paths::inherits_patches(task) {
+        // Handoff reuses an existing workspace when one was really prepared,
+        // but a node stopped before its first execution can reach Handoff with
+        // no workspace at all. In that case the workspace layer performs the
+        // first initialization and needs the same dependency patch list as a
+        // fresh run; when a saved workspace exists the list is ignored.
+        let deps = if fresh_execution && paths::inherits_patches(task) {
             let snap = emitter.snapshot();
             collect_patch_deps(&snap, task)
         } else {
@@ -2530,28 +2570,45 @@ impl TrackedRun {
         // A derby judge never sees the standard dependency sections. Before
         // its first spawn zori runs the objective check in every arm worktree
         // and freezes the blind dossier; repair turns reuse the same session
-        // and therefore the same frozen evidence.
-        let derby_dossier =
-            if task.view.as_deref() == Some("derby") && matches!(mode, ExecMode::FirstRun { .. }) {
-                let snap = emitter.snapshot();
-                let arm_tasks = self.derby_arm_tasks(task);
-                Some(
-                    crate::derby::prepare_dossier(
-                        stop,
-                        self.art.dirs.root(),
-                        &snap.run_id,
-                        &task.id,
-                        task,
-                        &self.flow,
-                        &snap,
-                        &arm_tasks,
-                        now_secs(),
-                    )
-                    .await?,
-                )
+        // and therefore the same frozen evidence. A handoff continuation is a
+        // fresh session, so it must be primed with that dossier too: reuse the
+        // frozen copy when the earlier attempt left one, and only build a new
+        // one when the judge never got far enough to create it.
+        let derby_dossier = if task.view.as_deref() == Some("derby")
+            && matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Handoff { .. })
+        {
+            let dossier_path = task_dir.join("derby-dossier.json");
+            let cached = if matches!(mode, ExecMode::Handoff { .. }) {
+                std::fs::read_to_string(&dossier_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<crate::derby::Dossier>(&text).ok())
             } else {
                 None
             };
+            match cached {
+                Some(dossier) => Some(dossier),
+                None => {
+                    let snap = emitter.snapshot();
+                    let arm_tasks = self.derby_arm_tasks(task);
+                    Some(
+                        crate::derby::prepare_dossier(
+                            stop,
+                            self.art.dirs.root(),
+                            &snap.run_id,
+                            &task.id,
+                            task,
+                            &self.flow,
+                            &snap,
+                            &arm_tasks,
+                            now_secs(),
+                        )
+                        .await?,
+                    )
+                }
+            }
+        } else {
+            None
+        };
         if let Some(dossier) = &derby_dossier {
             // The dossier is frozen for the whole attempt: repair resumes in
             // later t* attempt directories must judge the same evidence rather

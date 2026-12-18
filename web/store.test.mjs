@@ -1,4 +1,4 @@
-import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat, updatePendingNode, retryOn } from './store.js';
+import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat, updatePendingNode, retryOn, runNode } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll, canSteerNode } from './panels.js';
 
@@ -810,6 +810,68 @@ eq('pending orchestration actions are urgent', urgent(), 1);
   }
 }
 
+
+{
+  // Detail and compact frames can arrive in either order. A detail response
+  // from a newer revision keeps its session ahead of an older compact null;
+  // once compact is newer, its session metadata wins instead.
+  reset();
+  const detailKey = 'run-session failed';
+  set({
+    runId: 'run-session',
+    flow: { name: 'session-race', tasks: [{ id: 'failed', harness: 'echo', in: 'x' }] },
+    snap: { rev: 10, instance: 'stream-a', nodes: { failed: { id: 'failed', status: 'failed', session: null, questions: [] } } },
+    details: { [detailKey]: { turns: [], output: '', stderr: '', session: { kind: 'live' }, detail_version: 'd1', _rev: 11, _instance: 'stream-a', _detail_loaded: true } },
+  });
+  const projected = Object.fromEntries(nodes().map((n) => [n.id, n]));
+  eq('nodes merge keeps a newer lazy session ahead of an older compact null', projected.failed.session, { kind: 'live' });
+  eq('runNode merge keeps the same newer lazy session', runNode(S, 'failed')?.session, { kind: 'live' });
+  eq('the merged failed node is steerable immediately', canSteerNode(projected.failed, null), true);
+
+  set({
+    snap: { rev: 12, instance: 'stream-a', nodes: { failed: { id: 'failed', status: 'failed', session: { kind: 'compact-newer' }, questions: [] } } },
+    details: { [detailKey]: { turns: [], output: '', stderr: '', session: null, detail_version: 'd1', _rev: 11, _instance: 'stream-a', _detail_loaded: true } },
+  });
+  eq('a newer compact frame wins over an older lazy null in nodes', nodes()[0].session, { kind: 'compact-newer' });
+  eq('a newer compact frame wins over an older lazy null in runNode', runNode(S, 'failed')?.session, { kind: 'compact-newer' });
+}
+
+{
+  // Two successful control mutations can finish in order while their /flow
+  // responses return in the opposite order. The latest-started read must win;
+  // otherwise the Brief reverts to the first correction and a later full-Task
+  // save drops the second one. The sequence is shared by update-node and rerun.
+  reset();
+  set({
+    runId: 'run-flow-order',
+    flow: { name: 'flow-order', tasks: [{ id: 'work', harness: 'codex', model: 'old', in: 'original' }] },
+    snap: { rev: 1, nodes: { work: { id: 'work', status: 'pending', questions: [] } }, pending_actions: [] },
+  });
+  const originalFetch = globalThis.fetch;
+  const flowReads = [];
+  globalThis.fetch = (path) => {
+    if (path.endsWith('/flow')) {
+      return new Promise((resolve) => flowReads.push(resolve));
+    }
+    return Promise.resolve(new Response(JSON.stringify({ run_id: 'run-flow-order', nodes: {}, pending_actions: [] })));
+  };
+  const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+  const flow = (text) => new Response(JSON.stringify({ name: 'flow-order', tasks: [{ id: 'work', harness: 'codex', model: 'old', in: text }] }));
+  try {
+    const first = updatePendingNode('work', { id: 'work', harness: 'codex', model: 'old', in: 'first correction' });
+    await tick();
+    const second = retryOn('work', 'claude', 'new-model', 'continue');
+    await tick();
+    eq('both control mutations started their flow refresh', flowReads.length, 2);
+    flowReads[1](flow('second correction'));
+    await tick();
+    flowReads[0](flow('first correction'));
+    eq('both mutations complete successfully', await Promise.all([first, second]), [true, true]);
+    eq('the slower first /flow response cannot revert the Brief', S.flow.tasks[0].in, 'second correction');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`store: ${passed} cases passed`);

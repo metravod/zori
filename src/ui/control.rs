@@ -79,9 +79,9 @@ pub(super) fn validate_task_edit(
     incoming: &Task,
     flow: &Flow,
 ) -> Result<(), String> {
-    if incoming.id.trim() != node {
+    if incoming.id != node {
         return Err(format!(
-            "task id '{}' does not match the edited node '{node}'",
+            "task id '{}' does not exactly match the edited node '{node}'",
             incoming.id
         ));
     }
@@ -294,27 +294,12 @@ pub(super) async fn rerun(
     Json(req): Json<RerunReq>,
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
-    let prev = m.emitter.snapshot().nodes.get(&req.node).map(|n| n.status);
-    match prev {
-        Some(s) if rerunnable(s) => {}
-        Some(other) => {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                format!("node '{}' is {}, not re-runnable", req.node, other.label()),
-            ))
-        }
-        None => {
-            return Err(ApiError(
-                StatusCode::NOT_FOUND,
-                format!("no node '{}'", req.node),
-            ))
-        }
-    }
 
-    // A rerun may carry the corrected task from the canvas. Validate against
-    // the run's current spec BEFORE claiming the node — this is pure reading,
-    // so a rejected edit leaves everything untouched and the error names the
-    // reason.
+    // Parse and expand the canvas correction outside the admission lock (this
+    // is pure syntax work). Everything that reads the live task, captures
+    // handoff evidence, claims the node, or applies the override happens in
+    // one admission critical section below: a concurrent /patch cannot change
+    // topology between validation and use.
     let incoming: Option<crate::config::Task> = match &req.task {
         None => None,
         Some(tval) => {
@@ -324,23 +309,42 @@ pub(super) async fn rerun(
                 })?;
             crate::husky::expand_tasks(std::slice::from_mut(&mut incoming))
                 .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
-            let existing = m.tracked.task(&req.node).ok_or_else(|| {
-                ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node))
-            })?;
-            validate_task_edit(&req.node, &existing, &incoming, &m.tracked.flow)
-                .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
             validate_task_input_refs(&req.node, &incoming, &m.tracked.inputs)
                 .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
             Some(incoming)
         }
     };
+    let had_edit = incoming.is_some();
 
-    if req.mode == RerunMode::Continue {
+    let emitter = m.emitter.clone();
+    let (claim, prior) = {
+        let _admission = m.tracked.lock_graph();
+        let prev = emitter.snapshot().nodes.get(&req.node).map(|n| n.status);
+        match prev {
+            Some(s) if rerunnable(s) => {}
+            Some(other) => {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!("node '{}' is {}, not re-runnable", req.node, other.label()),
+                ))
+            }
+            None => {
+                return Err(ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("no node '{}'", req.node),
+                ))
+            }
+        }
+
         if let Some(incoming) = &incoming {
             let existing = m.tracked.task(&req.node).ok_or_else(|| {
                 ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node))
             })?;
-            if incoming.cwd != existing.cwd || incoming.workspace != existing.workspace {
+            validate_task_edit(&req.node, &existing, incoming, &m.tracked.flow)
+                .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+            if req.mode == RerunMode::Continue
+                && (incoming.cwd != existing.cwd || incoming.workspace != existing.workspace)
+            {
                 return Err(ApiError(
                     StatusCode::BAD_REQUEST,
                     format!(
@@ -350,33 +354,29 @@ pub(super) async fn rerun(
                 ));
             }
         }
-    }
 
-    let emitter = m.emitter.clone();
-    let (claim, prior) = if req.mode == RerunMode::Continue {
-        m.tracked
-            .claim_manual_continue(&emitter, &req.node)
-            .map(|(claim, prior)| (claim, Some(prior)))
-            .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?
-    } else {
-        (
+        let claimed = if req.mode == RerunMode::Continue {
             m.tracked
-                .claim_manual(&emitter, &req.node, NodeAction::Rerun)
-                .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?,
-            None,
-        )
-    };
+                .claim_manual_continue_locked(&emitter, &req.node)
+                .map(|(claim, prior)| (claim, Some(prior)))
+                .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?
+        } else {
+            (
+                m.tracked
+                    .claim_manual_locked(&emitter, &req.node, NodeAction::Rerun)
+                    .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?,
+                None,
+            )
+        };
 
-    // Claim won: only now apply the spec mutation. The in-memory parts are
-    // infallible here (the edit was validated above); persistence is
-    // best-effort and logged, never swallowed — the in-memory rerun must not
-    // hinge on a disk write succeeding.
-    if let Some(incoming) = incoming {
-        {
-            let _admission = m.tracked.lock_graph();
+        // Claim won: apply the spec mutation in the same critical section.
+        // The in-memory parts are infallible after validation; persistence is
+        // best-effort and logged, never swallowed — the in-memory rerun must
+        // not hinge on a disk write succeeding.
+        if let Some(incoming) = incoming {
             m.tracked.override_task(incoming.clone());
             // Keep the observable meta honest (the Chat head shows harness·model).
-            m.emitter.mutate(|st| {
+            emitter.mutate(|st| {
                 if let Some(n) = st.nodes.get_mut(&req.node) {
                     n.harness = incoming.harness.clone();
                     n.model = incoming.model.clone();
@@ -385,11 +385,14 @@ pub(super) async fn rerun(
                 }
             });
         }
-        // Persistence takes the same admission mutex internally. It must run
-        // only after the override guard is dropped: the external-source path
-        // snapshots into `<run>/flow.yml` under that mutex, and re-entering the
-        // non-reentrant std mutex here would deadlock the control-plane call.
-        persist_task_edit_flow(&state, &m, "rerun");
+        claimed
+    };
+
+    // Persistence takes the same admission mutex internally. It must run only
+    // after the override guard is dropped: the run-owned snapshot path
+    // re-acquires that non-reentrant mutex.
+    if had_edit {
+        persist_task_edit_flow(&m, "rerun");
     }
 
     let ack = emitter.snapshot();
@@ -423,18 +426,25 @@ pub(super) async fn update_node(
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid task spec: {e}")))?;
     crate::husky::expand_tasks(std::slice::from_mut(&mut incoming))
         .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
-    let existing = m
-        .tracked
-        .task(&req.node)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node)))?;
-    validate_task_edit(&req.node, &existing, &incoming, &m.tracked.flow)
-        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
     validate_task_input_refs(&req.node, &incoming, &m.tracked.inputs)
         .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
-    m.tracked
-        .update_pending_task(&m.emitter, incoming, m.tracked.flow.permission_mode)
-        .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
-    persist_task_edit_flow(&state, &m, "update-node");
+    {
+        // Read the current spec, validate immutable topology/provenance and
+        // apply the pending-node override in one admission transaction. A
+        // concurrent graph patch otherwise could change the dependency facts
+        // between the check and the write.
+        let _admission = m.tracked.lock_graph();
+        let existing = m
+            .tracked
+            .task(&req.node)
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node)))?;
+        validate_task_edit(&req.node, &existing, &incoming, &m.tracked.flow)
+            .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+        m.tracked
+            .update_pending_task_locked(&m.emitter, incoming, m.tracked.flow.permission_mode)
+            .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    }
+    persist_task_edit_flow(&m, "update-node");
     Ok(Json(m.emitter.snapshot()))
 }
 
@@ -1228,42 +1238,22 @@ fn run_flow_yaml(flow: &Flow) -> Result<String, ApiError> {
     })
 }
 
-/// Persist a live leaf-task correction without ever rewriting arbitrary
-/// user/repo YAML. Builder-owned flow files are zori's own and are updated in
-/// place; every other boot source is snapshotted into `<run>/flow.yml`, which
-/// becomes the durable effective graph across server restarts.
-fn persist_task_edit_flow(state: &AppState, m: &RunHandle, operation: &str) {
+/// Persist a live leaf-task correction without ever rewriting user/repo or
+/// saved-builder YAML. Every run gets its own effective-graph snapshot at
+/// `<run>/flow.yml`; two runs booted from the same source file must recover
+/// their independent edits, not overwrite each other's shared boot file.
+fn persist_task_edit_flow(m: &RunHandle, operation: &str) {
     // Serialize the read-modify-write of the effective flow with task/graph
     // admissions. Two concurrent node edits can otherwise persist in the wrong
     // order: the loser may write a snapshot that does not yet contain the
     // winner's override, so a restart silently reverts one correction.
     let _admission = m.tracked.lock_graph();
-    let snap = m.emitter.snapshot();
-    let within = |root: &Path| {
-        snap.flow_path
-            .canonicalize()
-            .ok()
-            .zip(root.canonicalize().ok())
-            .is_some_and(|(f, r)| f.starts_with(&r))
-    };
-    let ours = within(&state.flows_root) || snap.out_dir.as_deref().is_some_and(within);
-    if !ours {
+    if m.emitter.snapshot().out_dir.is_some() {
         persist_run_flow_locked(m);
-        return;
-    }
-    let flow = m.tracked.effective_flow();
-    let persisted = if snap.out_dir.as_deref().is_some_and(within) {
-        run_flow_yaml(&flow)
     } else {
-        spec_to_yaml(&flow)
-    }
-    .map_err(|e| format!("serializing flow: {}", e.1))
-    .and_then(|yaml| {
-        crate::artifacts::write_atomic(&snap.flow_path, yaml.as_bytes())
-            .map_err(|e| format!("writing {}: {e}", snap.flow_path.display()))
-    });
-    if let Err(e) = persisted {
-        eprintln!("warning: {operation} could not persist the flow fix: {e}");
+        eprintln!(
+            "warning: {operation} could not persist the flow fix: run has no artifact directory"
+        );
     }
 }
 

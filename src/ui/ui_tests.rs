@@ -235,10 +235,16 @@ fn task_edit_accepts_leaf_fixes_but_not_topology() {
     continuation.continues = Some("b".into());
     assert!(validate_task_edit("a", existing, &continuation, &f).is_err());
 
-    // Id must match the node being re-run.
+    // Id must match the node being re-run exactly: overrides are keyed by the
+    // untrimmed id, so even surrounding whitespace would store a confirmed
+    // correction under a different node key.
     let mut wrong = existing.clone();
     wrong.id = "zz".into();
     assert!(validate_task_edit("a", existing, &wrong, &f).is_err());
+    let mut padded = existing.clone();
+    padded.id = " a".into();
+    let err = validate_task_edit("a", existing, &padded, &f).unwrap_err();
+    assert!(err.contains("exactly"), "{err}");
 
     // An emptied prompt is fine when a dependency feeds it (edges carry
     // data: dep b lands as a `# b` section), but a node with nothing
@@ -641,8 +647,20 @@ tasks:
     assert!(snap.nodes["join"].output.contains("result-fixed"));
     assert!(snap.nodes["join"].output.contains("result-other"));
     assert_eq!(snap.nodes["producer"].model.as_deref(), Some("fixed"));
+    // Corrections persist into the run-owned recovery copy, never back into
+    // the saved pipeline: another run booted from the same file keeps its own
+    // independent effective graph.
     assert_eq!(
         spec(&std::fs::read_to_string(path).unwrap()).tasks[0]
+            .model
+            .as_deref(),
+        Some("bad"),
+        "the saved pipeline is the immutable boot template"
+    );
+    let run_flow = snap.out_dir.as_ref().unwrap().join("flow.yml");
+    assert_eq!(snap.flow_path, run_flow);
+    assert_eq!(
+        spec(&std::fs::read_to_string(run_flow).unwrap()).tasks[0]
             .model
             .as_deref(),
         Some("fixed")
@@ -1136,6 +1154,141 @@ async fn rerun_fix_from_external_flow_persists_without_deadlocking() {
     );
     wait_for_persisted_snapshot(&m.emitter).await;
     m.tracked.stop_run();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Two runs booted from one saved pipeline must not share their recovery
+// graph. A pending-node correction in either run is snapshotted beside that
+// run; the source YAML remains the immutable boot template.
+#[tokio::test]
+async fn update_node_persists_independent_run_flows_for_one_source_yaml() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("shared-flow-runs"));
+    let flows = dir.join("flows");
+    std::fs::create_dir_all(&flows).unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: flows.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+    let mut flow = spec(
+        r#"
+name: shared-source
+default_timeout_secs: 8
+watchdog: {retry: 0, nudges: 0, ask: false}
+harnesses:
+  probe:
+    command: [sh, -c, 'while test ! -f "$2"; do sleep 0.02; done; cat; echo result-"$2"', probe]
+    model_flag: --model
+    prompt_via: stdin
+tasks:
+  - {id: producer, harness: probe, model: rootblocker, in: produce}
+  - {id: target, harness: probe, model: oldmodel, in: original brief, depends_on: [producer]}
+"#,
+    );
+    for task in &mut flow.tasks {
+        task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
+    }
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let source = flows.join("shared.yml");
+    std::fs::write(&source, &yaml).unwrap();
+    let run_a = boot_flow(state.clone(), &yaml, Some(source.clone()), vec![], None)
+        .await
+        .unwrap();
+    let run_b = boot_flow(state.clone(), &yaml, Some(source.clone()), vec![], None)
+        .await
+        .unwrap();
+    let ma = lookup(&state, &run_a).unwrap();
+    let mb = lookup(&state, &run_b).unwrap();
+    for m in [&ma, &mb] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while m.emitter.snapshot().nodes["producer"].status != TaskStatus::Running {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("producer starts and blocks on its gate");
+        assert_eq!(
+            m.emitter.snapshot().nodes["target"].status,
+            TaskStatus::Pending
+        );
+    }
+
+    for (m, run, text) in [
+        (&ma, &run_a, "first correction"),
+        (&mb, &run_b, "second correction"),
+    ] {
+        let mut edited = flow.tasks[1].clone();
+        edited.in_field = text.into();
+        let _ack = update_node(
+            State(state.clone()),
+            AxPath(run.clone()),
+            Json(UpdateNodeReq {
+                node: "target".into(),
+                task: serde_json::to_value(&edited).unwrap(),
+            }),
+        )
+        .await
+        .unwrap();
+        let snap = m.emitter.snapshot();
+        let run_flow = snap.out_dir.as_ref().unwrap().join("flow.yml");
+        assert_eq!(
+            snap.flow_path, run_flow,
+            "every edit repoints to the run-owned copy"
+        );
+        let persisted = spec(&std::fs::read_to_string(&run_flow).unwrap());
+        assert_eq!(persisted.tasks[1].in_field, text);
+    }
+    assert_ne!(
+        ma.emitter.snapshot().flow_path,
+        mb.emitter.snapshot().flow_path,
+        "the two runs must not share one recovery file"
+    );
+    assert_eq!(
+        spec(&std::fs::read_to_string(&source).unwrap()).tasks[1].in_field,
+        "original brief",
+        "the shared saved pipeline is never rewritten"
+    );
+    assert_eq!(
+        spec(&std::fs::read_to_string(ma.emitter.snapshot().flow_path.clone()).unwrap()).tasks[1]
+            .in_field,
+        "first correction"
+    );
+    assert_eq!(
+        spec(&std::fs::read_to_string(mb.emitter.snapshot().flow_path.clone()).unwrap()).tasks[1]
+            .in_field,
+        "second correction"
+    );
+
+    for m in [&ma, &mb] {
+        m.tracked.stop_run();
+    }
+    // The stop propagates asynchronously through the driver tasks; the
+    // persistence check must compare against the settled state, not a
+    // mid-shutdown capture that the persister rightly never writes.
+    for m in [&ma, &mb] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let snap = m.emitter.snapshot();
+                if snap.nodes.values().all(|n| n.status.is_terminal()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stop settles every node");
+    }
+    wait_for_persisted_snapshot(&ma.emitter).await;
+    wait_for_persisted_snapshot(&mb.emitter).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
