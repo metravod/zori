@@ -636,7 +636,13 @@ export async function saveFleet() {
 // correction. Reopening the run starts a newer read and therefore invalidates
 // every earlier one.
 const flowFetchTokens = new Map();
-async function fetchRunFlow(runId, apply = (flow) => set({ flow })) {
+// Every accepted /flow response lays out the graph, not only the one openRun
+// is waiting for: positions are derived from the flow itself (task.pos) with
+// live dragged positions overlaid, so whichever read wins the token race must
+// leave the canvas positioned. A flow-only apply after openRun cleared S.pos
+// otherwise strands every card at (0,0).
+const applyFlowLayout = (flow) => set({ flow, pos: { ...layout(flow.tasks), ...S.pos } });
+async function fetchRunFlow(runId, apply = applyFlowLayout) {
   const token = (flowFetchTokens.get(runId) || 0) + 1;
   flowFetchTokens.set(runId, token);
   const flow = await api(`/api/runs/${enc(runId)}/flow`);

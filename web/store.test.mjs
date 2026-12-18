@@ -873,5 +873,57 @@ eq('pending orchestration actions are urgent', urgent(), 1);
   }
 }
 
+
+{
+  // Reopening the same run clears S.pos before re-layout, but the layout
+  // callback belongs to whichever /flow read wins the token race. When a
+  // control mutation's refresh is the winner, positions must still be
+  // derived — otherwise every card renders at (0,0).
+  reset();
+  const originalFetch = globalThis.fetch, originalEventSource = globalThis.EventSource, originalRaf = globalThis.requestAnimationFrame;
+  class MockEventSource {
+    constructor(url) { this.url = url; this.listeners = {}; this.closed = false; }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  }
+  globalThis.EventSource = MockEventSource;
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
+  const flowReads = [];
+  const flowBody = () => JSON.stringify({ name: 'layout-race', tasks: [
+    { id: 'a', harness: 'echo', in: 'x' },
+    { id: 'b', harness: 'echo', in: 'y', depends_on: ['a'] },
+  ] });
+  globalThis.fetch = (path) => {
+    if (path.endsWith('/flow')) return new Promise((resolve) => flowReads.push(resolve));
+    return Promise.resolve(new Response(JSON.stringify({ run_id: 'run-layout', nodes: {}, pending_actions: [] })));
+  };
+  const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    set({
+      runId: 'run-layout',
+      flow: JSON.parse(flowBody()),
+      pos: { a: { x: 0, y: 0 }, b: { x: 300, y: 0 } },
+      snap: { rev: 1, nodes: { a: { id: 'a', status: 'pending', questions: [] }, b: { id: 'b', status: 'pending', questions: [] } }, pending_actions: [] },
+    });
+    const reopen = openRun('run-layout');
+    await tick();
+    eq('reopening clears positions before the re-layout', S.pos, {});
+    // A control mutation completed mid-open starts its own newer /flow read.
+    const edit = updatePendingNode('a', { id: 'a', harness: 'echo', in: 'edited' });
+    await tick();
+    eq('both the open and the control refresh are in flight', flowReads.length, 2);
+    flowReads[1](new Response(flowBody()));
+    await tick();
+    flowReads[0](new Response(flowBody()));
+    await Promise.all([reopen, edit]);
+    ok('the winning control refresh still lays out the graph', S.pos.b && S.pos.b.x === 300, JSON.stringify(S.pos));
+    ok('the dropped reopen read does not strip the layout again', S.pos.a != null, JSON.stringify(S.pos));
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.EventSource = originalEventSource;
+    globalThis.requestAnimationFrame = originalRaf;
+  }
+}
+
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`store: ${passed} cases passed`);

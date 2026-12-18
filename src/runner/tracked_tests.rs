@@ -4162,6 +4162,124 @@ exit 1
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn compare_watchdog_retries_keep_the_operators_ask_answer_after_transcript_resets() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("compare-ask-retry"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Every invocation (fresh prompt or session resume) is captured per
+    // counter. The first fresh attempt asks a question; the resumed reply and
+    // both fresh watchdog retries then fail, so the last retry's prompt must
+    // carry the operator's answer even though compare reset the transcript —
+    // and with it the human turn — after the first retry.
+    let script = dir.join("askcli.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+count_file='{0}/count'
+n=$(cat \"$count_file\" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo \"$n\" > \"$count_file\"
+cat > \"{0}/prompt-$n.txt\"
+case \"$n\" in
+  1) printf 'ASK: which format?\\n'; exit 0 ;;
+  4) printf 'final compare report\\n'; exit 1 ;;
+  *) printf 'failing attempt %s\\n' \"$n\"; exit 1 ;;
+esac
+",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "askcli".to_string(),
+        crate::config::HarnessOverride {
+            transcript_chat: Some(true),
+            command: Some(vec!["sh".into(), script.display().to_string()]),
+            prompt_via: Some(PromptVia::Stdin),
+            ..Default::default()
+        },
+    );
+    let mut compare = echo_task("compare", &["a", "b"]);
+    compare.harness = "askcli".into();
+    compare.in_field = "compare these".into();
+    compare.view = Some("compare".into());
+    let flow = Flow {
+        orchestration: None,
+        skills: vec![],
+        skills_dirs: vec![],
+        team_context: None,
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(2),
+            nudges: Some(0),
+            ask: Some(true),
+            ..Default::default()
+        }),
+        name: "compare-ask-retry".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(10),
+        permission_mode: None,
+        max_parallel: Some(1),
+        tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let worker = tokio::spawn({
+        let tr = tr.clone();
+        let em = em.clone();
+        async move { tr.run_all(&em).await }
+    });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let s = em.snapshot();
+            if s.nodes["compare"].status == TaskStatus::Waiting
+                && !s.nodes["compare"].questions.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("compare parks on its question");
+    tr.answer_question(&em, "compare", Some(1), "use CSV", None)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("drive settles")
+        .unwrap();
+
+    let node = &em.snapshot().nodes["compare"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Failed,
+        "the failing script exhausts both retries: {}",
+        node.stderr
+    );
+    let attempts = &tr.art.manifest.snapshot().tasks["compare"].attempts;
+    assert!(
+        attempts.contains_key("r0") && attempts.contains_key("r1") && attempts.contains_key("r2"),
+        "both watchdog retries really ran: {:?}",
+        attempts.keys().collect::<Vec<_>>()
+    );
+    // Invocation 4 is the second fresh retry: its prompt is rebuilt after the
+    // first retry already wiped the transcript (and the human turn with it).
+    // The answer must still arrive through the surviving question record.
+    let last = std::fs::read_to_string(dir.join("prompt-4.txt"))
+        .expect("the second retry rendered a fresh prompt");
+    assert!(
+        last.contains("use CSV"),
+        "the operator's ASK answer must survive every transcript reset in the watchdog cycle: {last}"
+    );
+    assert!(
+        last.contains("Earlier the task asked") && last.contains("which format?"),
+        "the exchange is reconstructed with its question, not as a bare clarification: {last}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf {
     let blind = crate::derby::blinding("sup-1", "derby", &["a".into(), "b".into()]);
     let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
@@ -4385,6 +4503,98 @@ async fn handoff_continue_of_a_derby_judge_keeps_the_blind_dossier() {
 "
         ),
         "standard dependency sections would expose participant ids: {prompt}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn frozen_derby_dossier_currency_tracks_participants_and_judge_settings() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("derby-dossier-currency"));
+    let (tr, em) = derby_gate_fixture_mode(&dir, true).await;
+    tr.run_all(&em).await;
+    assert_eq!(em.snapshot().nodes["derby"].status, TaskStatus::Done);
+
+    let task_dir = tr.art.dirs.task_dir("derby");
+    let dossier: crate::derby::Dossier = serde_json::from_str(
+        &std::fs::read_to_string(task_dir.join("derby-dossier.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !dossier.evidence.is_empty(),
+        "a dossier frozen by this version carries evidence fingerprints"
+    );
+    let task = tr.task("derby").expect("derby task");
+    let snap = em.snapshot();
+    assert!(
+        crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &snap, &task),
+        "nothing moved since the freeze: the dossier is current"
+    );
+
+    // A participant rerun regenerates its output (or patch): stale.
+    let mut tampered = snap.clone();
+    tampered.nodes.get_mut("a").unwrap().output = "rewritten arm report".into();
+    assert!(
+        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &tampered, &task),
+        "a rerun participant's new output invalidates the freeze"
+    );
+
+    // Judge settings are part of the freeze too: rubric sentences and the
+    // objective check command both shape the evidence.
+    let mut edited = task.clone();
+    edited.in_field = format!("{}\ncriterion timing: favour fast arms", task.in_field);
+    assert!(
+        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &snap, &edited),
+        "a rubric correction invalidates the freeze"
+    );
+    let mut checked = task.clone();
+    checked.check = Some("make test".into());
+    assert!(
+        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &snap, &checked),
+        "a check-command correction invalidates the freeze"
+    );
+
+    // Freezes from before fingerprints existed fail safe: rebuild, never trust.
+    let mut legacy = dossier.clone();
+    legacy.evidence.clear();
+    assert!(
+        !crate::derby::frozen_dossier_current(&legacy, tr.art.dirs.root(), &snap, &task),
+        "a fingerprint-less freeze counts as stale"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn handoff_continue_of_a_derby_judge_rebuilds_a_stale_dossier() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("derby-handoff-stale"));
+    let (tr, em) = derby_gate_fixture_mode(&dir, true).await;
+    tr.run_all(&em).await;
+    assert_eq!(em.snapshot().nodes["derby"].status, TaskStatus::Done);
+
+    // A successful participant rerun invalidates the judge. The echo arms are
+    // deterministic, so simulate the rerun's visible effect exactly where the
+    // dossier reads it: the participant's final output in the run state.
+    em.mutate(|st| {
+        st.nodes.get_mut("a").unwrap().output = "rewritten arm report after rerun".into();
+    });
+
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "derby")
+            .expect("settled derby judge can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.unwrap();
+
+    let node = &em.snapshot().nodes["derby"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    let prompt = std::fs::read_to_string(dir.join("derby-handoff-prompt.txt"))
+        .expect("the derby fixture captured the fresh-session handoff prompt");
+    assert!(
+        prompt.contains("# Derby evidence"),
+        "the judge still receives a blind dossier: {prompt}"
+    );
+    assert!(
+        prompt.contains("rewritten arm report after rerun"),
+        "the handoff judges the participant's current evidence, not the stale freeze: {prompt}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5494,6 +5704,254 @@ base"
         ),
         "the unpatched original cwd contents must not leak into the continuation: {}",
         node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn patch_conflict_failure_is_not_trusted_as_a_prepared_workspace() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("patch-conflict-prep"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    // Ten lines give the two producers room for truly independent hunks: the
+    // fixed second patch touches the tail while the first patch rewrites the
+    // head. `git apply` does no fuzz, so even context overlap conflicts.
+    std::fs::write(
+        dir.join("file.txt"),
+        "l1
+l2
+l3
+l4
+l5
+l6
+l7
+l8
+l9
+l10
+",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "file.txt"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Zori Test",
+            "-c",
+            "user.email=zori-test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let head_script = dir.join("head.sh");
+    std::fs::write(
+        &head_script,
+        "#!/bin/sh
+cat >/dev/null
+{ printf 'HEAD-EDIT\n'; tail -n +2 file.txt; } > file.txt.new
+mv file.txt.new file.txt
+printf 'head done\n'
+",
+    )
+    .unwrap();
+    // The second producer starts out conflicting (same first-line rewrite) and
+    // becomes compatible once the operator repairs it; the gate file stands in
+    // for that correction.
+    let tail_script = dir.join("tail.sh");
+    std::fs::write(
+        &tail_script,
+        format!(
+            "#!/bin/sh
+cat >/dev/null
+if test -f '{}'; then
+    printf 'TAIL-EDIT\n' >> file.txt
+else
+    {{ printf 'TAIL-CONFLICT\n'; tail -n +2 file.txt; }} > file.txt.new
+    mv file.txt.new file.txt
+fi
+printf 'tail done
+'
+",
+            dir.join("fixed").display()
+        ),
+    )
+    .unwrap();
+    let consumer_script = dir.join("consumer.sh");
+    std::fs::write(
+        &consumer_script,
+        "#!/bin/sh
+cat >/dev/null
+printf '%s
+' '--file--'
+cat file.txt
+",
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"
+name: patch-conflict-prep
+cwd: {cwd}
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+harnesses:
+  headcli:
+    command: [sh, "{head}"]
+    prompt_via: stdin
+  tailcli:
+    command: [sh, "{tail}"]
+    prompt_via: stdin
+  consumercli:
+    command: [sh, "{consumer}"]
+    prompt_via: stdin
+tasks:
+  - {{id: head, harness: headcli, cwd: {cwd}, in: rewrite head}}
+  - {{id: tail, harness: tailcli, cwd: {cwd}, in: rewrite tail}}
+  - {{id: consumer, harness: consumercli, cwd: {cwd}, in: inspect, depends_on: [head, tail]}}
+"#,
+        cwd = dir.display(),
+        head = head_script.display(),
+        tail = tail_script.display(),
+        consumer = consumer_script.display(),
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let plan = plan(&flow).unwrap();
+    let out_dir = dir.join("run");
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    let state = RunState::new(
+        "conflict-prep".into(),
+        flow.name.clone(),
+        "conflict-prep.yml".into(),
+        Some(out_dir.clone()),
+        plan.levels.clone(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let em = Emitter::new(state);
+
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    assert_eq!(em.snapshot().nodes["head"].status, TaskStatus::Done);
+    assert_eq!(em.snapshot().nodes["tail"].status, TaskStatus::Done);
+    tr.launch(&em, "consumer").await;
+
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Failed,
+        "the conflicting mandatory patch must fail preparation: {}",
+        node.stderr
+    );
+    assert!(
+        node.stderr.contains("patch-conflict")
+            || tr.art.manifest.snapshot().tasks["consumer"]
+                .attempts
+                .values()
+                .any(|a| a
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("patch-conflict"))),
+        "the failure is the mandatory patch conflict: {}",
+        node.stderr
+    );
+    let task_dir = tr.art.dirs.task_dir("consumer");
+    assert!(
+        !task_dir.join("worktree.json").exists(),
+        "an allocation record must not survive incomplete preparation"
+    );
+    assert!(
+        !task_dir.join("post-deps.tree").exists(),
+        "the post-dependency tree is written only after every patch applied"
+    );
+    let worktree_file = tr.art.dirs.worktree_dir("consumer").join("file.txt");
+    if worktree_file.exists() {
+        assert_eq!(
+            std::fs::read_to_string(&worktree_file).unwrap(),
+            "l1
+l2
+l3
+l4
+l5
+l6
+l7
+l8
+l9
+l10
+",
+            "the partially patched worktree is rolled back to base"
+        );
+    }
+
+    // Repair the upstream conflict and continue the consumer: the first
+    // initialization must re-apply both patches rather than trusting the
+    // partial worktree the conflict left behind.
+    std::fs::write(dir.join("fixed"), "").unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    assert_eq!(em.snapshot().nodes["tail"].status, TaskStatus::Done);
+
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued")
+    };
+    tr.continue_claimed(&em, claim, prior).await.unwrap();
+
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT"),
+        "the first dependency patch is present after recovery: {}",
+        node.output
+    );
+    assert!(
+        node.output.contains("TAIL-EDIT"),
+        "the repaired second patch is applied too, not skipped as if the workspace were prepared: {}",
+        node.output
+    );
+    assert!(
+        !node.output.contains("TAIL-CONFLICT"),
+        "the conflicting variant never reaches the consumer: {}",
+        node.output
+    );
+    assert!(
+        task_dir.join("worktree.json").exists() && task_dir.join("post-deps.tree").exists(),
+        "successful preparation records the provenance again"
     );
     let _ = std::process::Command::new("git")
         .args(["worktree", "prune", "--expire", "now"])

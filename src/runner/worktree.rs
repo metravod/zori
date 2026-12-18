@@ -178,6 +178,7 @@ impl Worktrees {
             git: self.git,
             root,
             cwd,
+            repo_root: repo.root.clone(),
             base,
             branch,
             post_deps_tree,
@@ -215,17 +216,6 @@ impl Worktrees {
             checkout.cwd.starts_with(&checkout.root),
             "mapped cwd escaped the worktree"
         );
-        let provenance = Provenance {
-            mode: "worktree",
-            repo_root: Some(&repo.root),
-            base_commit: Some(&checkout.base),
-            branch: Some(&checkout.branch),
-            path: Some(&checkout.cwd),
-            fallback: None,
-        };
-        provenance.write(&task_dir)?;
-        fs::write(task_dir.join("branch"), format!("{}\n", checkout.branch))?;
-        fs::write(task_dir.join("base"), format!("{}\n", checkout.base))?;
         Ok(checkout)
     }
 }
@@ -291,6 +281,7 @@ pub(in crate::runner) struct Checkout {
     git: Git,
     pub(super) root: PathBuf,
     pub(super) cwd: PathBuf,
+    repo_root: PathBuf,
     base: String,
     branch: String,
     /// Git tree OID recorded right after applying upstream dependency patches
@@ -317,6 +308,42 @@ impl std::fmt::Display for PatchConflict {
 impl std::error::Error for PatchConflict {}
 
 impl Checkout {
+    /// Undo an incomplete preparation: dependency patches that applied before
+    /// a conflict are rolled back to the pinned base, so the worktree no
+    /// longer carries a partial upstream state nobody recorded. The agent
+    /// never ran here — the workspace content is purely inherited patches —
+    /// so nothing of value is lost.
+    pub(super) fn rollback_to_base(&self) -> Result<()> {
+        self.git
+            .run(git(&self.root).args(["checkout", "--detach", "--force", &self.base]))?;
+        self.git
+            .run(git(&self.root).args(["reset", "--hard", &self.base]))?;
+        self.git.run(git(&self.root).args(["clean", "-fdx"]))?;
+        Ok(())
+    }
+
+    /// Record the workspace as fully prepared. This must only run after the
+    /// dependency patches applied cleanly: the mere existence of
+    /// `worktree.json` is what later continuations take as proof that the
+    /// worktree already carries its inherited upstream edits. Writing it at
+    /// allocation time let a patch-conflict failure masquerade as a prepared
+    /// workspace, so the next continue skipped `apply_dependencies` and ran
+    /// with only the patches that happened to apply before the conflict.
+    pub(super) fn record_provenance(&self, task_dir: &Path) -> Result<()> {
+        let provenance = Provenance {
+            mode: "worktree",
+            repo_root: Some(&self.repo_root),
+            base_commit: Some(&self.base),
+            branch: Some(&self.branch),
+            path: Some(&self.cwd),
+            fallback: None,
+        };
+        provenance.write(task_dir)?;
+        fs::write(task_dir.join("branch"), format!("{}\n", self.branch))?;
+        fs::write(task_dir.join("base"), format!("{}\n", self.base))?;
+        Ok(())
+    }
+
     /// A failed Git apply is atomic (we deliberately omit --reject).
     /// Applies each ancestor's incremental `delta.patch` when present (falling
     /// back to cumulative `result.patch` for legacy runs) and records the

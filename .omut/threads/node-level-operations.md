@@ -128,6 +128,47 @@ capture). Gates: fmt, clippy green (only the pre-existing tower-http
 manifest warning), `cargo test --locked` 477 lib + 8/9 ACP + 17 CLI, all
 12 web suites, `node --check`, `git diff --check`.
 
+**Iteration v3 (round-2 review fixes), verified 2026-12-18:** all four
+findings closed —
+- HIGH workspace preparation trust: `worktree.json` provenance is written
+  only after dependency patches apply cleanly (previously at allocation
+  time), and a patch-conflict failure rolls the worktree back to base and
+  strips every preparation record (`worktree.json`, `branch`, `base`,
+  `post-deps.tree`) — including a stale record from an earlier fully
+  prepared attempt — so a continue can never skip `apply_dependencies` and
+  complete in a partially patched worktree. Regression:
+  `patch_conflict_failure_is_not_trusted_as_a_prepared_workspace` drives a
+  real two-producer conflict, asserts the failed preparation leaves no
+  provenance and a base-clean worktree, then repairs upstream and verifies
+  the continuation carries both patches.
+- HIGH Derby dossier staleness: frozen dossiers now carry per-participant
+  evidence fingerprints (sha256 of the cumulative patch artifact plus the
+  arm's final output) beside the rubric and check command they already
+  froze. A handoff continuation reuses the freeze only while
+  `frozen_dossier_current` confirms nothing moved; a participant rerun or
+  a judge-settings correction rebuilds the dossier instead of judging
+  superseded evidence. Fingerprint-less legacy freezes fail safe. Covered
+  by `frozen_derby_dossier_currency_tracks_participants_and_judge_settings`
+  and the end-to-end `handoff_continue_of_a_derby_judge_rebuilds_a_stale_dossier`.
+- HIGH watchdog operator context: compare/derby transcript resets erase
+  the human turn carrying an ASK answer after the first retry, so the
+  second retry's rebuilt prompt lost it. `operator_context` now
+  reconstructs unmatched question/answer pairs from the surviving
+  `questions` records, keeping clarifications authoritative for the whole
+  watchdog cycle. Regression:
+  `compare_watchdog_retries_keep_the_operators_ask_answer_after_transcript_resets`
+  — the second fresh retry's prompt still contains the operator's answer
+  with its original question.
+- MEDIUM canvas layout race: the default `/flow` apply in the web store
+  now derives positions (`layout` overlaid by live dragged positions) for
+  every accepted response, not only openRun's own read, so a control
+  refresh winning the token race can no longer strand reopened cards at
+  (0,0). Store cases 180 → 184.
+
+Gates: fmt, clippy green (only the pre-existing tower-http manifest
+warning), `cargo test --locked` 481 lib + 8/9 ACP + 17 CLI, all 12 web
+suites, `node --check`, `git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent

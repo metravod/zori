@@ -464,6 +464,12 @@ pub struct Dossier {
     pub rubric: Vec<RubricCriterion>,
     pub blinding: Vec<DerbyBlinding>,
     pub check: ReportCheck,
+    /// Per-participant evidence fingerprint at freeze time, keyed by the arm's
+    /// node id. A handoff continuation reuses the frozen dossier only while
+    /// this still matches the run directory; a rerun participant must be
+    /// judged on its new evidence, not the stale freeze.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evidence: BTreeMap<String, String>,
 }
 
 /// Check metadata at the report root.
@@ -1782,6 +1788,7 @@ pub(crate) async fn prepare_dossier(
     let (arms, patches) = gather_arms(run_root, state, derby_task, flow, arm_tasks, &blind, now);
     let overlap = overlap(&arms);
     let ran = arms.iter().any(|arm| arm.check.ran);
+    let evidence = evidence_fingerprint(run_root, state, derby_task);
     Ok(Dossier {
         arms,
         patches,
@@ -1793,7 +1800,65 @@ pub(crate) async fn prepare_dossier(
             command,
             timeout_secs,
         },
+        evidence,
     })
+}
+
+/// Hash the exact arm evidence the dossier is built from: the cumulative
+/// patch artifact on disk plus the participant's final output in the run
+/// state. Any participant rerun regenerates at least one of the two.
+pub(crate) fn evidence_fingerprint(
+    run_root: &Path,
+    state: &crate::state::RunState,
+    derby_task: &Task,
+) -> BTreeMap<String, String> {
+    use sha2::Digest;
+    let mut out = BTreeMap::new();
+    for dep in &derby_task.depends_on {
+        let dir = run_root
+            .join("tasks")
+            .join(crate::artifacts::sanitize_component(dep));
+        let patch = std::fs::read(dir.join("result.patch")).unwrap_or_default();
+        let output = state
+            .nodes
+            .get(dep)
+            .map(|n| n.output.as_str())
+            .unwrap_or("");
+        let mut hash = sha2::Sha256::new();
+        hash.update(&patch);
+        hash.update(b" ");
+        hash.update(output.as_bytes());
+        out.insert(dep.clone(), format!("{:x}", hash.finalize()));
+    }
+    out
+}
+
+/// A frozen dossier may prime a handoff continuation only while it still
+/// describes the participants and the judge's own settings. A dossier frozen
+/// before fingerprints existed counts as stale: rebuilding is always safe,
+/// while silently judging superseded evidence is not.
+pub(crate) fn frozen_dossier_current(
+    dossier: &Dossier,
+    run_root: &Path,
+    state: &crate::state::RunState,
+    derby_task: &Task,
+) -> bool {
+    if dossier.evidence.is_empty() {
+        return false;
+    }
+    if dossier.rubric != effective_rubric(derby_task.in_text()) {
+        return false;
+    }
+    let command = derby_task
+        .check
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    if dossier.check.command != command {
+        return false;
+    }
+    evidence_fingerprint(run_root, state, derby_task) == dossier.evidence
 }
 
 fn metric_text(value: Option<&serde_json::Value>) -> String {
@@ -2100,6 +2165,7 @@ pub fn build_report(
             timeout_secs: check_timeout(),
             ran: arms.iter().any(|arm| arm.check.ran),
         },
+        evidence: evidence_fingerprint(run_root, state, derby_task),
     };
 
     // The turn index alone can repeat after a rerun. Include the actual
@@ -2415,6 +2481,7 @@ mod tests {
                 timeout_secs: 10,
                 ran: true,
             },
+            evidence: Default::default(),
         }
     }
 

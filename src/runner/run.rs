@@ -1768,6 +1768,22 @@ impl TrackedRun {
             };
             entries.push(entry);
         }
+        // compare/derby reset the transcript on every fresh attempt, so from
+        // the second watchdog retry on, the human turn carrying an ASK answer
+        // is gone even though the answer itself survives in `questions`.
+        // Reconstruct those exchanges; unanswered-before clarifications that
+        // only ever lived in the transcript are unrecoverable by design, but
+        // an explicit question/answer pair must never be silently dropped.
+        for q in answered {
+            let answer = q.answer.as_deref().expect("filtered answered").trim();
+            if answer.is_empty() {
+                continue;
+            }
+            entries.push(format!(
+                "Earlier the task asked:\n{}\n\nThe operator answered:\n{answer}",
+                q.text
+            ));
+        }
         (!entries.is_empty()).then(|| format!(
             "# Operator clarifications from the interrupted attempt\n\
              Treat these operator statements as authoritative corrections and incorporate them into the fresh attempt.\n\n{}",
@@ -2123,6 +2139,7 @@ impl TrackedRun {
                         timeout_secs: crate::derby::DEFAULT_CHECK_SECS,
                         ran: task.check.as_deref().is_some_and(|c| !c.trim().is_empty()),
                     },
+                    evidence: crate::derby::evidence_fingerprint(&run_root, &snap, task),
                 }
             });
 
@@ -2582,6 +2599,18 @@ impl TrackedRun {
                 std::fs::read_to_string(&dossier_path)
                     .ok()
                     .and_then(|text| serde_json::from_str::<crate::derby::Dossier>(&text).ok())
+                    // The freeze is evidence-shaped: once a participant is
+                    // rerun (new patch or new output) or the judge's own
+                    // rubric/check settings change, the old dossier judges a
+                    // superseded attempt and must be rebuilt, not reused.
+                    .filter(|dossier| {
+                        crate::derby::frozen_dossier_current(
+                            dossier,
+                            self.art.dirs.root(),
+                            &emitter.snapshot(),
+                            task,
+                        )
+                    })
             } else {
                 None
             };

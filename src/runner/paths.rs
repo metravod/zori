@@ -215,10 +215,36 @@ impl RunArtifacts {
             match checkout {
                 Ok(Some(mut checkout)) => {
                     let skipped_patches = if initialize_workspace {
-                        checkout.apply_dependencies(&self.dirs, &task_dir, deps)?
+                        match checkout.apply_dependencies(&self.dirs, &task_dir, deps) {
+                            Ok(skipped) => skipped,
+                            Err(error) => {
+                                // A conflict midway leaves the earlier patches
+                                // applied. Roll the worktree back to base and
+                                // drop every preparation record — including a
+                                // stale one a previous fully prepared attempt
+                                // may have left behind — so a later continue
+                                // can never mistake this partial state for a
+                                // prepared workspace and skip the patches.
+                                if let Err(e) = checkout.rollback_to_base() {
+                                    eprintln!(
+                                        "warning: rolling back incomplete workspace for '{}': {e:#}",
+                                        task.id
+                                    );
+                                }
+                                for name in ["worktree.json", "branch", "base", "post-deps.tree"] {
+                                    let _ = std::fs::remove_file(task_dir.join(name));
+                                }
+                                return Err(error);
+                            }
+                        }
                     } else {
                         Vec::new()
                     };
+                    // The workspace counts as prepared only once the patches
+                    // are in: a patch-conflict failure must not leave behind
+                    // the provenance record that tells later continuations
+                    // the worktree already carries its inherited edits.
+                    checkout.record_provenance(&task_dir)?;
                     return Ok(AttemptWorkspace {
                         cwd: checkout.cwd.clone(),
                         flag: Some(checkout.cwd.clone()),
