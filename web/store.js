@@ -10,7 +10,7 @@ const subs = new Set();
 const blankFlow = () => ({ name: 'new-flow', tasks: [] });
 export let S = {
   runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
-  drafts: {}, pos: {}, spark: {}, logs: [],
+  drafts: {}, pos: {}, spark: {}, logs: [], details: {},
   hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
   huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null, fleetTab: 'models',
   settings: null, settingsLoading: false, settingsError: null,
@@ -27,6 +27,7 @@ export let S = {
 export function set(patch) {
   S = { ...S, ...(typeof patch === 'function' ? patch(S) : patch) };
   subs.forEach((f) => f());
+  queueMicrotask(syncChatDetailVisibility);
 }
 export function useStore() {
   const [, force] = useReducer((x) => x + 1, 0);
@@ -139,7 +140,7 @@ export async function logout() {
   stopBackground();
   set({
     runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
-    drafts: {}, pos: {}, spark: {}, logs: [],
+    drafts: {}, pos: {}, spark: {}, logs: [], details: {},
     hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, pipelines: [],
     huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null,
     settings: null, settingsLoading: false, settingsError: null,
@@ -179,6 +180,188 @@ function writeHash(hash) {
   location.hash = hash;
 }
 
+// ── lazy node details ──────────────────────────────────────────────────────
+// Compact run frames intentionally omit append-only transcript/output text.
+// The selected node (and the open planner chat) fills those fields here; the
+// overlay is keyed by run so switching runs can never reuse another run's text.
+const detailKey = (runId, nodeId) => `${runId}\0${nodeId}`;
+const detailFor = (s, runId, nodeId) => (runId ? s.details?.[detailKey(runId, nodeId)] : null);
+const utf8len = (() => {
+  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  return (text) => encoder ? encoder.encode(text || '').length : unescape(encodeURIComponent(text || '')).length;
+})();
+
+function mergeDetailResponse(prev, r) {
+  const replacing = r.reset || !prev;
+  let turns = replacing ? [] : [...(prev.turns || [])];
+  let tailLen = replacing ? 0 : (prev._tail_len || 0);
+  if (!replacing && r.tail_turn && Number.isInteger(r.tail_turn.index) && turns[r.tail_turn.index]) {
+    turns[r.tail_turn.index] = { ...turns[r.tail_turn.index], text: (turns[r.tail_turn.index].text || '') + r.tail_turn.text_append };
+    tailLen = r.tail_turn.len;
+  }
+  const incoming = r.turns || [];
+  if (replacing) turns = incoming;
+  else turns.push(...incoming);
+  if (incoming.length) tailLen = utf8len(incoming[incoming.length - 1]?.text || '');
+  const output = (replacing ? '' : (prev.output || '')) + (r.output || '');
+  const stderr = (replacing ? '' : (prev.stderr || '')) + (r.stderr || '');
+  return {
+    turns, output, stderr,
+    messages: r.messages || [],
+    proposal: r.proposal ?? null,
+    session: r.session ?? null,
+    detail_epoch: r.detail_epoch,
+    detail_version: r.detail_version,
+    transcript_version: r.transcript_version,
+    output_version: r.output_version,
+    stderr_version: r.stderr_version,
+    turn_count: r.turn_count,
+    output_len: r.output_len,
+    stderr_len: r.stderr_len,
+    _tail_len: tailLen,
+    _rev: r.rev,
+    _instance: r.instance,
+    _detail_loaded: true,
+  };
+}
+
+const detailInflight = new Map(), detailFailed = new Map();
+function compactFor(runId, nodeId) {
+  const snap = S.runId === runId ? S.snap : S.chat === runId ? S.chatSnap : null;
+  return { rev: snap?.rev, instance: snap?.instance, node: snap?.nodes?.[nodeId] || null };
+}
+// Detail cursors belong to one stream instance: across a restart/reload the
+// revision counter and detail epochs restart, so cached byte offsets (and even
+// matching content versions, when the reload is lossless) cannot prove the
+// entry still lines up with the stream.
+function detailValidFor(existing, instance) {
+  if (!existing) return null;
+  if (instance != null && existing._instance != null && existing._instance !== instance) return null;
+  return existing;
+}
+function compactNodeFor(runId, nodeId) {
+  return compactFor(runId, nodeId).node;
+}
+async function loadNodeDetail(runId, nodeId) {
+  const { rev: compactRev, instance, node: compact } = compactFor(runId, nodeId);
+  const version = compact?.detail_version;
+  const mainOrigin = S.runId === runId, chatOrigin = S.chat === runId;
+  const mainGeneration = openGeneration, chatGen = chatGeneration;
+  if (!version) return;
+  const key = detailKey(runId, nodeId);
+  const existing = detailValidFor(S.details?.[key], instance);
+  if (existing?.detail_version === version || detailInflight.has(key)) return;
+  if (existing?._rev != null && compactRev != null && existing._rev > compactRev) return;
+  const failedAt = detailFailed.get(`${key}\0${version}`);
+  if (failedAt && Date.now() - failedAt < 2000) return;
+  // One fetch per detail key at a time. If the compact frame moves ahead while
+  // a request is in flight, the continuation below fetches the missing suffix
+  // after it lands instead of stacking parallel full reads.
+  detailInflight.set(key, version);
+  // Cursors are only sent for a same-instance entry; a cursorless request asks
+  // for the full detail and the response comes back with `reset`.
+  const sentCursors = !!(existing && existing.detail_epoch === compact.detail_epoch);
+  try {
+    const params = new URLSearchParams();
+    if (sentCursors) {
+      params.set('epoch', String(existing.detail_epoch));
+      params.set('turns', String((existing.turns || []).length));
+      params.set('tail', String(existing._tail_len || 0));
+      params.set('output', String(existing.output_len ?? utf8len(existing.output)));
+      params.set('stderr', String(existing.stderr_len ?? utf8len(existing.stderr)));
+    }
+    const qs = params.size ? `?${params}` : '';
+    const r = await api(`/api/runs/${enc(runId)}/nodes/${enc(nodeId)}/details${qs}`);
+    detailInflight.delete(key);
+    detailFailed.delete(`${key}\0${version}`);
+    // Detail responses are keyed by run, so they cannot render into another
+    // run; still drop responses whose owner was switched away and back while
+    // the request was in flight. Otherwise a stale large payload would be
+    // reintroduced into the freshly cleared overlay cache (and could be older
+    // than the compact frame of the reopened run). The drop must not strand
+    // the panel: if the same node is current again (A→B→A), nobody else will
+    // restart the load, so retrigger it here.
+    const ownerCurrent = (mainOrigin && mainGeneration === openGeneration && S.runId === runId)
+      || (chatOrigin && chatGen === chatGeneration && S.chat === runId);
+    if (!ownerCurrent) {
+      ensureNodeDetail(runId, nodeId);
+      return;
+    }
+    const prev = detailValidFor(S.details?.[key], instance);
+    if (sentCursors && !r.reset && prev && Array.isArray(r.turn_lens)) {
+      // The suffix protocol can only grow the client's last turn. An ACP
+      // continuation appended to an earlier turn (after a human or watchdog
+      // entry) is invisible to it — detect the edit by comparing the frozen
+      // prefix lengths and restart from a cursorless full read.
+      const held = prev.turns || [];
+      let mismatch = false;
+      for (let i = 0; i < held.length - 1; i++) {
+        if (r.turn_lens[i] !== utf8len(held[i]?.text || '')) { mismatch = true; break; }
+      }
+      if (mismatch) {
+        const details = { ...S.details };
+        delete details[key];
+        set({ details });
+        loadNodeDetail(runId, nodeId);
+        return;
+      }
+    }
+    const merged = mergeDetailResponse(prev, r);
+    set({ details: { ...S.details, [key]: merged } });
+    const current = compactNodeFor(runId, nodeId);
+    const currentRev = compactFor(runId, nodeId).rev;
+    if (current?.detail_version && current.detail_version !== merged.detail_version
+      && (currentRev == null || r.rev == null || currentRev >= r.rev)) {
+      // The compact frame is already at least as new as this detail response.
+      // The accepted response is still a valid append/reset continuation of
+      // the cursor we sent; fetch only the missing suffix. If the response
+      // raced ahead of compact, wait for that frame instead of walking back.
+      loadNodeDetail(runId, nodeId);
+    }
+  } catch (e) {
+    if (detailInflight.get(key) === version) detailInflight.delete(key);
+    const failureKey = `${key}\0${version}`;
+    detailFailed.set(failureKey, Date.now());
+    if (!S.details?.[key]) console.warn(`node detail load failed for ${nodeId}:`, e);
+    setTimeout(() => {
+      detailFailed.delete(failureKey);
+      if (S.chat === runId && nodeId === 'chat' && S.runId !== runId && !plannerVisible()) return;
+      ensureNodeDetail(runId, nodeId);
+    }, 2100);
+  }
+}
+function ensureNodeDetail(runId, nodeId) {
+  if (!runId || !nodeId) return;
+  const { instance, node: compact } = compactFor(runId, nodeId);
+  if (!compact?.detail_version) return;
+  const existing = detailValidFor(S.details?.[detailKey(runId, nodeId)], instance);
+  if (existing?.detail_version !== compact.detail_version) loadNodeDetail(runId, nodeId);
+}
+export function runNode(s = S, nodeId) {
+  const base = s.snap?.nodes?.[nodeId];
+  if (!base) return base;
+  return { ...(detailFor(s, s.runId, nodeId) || {}), ...base };
+}
+export function plannerNode(s = S) {
+  const base = s.chatSnap?.nodes?.chat;
+  if (!base) return base;
+  const detail = detailFor(s, s.chat, 'chat') || {};
+  let proposal = base.proposal_meta
+    ? { ...(detail.proposal || {}), ...base.proposal_meta }
+    : detail.proposal;
+  if (proposal && base.proposal_meta && detail.proposal?.spec
+    && detail.proposal.hash !== base.proposal_meta.hash) {
+    // The compact frame already carries the next proposal's metadata while the
+    // lazy detail still holds the previous spec. Merging them would let Place
+    // or Run apply the old graph under the new hash confirmation — the server
+    // hash guard cannot catch it because the hash itself matches. Without a
+    // spec the actions stay disabled until the matching detail lands.
+    const { spec, preview, ...metaOnly } = proposal;
+    proposal = metaOnly;
+  }
+  return { ...detail, ...base, ...(proposal ? { proposal } : {}) };
+}
+
 // ── derived graph ──────────────────────────────────────────────────────────
 // One list of canvas nodes: run tasks merged with their live snapshot, then
 // drafts. Every node carries x/y and the fields the cards render.
@@ -189,7 +372,7 @@ export function nodes(s = S) {
     const n = s.snap?.nodes?.[t.id];
     if (s.runId && !n && s.snap) continue;
     const p = s.pos[t.id] || { x: 0, y: 0 };
-    out.push({ ...(n || {}), task: t, id: t.id, harness: n?.harness || t.harness, model: n?.model ?? t.model, depends_on: n?.depends_on || t.depends_on || [],
+    out.push({ ...(detailFor(s, s.runId, t.id) || {}), ...(n || {}), task: t, id: t.id, harness: n?.harness || t.harness, model: n?.model ?? t.model, depends_on: n?.depends_on || t.depends_on || [],
       spawned_by: n?.spawned_by ?? t.spawned_by ?? null, reviews: n?.reviews ?? t.reviews ?? null, continues: n?.continues ?? t.continues ?? null,
       depth: n?.depth ?? 0, iteration: n?.iteration ?? null, review_round: n?.review_round ?? 0, review_verdict: n?.review_verdict ?? null,
       optional: n?.optional ?? !!t.optional, permission_mode: n?.permission_mode ?? t.permission_mode ?? s.flow?.permission_mode ?? null,
@@ -268,7 +451,7 @@ export function batchActionView(action) {
 }
 
 export function activePlannerProposal(s = S) {
-  const p = s.chatSnap?.nodes?.chat?.proposal;
+  const p = plannerNode(s)?.proposal;
   return p?.status === 'proposed' && p.placed_at == null ? p : null;
 }
 export const proposalStatus = (p) => (p.valid ? 'ready' : 'needs a fix');
@@ -428,26 +611,57 @@ export async function saveFleet() {
 }
 
 // ── opening runs and flows ─────────────────────────────────────────────────
-let es = null;
-function closeStream() { if (es) es.close(); es = null; }
+let es = null, openGeneration = 0;
+function closeStream() {
+  if (es) es.close();
+  es = null;
+  if (pendingT != null) clearTimeout(pendingT);
+  pendingT = null;
+  pendingSnap = null;
+}
 export async function openRun(id) {
   closeStream();
+  const generation = ++openGeneration;
   // The same run (drafts just launched into it) keeps its snapshot, selection
   // and positions; a new run from the draft canvas keeps its cards and
   // positions, so the canvas is not torn down and rebuilt around the launch.
   const same = S.runId === id, compose = !same && S.runId == null;
-  set({ runId: id, snap: same ? S.snap : null, ...(compose ? {} : { flow: blankFlow(), pos: {} }), drafts: {}, sel: same ? S.sel : [], selEdge: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], spark: {}, conn: 'connecting' });
+  set({
+    runId: id, snap: same ? S.snap : null,
+    ...(compose ? {} : { flow: blankFlow(), pos: {} }),
+    drafts: {}, details: same ? S.details : {},
+    sel: same ? S.sel : [], selEdge: null,
+    analysis: null, analysisData: null, analysisError: null,
+    derby: null, derbyData: null, derbyError: null, derbyPatches: {},
+    logs: [], spark: {}, conn: 'connecting',
+  });
   writeHash(`run=${enc(id)}`);
-  try {
-    const [snap, flow] = await Promise.all([api(`/api/runs/${enc(id)}`), api(`/api/runs/${enc(id)}/flow`)]);
-    if (S.runId !== id) return;
-    set({ snap, flow, pos: { ...layout(flow.tasks), ...(same || compose ? S.pos : {}) } });
-    if (!same) requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
-  } catch (e) { return fail(e); }
-  es = new EventSource(`/api/runs/${enc(id)}/events`);
-  es.addEventListener('state', (ev) => onSnapshot(id, JSON.parse(ev.data)));
-  es.onopen = () => set({ conn: 'live' });
-  es.onerror = () => {
+
+  // The subscription is the one initial state read: its first compact frame is
+  // authoritative, and it is opened before the independent flow fetch so a
+  // mutation cannot fall between the two. Reconnects use the same single frame.
+  const stream = new EventSource(`/api/runs/${enc(id)}/ui-events`);
+  es = stream;
+  // Frames are self-contained. Hold only the newest one while /flow is in
+  // flight; applying one against a blank flow would look like graph growth and
+  // trigger a redundant second /flow fetch.
+  let flowReady = false, heldFrame = null;
+  const flushFrame = () => {
+    if (!flowReady || heldFrame == null || generation !== openGeneration || S.runId !== id) return;
+    const data = heldFrame;
+    heldFrame = null;
+    onSnapshot(id, JSON.parse(data));
+  };
+  stream.addEventListener('run', (ev) => {
+    if (generation !== openGeneration) return;
+    if (flowReady) onSnapshot(id, JSON.parse(ev.data));
+    else heldFrame = ev.data;
+  });
+  stream.onopen = () => {
+    if (generation === openGeneration && S.runId === id) set({ conn: 'live' });
+  };
+  stream.onerror = () => {
+    if (generation !== openGeneration || S.runId !== id) return;
     set({ conn: 'reconnecting' });
     if (S.auth?.enabled) {
       checkAuth().then((st) => {
@@ -455,15 +669,37 @@ export async function openRun(id) {
       });
     }
   };
+
+  try {
+    const flow = await api(`/api/runs/${enc(id)}/flow`);
+    if (generation !== openGeneration || S.runId !== id) return;
+    set({ flow, pos: { ...layout(flow.tasks), ...(same || compose ? S.pos : {}) } });
+    flowReady = true;
+    flushFrame();
+    if (!same) requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
+  } catch (e) {
+    flowReady = true;
+    flushFrame();
+    if (generation === openGeneration && S.runId === id) fail(e);
+  }
 }
-// A streaming harness can emit many snapshots a second; the canvas needs
-// only the newest, so frames closer than FRAME_MS share one render.
+// The server already coalesces progress to four compact frames a second. This
+// small client-side window is only a render batcher; it is keyed to the run so
+// A→B→A navigation cannot let an old timer discard a newer run's frame.
 const FRAME_MS = 150;
-let pendingSnap = null, pendingT = null;
+let pendingSnap = null, pendingT = null, pendingId = null;
 async function onSnapshot(id, snap) {
   if (S.runId !== id) return;
+  if (snap.rev != null && snap.rev === S.snap?.rev) return;
   pendingSnap = snap;
-  if (pendingT == null) pendingT = setTimeout(() => { pendingT = null; applySnapshot(id, pendingSnap); }, FRAME_MS);
+  pendingId = id;
+  if (pendingT == null) pendingT = setTimeout(() => {
+    pendingT = null;
+    const next = pendingSnap, run = pendingId;
+    pendingSnap = null;
+    pendingId = null;
+    if (next && S.runId === run) applySnapshot(run, next);
+  }, FRAME_MS);
 }
 export async function applySnapshot(id, snap) {
   pendingSnap = null;
@@ -471,7 +707,8 @@ export async function applySnapshot(id, snap) {
   const prev = S.snap, logs = [...S.logs], spark = { ...S.spark };
   for (const n of Object.values(snap.nodes)) {
     const p = prev?.nodes?.[n.id];
-    if (p && p.status !== n.status) logs.push([now(), n.status, `[${n.id}] ${n.status}${n.status === 'failed' ? ' — ' + (n.stderr || '').split('\n')[0] : ''}`]);
+    const stderr = n.stderr || n.stderr_preview || '';
+    if (p && p.status !== n.status) logs.push([now(), n.status, `[${n.id}] ${n.status}${n.status === 'failed' ? ' — ' + stderr.split('\n')[0] : ''}`]);
     if (p && (n.nudges?.length || 0) > (p.nudges?.length || 0)) logs.push([now(), 'watch', `[${n.id}] watchdog intervened`]);
     if (prev && !p && n.spawned_by) logs.push([now(), 'spawn', `[${n.id}] spawned by ${n.spawned_by}${n.reviews ? ` to review ${n.reviews}` : ''}`]);
     if (n.review_verdict && JSON.stringify(p?.review_verdict || null) !== JSON.stringify(n.review_verdict)) {
@@ -500,6 +737,9 @@ export async function applySnapshot(id, snap) {
     || (prev != null && (Object.keys(afterDeps).length !== Object.keys(beforeDeps).length
       || Object.entries(afterDeps).some(([id, deps]) => beforeDeps[id] != null && beforeDeps[id] !== deps)));
   set({ snap, logs: logs.slice(-500), spark });
+  if (S.sel[0]) ensureNodeDetail(id, S.sel[0]);
+  if (S.analysis?.node) ensureNodeDetail(id, S.analysis.node);
+  if (S.derby?.node) ensureNodeDetail(id, S.derby.node);
   if (changed) {
     const flow = await api(`/api/runs/${enc(id)}/flow`).catch(() => null);
     if (flow && S.runId === id) set({ flow, pos: { ...layout(flow.tasks), ...S.pos } });
@@ -508,14 +748,14 @@ export async function applySnapshot(id, snap) {
 export function newCanvas() {
   closeStream();
   writeHash('');
-  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, pos: {}, sel: [], analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], conn: 'idle' });
+  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, details: {}, pos: {}, sel: [], analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], conn: 'idle' });
 }
 export async function openPipeline(path) {
   try {
     const { flow } = await api(`/api/flows/open?path=${enc(path)}`);
     closeStream();
     writeHash('');
-    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
+    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, details: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
     requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
   } catch (e) { fail(e); }
 }
@@ -528,6 +768,7 @@ export function openAnalysis(node) {
   if (!S.runId || n?.task?.view !== 'compare' || n.draft) return;
   ++analysisRequest;
   set({ analysis: { node, idea: null, view: 'idea', report: null, chat: false }, analysisData: null, analysisError: null });
+  ensureNodeDetail(S.runId, node);
 }
 export function closeAnalysis() {
   ++analysisRequest;
@@ -553,6 +794,7 @@ export function openDerby(node) {
   ++derbyRequest;
   patchRequests.clear();
   set({ derby: { node, tab: 'overview', arm: null, file: null, cell: null, report: null, apply: null, jump: null }, derbyData: null, derbyError: null, derbyPatches: {} });
+  ensureNodeDetail(S.runId, node);
 }
 export function closeDerby() {
   ++derbyRequest;
@@ -615,6 +857,7 @@ export function select(id, additive = false) {
   if (!id) return set({ sel: [] });
   const sel = additive ? (S.sel.includes(id) ? S.sel.filter((s) => s !== id) : [...S.sel, id]) : [id];
   set({ sel, selEdge: null });
+  if (sel.length === 1) ensureNodeDetail(S.runId, sel[0]);
 }
 export function focusNode(id) { select(id); set({ right: 'node' }); }
 
@@ -825,16 +1068,18 @@ export async function rerun(id, task) {
 }
 export async function approveAction(actionId, body = {}) {
   try {
-    const response = await api(`/api/runs/${enc(S.runId)}/actions/${enc(actionId)}/approve`, body);
-    if (response?.state && S.runId === response.state.run_id) await applySnapshot(response.state.run_id, response.state);
+    await api(`/api/runs/${enc(S.runId)}/actions/${enc(actionId)}/approve`, body);
+    // The urgent compact SSE frame is the authoritative follow-up state. The
+    // legacy action response embeds a full RunState without compact detail
+    // versions; applying it here could overwrite a newer compact frame.
     toast(`Approved ${actionId}`);
     return true;
   } catch (e) { fail(e); return false; }
 }
 export async function rejectAction(actionId, reason) {
   try {
-    const response = await api(`/api/runs/${enc(S.runId)}/actions/${enc(actionId)}/reject`, reason ? { reason } : {});
-    if (response?.state && S.runId === response.state.run_id) await applySnapshot(response.state.run_id, response.state);
+    await api(`/api/runs/${enc(S.runId)}/actions/${enc(actionId)}/reject`, reason ? { reason } : {});
+    // See approveAction: do not regress compact state with the legacy embedded snapshot.
     toast(`Rejected ${actionId}`);
     return true;
   } catch (e) { fail(e); return false; }
@@ -873,7 +1118,7 @@ export async function plannerSend(text, harness, model) {
       const { run_id } = await api('/api/chats', { harness, model, prompt: text, graph: canvasGraph(), attached_run: S.runId || undefined });
       openChat(run_id);
     } else {
-      const chat = S.chatSnap?.nodes?.chat;
+      const chat = plannerNode();
       const action = chat?.status === 'waiting' ? 'answer' : 'steer';
       await api(`/api/runs/${enc(S.chat)}/${action}`, { node: 'chat', text, graph: canvasGraph(), attached_run: S.runId || undefined });
     }
@@ -881,7 +1126,7 @@ export async function plannerSend(text, harness, model) {
   } catch (e) { fail(e); return false; }
 }
 export function repairProposal(p) {
-  const current = S.chatSnap?.nodes?.chat?.proposal;
+  const current = plannerNode()?.proposal;
   if (!S.chat || !current || current.hash !== p.hash || current.valid || current.status !== 'proposed') return false;
   const errors = current.errors?.length ? current.errors : ['The graph did not pass validation.'];
   return plannerSend([
@@ -891,13 +1136,23 @@ export function repairProposal(p) {
     ...errors.map((error) => '- ' + error),
   ].join('\n'));
 }
+let chatGeneration = 0;
 export function openChat(id) {
   if (chatEs) chatEs.close();
+  chatEs = null;
+  const generation = ++chatGeneration;
   set({ chat: id, chatSnap: null, right: 'planner' });
   if (!id) return;
-  chatEs = new EventSource(`/api/runs/${enc(id)}/events`);
-  chatEs.addEventListener('state', (ev) => S.chat === id && set({ chatSnap: JSON.parse(ev.data) }));
-  chatEs.onerror = () => {
+  const stream = new EventSource(`/api/runs/${enc(id)}/ui-events`);
+  chatEs = stream;
+  stream.addEventListener('run', (ev) => {
+    if (S.chat !== id || generation !== chatGeneration) return;
+    const snap = JSON.parse(ev.data);
+    if (snap.rev != null && snap.rev === S.chatSnap?.rev) return;
+    set({ chatSnap: snap });
+    if (plannerVisible()) ensureNodeDetail(id, 'chat');
+  });
+  stream.onerror = () => {
     if (S.auth?.enabled) {
       checkAuth().then((st) => {
         if (st.enabled && !st.authenticated) handleUnauthorized('Session expired — sign in again.');
@@ -905,12 +1160,34 @@ export function openChat(id) {
     }
   };
 }
+function plannerVisible() {
+  return S.narrow ? S.m?.tab === 'planner' : S.right === 'planner';
+}
+function syncChatDetailVisibility() {
+  // The compact chat stream stays open while the panel is hidden: it is the
+  // lightweight proposal/status indicator. Heavy transcript detail is loaded
+  // only while the planner is actually visible.
+  if (S.chat && plannerVisible()) ensureNodeDetail(S.chat, 'chat');
+}
+export function showPlanner() {
+  set({ right: 'planner' });
+}
 function patchLocalProposal(p, patch) {
   const chat = S.chatSnap?.nodes?.chat;
-  if (chat?.proposal && (!p?.hash || chat.proposal.hash === p.hash)) {
-    const proposal = { ...chat.proposal, ...patch };
-    set({ chatSnap: { ...S.chatSnap, nodes: { ...S.chatSnap.nodes, chat: { ...chat, proposal } } } });
+  const key = detailKey(S.chat, 'chat');
+  const detail = S.details?.[key];
+  let details = S.details;
+  let chatSnap = S.chatSnap;
+  const compactProposal = chat?.proposal_meta || chat?.proposal;
+  if (compactProposal && (!p?.hash || compactProposal.hash === p.hash)) {
+    const proposal = { ...compactProposal, ...patch };
+    const key = chat.proposal_meta ? 'proposal_meta' : 'proposal';
+    chatSnap = { ...S.chatSnap, nodes: { ...S.chatSnap.nodes, chat: { ...chat, [key]: proposal } } };
   }
+  if (detail?.proposal && (!p?.hash || detail.proposal.hash === p.hash)) {
+    details = { ...S.details, [key]: { ...detail, proposal: { ...detail.proposal, ...patch } } };
+  }
+  if (details !== S.details || chatSnap !== S.chatSnap) set({ chatSnap, details });
 }
 function setLocalProposalStatus(p, status) {
   patchLocalProposal(p, { status });

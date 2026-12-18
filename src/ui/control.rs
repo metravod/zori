@@ -1295,9 +1295,9 @@ pub(super) async fn boot_flow(
         .await
         .context("persisting the initial run state")?;
 
-    // Persistence: every broadcast snapshot → state.json. Subscribe before
+    // Persistence: published revisions → state.json. Subscribe before
     // registration/execution so the writer cannot miss the first transition.
-    let persister = spawn_persister(emitter.subscribe(), run_dir, ownership);
+    let persister = spawn_persister(emitter.clone(), run_dir, ownership);
 
     // Register BEFORE spawning execution so a fast client can GET immediately.
     runs_guard(&state.runs).insert(

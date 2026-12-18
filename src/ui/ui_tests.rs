@@ -2495,6 +2495,48 @@ tasks:
     teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
 
+#[tokio::test]
+async fn persister_flush_drains_nonurgent_revision_notices() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("persister-flush"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ownership = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("ownership"))
+        .unwrap();
+    let st = RunState::new(
+        "persister-flush".into(),
+        "flush".into(),
+        "flush.yml".into(),
+        Some(dir.clone()),
+        vec![vec!["a".into()]],
+        &[("a".into(), "echo".into(), None, false, vec![])],
+    );
+    let emitter = crate::state::Emitter::new(st);
+    let writer = spawn_persister(emitter.clone(), dir.clone(), ownership);
+    emitter.mutate(|st| {
+        st.nodes.get_mut("a").unwrap().progress.bytes = 777;
+    });
+    assert!(
+        writer.flush().await,
+        "flush acknowledges after the final write"
+    );
+    let disk: RunState = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("state.json")).expect("flushed state.json"),
+    )
+    .unwrap();
+    assert_eq!(disk.nodes["a"].progress.bytes, 777);
+    drop(emitter);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer.finished())
+            .await
+            .is_ok(),
+        "persister exits after the last emitter clone is dropped"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Wait for every driver and the run's state.json persister to exit before
 /// deleting the temporary fixture directory, eliminating `DirectoryNotEmpty`
 /// cleanup races with background snapshot flushes.
@@ -2544,6 +2586,573 @@ fn test_http_agent() -> ureq::Agent {
         .http_status_as_error(false)
         .build()
         .into()
+}
+
+#[tokio::test]
+async fn compact_sse_stream_recovers_monotonically_after_lag() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("compact-lag"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: compact-lag
+cwd: __CWD__
+tasks:
+  - {id: a, harness: echo, in: hi}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "a", TaskStatus::Done).await;
+    let emitter = m.emitter.clone();
+    // Subscribe before the initial frame — the same dance the handler does —
+    // then never poll the stream while revisions pile up: the capacity-16
+    // compact channel overflows and the first recv is a lag.
+    let rx = emitter.subscribe_compact();
+    let initial = emitter.compact_frame();
+    let initial_rev = serde_json::from_str::<serde_json::Value>(&initial).unwrap()["rev"]
+        .as_u64()
+        .unwrap();
+    let mut published = emitter.compact_encoding_count();
+    for i in 0..20u32 {
+        emitter.mutate(|st| {
+            let n = st.nodes.get_mut("a").unwrap();
+            // Urgent semantic flips skip the coalescing window, and waiting for
+            // the encoding counter keeps exactly one revision per frame.
+            n.status = if i % 2 == 0 {
+                TaskStatus::Running
+            } else {
+                TaskStatus::Done
+            };
+        });
+        let target = published + 1;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while emitter.compact_encoding_count() < target {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pump publishes one frame per urgent revision");
+        published = target;
+    }
+    let latest_rev = emitter.read(|st| st.rev);
+    assert!(
+        latest_rev >= initial_rev + 20,
+        "twenty revisions went out while the subscriber was starved"
+    );
+
+    // A nested scope drops the stream, its receiver and the extra emitter
+    // clone before the fixture teardown expects the persister to exit.
+    let revs = {
+        use futures_util::StreamExt;
+        let stream = super::runs::compact_sse_stream(
+            emitter.clone(),
+            rx,
+            initial,
+            || true,
+            crate::runner::StopFlag::default(),
+        );
+        tokio::pin!(stream);
+        let mut revs = Vec::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await
+        {
+            let frame = frame.unwrap();
+            revs.push(
+                serde_json::from_str::<serde_json::Value>(&frame).unwrap()["rev"]
+                    .as_u64()
+                    .unwrap(),
+            );
+            if revs.len() > 40 {
+                panic!("lag recovery kept producing frames: {revs:?}");
+            }
+        }
+        revs
+    };
+    drop(emitter);
+    assert_eq!(revs.first(), Some(&(initial_rev)), "initial frame first");
+    assert!(
+        revs.windows(2).all(|pair| pair[0] <= pair[1]),
+        "revisions are monotonic across the lag recovery: {revs:?}"
+    );
+    assert!(
+        !revs
+            .iter()
+            .skip(1)
+            .any(|rev| *rev < latest_rev && *rev > initial_rev),
+        "no stale queued revision may follow the resync frame: {revs:?} (latest {latest_rev})"
+    );
+    assert!(
+        revs.contains(&latest_rev),
+        "the resync delivers the authoritative current revision: {revs:?}"
+    );
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
+}
+
+#[tokio::test]
+async fn compact_ui_state_and_lazy_node_details_keep_heavy_payloads_scoped() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("compact-ui-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: compact-ui-http
+cwd: __CWD__
+tasks:
+  - {id: a, harness: echo, in: hi}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "a", TaskStatus::Done).await;
+    m.emitter.mutate(|st| {
+        let n = st.nodes.get_mut("a").unwrap();
+        n.turns.clear();
+        n.turns.push(crate::state::Turn {
+            role: crate::state::Role::Human,
+            text: "hi".into(),
+            ts: 1,
+        });
+        n.turns.push(crate::state::Turn {
+            role: crate::state::Role::Agent,
+            text: "abc".into(),
+            ts: 2,
+        });
+        n.output = format!("{}output-secret", "o".repeat(300));
+        n.stderr = format!("{}stderr-secret", "e".repeat(600));
+    });
+    let issued = state
+        .agent_tokens
+        .issue(crate::control::AgentClaims {
+            run_id: run.clone(),
+            node_id: "a".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+    let bearer = format!("Bearer {}", issued.token());
+    let other = state
+        .agent_tokens
+        .issue(crate::control::AgentClaims {
+            run_id: "other-run".into(),
+            node_id: "a".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+    let other_bearer = format!("Bearer {}", other.token());
+    let base = format!("http://{}", spawn_test_server(state.clone()).await);
+
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = bearer.clone();
+        move || {
+            let agent = test_http_agent();
+            let mut resp = agent
+                .get(&format!("{base}/api/runs/{run}/ui-state"))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let encoded = resp.body_mut().read_to_string().unwrap();
+            assert!(!encoded.contains("output-secret"));
+            assert!(!encoded.contains("stderr-secret"));
+            let compact: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            let node = &compact["nodes"]["a"];
+            assert!(node.get("turns").is_none(), "{node}");
+            assert!(node.get("output").is_none(), "{node}");
+            assert!(node.get("stderr").is_none(), "{node}");
+            assert_eq!(node["turns_count"], 2);
+            assert_eq!(node["output_len"], 313);
+            assert_eq!(node["stderr_len"], 613);
+            assert!(node["detail_version"].as_str().unwrap().len() >= 8);
+            node["detail_version"].as_str().unwrap().to_owned()
+        }
+    })
+    .await
+    .unwrap();
+
+    // Use short deterministic payloads for the append-cursor assertions; the
+    // compact frame above has already proven that long payloads stay out.
+    m.emitter.mutate(|st| {
+        let n = st.nodes.get_mut("a").unwrap();
+        n.output = "out-".into();
+        n.stderr = "err".into();
+    });
+    let (detail_version, detail_epoch) = m.emitter.read(|st| {
+        (
+            crate::state::compact_node_json(st, &st.nodes["a"])["detail_version"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            st.nodes["a"].detail_epoch,
+        )
+    });
+
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = bearer.clone();
+        let detail_version = detail_version.clone();
+        move || {
+            let agent = test_http_agent();
+            let mut resp = agent
+                .get(&format!("{base}/api/runs/{run}/nodes/a/details"))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let detail: serde_json::Value =
+                serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(detail["detail_version"], detail_version);
+            assert_eq!(detail["reset"], true);
+            assert_eq!(detail["turns"].as_array().unwrap().len(), 2);
+            assert_eq!(detail["turns"][1]["text"], "abc");
+            assert_eq!(detail["output"], "out-");
+            assert_eq!(detail["stderr"], "err");
+        }
+    })
+    .await
+    .unwrap();
+
+    // Only the final turn and the append-only output move in place. Cursors
+    // turn the next detail read into a suffix rather than another full copy.
+    m.emitter.mutate(|st| {
+        let n = st.nodes.get_mut("a").unwrap();
+        n.turns[1].text.push('!');
+        n.output.push_str("++");
+    });
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = bearer.clone();
+        move || {
+            let agent = test_http_agent();
+            let path = format!(
+                "{base}/api/runs/{run}/nodes/a/details?epoch={detail_epoch}&turns=2&tail=3&output=4&stderr=3"
+            );
+            let mut resp = agent
+                .get(&path)
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let detail: serde_json::Value =
+                serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(detail["reset"], false);
+            assert_eq!(detail["turns"].as_array().unwrap().len(), 0);
+            assert_eq!(detail["tail_turn"]["index"], 1);
+            assert_eq!(detail["tail_turn"]["text_append"], "!");
+            assert_eq!(detail["output_from"], 4);
+            assert_eq!(detail["output"], "++");
+            assert_eq!(detail["stderr"], "");
+        }
+    })
+    .await
+    .unwrap();
+
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = bearer.clone();
+        move || {
+            let agent = test_http_agent();
+            let mut resp = agent
+                .get(&format!(
+                    "{base}/api/runs/{run}/nodes/a/details?epoch={}&turns=2&tail=4&output=6&stderr=3",
+                    detail_epoch + 999
+                ))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let detail: serde_json::Value =
+                serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(detail["reset"], true, "a stale epoch forces a fresh full detail");
+            assert_eq!(detail["turns"].as_array().unwrap().len(), 2);
+            assert_eq!(detail["output"], "out-++");
+        }
+    })
+    .await
+    .unwrap();
+
+    // Stale cursors must degrade to a reset, never panic under the state lock:
+    // a poisoned mutex would take down every later read of this run. `turns`
+    // beyond the transcript end and a `tail` beyond the last turn both count.
+    for impossible in [
+        format!("epoch={detail_epoch}&turns=99&tail=0&output=4&stderr=3"),
+        format!("epoch={detail_epoch}&turns=2&tail=9999&output=4&stderr=3"),
+    ] {
+        tokio::task::spawn_blocking({
+            let base = base.clone();
+            let run = run.clone();
+            let impossible = impossible.clone();
+            let bearer = bearer.clone();
+            move || {
+                let agent = test_http_agent();
+                let mut resp = agent
+                    .get(&format!(
+                        "{base}/api/runs/{run}/nodes/a/details?{impossible}"
+                    ))
+                    .header("Authorization", &bearer)
+                    .call()
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                let detail: serde_json::Value =
+                    serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+                assert_eq!(
+                    detail["reset"], true,
+                    "impossible cursors reset: {impossible}"
+                );
+                assert_eq!(detail["turns"].as_array().unwrap().len(), 2);
+                assert_eq!(detail["output"], "out-++");
+                assert_eq!(
+                    detail["turn_lens"],
+                    serde_json::json!([2, 4]),
+                    "per-turn byte lengths ride every detail response"
+                );
+                assert!(
+                    detail["instance"].as_u64().unwrap() != 0,
+                    "detail responses carry the stream instance"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+    // The run still serves consistent state after the impossible-cursor
+    // requests above: the mutex was not poisoned by a panic.
+    let consistent = m.emitter.read(|st| st.nodes["a"].output.clone());
+    assert_eq!(consistent, "out-++");
+
+    // Compact frames and detail responses share one stream instance, and a
+    // re-created emitter (process restart or in-process reload) gets a fresh
+    // one so browsers can invalidate their cursors.
+    let frame_instance: u64 = serde_json::from_str::<serde_json::Value>(&m.emitter.compact_frame())
+        .unwrap()["instance"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(frame_instance, 0);
+    let detail_instance = m.emitter.stream_instance();
+    assert_eq!(frame_instance, detail_instance);
+    let reloaded = crate::state::Emitter::new(m.emitter.snapshot());
+    assert_ne!(
+        reloaded.stream_instance(),
+        detail_instance,
+        "a replacement emitter starts a new stream instance"
+    );
+
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        move || {
+            let agent = test_http_agent();
+            assert_eq!(
+                agent
+                    .get(&format!("{base}/api/runs/{run}/nodes/a/details"))
+                    .header("Authorization", &other_bearer)
+                    .call()
+                    .unwrap()
+                    .status(),
+                403,
+                "another run's agent token cannot read this node's detail"
+            );
+        }
+    })
+    .await
+    .unwrap();
+
+    // The CLI's legacy stream keeps its `state` event name and complete
+    // RunState payload; compaction is deliberately scoped to `ui-events`.
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = bearer.clone();
+        move || {
+            use std::io::BufRead;
+            let agent = test_http_agent();
+            let resp = agent
+                .get(&format!("{base}/api/runs/{run}/events"))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line.trim().is_empty() {
+                    break;
+                }
+                lines.push(line);
+            }
+            assert!(lines.iter().any(|line| line.trim() == "event: state"));
+            let data = lines
+                .iter()
+                .find_map(|line| line.strip_prefix("data:"))
+                .expect("legacy SSE data line");
+            let full: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(full["nodes"]["a"]["turns"][1]["text"], "abc!");
+            assert_eq!(full["nodes"]["a"]["output"], "out-++");
+            assert!(full["nodes"]["a"].get("output_len").is_none());
+        }
+    })
+    .await
+    .unwrap();
+
+    // Reconnect recovery: a fresh compact stream's initial frame is complete
+    // enough to be the browser state by itself. It must equal the current
+    // compact projection of the authoritative legacy state, not a delta or a
+    // stale progress frame.
+    let read_compact_initial = |agent: &ureq::Agent, base: &str, run: &str, bearer: &str| {
+        use std::io::BufRead;
+        let resp = agent
+            .get(&format!("{base}/api/runs/{run}/ui-events"))
+            .header("Authorization", bearer)
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
+        let mut data = None;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                data = Some(rest.trim().to_owned());
+            }
+        }
+        serde_json::from_str::<serde_json::Value>(&data.expect("compact SSE data line")).unwrap()
+    };
+    let first_compact = tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = bearer.clone();
+        move || {
+            let agent = test_http_agent();
+            read_compact_initial(&agent, &base, &run, &bearer)
+        }
+    })
+    .await
+    .unwrap();
+    m.emitter.mutate(|st| {
+        st.nodes.get_mut("a").unwrap().progress.bytes = 42;
+    });
+    let reconnected_compact = tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = bearer.clone();
+        move || {
+            let agent = test_http_agent();
+            read_compact_initial(&agent, &base, &run, &bearer)
+        }
+    })
+    .await
+    .unwrap();
+    let full = m.emitter.snapshot();
+    let expected_compact = crate::state::compact_state_json(&full, m.emitter.stream_instance());
+    assert!(
+        reconnected_compact["rev"].as_u64().unwrap() > first_compact["rev"].as_u64().unwrap(),
+        "reconnect observes a newer revision"
+    );
+    assert_eq!(
+        reconnected_compact, expected_compact,
+        "the self-contained reconnect frame equals the final compact state"
+    );
+
+    // Token revocation closes already-open subscribers on both compatibility
+    // surfaces: the legacy CLI stream and the compact browser stream.
+    let revoked = state
+        .agent_tokens
+        .issue(crate::control::AgentClaims {
+            run_id: run.clone(),
+            node_id: "a".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+    let revoked_bearer = format!("Bearer {}", revoked.token());
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = revoked_bearer.clone();
+        move || {
+            let agent = test_http_agent();
+            let mut resp = agent
+                .get(&format!("{base}/api/runs/{run}/ui-state"))
+                .header("Authorization", &bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200, "fresh agent token reads compact state");
+            let _ = resp.body_mut().read_to_string().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let stream_task = tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        let bearer = revoked_bearer.clone();
+        move || {
+            use std::io::BufRead;
+            let agent = test_http_agent();
+            let mut readers = Vec::new();
+            for endpoint in ["events", "ui-events"] {
+                let resp = agent
+                    .get(&format!("{base}/api/runs/{run}/{endpoint}"))
+                    .header("Authorization", &bearer)
+                    .call()
+                    .unwrap_or_else(|e| panic!("{endpoint} connect failed: {e}"));
+                assert_eq!(resp.status(), 200);
+                let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                readers.push((endpoint, reader));
+            }
+            let _ = ready_tx.send(());
+            let started = std::time::Instant::now();
+            for (endpoint, mut reader) in readers {
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => assert!(
+                            started.elapsed() < std::time::Duration::from_secs(4),
+                            "revoked {endpoint} stream stayed open"
+                        ),
+                    }
+                }
+            }
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), ready_rx)
+        .await
+        .expect("both SSE streams established before revocation")
+        .unwrap();
+    drop(revoked);
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream_task)
+        .await
+        .expect("revoked SSE streams closed promptly")
+        .unwrap();
+
+    drop(issued);
+    drop(other);
+    state.drivers.closed().await;
+    teardown_orchestration_fixture(&state, &run, m, dir).await;
 }
 
 #[tokio::test]
@@ -3143,19 +3752,91 @@ async fn agent_token_enforces_run_scope_and_revokes_on_drop() {
     .expect("SSE close signal")
     .unwrap();
 
-    tokio::task::spawn_blocking(move || {
-        let agent = test_http_agent();
-        assert_eq!(
-            agent
-                .get(&format!("{base}/api/runs/{run_a}"))
-                .header("Authorization", &bearer)
-                .call()
-                .unwrap()
-                .status(),
-            401
-        );
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run_a = run_a.clone();
+        move || {
+            let agent = test_http_agent();
+            assert_eq!(
+                agent
+                    .get(&format!("{base}/api/runs/{run_a}"))
+                    .header("Authorization", &bearer)
+                    .call()
+                    .unwrap()
+                    .status(),
+                401
+            );
+        }
     })
     .await
+    .unwrap();
+
+    // The compact browser stream follows the same revocation boundary as the
+    // legacy CLI stream; admission once is not a license to keep receiving.
+    let issued_compact = tokens
+        .issue(crate::control::AgentClaims {
+            run_id: run_a.clone(),
+            node_id: "a".into(),
+            scopes: crate::control::AgentScope::read_only(),
+            depth: 0,
+        })
+        .unwrap();
+    let compact_bearer = format!("Bearer {}", issued_compact.token());
+    let (open_tx, open_rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let base = base.clone();
+        let run_a = run_a.clone();
+        move || {
+            use std::io::BufRead;
+            let agent = test_http_agent();
+            let resp = agent
+                .get(&format!("{base}/api/runs/{run_a}/ui-events"))
+                .header("Authorization", &compact_bearer)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let mut reader = std::io::BufReader::new(resp.into_body().into_reader());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = closed_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {
+                        if line.trim().is_empty() {
+                            let _ = open_tx.send(());
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            open_rx
+                .recv_timeout(Duration::from_secs(4))
+                .expect("first compact SSE frame")
+        }),
+    )
+    .await
+    .expect("compact SSE open signal")
+    .unwrap();
+    drop(issued_compact);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            closed_rx
+                .recv_timeout(Duration::from_secs(4))
+                .expect("compact SSE close after revoke")
+        }),
+    )
+    .await
+    .expect("compact SSE close signal")
     .unwrap();
 
     std::fs::remove_dir_all(dir).ok();

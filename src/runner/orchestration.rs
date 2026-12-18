@@ -1579,7 +1579,7 @@ impl TrackedRun {
                     if let Some(n) = st.nodes.get_mut(id) {
                         if n.status == TaskStatus::Pending {
                             n.status = TaskStatus::Skipped;
-                            n.stderr = "review gate rejected by operator".to_string();
+                            n.replace_stderr("review gate rejected by operator".to_string());
                         }
                     }
                 }

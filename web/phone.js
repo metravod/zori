@@ -286,7 +286,7 @@ function FailedCard({ a, s }) {
     <div class="pib-title"><i class="dot st-failed" /><b>Failed</b><span>${runName(s)}</span></div>
     <div class="pib-meta">${n.id} · <${Hz} h=${n.harness} /> · ${n.model || 'default model'}</div>
     <div class="pib-meta dim">${n.exit_code != null ? `exit ${n.exit_code}` : 'failed'} · watchdog: ${(n.nudges || []).length} nudges · ${dur(runSecs(n))}</div>
-    ${firstLine(n.stderr) && html`<div class="pib-text err-text">${firstLine(n.stderr)}</div>`}
+    ${firstLine(n.stderr || n.stderr_preview) && html`<div class="pib-text err-text">${firstLine(n.stderr || n.stderr_preview)}</div>`}
     <div class="pib-actions">
       <button class="btn pri" onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}>Rerun</button>
       <${RerunMenu} n=${n} up=${false} current=${false} label="Rerun on…" />

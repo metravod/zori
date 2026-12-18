@@ -316,7 +316,7 @@ pub fn agent_route_allowed(method: &str, path: &str, claims: &AgentClaims) -> bo
         (m, None) if m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD") => {
             claims.has_scope(AgentScope::ReadRun)
         }
-        (m, Some("flow" | "events" | "actions" | "messages"))
+        (m, Some("flow" | "events" | "ui-events" | "ui-state" | "actions" | "messages"))
             if m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD") =>
         {
             claims.has_scope(AgentScope::ReadRun)
@@ -325,7 +325,10 @@ pub fn agent_route_allowed(method: &str, path: &str, claims: &AgentClaims) -> bo
         (m, Some(t))
             if (m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))
                 && (single_segment_after(t, "transcript/")
-                    || single_segment_after(t, "team-context/")) =>
+                    || single_segment_after(t, "team-context/")
+                    || t.strip_prefix("nodes/")
+                        .and_then(|rest| rest.strip_suffix("/details"))
+                        .is_some_and(|node| !node.is_empty() && !node.contains('/'))) =>
         {
             claims.has_scope(AgentScope::ReadRun)
         }
@@ -426,6 +429,21 @@ mod tests {
         ));
         assert!(agent_route_allowed(
             "GET",
+            "/api/runs/run-a/ui-events",
+            &claims
+        ));
+        assert!(agent_route_allowed(
+            "GET",
+            "/api/runs/run-a/ui-state",
+            &claims
+        ));
+        assert!(agent_route_allowed(
+            "GET",
+            "/api/runs/run-a/nodes/backend/details",
+            &claims
+        ));
+        assert!(agent_route_allowed(
+            "GET",
             "/api/runs/run-a/transcript/architect",
             &claims
         ));
@@ -439,6 +457,17 @@ mod tests {
         assert!(agent_route_allowed(
             "POST",
             "/api/runs/run-a/messages",
+            &claims
+        ));
+
+        assert!(!agent_route_allowed(
+            "GET",
+            "/api/runs/run-a/nodes/backend/extra/details",
+            &claims
+        ));
+        assert!(!agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/nodes/backend/details",
             &claims
         ));
 

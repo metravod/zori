@@ -29,8 +29,7 @@ pub(super) async fn list_runs(
     let mut out: Vec<RunSummary> = emitters
         .iter()
         .map(|emitter| {
-            let s = emitter.snapshot();
-            RunSummary {
+            emitter.read(|s| RunSummary {
                 launched_run: s
                     .nodes
                     .get("chat")
@@ -50,12 +49,12 @@ pub(super) async fn list_runs(
                         })
                         .unwrap_or_default()
                 }),
-                run_id: s.run_id,
-                flow_name: s.flow_name,
+                run_id: s.run_id.clone(),
+                flow_name: s.flow_name.clone(),
                 status: format!("{:?}", s.status).to_lowercase(),
                 updated_at: s.updated_at,
                 nodes: s.nodes.len(),
-            }
+            })
         })
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
@@ -103,12 +102,13 @@ pub(super) async fn events(
     let token_active =
         move || agent_digest.is_none_or(|digest| token_store.is_digest_active(&digest));
 
-    // Fold the broadcast (tokio) into a `futures::Stream` (axum SSE). The
-    // channel carries whole snapshots, so each frame is self-contained: the
-    // browser re-renders from the latest it holds. A lagged receiver refetches
-    // via GET and simply misses a frame; Closed ends the stream. Agent bearer
-    // credentials are re-checked while the stream is open: revocation must not
-    // leave a pre-revocation connection streaming fresh run data forever.
+    // Fold lightweight revision notices (tokio) into a `futures::Stream`
+    // (axum SSE) of legacy full-state frames. Each frame is self-contained;
+    // notices queued during serialization are drained so the CLI receives the
+    // latest state rather than every intermediate revision. Closed ends the
+    // stream. Agent bearer credentials are re-checked while the stream is
+    // open: revocation must not leave a pre-revocation connection streaming
+    // fresh run data forever.
     let shutdown = state.shutdown.clone();
     let stream = async_stream::stream! {
         if token_active() {
@@ -125,13 +125,30 @@ pub(super) async fn events(
                         }
                     }
                     msg = rx.recv() => match msg {
-                        Ok(snap) => {
+                        Ok(_) => {
                             if !token_active() {
                                 break;
                             }
+                            // Legacy frames are self-contained too. Drain notices that
+                            // arrived while the previous full snapshot was serialized;
+                            // the CLI needs the latest full state, not every revision.
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(_) => {}
+                                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            let snap = emitter.snapshot();
                             yield Ok(snap_event(&snap));
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !token_active() {
+                                break;
+                            }
+                            let snap = emitter.snapshot();
+                            yield Ok(snap_event(&snap));
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -147,6 +164,255 @@ fn snap_event(snap: &RunState) -> Event {
         .event("state")
         .json_data(snap)
         .unwrap_or_default()
+}
+
+fn compact_event(frame: &str) -> Event {
+    // The JSON text is encoded once per run revision and shared as an Arc by
+    // every compact subscriber. `data` copies it into this response's SSE
+    // framing, but does not re-serialize the state.
+    Event::default().event("run").data(frame)
+}
+
+/// Compact browser state: one self-contained graph snapshot at open/reconnect,
+/// then coalesced revisions (at most four progress frames per second).
+pub(super) async fn ui_events(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: axum::http::Extensions,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let emitter = m.emitter.clone();
+    // Subscribe before reading the initial frame: a mutation landing between
+    // the two cannot be missed. Duplicate delivery of the same revision is
+    // harmless because every compact frame is self-contained.
+    let rx = emitter.subscribe_compact();
+    let current = emitter.compact_frame();
+    let agent_digest = extensions
+        .get::<crate::control::AgentTokenDigest>()
+        .map(|digest| digest.0);
+    let token_store = state.agent_tokens.clone();
+    let token_active =
+        move || agent_digest.is_none_or(|digest| token_store.is_digest_active(&digest));
+    let shutdown = state.shutdown.clone();
+    let stream = futures_util::StreamExt::map(
+        compact_sse_stream(emitter, rx, current, token_active, shutdown),
+        |frame| frame.map(|frame| compact_event(&frame)),
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// Frame forwarding loop of one compact browser subscription. Factored out of
+/// the handler so tests can drive a receiver they deliberately starved into a
+/// lag before the first poll.
+pub(crate) fn compact_sse_stream(
+    emitter: crate::state::Emitter,
+    rx: broadcast::Receiver<std::sync::Arc<str>>,
+    current: std::sync::Arc<str>,
+    token_active: impl Fn() -> bool + Send + 'static,
+    shutdown: crate::runner::StopFlag,
+) -> impl Stream<Item = Result<std::sync::Arc<str>, Infallible>> {
+    async_stream::stream! {
+        if token_active() {
+            yield Ok(current);
+            let mut rx = rx;
+            let mut revocation_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.fired() => break,
+                    _ = revocation_tick.tick() => {
+                        if !token_active() {
+                            break;
+                        }
+                    }
+                    msg = rx.recv() => match msg {
+                        Ok(frame) => {
+                            if !token_active() {
+                                break;
+                            }
+                            yield Ok(frame);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !token_active() {
+                                break;
+                            }
+                            // Frames are compact snapshots, not deltas. A slow
+                            // client that missed revisions only needs the
+                            // authoritative current one; this also guarantees
+                            // that a terminal frame is not lost behind a lag.
+                            // Re-subscribe first: the old queue still holds
+                            // stale revisions that would otherwise be delivered
+                            // after the fresh snapshot (rev 34 followed by 19),
+                            // and subscribing before the read cannot skip a
+                            // newer frame — duplicates are harmless because
+                            // every frame is self-contained.
+                            rx = emitter.subscribe_compact();
+                            let frame = emitter.compact_frame();
+                            yield Ok(frame);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One-shot compact state for compatibility checks and tests. The browser
+/// normally uses the initial `ui-events` frame instead of a separate GET.
+pub(super) async fn ui_state(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<axum::response::Response, ApiError> {
+    let m = lookup(&state, &id)?;
+    let frame = m.emitter.compact_frame();
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/json; charset=utf-8",
+        )],
+        frame.to_string(),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct NodeDetailsQuery {
+    /// Number of transcript turns the client already holds.
+    turns: Option<usize>,
+    /// UTF-8 byte length held in the last of those turns.
+    tail: Option<usize>,
+    /// UTF-8 byte offset already held in output/stderr.
+    output: Option<usize>,
+    stderr: Option<usize>,
+    /// Detail reset epoch from the compact frame/previous detail response.
+    epoch: Option<u64>,
+}
+
+fn suffix_from(text: &str, offset: usize) -> Option<&str> {
+    if offset > text.len() {
+        return None;
+    }
+    text.get(offset..)
+}
+
+/// Lazy detail for one selected node. The first response (zero cursors) is the
+/// full transcript/output for that node only; later responses carry suffixes
+/// after the client's byte cursors. A reset epoch or impossible cursor returns
+/// `reset: true` with a fresh full payload. Neighbouring nodes are never cloned.
+pub(super) async fn node_details(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath((id, node)): AxPath<(String, String)>,
+    Query(query): Query<NodeDetailsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let response = m.emitter.read(|st| {
+        let n = st.nodes.get(&node)?;
+        let compact = crate::state::compact_node_json(st, n);
+        let output_offset = query.output.unwrap_or(0);
+        let stderr_offset = query.stderr.unwrap_or(0);
+        let client_turns = query.turns.unwrap_or(0);
+        let client_tail = query.tail.unwrap_or(0);
+        let epoch_matches = query.epoch.is_none_or(|epoch| epoch == n.detail_epoch);
+
+        // Omitting the epoch is the explicit full-read form used for the first
+        // lazy load. Cursors are only meaningful together with a known epoch.
+        let mut reset = query.epoch.is_none() || !epoch_matches;
+        let output_suffix = suffix_from(&n.output, output_offset);
+        let stderr_suffix = suffix_from(&n.stderr, stderr_offset);
+        if output_suffix.is_none() || stderr_suffix.is_none() {
+            reset = true;
+        }
+        if client_turns > n.turns.len() {
+            reset = true;
+        }
+        let tail_index = client_turns.checked_sub(1);
+        if let Some(idx) = tail_index {
+            // A stale cursor must degrade to a reset, never to a panic: the
+            // state lock is held here and a poisoned mutex takes the whole run
+            // offline. `client_turns > len` reaches this point because the
+            // reset flag above does not early-return.
+            match n.turns.get(idx) {
+                Some(turn)
+                    if client_tail <= turn.text.len()
+                        && suffix_from(&turn.text, client_tail).is_some() => {}
+                _ => reset = true,
+            }
+        }
+
+        let (turns, turns_from, tail_turn, output, output_from, stderr, stderr_from) = if reset {
+            (
+                n.turns.clone(),
+                0,
+                serde_json::Value::Null,
+                n.output.clone(),
+                0,
+                n.stderr.clone(),
+                0,
+            )
+        } else {
+            let tail_turn = tail_index.and_then(|idx| {
+                let turn = n.turns.get(idx)?;
+                let append = suffix_from(&turn.text, client_tail)?.to_owned();
+                (!append.is_empty()).then(|| {
+                    serde_json::json!({
+                        "index": idx,
+                        "text_append": append,
+                        "len": turn.text.len(),
+                    })
+                })
+            });
+            (
+                n.turns.get(client_turns..).unwrap_or_default().to_vec(),
+                client_turns,
+                tail_turn.unwrap_or(serde_json::Value::Null),
+                output_suffix.unwrap_or_default().to_owned(),
+                output_offset,
+                stderr_suffix.unwrap_or_default().to_owned(),
+                stderr_offset,
+            )
+        };
+        let messages: Vec<_> = st
+            .messages
+            .iter()
+            .filter(|message| message.from == node || message.to == node)
+            .cloned()
+            .collect();
+        Some(serde_json::json!({
+            "node": node,
+            "rev": st.rev,
+            "instance": m.emitter.stream_instance(),
+            "harness": n.harness,
+            "model": n.model,
+            "status": n.status,
+            "session": n.session,
+            "proposal": n.proposal,
+            "detail_epoch": n.detail_epoch,
+            "detail_version": compact["detail_version"],
+            "transcript_version": compact["transcript_version"],
+            "output_version": compact["output_version"],
+            "stderr_version": compact["stderr_version"],
+            "turn_count": n.turns.len(),
+            // Per-turn byte lengths let the client detect an ACP append to an
+            // earlier turn (after a human/watchdog entry), which the suffix
+            // protocol cannot express: only the client's last turn can grow.
+            "turn_lens": n.turns.iter().map(|t| t.text.len()).collect::<Vec<_>>(),
+            "output_len": n.output.len(),
+            "stderr_len": n.stderr.len(),
+            "reset": reset,
+            "turns_from": turns_from,
+            "turns": turns,
+            "tail_turn": tail_turn,
+            "output_from": output_from,
+            "output": output,
+            "stderr_from": stderr_from,
+            "stderr": stderr,
+            "messages": messages,
+        }))
+    });
+    response
+        .map(Json)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))
 }
 
 pub(super) async fn transcript(
@@ -194,12 +460,14 @@ pub(super) async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::i
     tokio::fs::rename(tmp, path).await
 }
 
-/// Spawn a task that writes each snapshot to `<dir>/state.json` until the
-/// channel closes (the run's emitter is dropped). The returned handle can ask
-/// the writer to drain every already-queued snapshot and acknowledge — the
-/// shutdown path relies on that instead of racing an asynchronous write.
+/// Spawn a task that persists coalesced state revisions to `<dir>/state.json`
+/// until the channel closes (the run's emitter is dropped). Semantic changes
+/// flush immediately; high-frequency progress flushes at most once a second.
+/// The returned handle can ask the writer to drain every already-published
+/// revision and acknowledge — the shutdown path relies on that instead of
+/// racing an asynchronous write.
 pub(super) fn spawn_persister(
-    mut rx: broadcast::Receiver<RunState>,
+    emitter: Emitter,
     dir: PathBuf,
     ownership: std::fs::File,
 ) -> PersisterHandle {
@@ -209,38 +477,83 @@ pub(super) fn spawn_persister(
     let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task_done = done.clone();
     let task_done_flag = done_flag.clone();
+    // Subscribe synchronously before spawning the writer. Execution can start
+    // immediately after this constructor returns; creating the receiver inside
+    // the task would reopen exactly the missed-first-transition race the
+    // subscription-before-registration ordering is meant to close.
+    let state = emitter.state_handle();
+    let mut rx = emitter.subscribe();
+    drop(emitter);
     tokio::spawn(async move {
         let path = dir.join("state.json");
-        let mut dirty = None;
+        let snapshot = || state.lock().unwrap().clone();
+        let mut dirty = false;
+        let mut flush_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let ack = tokio::select! {
                 biased;
                 Some(ack) = flush_rx.recv() => Some(ack),
-                msg = rx.recv() => match msg {
-                    Ok(snap) => { dirty = Some(snap); None }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                _ = flush_tick.tick() => None,
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(change) => {
+                            let mut urgent = change.urgent;
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(next) => urgent |= next.urgent,
+                                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            dirty = true;
+                            if urgent {
+                                let snap = snapshot();
+                                let result = write_state_snapshot(&path, &snap).await;
+                                if let Err(e) = &result {
+                                    eprintln!("warning: writing {}: {e}", path.display());
+                                } else {
+                                    dirty = false;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => dirty = true,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                    continue;
                 },
             };
-            loop {
-                match rx.try_recv() {
-                    Ok(snap) => dirty = Some(snap),
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(_) => break,
+            if ack.is_some() {
+                // A flush asks for every mutation published before the request.
+                // The flush channel is biased ahead of revision notices, so drain
+                // those notices here; otherwise a fast shutdown acknowledge could
+                // race ahead of the final terminal mutation and write nothing.
+                loop {
+                    match rx.try_recv() {
+                        Ok(_) => dirty = true,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
                 }
             }
-            let result = if let Some(snap) = &dirty {
-                let result = write_state_snapshot(&path, snap).await;
+            if dirty {
+                let snap = snapshot();
+                let result = write_state_snapshot(&path, &snap).await;
                 match &result {
-                    Ok(()) => dirty = None,
+                    Ok(()) => dirty = false,
                     Err(e) => eprintln!("warning: writing {}: {e}", path.display()),
                 }
-                result
-            } else {
-                Ok(())
-            };
-            if let Some(ack) = ack {
-                let _ = ack.send(result);
+                if let Some(ack) = ack {
+                    let _ = ack.send(result);
+                }
+            } else if let Some(ack) = ack {
+                let _ = ack.send(Ok(()));
+            }
+        }
+        if dirty {
+            let snap = snapshot();
+            if let Err(e) = write_state_snapshot(&path, &snap).await {
+                eprintln!("warning: writing {}: {e}", path.display());
             }
         }
         // Unlock explicitly before closing the fd: under heavy parallel fork/exec
@@ -325,11 +638,11 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
             n.status = TaskStatus::Stale;
             n.ask = None;
             let reason = "interrupted by zori shutdown or restart; marked stale on reload";
-            n.stderr = if n.stderr.is_empty() {
+            n.replace_stderr(if n.stderr.is_empty() {
                 reason.to_owned()
             } else {
                 format!("{reason}\n{}", n.stderr)
-            };
+            });
             n.recovered_at = Some(recovered_at);
             n.finished_at = Some(recovered_at);
             for a in n.attempts.iter_mut().filter(|a| a.ended_at.is_none()) {
@@ -398,7 +711,7 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);
     let id = emitter.snapshot().run_id.clone();
-    let persister = spawn_persister(emitter.subscribe(), dir.to_owned(), ownership);
+    let persister = spawn_persister(emitter.clone(), dir.to_owned(), ownership);
     runs_guard(&state.runs).insert(
         id.clone(),
         ManagedRun {

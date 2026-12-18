@@ -1,4 +1,4 @@
-import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode } from './store.js';
+import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll } from './panels.js';
 
@@ -8,7 +8,7 @@ const eq = (name, a, b) => ok(name, JSON.stringify(a) === JSON.stringify(b), `\n
 
 const reset = () => set({
   runId: null, snap: null, flow: { name: 'x', tasks: [] }, pos: {}, drafts: {},
-  settings: { default_cwd: '/tmp/A' }, chat: null, chatSnap: null, sel: [], right: null, toast: null,
+  settings: { default_cwd: '/tmp/A' }, chat: null, chatSnap: null, sel: [], right: null, toast: null, details: {},
 });
 
 reset();
@@ -347,6 +347,428 @@ eq('pending orchestration actions are urgent', urgent(), 1);
   eq('draft node with planner husky is detected', hasPlannerNode(), true);
   set({ flow: { name: 'x', tasks: [] }, drafts: { d2: { id: 'd2', harness: 'codex', skills: ['zori-subplanner'], x: 0, y: 0 } } });
   eq('draft node with zori-subplanner skill is detected', hasPlannerNode(), true);
+}
+
+
+// ── compact run stream and lazy node details ───────────────────────────────
+{
+  reset();
+  const originalFetch = globalThis.fetch, originalEventSource = globalThis.EventSource, originalRaf = globalThis.requestAnimationFrame;
+  const opened = [], fetches = [], sources = [];
+  class MockEventSource {
+    constructor(url) { this.url = url; this.listeners = {}; this.closed = false; opened.push(url); sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  }
+  globalThis.EventSource = MockEventSource;
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
+  globalThis.fetch = async (path) => {
+    fetches.push(path);
+    return new Response(JSON.stringify({ name: 'compact', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] }));
+  };
+  try {
+    await openRun('run-a');
+    eq('opening a run subscribes to the compact UI stream', opened, ['/api/runs/run-a/ui-events']);
+    eq('opening a run no longer fetches the full state copy', fetches, ['/api/runs/run-a/flow']);
+    sources[0].listeners.run({ data: JSON.stringify({ v: 1, rev: 1, run_id: 'run-a', nodes: { a: { id: 'a', status: 'running', questions: [], depends_on: [], detail_version: 'd1' } }, pending_actions: [] }) });
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    eq('the first compact SSE frame becomes the initial synchronization', S.snap?.rev, 1);
+
+    const staleA = sources[0];
+    await openRun('run-b');
+    const firstB = sources[1];
+    await openRun('run-a');
+    staleA.listeners.run({ data: JSON.stringify({ v: 1, rev: 9, run_id: 'run-a', nodes: {}, pending_actions: [] }) });
+    firstB.listeners.run({ data: JSON.stringify({ v: 1, rev: 9, run_id: 'run-b', nodes: {}, pending_actions: [] }) });
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    eq('stale A→B→A stream events cannot overwrite the reopened run', S.snap?.rev, undefined);
+    ok('the first A stream was closed on switching', staleA.closed);
+    ok('the B stream was closed on switching back', firstB.closed);
+    sources[2].listeners.run({ data: JSON.stringify({ v: 1, rev: 2, run_id: 'run-a', nodes: { a: { id: 'a', status: 'done', questions: [], depends_on: [], detail_version: 'd2' } }, pending_actions: [] }) });
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    eq('the newest A stream still applies after A→B→A switching', [S.runId, S.snap?.rev, S.snap?.nodes?.a?.status], ['run-a', 2, 'done']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.EventSource = originalEventSource;
+    globalThis.requestAnimationFrame = originalRaf;
+  }
+}
+
+{
+  reset();
+  set({
+    runId: 'run-old',
+    snap: { rev: 1, nodes: { a: { id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'old-d1' } }, pending_actions: [] },
+  });
+  const originalFetch = globalThis.fetch;
+  let resolveDetail;
+  globalThis.fetch = () => new Promise((resolve) => { resolveDetail = resolve; });
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    set({ runId: 'run-new', snap: null, details: {} });
+    resolveDetail(new Response(JSON.stringify({ node: 'a', rev: 1, detail_epoch: 0, detail_version: 'old-d1', reset: true, turn_count: 1, output_len: 3, stderr_len: 0, turns: [{ role: 'agent', text: 'stale', ts: 1 }], output: 'old', stderr: '', messages: [] })));
+    await flush();
+    eq('a detail response from a run switched away is discarded', [Object.keys(S.details).length, S.runId], [0, 'run-new']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
+  const compact = (version, extra = {}) => ({ v: 1, rev: version === 'd1' ? 1 : 2, run_id: 'run-detail', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version,
+    turns_count: 2, output_len: version === 'd1' ? 6 : 8, stderr_len: 3, ...extra,
+  } }, pending_actions: [] });
+  set({
+    runId: 'run-detail',
+    flow: { name: 'detail', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: compact('d1'),
+  });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  const responses = [
+    { node: 'a', detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 2, output_len: 6, stderr_len: 3,
+      turns: [{ role: 'human', text: 'hi', ts: 1 }, { role: 'agent', text: 'abé', ts: 2 }], output: 'out-é', stderr: 'err', messages: [] },
+    { node: 'a', detail_epoch: 0, detail_version: 'd2', reset: false, turn_count: 2, output_len: 8, stderr_len: 3,
+      turns_from: 2, turns: [], tail_turn: { index: 1, text_append: '!', len: 5 }, output_from: 6, output: '++', stderr_from: 3, stderr: '', messages: [] },
+  ];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify(responses.shift() || {}));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('selecting a compact node lazily fetches only that node detail', paths[0], '/api/runs/run-detail/nodes/a/details');
+    let shown = nodes().find((n) => n.id === 'a');
+    eq('the initial detail response overlays transcript and output', [shown.turns.length, shown.turns[1].text, shown.output, shown.stderr], [2, 'abé', 'out-é', 'err']);
+    eq('compact status and versions stay authoritative after the overlay merge', [shown.status, shown.detail_version, shown.turns_count], ['running', 'd1', 2]);
+
+    await applySnapshot('run-detail', compact('d2'));
+    await flush();
+    const url = new URL(paths[1], 'http://zori.test');
+    eq('the incremental detail request carries append cursors', [
+      url.pathname,
+      url.searchParams.get('epoch'), url.searchParams.get('turns'), url.searchParams.get('tail'),
+      url.searchParams.get('output'), url.searchParams.get('stderr'),
+    ], ['/api/runs/run-detail/nodes/a/details', '0', '2', '4', '6', '3']);
+    shown = nodes().find((n) => n.id === 'a');
+    eq('tail text and output append onto the cached detail instead of refetching it', [shown.turns[1].text, shown.output, shown.stderr], ['abé!', 'out-é++', 'err']);
+    eq('the detail overlay tracks the newer compact detail version', shown.detail_version, 'd2');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+
+
+{
+  reset();
+  const compact = (rev, version) => ({ v: 1, rev, run_id: 'run-race', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version,
+    turns_count: 1, output_len: 4, stderr_len: 0,
+  } }, pending_actions: [] });
+  set({ runId: 'run-race', flow: { name: 'race', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] }, snap: compact(1, 'd1') });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify({ node: 'a', rev: 2, detail_epoch: 0, detail_version: 'd2', reset: true, turn_count: 1, output_len: 4, stderr_len: 0,
+      turns: [{ role: 'agent', text: 'newer', ts: 2 }], output: 'out!', stderr: '', messages: [] }));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('a detail response that raced ahead of compact is still accepted monotonically', [Object.values(S.details)[0]?.detail_version, nodes()[0].turns[0].text], ['d2', 'newer']);
+    eq('a newer detail response does not trigger a backwards refetch', paths.length, 1);
+    await applySnapshot('run-race', compact(2, 'd2'));
+    await flush();
+    eq('when compact catches up the raced detail is already current', paths.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
+  const originalEventSource = globalThis.EventSource;
+  const sources = [];
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = {}; sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  };
+  const originalFetch = globalThis.fetch;
+  const detailFetches = [];
+  globalThis.fetch = async (path) => {
+    detailFetches.push(path);
+    return new Response(JSON.stringify({ node: 'chat', rev: 1, detail_epoch: 0, detail_version: 'cd1', reset: true, turn_count: 0, output_len: 0, stderr_len: 0, turns: [], output: '', stderr: '', messages: [] }));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  const frame = (version) => JSON.stringify({ v: 1, rev: version === 'cd1' ? 1 : 2, run_id: 'chat-1', nodes: { chat: { id: 'chat', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version, turns_count: 0, output_len: 0, stderr_len: 0 } }, pending_actions: [] });
+  try {
+    openChat('chat-1');
+    eq('planner opens a compact chat stream', [sources.length, sources[0].url], [1, '/api/runs/chat-1/ui-events']);
+    toggle('right', 'node');
+    eq('leaving the planner panel keeps the lightweight indicator stream open', [sources[0].closed, S.chat, S.right], [false, 'chat-1', 'node']);
+    sources[0].listeners.run({ data: frame('cd1') });
+    await flush();
+    eq('hidden planner frames do not fetch transcript detail', detailFetches.length, 0);
+    toggle('right', 'planner');
+    await flush();
+    eq('showing the planner lazily fetches the current chat detail once', [detailFetches.length, sources.length], [1, 1]);
+    toggle('right', 'node');
+    sources[0].listeners.run({ data: frame('cd2') });
+    await flush();
+    eq('later hidden planner revisions still avoid heavy detail traffic', detailFetches.length, 1);
+  } finally {
+    globalThis.EventSource = originalEventSource;
+    globalThis.fetch = originalFetch;
+  }
+}
+
+
+{
+  reset();
+  const originalEventSource = globalThis.EventSource;
+  const sources = [];
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = {}; sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  };
+  try {
+    set({ narrow: true, m: { tab: 'planner', stacks: { inbox: [], runs: [], launch: [], planner: [], fleet: [] } } });
+    openChat('chat-mobile');
+    eq('mobile planner opens its compact chat stream', sources.length, 1);
+    set({ m: { ...S.m, tab: 'runs' } });
+    await Promise.resolve();
+    eq('leaving the mobile planner tab keeps the lightweight stream without losing the chat', [sources[0].closed, S.chat], [false, 'chat-mobile']);
+    set({ m: { ...S.m, tab: 'planner' } });
+    await Promise.resolve();
+    await Promise.resolve();
+    eq('returning to the mobile planner tab reuses the same stream', sources.length, 1);
+  } finally {
+    globalThis.EventSource = originalEventSource;
+  }
+}
+
+
+{
+  reset();
+  set({
+    chat: 'chat-hidden',
+    right: 'node',
+    chatSnap: { rev: 4, nodes: { chat: { id: 'chat', status: 'waiting', detail_epoch: 0, detail_version: 'hd1', proposal_meta: { hash: 'hp-hidden', status: 'proposed', valid: true, ts: 8 } } } },
+  });
+  eq('hidden planner keeps the proposal indicator from compact metadata alone', [activePlannerProposal()?.hash, activePlannerProposal()?.valid], ['hp-hidden', true]);
+}
+
+{
+  reset();
+  set({
+    chat: 'chat-1',
+    chatSnap: { rev: 3, nodes: { chat: { id: 'chat', status: 'waiting', detail_epoch: 0, detail_version: 'cd1', progress: { activity: 'thinking' } } } },
+    details: { 'chat-1\0chat': { turns: [{ role: 'human', text: 'plan this', ts: 1 }], output: '', stderr: '', proposal: { hash: 'hp', status: 'proposed', valid: true, spec: { tasks: [] } }, detail_version: 'cd1', _detail_loaded: true } },
+  });
+  eq('planner state merges compact progress with lazily loaded chat detail', [plannerNode().progress.activity, plannerNode().turns[0].text, activePlannerProposal()?.hash], ['thinking', 'plan this', 'hp']);
+}
+
+
+// ── compact stream regression coverage (round-1 review findings) ───────────
+{
+  // Detail cursors are scoped to one stream instance: after a restart the same
+  // detail_epoch/version coincidence must not reuse them.
+  reset();
+  const compact = { v: 1, rev: 3, instance: 200, run_id: 'run-inst', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd1',
+    turns_count: 1, output_len: 3, stderr_len: 0,
+  } }, pending_actions: [] };
+  set({
+    runId: 'run-inst',
+    flow: { name: 'inst', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: compact,
+    details: { 'run-inst\0a': {
+      turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: 'out', stderr: '',
+      detail_epoch: 0, detail_version: 'dx', _tail_len: 3, output_len: 3, stderr_len: 0, _rev: 20, _instance: 100, _detail_loaded: true,
+    } },
+  });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify({ node: 'a', rev: 3, instance: 200, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 3, stderr_len: 0,
+      turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: 'out', stderr: '', messages: [] }));
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('an entry from a previous stream instance refetches without cursors', paths.length >= 1 && !paths[0].includes('epoch='), true);
+    eq('the regressed revision counter does not block the reload', Object.values(S.details)[0]?.detail_version, 'd1');
+    eq('the reloaded detail is stamped with the new stream instance', Object.values(S.details)[0]?._instance, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  // An ACP append landing on an earlier turn (after a human/watchdog entry) is
+  // invisible to the suffix protocol: turn_lens exposes it and forces a full read.
+  reset();
+  set({
+    runId: 'run-lens',
+    flow: { name: 'lens', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: { v: 1, rev: 2, instance: 7, run_id: 'run-lens', nodes: { a: {
+      id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd2',
+      turns_count: 2, output_len: 3, stderr_len: 0,
+    } }, pending_actions: [] },
+    details: { 'run-lens\0a': {
+      turns: [{ role: 'agent', text: 'abc', ts: 1 }, { role: 'human', text: 'hi', ts: 2 }], output: 'out', stderr: '',
+      detail_epoch: 0, detail_version: 'd1', _tail_len: 2, output_len: 3, stderr_len: 0, _rev: 1, _instance: 7, _detail_loaded: true,
+    } },
+  });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  const responses = [
+    // Incremental response — but turn_lens reveals the frozen first turn grew
+    // (3 → 6 bytes) since the client cached it.
+    { node: 'a', rev: 2, instance: 7, detail_epoch: 0, detail_version: 'd2', reset: false, turn_count: 2, output_len: 3, stderr_len: 0,
+      turn_lens: [6, 2], turns_from: 2, turns: [], tail_turn: null, output_from: 3, output: '', stderr_from: 0, stderr: '', messages: [] },
+    // The cursorless refetch returns the complete transcript.
+    { node: 'a', rev: 2, instance: 7, detail_epoch: 0, detail_version: 'd2', reset: true, turn_count: 2, output_len: 3, stderr_len: 0,
+      turn_lens: [6, 2], turns: [{ role: 'agent', text: 'abcdef', ts: 1 }, { role: 'human', text: 'hi', ts: 2 }], output: 'out', stderr: '', messages: [] },
+  ];
+  globalThis.fetch = async (path) => {
+    paths.push(path);
+    return new Response(JSON.stringify(responses.shift() || {}));
+  };
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('an edited earlier turn triggers a cursorless full refetch', paths.length, 2);
+    ok('the refetch carries no cursors', paths[1] && !paths[1].includes('epoch='));
+    eq('the full transcript replaces the partially overlaid one', nodes().find((n) => n.id === 'a').turns[0].text, 'abcdef');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  // While one detail request is in flight, newer compact versions must not
+  // stack parallel full reads; the continuation fetches only what is missing.
+  reset();
+  const compact = (rev, version) => ({ v: 1, rev, instance: 5, run_id: 'run-par', nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version,
+    turns_count: 1, output_len: 3, stderr_len: 0,
+  } }, pending_actions: [] });
+  set({ runId: 'run-par', flow: { name: 'par', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] }, snap: compact(1, 'd1') });
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  let resolveFirst;
+  globalThis.fetch = (path) => {
+    paths.push(path);
+    if (paths.length === 1) return new Promise((resolve) => { resolveFirst = resolve; });
+    return Promise.resolve(new Response(JSON.stringify({ node: 'a', rev: 3, instance: 5, detail_epoch: 0, detail_version: 'd3', reset: false, turn_count: 1, output_len: 3, stderr_len: 0,
+      turn_lens: [3], turns_from: 1, turns: [], tail_turn: { index: 0, text_append: '!', len: 4 }, output_from: 3, output: '', stderr_from: 0, stderr: '', messages: [] })));
+  };
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    await applySnapshot('run-par', compact(2, 'd2'));
+    await applySnapshot('run-par', compact(3, 'd3'));
+    await flush();
+    eq('newer revisions do not stack parallel detail reads while one is in flight', paths.length, 1);
+    resolveFirst(new Response(JSON.stringify({ node: 'a', rev: 1, instance: 5, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 3, stderr_len: 0,
+      turn_lens: [3], turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: 'out', stderr: '', messages: [] })));
+    await flush();
+    eq('the continuation catches up with exactly one incremental read', paths.length, 2);
+    ok('the continuation read carries append cursors', paths[1].includes('epoch='));
+    eq('the final overlay reflects the newest version', Object.values(S.details)[0]?.detail_version, 'd3');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  // A switched-away detail response whose owner returns (A→B→A) must not
+  // strand the panel: the dropped response re-triggers the load.
+  reset();
+  const originalFetch = globalThis.fetch, originalEventSource = globalThis.EventSource, originalRaf = globalThis.requestAnimationFrame;
+  const sources = [];
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = {}; sources.push(this); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    close() { this.closed = true; }
+  };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
+  const detailPaths = [];
+  let resolveFirst;
+  let firstUsed = false;
+  globalThis.fetch = (path) => {
+    if (path.includes('/details')) {
+      detailPaths.push(path);
+      if (!firstUsed) {
+        firstUsed = true;
+        return new Promise((resolve) => { resolveFirst = resolve; });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ node: 'a', rev: 1, instance: 9, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 0, stderr_len: 0,
+        turn_lens: [3], turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: '', stderr: '', messages: [] })));
+    }
+    return Promise.resolve(new Response(JSON.stringify({ name: 'aba', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] })));
+  };
+  const frame = (run) => JSON.stringify({ v: 1, rev: 1, instance: 9, run_id: run, nodes: { a: {
+    id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd1', turns_count: 1, output_len: 0, stderr_len: 0,
+  } }, pending_actions: [] });
+  // Frame batching waits 150 ms, so flushes here span a full batching window.
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 12)); };
+  try {
+    await openRun('run-aba');
+    sources[sources.length - 1].listeners.run({ data: frame('run-aba') });
+    await flush();
+    select('a');
+    await flush();
+    eq('the first detail read is in flight', detailPaths.length, 1);
+    await openRun('run-other');
+    await openRun('run-aba');
+    sources[sources.length - 1].listeners.run({ data: frame('run-aba') });
+    await flush();
+    eq('the stale in-flight read blocks a duplicate while pending', detailPaths.length, 1);
+    resolveFirst(new Response(JSON.stringify({ node: 'a', rev: 1, instance: 9, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 0, stderr_len: 0,
+      turn_lens: [3], turns: [{ role: 'agent', text: 'abc', ts: 1 }], output: '', stderr: '', messages: [] })));
+    await flush();
+    eq('the dropped A→B→A response re-triggers the load instead of stranding the panel', detailPaths.length, 2);
+    await flush();
+    eq('the panel detail finally lands', nodes().find((n) => n.id === 'a')?.turns?.[0]?.text, 'abc');
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.EventSource = originalEventSource;
+    globalThis.requestAnimationFrame = originalRaf;
+  }
+}
+
+{
+  // The planner never combines the next proposal's compact hash with the
+  // previous proposal's lazy spec: the merged actions would apply the old
+  // graph under a matching new hash.
+  reset();
+  set({
+    chat: 'chat-hash',
+    chatSnap: { rev: 5, nodes: { chat: { id: 'chat', status: 'waiting', detail_epoch: 0, detail_version: 'hh2', proposal_meta: { hash: 'hp-new', status: 'proposed', valid: true, ts: 9 } } } },
+    details: { 'chat-hash\0chat': { turns: [], output: '', stderr: '', proposal: { hash: 'hp-old', status: 'proposed', valid: true, spec: { tasks: [{ id: 'x' }] }, preview: [{ id: 'x' }] }, detail_version: 'hh1', _detail_loaded: true } },
+  });
+  const mixed = plannerNode()?.proposal;
+  eq('a hash ahead of the lazy spec hides the stale spec', [mixed?.hash, mixed?.spec, mixed?.preview], ['hp-new', undefined, undefined]);
+  set({
+    details: { 'chat-hash\0chat': { turns: [], output: '', stderr: '', proposal: { hash: 'hp-new', status: 'proposed', valid: true, spec: { tasks: [{ id: 'x' }] } }, detail_version: 'hh2', _detail_loaded: true } },
+  });
+  eq('once the matching detail lands the spec is actionable again', plannerNode()?.proposal?.spec?.tasks?.length, 1);
 }
 
 if (failed) { console.error(`store: ${failed} failed, ${passed} passed`); process.exit(1); }

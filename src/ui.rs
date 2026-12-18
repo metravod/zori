@@ -14,7 +14,9 @@
 //!   GET  /api/runs                          list runs (id, name, status, …)
 //!   POST /api/runs   {path, inputs?}        boot a flow file, returns run_id
 //!   GET  /api/runs/:id                      the full RunState snapshot
-//!   GET  /api/runs/:id/events               SSE stream of RunState snapshots
+//!   GET  /api/runs/:id/events               legacy SSE stream of RunState snapshots
+//!   GET  /api/runs/:id/ui-events            compact browser SSE stream
+//!   GET  /api/runs/:id/nodes/:node/details  lazy transcript/output detail for one node
 //!   GET  /api/runs/:id/transcript/:node     a node's turn list
 //!   GET  /api/runs/:id/team-context/:node   live team context for a node
 //!   POST /api/runs/:id/steer  {node,text}   resume a Done node with a message
@@ -106,7 +108,10 @@ use guard::normalize_host;
 use guard::{boundary_guard, AllowedHosts};
 use proposal::{place_proposal, reject_proposal, run_proposal};
 pub use router::{start, UiOptions};
-use runs::{boot, events, get_run, list_runs, load_existing_runs, spawn_persister, transcript};
+use runs::{
+    boot, events, get_run, list_runs, load_existing_runs, node_details, spawn_persister,
+    transcript, ui_events, ui_state,
+};
 #[cfg(test)]
 use runs::{load_run, manifest_run_inputs};
 pub(crate) use spec::merge_ref_deps;

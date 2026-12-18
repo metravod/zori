@@ -2,7 +2,7 @@
 // drag cards, pull a wire from a card's ● output onto another card, drop a
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun } from './store.js';
+import { S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun, showPlanner } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
 import { W, H, relationEdges, foldedGraph } from './graph.js';
 
@@ -55,12 +55,12 @@ export function activityOf(n) {
   if (n.status === 'draft') return n.in?.trim() ? firstLine(n.in) : 'draft — write the brief, then ▶ Run';
   const q = (n.questions || []).find((x) => !x.closed && x.answer == null);
   if (q) return `asks: ${q.text}`;
-  if (n.status === 'failed') return firstLine(n.stderr) || `exit ${n.exit_code ?? '?'}`;
+  if (n.status === 'failed') return firstLine(n.stderr || n.stderr_preview) || `exit ${n.exit_code ?? '?'}`;
   if (n.status === 'running') return n.progress?.activity || 'starting…';
   if (n.status === 'pending') return (n.depends_on || []).length ? `waits for ${n.depends_on.join(', ')}` : 'queued';
   if (n.status === 'stale') return 'upstream changed — rerun stale';
   if (n.status === 'skipped') return 'skipped: an input did not complete';
-  return firstLine(n.output) || n.status;
+  return firstLine(n.output || n.output_preview) || n.status;
 }
 
 // `flow` renders the card statically in a phone level row: no position, drag,
@@ -81,7 +81,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
   const ask = (n.questions || []).some((q) => !q.closed && q.answer == null);
   const liveDevin = n.harness === 'devin' && n.status === 'running';
   const events = n.progress?.activity_events;
-  const bytes = n.progress?.bytes || (!liveDevin && n.output?.length) || 0;
+  const bytes = n.progress?.bytes || (!liveDevin && (n.output_len ?? n.output?.length)) || 0;
   const evs = flow
     ? { role: 'button', tabIndex: 0, onClick: () => onTap?.(n), onKeyDown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onTap?.(n)) }
     : { style: { left: n.x, top: n.y }, onPointerDown: (e) => onDown(e, n), onDblClick: (e) => { e.stopPropagation(); focusNode(n.id); } };
@@ -104,7 +104,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
       : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
     <div class="card-metrics">
       <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n, Math.floor(now / 1000)))}</span><i />
-      <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${(n.turns || []).length} turns</span>
+      <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${n.turns?.length ?? n.turns_count ?? 0} turns</span>
       ${liveDevin && events != null
         ? html`<i /><span title="session activity">${events} ${events === 1 ? 'event' : 'events'}</span>`
         : (!liveDevin || bytes > 0) && html`<i /><span title="output">${size(bytes)}</span>`}
@@ -271,7 +271,7 @@ export function Canvas({ s }) {
     ${empty && html`<div class="cv-empty cv-ui"><div class="ce-t">An empty canvas</div>
       <div>Drag a model from <b>Fleet</b> (⌥3) and write its brief — or describe the job to the <b>Planner</b> (⌥8).</div>
       <div class="ce-b"><button class="btn" onClick=${() => set({ left: 'fleet' })}><${Icon} n="fleet" s=${13} /> Open Fleet</button>
-        <button class="btn" onClick=${() => set({ right: 'planner' })}><${Icon} n="planner" s=${13} /> Ask the Planner</button></div></div>`}
+        <button class="btn" onClick=${showPlanner}><${Icon} n="planner" s=${13} /> Ask the Planner</button></div></div>`}
     <div class="cv-zoom cv-ui">
       <button title="Zoom out" onClick=${() => zoomBy(1 / 1.2)}><${Icon} n="minus" s=${12} /></button>
       <span>${Math.round(v.k * 100)}%</span>
