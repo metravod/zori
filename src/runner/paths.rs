@@ -119,6 +119,115 @@ impl Captured {
     }
 }
 
+/// How the latest preparation-relevant attempt in a task's journal ended.
+/// Only attempts that either executed or failed preparation count — stops
+/// and skips never touched the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreparationOrdering {
+    /// No preparation-relevant attempts recorded at all.
+    NoEvidence,
+    /// The latest attempt executed, so its preparation completed.
+    LatestExecution,
+    /// The latest attempt is a recorded preparation failure.
+    LatestFailure,
+    /// Legacy records tie within one unorderable second even after the
+    /// artifact-mtime tiebreaker — genuinely unordered evidence.
+    Ambiguous,
+}
+
+/// Stable prefix of the refusal error `prepare` returns for an ambiguous
+/// legacy journal. The attempt recording that refusal never started preparing
+/// — the whole point is that nothing was allowed to touch the checkout — so
+/// it must not count as a preparation failure itself; otherwise the refusal
+/// would poison the journal into `LatestFailure` and the next continue would
+/// reinitialize the very workspace the operator was told is preserved.
+pub(super) const AMBIGUOUS_WORKSPACE_ERROR: &str = "workspace-ambiguous";
+
+/// Order the preparation-relevant attempts of one task and report how the
+/// latest one ended. Sequenced records (written since the sequence was
+/// introduced) order exactly by insertion and always after sequence-less
+/// legacy ones. Legacy records order by second-granular `ended_at` with the
+/// attempt directory's modification time — written as the attempt's own
+/// artifacts land, at filesystem precision — breaking the frequent
+/// same-second ties of fast failure/recovery sequences. Only a tie surviving
+/// even that is ambiguous.
+pub(super) fn preparation_ordering(
+    manifest: &artifacts::Manifest,
+    task_id: &str,
+    dirs: &RunDirs,
+    current_attempt_dir: &Path,
+) -> PreparationOrdering {
+    let execution_evidence = |attempt: &artifacts::AttemptRecord| {
+        attempt.started_at.is_some() || attempt.cwd.is_some() || attempt.out.is_some()
+    };
+    let failed_preparation = |attempt: &artifacts::AttemptRecord| {
+        attempt.status == "failed"
+            && attempt
+                .error
+                .as_deref()
+                .is_some_and(|error| !error.starts_with(AMBIGUOUS_WORKSPACE_ERROR))
+            && !execution_evidence(attempt)
+    };
+    let Some(entry) = manifest.tasks.get(task_id) else {
+        return PreparationOrdering::NoEvidence;
+    };
+    let ordering_key = |(nonce, attempt): (&String, &artifacts::AttemptRecord)| {
+        match attempt.details.seq {
+            Some(seq) => (1u8, seq, None),
+            None => {
+                let dir = dirs.attempt_dir(task_id, nonce);
+                // The current attempt's own directory is no evidence for any
+                // journal record: it was claimed moments ago, and when a
+                // missing artifact directory lets the claim reuse an old
+                // nonce its fresh modification time would otherwise read as
+                // proof that the recorded attempt is the newest one.
+                let modified = if dir == current_attempt_dir {
+                    None
+                } else {
+                    std::fs::metadata(&dir)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                };
+                (0u8, attempt.ended_at.unwrap_or_default(), modified)
+            }
+        }
+    };
+    let relevant: Vec<(&String, &artifacts::AttemptRecord)> = entry
+        .attempts
+        .iter()
+        .filter(|(_, attempt)| attempt.ended_at.is_some())
+        .filter(|(_, attempt)| execution_evidence(attempt) || failed_preparation(attempt))
+        .collect();
+    let mut relevant = relevant.into_iter().peekable();
+    let Some(first) = relevant.next() else {
+        return PreparationOrdering::NoEvidence;
+    };
+    let max_key = ordering_key(first);
+    let mut latest = vec![first];
+    let mut max_key = max_key;
+    for item in relevant {
+        let key = ordering_key(item);
+        if key > max_key {
+            max_key = key;
+            latest.clear();
+            latest.push(item);
+        } else if key == max_key {
+            latest.push(item);
+        }
+    }
+    let failures = latest
+        .iter()
+        .filter(|(_, attempt)| failed_preparation(attempt))
+        .count();
+    if failures == latest.len() {
+        PreparationOrdering::LatestFailure
+    } else if failures == 0 {
+        PreparationOrdering::LatestExecution
+    } else {
+        PreparationOrdering::Ambiguous
+    }
+}
+
 pub(super) async fn capture(
     checkout: Option<Checkout>,
     attempt_dir: &Path,
@@ -209,46 +318,37 @@ impl RunArtifacts {
         // preparation events at all. When the latest preparation-relevant
         // attempt is such a failure, the workspace content is whatever the
         // partial preparation left behind, no matter what the files claim.
-        let execution_evidence = |attempt: &artifacts::AttemptRecord| {
-            attempt.started_at.is_some() || attempt.cwd.is_some() || attempt.out.is_some()
-        };
-        let failed_preparation = |attempt: &artifacts::AttemptRecord| {
-            attempt.status == "failed" && attempt.error.is_some() && !execution_evidence(attempt)
-        };
+        let preparation_ordering =
+            preparation_ordering(&self.manifest.snapshot(), &task.id, &self.dirs, attempt_dir);
         // Ordering: sequenced attempts (everything this version writes) are
         // exactly ordered by insertion, and always newer than sequence-less
         // ones, which belong to older versions. Among sequence-less attempts
-        // only second-granular `ended_at` exists; a same-second tie there is
-        // genuinely unordered, so it prefers the execution — wrongly trusting
-        // a workspace wastes a run on missing patches, which a repair can
-        // fix, while wrongly distrusting one resets and cleans files no
-        // backup carries (the before-reset archive does not include ignored
-        // files). A tie can no longer occur once the attempts are written by
-        // this version.
-        let ordering_key = |attempt: &artifacts::AttemptRecord| match attempt.details.seq {
-            Some(seq) => (1u8, seq, 0u8),
-            None => (
-                0u8,
-                attempt.ended_at.unwrap_or_default(),
-                u8::from(execution_evidence(attempt)),
-            ),
-        };
-        let latest_preparation_failed =
-            self.manifest
-                .snapshot()
-                .tasks
-                .get(&task.id)
-                .is_some_and(|entry| {
-                    entry
-                        .attempts
-                        .values()
-                        .filter(|attempt| attempt.ended_at.is_some())
-                        .filter(|attempt| {
-                            execution_evidence(attempt) || failed_preparation(attempt)
-                        })
-                        .max_by_key(|attempt| ordering_key(attempt))
-                        .is_some_and(failed_preparation)
-                });
+        // `ended_at` is second-granular, so ties are resolved by the attempt
+        // artifacts' modification time — real nanosecond-precision evidence,
+        // the same tiebreaker `latest_attempt_dir` already relies on. When
+        // even that cannot separate a successful execution from a failed
+        // preparation the order is genuinely unknowable: trusting could run
+        // on a subset of the mandatory patches, distrusting could wipe a
+        // healthy workspace — so the continuation is refused instead, before
+        // anything touches the checkout, and the operator decides (a rerun
+        // reinitializes deliberately).
+        let latest_preparation_failed = preparation_ordering == PreparationOrdering::LatestFailure;
+        if !fresh
+            && preparation_ordering == PreparationOrdering::Ambiguous
+            && !uncorroborated
+            && !saved.as_ref().is_some_and(|mode| mode.mode == "incomplete")
+        {
+            return Err(anyhow!(
+                "{AMBIGUOUS_WORKSPACE_ERROR}: the latest attempts of '{}' include both \
+                 a successful execution and a failed preparation inside one unorderable \
+                 second of a legacy journal. Neither trusting nor rebuilding the checkout \
+                 is safe without an operator decision — the checkout is untouched; rerun \
+                 the node to deliberately reinitialize it, or inspect {} and repair the \
+                 run directory",
+                task.id,
+                self.dirs.task_dir(&task.id).display()
+            ));
+        }
         let preparation_incomplete = uncorroborated
             || latest_preparation_failed
             || saved.as_ref().is_some_and(|mode| mode.mode == "incomplete");
@@ -484,5 +584,243 @@ pub(super) fn workspace_stderr(stderr: String, fallback: Option<&str>) -> String
         }
     } else {
         stderr
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+
+    fn record(
+        seq: Option<u64>,
+        status: &str,
+        executed: bool,
+        ended: u64,
+    ) -> artifacts::AttemptRecord {
+        artifacts::AttemptRecord {
+            status: status.into(),
+            error: (!executed).then(|| "patch-conflict applying 'x'".to_string()),
+            exit_code: None,
+            started_at: executed.then_some(ended),
+            ended_at: Some(ended),
+            cwd: executed.then(|| PathBuf::from("/tmp/nowhere")),
+            session: None,
+            out: None,
+            details: artifacts::AttemptDetails {
+                seq,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn journal(entries: Vec<(&str, artifacts::AttemptRecord)>) -> artifacts::Manifest {
+        let mut manifest = artifacts::Manifest::new(
+            "ordering-test",
+            "flow",
+            None,
+            &Default::default(),
+            &[vec!["consumer".to_string()]],
+        );
+        let entry = manifest.tasks.entry("consumer".into()).or_default();
+        for (nonce, record) in entries {
+            entry.attempts.insert(nonce.to_string(), record);
+        }
+        manifest
+    }
+
+    fn dirs_at(root: &Path) -> RunDirs {
+        RunDirs::open(root.to_path_buf())
+    }
+
+    #[test]
+    fn legacy_same_second_tie_breaks_by_artifact_mtime() {
+        let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("ordering-mtime"));
+        // The execution's artifacts land first, the failed preparation's
+        // after — exactly the v0.7.4 journal the reviewer reproduced: both
+        // records share one `ended_at` second, but the failure is really
+        // later.
+        let exec_dir = dirs_at(&dir).attempt_dir("consumer", "r0");
+        std::fs::create_dir_all(&exec_dir).unwrap();
+        std::fs::write(exec_dir.join("out.txt"), "done").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let fail_dir = dirs_at(&dir).attempt_dir("consumer", "r0-2");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        std::fs::write(fail_dir.join("err.txt"), "conflict").unwrap();
+
+        let manifest = journal(vec![
+            ("r0", record(None, "done", true, 1000)),
+            ("r0-2", record(None, "failed", false, 1000)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs_at(&dir),
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestFailure,
+            "the artifact timeline proves the failure is later despite the shared second"
+        );
+
+        // Reverse the artifact timeline and the same journal reads as a
+        // successful recovery instead.
+        let dir2 = std::env::temp_dir().join(crate::artifacts::new_run_id("ordering-mtime-rev"));
+        let fail_dir = dirs_at(&dir2).attempt_dir("consumer", "r0-2");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        std::fs::write(fail_dir.join("err.txt"), "conflict").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let exec_dir = dirs_at(&dir2).attempt_dir("consumer", "r0");
+        std::fs::create_dir_all(&exec_dir).unwrap();
+        std::fs::write(exec_dir.join("out.txt"), "done").unwrap();
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs_at(&dir2),
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestExecution,
+            "a genuinely later recovery wins the same tie"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn legacy_tie_without_any_artifact_evidence_is_ambiguous() {
+        let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("ordering-ambiguous"));
+        let manifest = journal(vec![
+            ("r0", record(None, "done", true, 1000)),
+            ("r0-2", record(None, "failed", false, 1000)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs_at(&dir),
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::Ambiguous,
+            "with neither artifact directory present nothing orders the tie"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequenced_records_order_exactly_and_after_legacy_ones() {
+        let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("ordering-seq"));
+        // Same second, failure written before the successful recovery: exact
+        // ordering, no filesystem evidence needed.
+        let manifest = journal(vec![
+            ("r0-2", record(Some(2), "failed", false, 1000)),
+            ("r0-3", record(Some(3), "done", true, 1000)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs_at(&dir),
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestExecution
+        );
+        // A sequenced record is newer than every sequence-less one, even a
+        // legacy record whose ended_at reads later.
+        let manifest = journal(vec![
+            ("r0", record(None, "failed", false, 1001)),
+            ("r1", record(Some(1), "done", true, 1000)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs_at(&dir),
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestExecution,
+            "migration invariant: post-upgrade records follow the whole legacy journal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_ambiguity_refusal_record_is_not_a_preparation_event() {
+        let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("ordering-refusal"));
+        // The refused continuation records a failed attempt of its own. If
+        // that record counted as a preparation failure it would dominate the
+        // journal as the newest sequenced entry, and the very next continue
+        // would reinitialize the checkout the refusal explicitly preserved —
+        // the operator could never inspect first. Excluded, the journal stays
+        // ambiguous and every later continue is refused again until the
+        // operator deliberately reruns or repairs the run directory.
+        let mut refused = record(Some(3), "failed", false, 1002);
+        refused.error = Some(format!(
+            "{AMBIGUOUS_WORKSPACE_ERROR}: the latest attempts of 'consumer' include both"
+        ));
+        let manifest = journal(vec![
+            ("r0", record(None, "done", true, 1000)),
+            ("r0-2", record(None, "failed", false, 1000)),
+            ("r0-3", refused),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs_at(&dir),
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::Ambiguous,
+            "the refusal itself must not resolve the ambiguity either way"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordering_matrix_basics() {
+        let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("ordering-basics"));
+        let dirs = dirs_at(&dir);
+        // No attempts at all.
+        let manifest = journal(vec![]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs,
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::NoEvidence
+        );
+        // A failure genuinely later in seconds needs no tiebreaker.
+        let manifest = journal(vec![
+            ("r0", record(None, "done", true, 1000)),
+            ("r0-2", record(None, "failed", false, 1001)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs,
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestFailure
+        );
+        // Stopped/skipped records never count as preparation events.
+        let mut stopped = record(None, "stopped", false, 1002);
+        stopped.error = Some("stopped by operator".into());
+        let manifest = journal(vec![
+            ("r0", record(None, "done", true, 1000)),
+            ("r1", stopped),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs,
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestExecution,
+            "a later stop does not reorder the last real preparation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

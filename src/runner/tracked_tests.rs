@@ -6807,6 +6807,305 @@ async fn continue_after_a_same_second_failure_and_recovery_keeps_the_prepared_wo
 }
 
 #[tokio::test]
+async fn continue_of_a_v074_same_second_failure_run_orders_legacy_attempts_by_artifact_evidence() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("legacy-same-second"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = patch_chain_run(&dir, &flow);
+
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+
+    // The reviewer's reproduction on a real v0.7.4 run: r0 completes done
+    // with both patches, the conflicted restart r0-2 dies on the mandatory
+    // patch inside the SAME second — and v0.7.4 records carry no insertion
+    // sequence, so the journal alone cannot order the two.
+    let task_dir = tr.art.dirs.task_dir("consumer");
+    let stale_provenance = std::fs::read(task_dir.join("worktree.json")).unwrap();
+    let stale_tree = std::fs::read(task_dir.join("post-deps.tree")).unwrap();
+    std::fs::write(dir.join("conflict"), "").unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let _ = tr.rerun(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Failed);
+
+    // Reconstruct the exact v0.7.4 damage: both stale corroborated records
+    // are back, the checkout carries only the first of the two mandatory
+    // patches, and the failure's artifacts are the newest timeline evidence
+    // (the rewrite keeps the genuine error text — the point is only the
+    // directory's modification time, which a fast fixture could otherwise
+    // tie inside one kernel clock tick).
+    std::fs::write(task_dir.join("worktree.json"), &stale_provenance).unwrap();
+    std::fs::write(task_dir.join("post-deps.tree"), &stale_tree).unwrap();
+    let worktree = tr.art.dirs.worktree_dir("consumer");
+    std::fs::write(
+        worktree.join("file.txt"),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    )
+    .unwrap();
+    let failed_dir = tr.art.dirs.attempt_dir("consumer", "r0-2");
+    let err = std::fs::read_to_string(failed_dir.join("err.txt")).unwrap();
+    std::fs::write(failed_dir.join("err.txt"), err).unwrap();
+
+    // Downgrade the journal to the v0.7.4 shape: no insertion sequence
+    // anywhere, and the success's and the failure's `ended_at` in one second.
+    let manifest_path = tr.art.dirs.manifest_path();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    for entry in manifest["tasks"].as_object_mut().unwrap().values_mut() {
+        for attempt in entry["attempts"].as_object_mut().unwrap().values_mut() {
+            attempt.as_object_mut().unwrap().remove("seq");
+        }
+    }
+    let consumer = manifest["tasks"]["consumer"]["attempts"]
+        .as_object()
+        .unwrap();
+    let ended = consumer["r0-2"]["ended_at"].clone();
+    manifest["tasks"]["consumer"]["attempts"]["r0"]["ended_at"] = ended;
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Simulate the upgrade: the state persists, the process restarts, and the
+    // new version adopts the legacy journal from disk.
+    let state = em.snapshot();
+    drop(em);
+    drop(tr);
+    let plan = plan(&flow).unwrap();
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan,
+        &[],
+        dir.join("run"),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    let em = Emitter::new(state);
+
+    // The artifact timeline proves the failure is genuinely later than the
+    // success, so the continue must re-attempt preparation — and fail on the
+    // still-unresolved conflict — instead of trusting the stale corroborated
+    // records and completing with a subset of the mandatory patches. Before
+    // the fix the legacy tie preferred the older success and the continue
+    // completed done with only the first patch applied.
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued")
+    };
+    let _ = tr.continue_claimed(&em, claim, prior).await;
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Failed,
+        "the legacy same-second tie must resolve toward the genuinely later          failure — before the fix this continuation completed done in the          partially patched checkout: {}",
+        node.stderr
+    );
+    assert!(
+        tr.art.manifest.snapshot().tasks["consumer"]
+            .attempts
+            .values()
+            .any(|a| a
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("patch-conflict"))),
+        "the failure is the re-attempted patch application"
+    );
+
+    // Once upstream is repaired, the reinitialized continuation carries both
+    // mandatory patches inside the isolated worktree again.
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued again")
+    };
+    tr.continue_claimed(&em, claim, prior).await.ok();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "both mandatory patches are applied after recovery: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn continue_of_an_unorderable_v074_journal_is_refused_without_touching_the_checkout() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("legacy-unorderable"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = patch_chain_run(&dir, &flow);
+
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+
+    // Same v0.7.4 shape as the ordering test — same-second success and
+    // preparation failure — except this time the artifact timeline cannot
+    // separate them either: fast scripted failure/recovery sequences land
+    // inside one kernel clock tick, so both attempt directories share one
+    // modification time (simulated by stamping both to one instant). No
+    // reliable metadata can order the journal at all.
+    let task_dir = tr.art.dirs.task_dir("consumer");
+    let stale_provenance = std::fs::read(task_dir.join("worktree.json")).unwrap();
+    let stale_tree = std::fs::read(task_dir.join("post-deps.tree")).unwrap();
+    std::fs::write(dir.join("conflict"), "").unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let _ = tr.rerun(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Failed);
+    std::fs::write(task_dir.join("worktree.json"), &stale_provenance).unwrap();
+    std::fs::write(task_dir.join("post-deps.tree"), &stale_tree).unwrap();
+    let worktree = tr.art.dirs.worktree_dir("consumer");
+    std::fs::write(
+        worktree.join("file.txt"),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    )
+    .unwrap();
+    for nonce in ["r0", "r0-2"] {
+        let status = std::process::Command::new("touch")
+            .args([
+                "-d",
+                "@1600000000.5",
+                &tr.art.dirs.attempt_dir("consumer", nonce).to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "touch the attempt dirs to one instant");
+    }
+    let manifest_path = tr.art.dirs.manifest_path();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    for entry in manifest["tasks"].as_object_mut().unwrap().values_mut() {
+        for attempt in entry["attempts"].as_object_mut().unwrap().values_mut() {
+            attempt.as_object_mut().unwrap().remove("seq");
+        }
+    }
+    let consumer = manifest["tasks"]["consumer"]["attempts"]
+        .as_object()
+        .unwrap();
+    let ended = consumer["r0-2"]["ended_at"].clone();
+    manifest["tasks"]["consumer"]["attempts"]["r0"]["ended_at"] = ended;
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let state = em.snapshot();
+    drop(em);
+    drop(tr);
+    let plan = plan(&flow).unwrap();
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan,
+        &[],
+        dir.join("run"),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    let em = Emitter::new(state);
+
+    // Genuinely unordered evidence: the continuation is refused BEFORE the
+    // workspace layer touches anything — trusting could run on a subset of
+    // the mandatory patches, rebuilding could wipe a healthy workspace.
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued")
+    };
+    let _ = tr.continue_claimed(&em, claim, prior).await;
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Failed);
+    assert!(
+        tr.art.manifest.snapshot().tasks["consumer"]
+            .attempts
+            .values()
+            .any(|a| a
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("workspace-ambiguous"))),
+        "the refusal names the ambiguity: {:?}",
+        tr.art.manifest.snapshot().tasks["consumer"]
+            .attempts
+            .values()
+            .filter_map(|a| a.error.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("file.txt")).unwrap(),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+        "the checkout is preserved exactly as the refusal found it"
+    );
+
+    // The refusal must not poison the journal: its own failed-attempt record
+    // never started preparing, so a repeated continue is refused again rather
+    // than reinitializing the checkout the first refusal preserved.
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued again")
+    };
+    let _ = tr.continue_claimed(&em, claim, prior).await;
+    let snap = tr.art.manifest.snapshot();
+    let refusals = snap.tasks["consumer"]
+        .attempts
+        .values()
+        .filter(|a| {
+            a.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("workspace-ambiguous"))
+        })
+        .count();
+    assert_eq!(refusals, 2, "the second continue is refused again");
+    assert_eq!(
+        snap.tasks["consumer"]
+            .attempts
+            .values()
+            .filter(|a| a
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("patch-conflict")))
+            .count(),
+        1,
+        "the only patch-conflict record is the original v0.7.4 failure — no          reinitialization ever ran while the journal stayed ambiguous"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("file.txt")).unwrap(),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+        "the checkout is still preserved after the repeated refusal"
+    );
+
+    // The documented escape: the operator repairs upstream and deliberately
+    // reruns, reinitializing the workspace on purpose.
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    tr.rerun(&em, "consumer").await.unwrap();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "the deliberate rerun reinitializes with both mandatory patches: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn autonomous_iteration_chains_worktree_delta_patches_without_conflicts() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-worktree"));
     std::fs::create_dir_all(&dir).unwrap();

@@ -330,6 +330,49 @@ warning), `cargo test --locked` 487 lib + 8/9 ACP + 17 CLI, all 12 web
 suites (184 store cases — no web changes this round), `node --check`,
 `git diff --check`.
 
+Iteration v8 (round-7 finding) — fixed, one commit pending on top of the v7
+commit:
+
+- HIGH legacy same-second misordering (`src/runner/paths.rs`): in a real
+  v0.7.4 journal without sequence numbers, the tie of a successful r0 and a
+  same-second failed preparation r0-2 preferred the older success, so the
+  post-upgrade continue trusted the stale corroborated records and completed
+  `done` with only the first of the two mandatory patches. The ordering is
+  now extracted into the unit-testable `preparation_ordering` and resolves
+  legacy ties by the attempt artifact directory's modification time — real
+  nanosecond-precision evidence that lands as the attempt writes its own
+  artifacts (v0.7.4 already used the same per-attempt directory layout and
+  `latest_attempt_dir` already tie-breaks this way). The realistic
+  failure-after-success timeline therefore re-attempts preparation instead
+  of trusting stale records.
+- Genuinely unorderable journals (success and failure tied even at
+  filesystem precision — one kernel clock tick) are now REFUSED before the
+  workspace layer touches anything: trusting could run on a subset of the
+  mandatory patches, rebuilding could wipe a healthy workspace — the operator
+  decides (deliberate rerun reinitializes; the documented escape is verified
+  in the test). The refusal error carries the stable `workspace-ambiguous`
+  prefix and is excluded from preparation relevance, so the refusal's own
+  failed-attempt record cannot poison the journal — repeated continues are
+  refused again rather than silently reinitializing the preserved checkout.
+  The current attempt's just-claimed directory is never accepted as evidence
+  for a journal record (marginal nonce-reuse pollution when artifact
+  directories were manually deleted).
+- Regressions: `continue_of_a_v074_same_second_failure_run_orders_legacy_attempts_by_artifact_evidence`
+  reproduces the reviewer's exact scenario — real patch chain, journal
+  downgraded to v0.7.4 shape (seqs stripped, `ended_at` aligned), stale
+  corroborated records reconstructed, process restart simulated by re-adopting
+  the run directory — verified to FAIL on pre-fix code (`left: Done` in the
+  partially patched checkout). `continue_of_an_unorderable_v074_journal_is_refused_without_touching_the_checkout`
+  forces the filesystem-precision tie with `touch` and verifies refusal,
+  checkout preservation byte-for-byte, refusal stability across repeated
+  continues, and the deliberate-rerun escape. Five unit tests in
+  `paths::ordering_tests` cover the ordering matrix including the refusal
+  exclusion and the migration invariant.
+
+Gates: fmt, clippy green (only the pre-existing tower-http manifest
+warning), `cargo test --locked` 494 lib + 8/9 ACP + 17 CLI, all 12 web
+suites (no web changes this round), `node --check`, `git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent
