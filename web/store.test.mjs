@@ -396,6 +396,27 @@ eq('pending orchestration actions are urgent', urgent(), 1);
 
 {
   reset();
+  set({
+    runId: 'run-old',
+    snap: { rev: 1, nodes: { a: { id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'old-d1' } }, pending_actions: [] },
+  });
+  const originalFetch = globalThis.fetch;
+  let resolveDetail;
+  globalThis.fetch = () => new Promise((resolve) => { resolveDetail = resolve; });
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    set({ runId: 'run-new', snap: null, details: {} });
+    resolveDetail(new Response(JSON.stringify({ node: 'a', rev: 1, detail_epoch: 0, detail_version: 'old-d1', reset: true, turn_count: 1, output_len: 3, stderr_len: 0, turns: [{ role: 'agent', text: 'stale', ts: 1 }], output: 'old', stderr: '', messages: [] })));
+    await flush();
+    eq('a detail response from a run switched away is discarded', [Object.keys(S.details).length, S.runId], [0, 'run-new']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
   const compact = (version, extra = {}) => ({ v: 1, rev: version === 'd1' ? 1 : 2, run_id: 'run-detail', nodes: { a: {
     id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: version,
     turns_count: 2, output_len: version === 'd1' ? 6 : 8, stderr_len: 3, ...extra,

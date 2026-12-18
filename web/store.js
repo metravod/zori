@@ -235,6 +235,8 @@ function compactNodeFor(runId, nodeId) {
 async function loadNodeDetail(runId, nodeId) {
   const { rev: compactRev, node: compact } = compactFor(runId, nodeId);
   const version = compact?.detail_version;
+  const mainOrigin = S.runId === runId, chatOrigin = S.chat === runId;
+  const mainGeneration = openGeneration, chatGen = chatGeneration;
   if (!version) return;
   const key = detailKey(runId, nodeId), existing = S.details?.[key];
   if (existing?.detail_version === version || detailInflight.get(key) === version) return;
@@ -256,6 +258,14 @@ async function loadNodeDetail(runId, nodeId) {
     if (detailInflight.get(key) !== version) return;
     detailInflight.delete(key);
     detailFailed.delete(`${key}\0${version}`);
+    // Detail responses are keyed by run, so they cannot render into another
+    // run; still drop responses whose owner was switched away and back while
+    // the request was in flight. Otherwise a stale large payload would be
+    // reintroduced into the freshly cleared overlay cache (and could be older
+    // than the compact frame of the reopened run).
+    const ownerCurrent = (mainOrigin && mainGeneration === openGeneration && S.runId === runId)
+      || (chatOrigin && chatGen === chatGeneration && S.chat === runId);
+    if (!ownerCurrent) return;
     const merged = mergeDetailResponse(S.details?.[key], r);
     set({ details: { ...S.details, [key]: merged } });
     const current = compactNodeFor(runId, nodeId);

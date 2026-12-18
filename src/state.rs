@@ -1670,8 +1670,8 @@ impl Emitter {
     }
 
     /// Mutate the state under the lock, stamp `updated_at`, recompute the run
-    /// status, then broadcast the fresh snapshot. The closure runs while the
-    /// lock is held, so keep it cheap.
+    /// status, then publish a lightweight revision notice. The closure runs
+    /// while the lock is held, so keep it cheap.
     pub fn mutate<F: FnOnce(&mut RunState) -> T, T>(&self, f: F) -> T {
         let mut st = self.inner.state.lock().unwrap();
         let semantic_before = semantic_signature(&st);

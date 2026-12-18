@@ -102,12 +102,13 @@ pub(super) async fn events(
     let token_active =
         move || agent_digest.is_none_or(|digest| token_store.is_digest_active(&digest));
 
-    // Fold the broadcast (tokio) into a `futures::Stream` (axum SSE). The
-    // channel carries whole snapshots, so each frame is self-contained: the
-    // browser re-renders from the latest it holds. A lagged receiver refetches
-    // via GET and simply misses a frame; Closed ends the stream. Agent bearer
-    // credentials are re-checked while the stream is open: revocation must not
-    // leave a pre-revocation connection streaming fresh run data forever.
+    // Fold lightweight revision notices (tokio) into a `futures::Stream`
+    // (axum SSE) of legacy full-state frames. Each frame is self-contained;
+    // notices queued during serialization are drained so the CLI receives the
+    // latest state rather than every intermediate revision. Closed ends the
+    // stream. Agent bearer credentials are re-checked while the stream is
+    // open: revocation must not leave a pre-revocation connection streaming
+    // fresh run data forever.
     let shutdown = state.shutdown.clone();
     let stream = async_stream::stream! {
         if token_active() {
