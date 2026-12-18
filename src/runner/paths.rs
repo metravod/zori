@@ -199,8 +199,54 @@ impl RunArtifacts {
         // archived by the reset's preserve-before-reset backup.
         let uncorroborated = saved.as_ref().is_some_and(|mode| mode.mode == "worktree")
             && !task_dir.join("post-deps.tree").exists();
-        let preparation_incomplete =
-            uncorroborated || saved.as_ref().is_some_and(|mode| mode.mode == "incomplete");
+        // File corroboration only proves some preparation completed *once*.
+        // What matters is the latest one: a v0.7.4 restart that died to a
+        // patch conflict reset the checkout and then left both stale records
+        // (written at allocation time, plus the earlier success's tree) — yet
+        // it did record the failed attempt itself. Preparation failures are
+        // exactly the failed attempts that never started executing; stops and
+        // skips never touched the workspace, so they do not count as
+        // preparation events at all. When the latest preparation-relevant
+        // attempt is such a failure, the workspace content is whatever the
+        // partial preparation left behind, no matter what the files claim.
+        let execution_evidence = |attempt: &artifacts::AttemptRecord| {
+            attempt.started_at.is_some() || attempt.cwd.is_some() || attempt.out.is_some()
+        };
+        let failed_preparation = |attempt: &artifacts::AttemptRecord| {
+            attempt.status == "failed" && attempt.error.is_some() && !execution_evidence(attempt)
+        };
+        let latest_preparation_failed =
+            self.manifest
+                .snapshot()
+                .tasks
+                .get(&task.id)
+                .is_some_and(|entry| {
+                    let mut latest_end = 0u64;
+                    let mut failed = false;
+                    for attempt in entry
+                        .attempts
+                        .values()
+                        .filter(|attempt| attempt.ended_at.is_some())
+                        .filter(|attempt| {
+                            execution_evidence(attempt) || failed_preparation(attempt)
+                        })
+                    {
+                        let end = attempt.ended_at.unwrap_or_default();
+                        if end > latest_end {
+                            latest_end = end;
+                            failed = failed_preparation(attempt);
+                        } else if end == latest_end {
+                            // Same-second ordering is unknowable; distrust wins,
+                            // because a reinitialization only ever discards a
+                            // workspace whose preparation is in doubt.
+                            failed = failed || failed_preparation(attempt);
+                        }
+                    }
+                    failed
+                });
+        let preparation_incomplete = uncorroborated
+            || latest_preparation_failed
+            || saved.as_ref().is_some_and(|mode| mode.mode == "incomplete");
         let had_prior_workspace = !preparation_incomplete
             && (saved.is_some()
                 || (!fresh

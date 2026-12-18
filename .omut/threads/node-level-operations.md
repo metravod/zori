@@ -256,6 +256,46 @@ warning), `cargo test --locked` 485 lib + 8/9 ACP + 17 CLI, all 12 web
 suites (184 store cases — no web changes this round), `node --check`,
 `git diff --check`.
 
+
+Iteration v6 (round-5 finding) — fixed, one commit pending on top of the v5
+commit:
+
+- HIGH legacy migration (`src/runner/paths.rs`): file corroboration only ever
+  proves a preparation completed *once*. The reviewer reproduced the hole in
+  a real v0.7.4 run: successful consumer (both patches) → conflicting restart
+  → v0.7.4 left the allocation-time `worktree.json` AND the earlier success's
+  `post-deps.tree` in place, mutually consistent yet false — v5 trusted them
+  and completed the continue with only the first mandatory patch. The trust
+  decision now disqualifies the records whenever the latest
+  preparation-relevant manifest attempt is a recorded preparation failure.
+  Discriminator, verified against every recording path in `run.rs`:
+  preparation failures are exactly the attempts with `status: "failed"`, an
+  error, and no execution evidence (`started_at`/`cwd`/`out` all None);
+  stopped-before-spawn records carry `cwd` and a `stopped` status,
+  driver/spawn errors carry both `started_at` and `cwd`, and skips/stops
+  never touch the workspace at all. Ordering is by `ended_at` (nonce keys
+  are not chronological); same-second ties break toward distrust.
+- Regression `continue_of_a_v074_run_rebuilds_the_workspace_when_the_last_preparation_failed`
+  — verified to FAIL on pre-fix code: real conflicted restart (the manifest's
+  failure record is genuine, written identically in every version) with the
+  healthy provenance/tree restored byte-for-byte to simulate the v0.7.4
+  leftover; the continue re-attempts preparation and fails on the unresolved
+  conflict instead of completing in the partially patched checkout, and
+  after the upstream repair recovers with both mandatory patches. The shared
+  `patch_chain_fixture` tail script gained an inactive-by-default conflict
+  gate for this. The test also exercises the same-second tie-break: the
+  success and the failure land in one second in the fixture.
+- Trade-off documented for the reviewer: a preparation that failed *before*
+  the destructive reset (e.g. a transient probe error) also disqualifies the
+  workspace, since the manifest cannot distinguish where preparation died —
+  the conservative reinitialization archives prior content in the reset's
+  before-reset backup rather than risking execution on partial patches.
+
+Gates: fmt, clippy green (only the pre-existing tower-http manifest
+warning), `cargo test --locked` 486 lib + 8/9 ACP + 17 CLI, all 12 web
+suites (184 store cases — no web changes this round), `node --check`,
+`git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent

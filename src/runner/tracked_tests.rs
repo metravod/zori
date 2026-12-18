@@ -6383,11 +6383,19 @@ printf 'head done\\n'
     let tail_script = dir.join("tail.sh");
     std::fs::write(
         &tail_script,
-        "#!/bin/sh
+        format!(
+            "#!/bin/sh
 cat >/dev/null
-printf 'TAIL-EDIT\\n' >> file.txt
+if test -f '{}'; then
+    {{ printf 'TAIL-CONFLICT\\n'; tail -n +2 file.txt; }} > file.txt.new
+    mv file.txt.new file.txt
+else
+    printf 'TAIL-EDIT\\n' >> file.txt
+fi
 printf 'tail done\\n'
 ",
+            dir.join("conflict").display()
+        ),
     )
     .unwrap();
     let consumer_script = dir.join("consumer.sh");
@@ -6611,6 +6619,112 @@ async fn interrupted_repreparation_stamps_incomplete_before_touching_the_checkou
     assert!(
         node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
         "the recovered continuation carries both mandatory patches: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn continue_of_a_v074_run_rebuilds_the_workspace_when_the_last_preparation_failed() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("legacy-stale-tree"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = patch_chain_run(&dir, &flow);
+
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+
+    // Capture the healthy provenance exactly as v0.7.4 would have left it:
+    // written at allocation time, corroborated by the post-dependency tree of
+    // the successful preparation.
+    let task_dir = tr.art.dirs.task_dir("consumer");
+    let stale_provenance = std::fs::read(task_dir.join("worktree.json")).unwrap();
+    let stale_tree = std::fs::read(task_dir.join("post-deps.tree")).unwrap();
+
+    // The upstream correction starts conflicting, and the consumer's restart
+    // dies on the mandatory patch — in v0.7.4 this left BOTH stale records
+    // behind, because nothing rewrote or removed them on the failure path.
+    std::fs::write(dir.join("conflict"), "").unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let _ = tr.rerun(&em, "consumer").await;
+    assert_eq!(
+        em.snapshot().nodes["consumer"].status,
+        TaskStatus::Failed,
+        "the restart fails on the mandatory patch conflict"
+    );
+
+    // Reconstruct the exact v0.7.4 damage on disk: the current version's
+    // negative record and cleanup are undone, the stale allocation-time
+    // provenance and the stale tree are back, and the checkout carries only
+    // the first of the two mandatory patches. The manifest's record of the
+    // failed preparation is genuine — it is written the same way in every
+    // version, and it is the only truthful evidence left.
+    std::fs::write(task_dir.join("worktree.json"), &stale_provenance).unwrap();
+    std::fs::write(task_dir.join("post-deps.tree"), &stale_tree).unwrap();
+    let worktree = tr.art.dirs.worktree_dir("consumer");
+    std::fs::write(
+        worktree.join("file.txt"),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    )
+    .unwrap();
+
+    // The continue must re-attempt preparation — failing again on the
+    // unresolved conflict — instead of trusting the stale corroborated
+    // records and completing with a subset of the mandatory patches.
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued")
+    };
+    let _ = tr.continue_claimed(&em, claim, prior).await;
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Failed,
+        "the recorded failure of the latest preparation must disqualify the \
+         stale records — before the fix this continuation completed done in \
+         the partially patched checkout: {}",
+        node.stderr
+    );
+    assert!(
+        tr.art.manifest.snapshot().tasks["consumer"]
+            .attempts
+            .values()
+            .any(|a| a
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("patch-conflict"))),
+        "the failure is the re-attempted patch application"
+    );
+
+    // Once upstream is repaired, the reinitialized continuation carries both
+    // mandatory patches inside the isolated worktree again.
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued again")
+    };
+    tr.continue_claimed(&em, claim, prior).await.ok();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "both mandatory patches are applied after recovery: {}",
+        node.output
+    );
+    let worktree = tr.art.dirs.worktree_dir("consumer").canonicalize().unwrap();
+    assert_eq!(
+        node.output.lines().next().unwrap_or_default(),
+        worktree.to_string_lossy(),
+        "the recovered continuation executes inside the isolated worktree: {}",
         node.output
     );
     let _ = std::process::Command::new("git")
