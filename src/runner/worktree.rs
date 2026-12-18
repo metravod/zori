@@ -262,6 +262,22 @@ pub(super) fn record_legacy(dir: &Path, mode: &str, fallback: Option<&str>) -> R
     .write(dir)
 }
 
+/// Stamp the workspace as never-fully-prepared. Unlike a missing record —
+/// which legacy pre-workspace runs also produce — this is positive evidence
+/// that the latest preparation attempt failed, so historical successful
+/// attempts must not reactivate the original-cwd legacy resume.
+pub(super) fn record_incomplete(dir: &Path) -> Result<()> {
+    Provenance {
+        mode: "incomplete",
+        repo_root: None,
+        base_commit: None,
+        branch: None,
+        path: None,
+        fallback: None,
+    }
+    .write(dir)
+}
+
 #[derive(Deserialize)]
 pub(super) struct SavedMode {
     pub mode: String,

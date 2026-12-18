@@ -4280,6 +4280,124 @@ esac
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn compare_retry_prompts_keep_operator_answers_in_chronological_order() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("compare-ask-order"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Two questions in two different attempts: the first answer's human turn
+    // is erased by the compare transcript reset, the second one is still
+    // visible when the next retry rebuilds its prompt. The rebuilt context
+    // must keep the chronological order — the first answer is what the
+    // second one corrects, so it has to come first.
+    let script = dir.join("askcli.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+count_file='{0}/count'
+n=$(cat \"$count_file\" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo \"$n\" > \"$count_file\"
+cat > \"{0}/prompt-$n.txt\"
+case \"$n\" in
+  1) printf 'ASK: which format?\\n'; exit 0 ;;
+  3) printf 'ASK: really, which format?\\n'; exit 0 ;;
+  *) printf 'failing attempt %s\\n' \"$n\"; exit 1 ;;
+esac
+",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "askcli".to_string(),
+        crate::config::HarnessOverride {
+            transcript_chat: Some(true),
+            command: Some(vec!["sh".into(), script.display().to_string()]),
+            prompt_via: Some(PromptVia::Stdin),
+            ..Default::default()
+        },
+    );
+    let mut compare = echo_task("compare", &["a", "b"]);
+    compare.harness = "askcli".into();
+    compare.in_field = "compare these".into();
+    compare.view = Some("compare".into());
+    let flow = Flow {
+        orchestration: None,
+        skills: vec![],
+        skills_dirs: vec![],
+        team_context: None,
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(2),
+            nudges: Some(0),
+            ask: Some(true),
+            ..Default::default()
+        }),
+        name: "compare-ask-order".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(10),
+        permission_mode: None,
+        max_parallel: Some(1),
+        tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let worker = tokio::spawn({
+        let tr = tr.clone();
+        let em = em.clone();
+        async move { tr.run_all(&em).await }
+    });
+    for (index, answer) in [
+        (1usize, "use CSV"),
+        (2usize, "actually JSON, never mind CSV"),
+    ] {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let s = em.snapshot();
+                if s.nodes["compare"].status == TaskStatus::Waiting
+                    && s.nodes["compare"].questions.len() == index
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("compare parks on each question");
+        tr.answer_question(&em, "compare", Some(index), answer, None)
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("drive settles")
+        .unwrap();
+
+    assert_eq!(
+        em.snapshot().nodes["compare"].status,
+        TaskStatus::Failed,
+        "the failing script exhausts both retries"
+    );
+    // Invocation 5 is the final fresh retry. Its prompt must mention both
+    // answers — the first reconstructed from the surviving question record,
+    // the second still present as a human turn — in the order the operator
+    // gave them, so the newer correction wins.
+    let last = std::fs::read_to_string(dir.join("prompt-5.txt"))
+        .expect("the final retry rendered a fresh prompt");
+    let first = last.find("use CSV");
+    let second = last.find("actually JSON, never mind CSV");
+    assert!(
+        first.is_some() && second.is_some(),
+        "both answers survive the transcript resets: {last}"
+    );
+    assert!(
+        first.unwrap() < second.unwrap(),
+        "the first answer must precede the correction that explicitly overrides it: {last}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf {
     let blind = crate::derby::blinding("sup-1", "derby", &["a".into(), "b".into()]);
     let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
@@ -4536,6 +4654,22 @@ async fn frozen_derby_dossier_currency_tracks_participants_and_judge_settings() 
     assert!(
         !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &tampered, &task),
         "a rerun participant's new output invalidates the freeze"
+    );
+
+    // Even a rerun whose visible output and diff are byte-identical moves the
+    // objective evidence: the check runs inside the arm worktree, where
+    // ignored files invisible to the patch still change its verdict. Any new
+    // attempt therefore invalidates the freeze on its own.
+    let mut reattempted = snap.clone();
+    let span = reattempted.nodes["a"]
+        .attempts
+        .last()
+        .cloned()
+        .expect("the arm ran at least once");
+    reattempted.nodes.get_mut("a").unwrap().attempts.push(span);
+    assert!(
+        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &reattempted, &task),
+        "a new participant attempt invalidates the freeze even with identical output"
     );
 
     // Judge settings are part of the freeze too: rubric sentences and the
@@ -5891,9 +6025,15 @@ tasks:
         node.stderr
     );
     let task_dir = tr.art.dirs.task_dir("consumer");
-    assert!(
-        !task_dir.join("worktree.json").exists(),
-        "an allocation record must not survive incomplete preparation"
+    let provenance: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(task_dir.join("worktree.json"))
+            .expect("incomplete preparation leaves a negative record, not a missing one"),
+    )
+    .unwrap();
+    assert_eq!(
+        provenance["mode"].as_str(),
+        Some("incomplete"),
+        "the record must say the workspace was never prepared, so historical attempts cannot reactivate a legacy cwd resume"
     );
     assert!(
         !task_dir.join("post-deps.tree").exists(),
@@ -5952,6 +6092,239 @@ l10
     assert!(
         task_dir.join("worktree.json").exists() && task_dir.join("post-deps.tree").exists(),
         "successful preparation records the provenance again"
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn restart_patch_conflict_after_a_successful_run_never_falls_back_to_the_original_cwd() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("patch-conflict-restart"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        dir.join("file.txt"),
+        "l1
+l2
+l3
+l4
+l5
+l6
+l7
+l8
+l9
+l10
+",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "file.txt"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Zori Test",
+            "-c",
+            "user.email=zori-test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let head_script = dir.join("head.sh");
+    std::fs::write(
+        &head_script,
+        "#!/bin/sh
+cat >/dev/null
+{ printf 'HEAD-EDIT\n'; tail -n +2 file.txt; } > file.txt.new
+mv file.txt.new file.txt
+printf 'head done\n'
+",
+    )
+    .unwrap();
+    let tail_script = dir.join("tail.sh");
+    std::fs::write(
+        &tail_script,
+        format!(
+            "#!/bin/sh
+cat >/dev/null
+if test -f '{}'; then
+    {{ printf 'TAIL-CONFLICT\n'; tail -n +2 file.txt; }} > file.txt.new
+    mv file.txt.new file.txt
+else
+    printf 'TAIL-EDIT\n' >> file.txt
+fi
+printf 'tail done\n'
+",
+            dir.join("conflict").display()
+        ),
+    )
+    .unwrap();
+    let consumer_script = dir.join("consumer.sh");
+    std::fs::write(
+        &consumer_script,
+        "#!/bin/sh
+cat >/dev/null
+pwd
+printf '%s
+' '--file--'
+cat file.txt
+",
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"
+name: patch-conflict-restart
+cwd: {cwd}
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 10
+harnesses:
+  headcli:
+    command: [sh, "{head}"]
+    prompt_via: stdin
+  tailcli:
+    command: [sh, "{tail}"]
+    prompt_via: stdin
+  consumercli:
+    command: [sh, "{consumer}"]
+    prompt_via: stdin
+tasks:
+  - {{id: head, harness: headcli, cwd: {cwd}, in: rewrite head}}
+  - {{id: tail, harness: tailcli, cwd: {cwd}, in: rewrite tail}}
+  - {{id: consumer, harness: consumercli, cwd: {cwd}, in: inspect, depends_on: [head, tail]}}
+"#,
+        cwd = dir.display(),
+        head = head_script.display(),
+        tail = tail_script.display(),
+        consumer = consumer_script.display(),
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let plan = plan(&flow).unwrap();
+    let out_dir = dir.join("run");
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan.clone(),
+        &[],
+        out_dir.clone(),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    let state = RunState::new(
+        "conflict-restart".into(),
+        flow.name.clone(),
+        "conflict-restart.yml".into(),
+        Some(out_dir.clone()),
+        plan.levels.clone(),
+        &flow
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.harness.clone(),
+                    t.model.clone(),
+                    t.optional,
+                    t.depends_on.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let em = Emitter::new(state);
+
+    // A fully successful first pass: the consumer prepares a worktree, carries
+    // both patches and records started attempts in the manifest.
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+    assert!(
+        em.snapshot().nodes["consumer"].output.contains("TAIL-EDIT"),
+        "fixture sanity: the clean first pass applies both patches"
+    );
+
+    // The upstream correction now conflicts. The restart's re-initialization
+    // resets the consumer worktree and dies on the mandatory patch.
+    std::fs::write(dir.join("conflict"), "").unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    assert_eq!(em.snapshot().nodes["tail"].status, TaskStatus::Done);
+    let _ = tr.rerun(&em, "consumer").await;
+    assert_eq!(
+        em.snapshot().nodes["consumer"].status,
+        TaskStatus::Failed,
+        "the restart fails on the mandatory patch conflict"
+    );
+
+    // The continue must re-attempt preparation — and fail again on the same
+    // conflict — instead of reading the historical successful attempts as a
+    // legacy workspace and completing inside the operator's repository.
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued")
+    };
+    let _ = tr.continue_claimed(&em, claim, prior).await;
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Failed,
+        "the unresolved conflict must fail preparation again, never complete in the original cwd: {}",
+        node.stderr
+    );
+    let conflicted = tr.art.manifest.snapshot().tasks["consumer"]
+        .attempts
+        .values()
+        .any(|a| {
+            a.error
+                .as_deref()
+                .is_some_and(|e| e.contains("patch-conflict"))
+        });
+    assert!(
+        conflicted,
+        "the failure is the re-attempted patch application"
+    );
+    // Before the fix this continuation completed `done` in the operator's
+    // repository: the historical successful attempts masked the failed
+    // re-preparation and reactivated the legacy original-cwd resume.
+
+    // Once upstream is repaired, the reinitialized continuation really carries
+    // both patches inside an isolated worktree.
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(&em, "consumer")
+            .expect("failed node can be continued again")
+    };
+    tr.continue_claimed(&em, claim, prior).await.ok();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    let worktree = tr.art.dirs.worktree_dir("consumer").canonicalize().unwrap();
+    assert_eq!(
+        node.output.lines().next().unwrap_or_default(),
+        worktree.to_string_lossy(),
+        "the recovered continuation executes inside the isolated worktree: {}",
+        node.output
+    );
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "both mandatory patches are applied after recovery: {}",
+        node.output
     );
     let _ = std::process::Command::new("git")
         .args(["worktree", "prune", "--expire", "now"])

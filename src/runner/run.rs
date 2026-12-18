@@ -1774,16 +1774,25 @@ impl TrackedRun {
         // Reconstruct those exchanges; unanswered-before clarifications that
         // only ever lived in the transcript are unrecoverable by design, but
         // an explicit question/answer pair must never be silently dropped.
+        // The reconstructed entries belong BEFORE the surviving turn entries:
+        // their human turns were erased by a reset, so every one of them
+        // predates the last reset, while every surviving human turn postdates
+        // it — and `questions` itself is ordered chronologically. Appending
+        // them after the turns would let an outdated answer override its own
+        // correction in the rebuilt prompt.
+        let mut reconstructed = Vec::new();
         for q in answered {
             let answer = q.answer.as_deref().expect("filtered answered").trim();
             if answer.is_empty() {
                 continue;
             }
-            entries.push(format!(
+            reconstructed.push(format!(
                 "Earlier the task asked:\n{}\n\nThe operator answered:\n{answer}",
                 q.text
             ));
         }
+        reconstructed.append(&mut entries);
+        entries = reconstructed;
         (!entries.is_empty()).then(|| format!(
             "# Operator clarifications from the interrupted attempt\n\
              Treat these operator statements as authoritative corrections and incorporate them into the fresh attempt.\n\n{}",

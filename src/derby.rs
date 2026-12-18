@@ -1805,8 +1805,13 @@ pub(crate) async fn prepare_dossier(
 }
 
 /// Hash the exact arm evidence the dossier is built from: the cumulative
-/// patch artifact on disk plus the participant's final output in the run
-/// state. Any participant rerun regenerates at least one of the two.
+/// patch artifact on disk, the participant's final output in the run state,
+/// and how many attempts the participant has burned through. The attempt
+/// count is what catches a rerun whose visible outputs happen to be
+/// identical: the objective check runs inside the arm's worktree, where
+/// ignored files invisible to both the patch and the output still change
+/// the verdict — so any new attempt must rebuild the dossier (and re-run
+/// the check) rather than reuse the frozen one.
 pub(crate) fn evidence_fingerprint(
     run_root: &Path,
     state: &crate::state::RunState,
@@ -1819,15 +1824,15 @@ pub(crate) fn evidence_fingerprint(
             .join("tasks")
             .join(crate::artifacts::sanitize_component(dep));
         let patch = std::fs::read(dir.join("result.patch")).unwrap_or_default();
-        let output = state
-            .nodes
-            .get(dep)
-            .map(|n| n.output.as_str())
-            .unwrap_or("");
+        let node = state.nodes.get(dep);
+        let output = node.map(|n| n.output.as_str()).unwrap_or("");
+        let attempts = node.map(|n| n.attempts.len() as u64).unwrap_or(0);
         let mut hash = sha2::Sha256::new();
         hash.update(&patch);
-        hash.update(b" ");
+        hash.update([0]);
         hash.update(output.as_bytes());
+        hash.update([0]);
+        hash.update(attempts.to_le_bytes());
         out.insert(dep.clone(), format!("{:x}", hash.finalize()));
     }
     out

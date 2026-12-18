@@ -178,20 +178,29 @@ impl RunArtifacts {
         // dependency patches. When there is no prior workspace evidence, this
         // is therefore the first workspace initialization even though the
         // execution itself is a Handoff.
-        let had_prior_workspace = saved.is_some()
-            || (!fresh
-                && self
-                    .manifest
-                    .snapshot()
-                    .tasks
-                    .get(&task.id)
-                    .is_some_and(|entry| {
-                        entry.attempts.values().any(|attempt| {
-                            attempt.cwd.is_some()
-                                || attempt.started_at.is_some()
-                                || attempt.out.is_some()
-                        })
-                    }));
+        // A fully prepared workspace is the strongest evidence. Historical
+        // manifest attempts only stand in for legacy pre-provenance runs —
+        // and only when the *latest* preparation did not fail: a failed
+        // re-initialization resets the worktree before dying, so any older
+        // success it destroyed must not count as a resumable workspace. The
+        // "incomplete" stamp the rollback leaves behind is what keeps a
+        // continue from falling back into the operator's original cwd here.
+        let preparation_incomplete = saved.as_ref().is_some_and(|mode| mode.mode == "incomplete");
+        let had_prior_workspace = !preparation_incomplete
+            && (saved.is_some()
+                || (!fresh
+                    && self
+                        .manifest
+                        .snapshot()
+                        .tasks
+                        .get(&task.id)
+                        .is_some_and(|entry| {
+                            entry.attempts.values().any(|attempt| {
+                                attempt.cwd.is_some()
+                                    || attempt.started_at.is_some()
+                                    || attempt.out.is_some()
+                            })
+                        })));
         let initialize_workspace = fresh || !had_prior_workspace;
         // Steer pre-worktree runs and fallback attempts in their original cwd.
         let use_worktree = if initialize_workspace {
@@ -231,8 +240,19 @@ impl RunArtifacts {
                                         task.id
                                     );
                                 }
-                                for name in ["worktree.json", "branch", "base", "post-deps.tree"] {
+                                for name in ["branch", "base", "post-deps.tree"] {
                                     let _ = std::fs::remove_file(task_dir.join(name));
+                                }
+                                // Not a delete but a negative record: without
+                                // it the historical attempts of earlier
+                                // successful runs would read as a legacy
+                                // workspace and send the next continue into
+                                // the operator's original cwd.
+                                if let Err(e) = worktree::record_incomplete(&task_dir) {
+                                    eprintln!(
+                                        "warning: stamping incomplete workspace for '{}': {e:#}",
+                                        task.id
+                                    );
                                 }
                                 return Err(error);
                             }

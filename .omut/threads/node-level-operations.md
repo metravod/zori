@@ -169,6 +169,45 @@ Gates: fmt, clippy green (only the pre-existing tower-http manifest
 warning), `cargo test --locked` 481 lib + 8/9 ACP + 17 CLI, all 12 web
 suites, `node --check`, `git diff --check`.
 
+
+Iteration v4 (round-3 findings) — all three fixed, one commit pending on top of
+`ee74f94`:
+
+- HIGH post-conflict legacy escape (`src/runner/paths.rs`): a failed preparation
+  now records provenance with `mode: "incomplete"` rather than deleting
+  `worktree.json`. Since the record exists, `legacy_resume` (which requires the
+  absence of provenance) can no longer fire for a node that once ran in an
+  isolated worktree — the historical successful manifest attempts were the
+  trap reviewer round 3 reproduced. Regression:
+  `restart_patch_conflict_after_a_successful_run_never_falls_back_to_the_original_cwd`
+  — a successful consumer whose restart hits a fresh upstream patch conflict
+  fails preparation again on continue (never completes `done` in the operator's
+  repository) and, once upstream is repaired, recovers into a reinitialized
+  worktree carrying both patches. The v3 rollback still removes the record on
+  first-initialization conflicts, and the v3 test now asserts the incomplete
+  marker for the re-initialization path.
+- HIGH Derby re-attempt invalidation (`src/derby.rs` `evidence_fingerprint`):
+  the per-participant fingerprint now prepends the arm's attempt count. The
+  reviewer showed the check command executes inside the arm worktree, where
+  files ignored by `delta.patch` still move its verdict — so identical stdout
+  and diff do not prove identical evidence. Any new attempt stales the freeze
+  and reruns the objective check. Covered by an extension of
+  `frozen_derby_dossier_currency_tracks_participants_and_judge_settings`.
+- MEDIUM operator-answer chronology (`src/runner/run.rs` `operator_context`):
+  reconstructed answers (question/answer pairs whose human turns were erased
+  by a compare/derby transcript reset) are now inserted before the surviving
+  human turns instead of appended after them. The ordering is exact, not a
+  heuristic: a reset is the only mechanism that erases a human turn, so every
+  reconstructed answer necessarily predates every surviving turn — the newer
+  correction keeps the last word. Regression:
+  `compare_retry_prompts_keep_operator_answers_in_chronological_order` — two
+  ASKs across two retries, the final retry prompt carries "use CSV" strictly
+  before "actually JSON, never mind CSV".
+
+Gates: fmt, clippy green (only the pre-existing tower-http manifest warning),
+`cargo test --locked` 483 lib + 8/9 ACP + 17 CLI, all 12 web suites (184 store
+cases — no web changes this round), `node --check`, `git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent
