@@ -726,15 +726,12 @@ pub(super) fn launch_added_nodes(
 /// console shuts down. The action log remains visible as provenance, but no
 /// approval can resurrect work after the owning run was interrupted.
 pub(super) fn cancel_pending_actions(emitter: &Emitter, resolution: &str) {
-    let now = epoch_secs();
-    emitter.mutate(|st| {
-        for action in &mut st.pending_actions {
-            if action.is_pending() {
-                action.status = crate::state::PendingActionStatus::Cancelled;
-                action.resolved_at = Some(now);
-                action.resolution = Some(resolution.to_string());
-            }
-        }
+    emitter.mutate_if_changed(|st| {
+        crate::state::settle_pending_actions(
+            st,
+            crate::state::PendingActionStatus::Cancelled,
+            resolution,
+        ) > 0
     });
 }
 
@@ -1532,5 +1529,79 @@ mod task_edit_validation_tests {
         use_new.in_field = "read ${steps.c.dir}".into();
         let err = validate_task_edit("a", &existing, &use_new, &flow()).unwrap_err();
         assert!(err.contains("introducing a reference to 'c'"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod cancel_pending_actions_tests {
+    use super::*;
+
+    fn pending_action() -> crate::state::PendingAction {
+        crate::state::PendingAction {
+            id: "act-1".into(),
+            status: crate::state::PendingActionStatus::Pending,
+            requested_by: "a".into(),
+            reason: None,
+            created_at: 10,
+            resolved_at: None,
+            resolution: None,
+            payload: crate::state::PendingActionKind::Spawn {
+                task: Box::new(
+                    serde_yaml::from_str("id: helper\nharness: echo\nin: help\n").unwrap(),
+                ),
+                depth: 1,
+                review_round: 0,
+                held_downstream: vec![],
+            },
+        }
+    }
+
+    fn emitter() -> Emitter {
+        let mut st = RunState::new(
+            "cancel-noop".into(),
+            "cancel-noop".into(),
+            "flow.yml".into(),
+            None,
+            vec![vec!["a".into()]],
+            &[("a".into(), "echo".into(), None, false, vec![])],
+        );
+        st.created_at = 10;
+        st.updated_at = 100;
+        st.activity_at = Some(100);
+        Emitter::new(st)
+    }
+
+    #[test]
+    fn no_op_cancellation_publishes_no_revision_and_keeps_timestamps() {
+        let emitter = emitter();
+        let mut rx = emitter.subscribe();
+        cancel_pending_actions(&emitter, "run stopped");
+        let snap = emitter.snapshot();
+        assert_eq!(snap.updated_at, 100);
+        assert_eq!(snap.activity_at, Some(100));
+        assert_eq!(snap.rev, 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn pending_cancellation_still_publishes_a_real_revision() {
+        let emitter = emitter();
+        emitter.mutate(|st| st.pending_actions.push(pending_action()));
+        let before = emitter.snapshot().rev;
+        cancel_pending_actions(&emitter, "run stopped");
+        let snap = emitter.snapshot();
+        assert_eq!(snap.rev, before + 1);
+        assert_eq!(
+            snap.pending_actions[0].status,
+            crate::state::PendingActionStatus::Cancelled
+        );
+        assert_eq!(
+            snap.pending_actions[0].resolution.as_deref(),
+            Some("run stopped")
+        );
+        assert!(snap.pending_actions[0].resolved_at.is_some());
     }
 }

@@ -28,7 +28,7 @@ export function Runs({ s, onOpenRun = openRun, onNewCanvas = newCanvas }) {
       ${runs.map((r) => html`
       <div class=${'row' + (r.run_id === s.runId ? ' cur' : '')} onClick=${() => onOpenRun(r.run_id)}>
         <div class="row-t"><${Dot} st=${runSt(r.status)} /> ${r.flow_name}</div>
-        <div class="row-s">${r.status} · ${r.nodes} nodes · ${ago(r.updated_at)}</div>
+        <div class="row-s">${r.status} · ${r.nodes} nodes · ${ago(r.activity_at ?? r.updated_at)}</div>
       </div>`)}
       ${!runs.length && html`<div class="empty">no runs yet</div>`}</div>`;
 }

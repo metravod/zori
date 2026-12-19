@@ -357,7 +357,7 @@ fn interrupt_runs(state: &AppState) {
 /// worker cannot keep the server alive forever: after the deadline every
 /// still-nonterminal node is settled as interrupted so the reload path never
 /// sees a zombie `Running`/`Waiting`/`Pending` status from a graceful stop.
-async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
+pub(super) async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
     // Shutdown owns the registry: once the HTTP boundary is closed no lookup
     // may resurrect a clone, and dropping these last emitters is what lets the
     // persistence writers close their broadcast receivers and release the
@@ -380,27 +380,23 @@ async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
     let now = epoch_secs();
     for (emitter, _) in &runs {
         super::control::cancel_pending_actions(emitter, "run interrupted by shutdown");
-        if emitter
-            .snapshot()
-            .nodes
-            .values()
-            .any(|n| !n.status.is_terminal())
-        {
-            emitter.mutate(|st| {
-                for n in st.nodes.values_mut() {
-                    if n.status.is_terminal() {
-                        continue;
-                    }
-                    n.status = TaskStatus::Stopped;
-                    n.ask = None;
-                    for q in &mut n.questions {
-                        q.closed = true;
-                    }
-                    n.replace_stderr(format!("interrupted by zori shutdown\n{}", n.stderr));
-                    n.finished_at = Some(now);
+        emitter.mutate_if_changed(|st| {
+            let mut changed = false;
+            for n in st.nodes.values_mut() {
+                if n.status.is_terminal() {
+                    continue;
                 }
-            });
-        }
+                n.status = TaskStatus::Stopped;
+                n.ask = None;
+                for q in &mut n.questions {
+                    q.closed = true;
+                }
+                n.replace_stderr(format!("interrupted by zori shutdown\n{}", n.stderr));
+                n.finished_at = Some(now);
+                changed = true;
+            }
+            changed
+        });
     }
     futures_util::future::join_all(runs.into_iter().map(|(emitter, persister)| async move {
         if !tokio::time::timeout(std::time::Duration::from_secs(3), persister.flush())

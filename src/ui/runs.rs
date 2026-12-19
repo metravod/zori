@@ -8,6 +8,8 @@ pub(super) struct RunSummary {
     flow_name: String,
     status: String,
     updated_at: u64,
+    created_at: u64,
+    activity_at: u64,
     nodes: usize,
 }
 
@@ -26,39 +28,46 @@ pub(super) async fn list_runs(
         .values()
         .map(|m| m.emitter.clone())
         .collect();
-    let mut out: Vec<RunSummary> = emitters
+    let mut out: Vec<((u64, u64, u64), RunSummary)> = emitters
         .iter()
         .map(|emitter| {
-            emitter.read(|s| RunSummary {
-                launched_run: s
-                    .nodes
-                    .get("chat")
-                    .filter(|_| s.is_chat)
-                    .and_then(|n| n.proposal.as_ref()?.run_id.clone()),
-                chat_title: s.is_chat.then(|| {
-                    s.nodes
-                        .get("chat")
-                        .and_then(|n| n.turns.first())
-                        .map(|t| {
-                            t.text
-                                .trim()
-                                .chars()
-                                .take(48)
-                                .map(|c| if c.is_whitespace() { ' ' } else { c })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                }),
-                run_id: s.run_id.clone(),
-                flow_name: s.flow_name.clone(),
-                status: format!("{:?}", s.status).to_lowercase(),
-                updated_at: s.updated_at,
-                nodes: s.nodes.len(),
+            emitter.read(|s| {
+                (
+                    emitter.activity_order_key(s),
+                    RunSummary {
+                        launched_run: s
+                            .nodes
+                            .get("chat")
+                            .filter(|_| s.is_chat)
+                            .and_then(|n| n.proposal.as_ref()?.run_id.clone()),
+                        chat_title: s.is_chat.then(|| {
+                            s.nodes
+                                .get("chat")
+                                .and_then(|n| n.turns.first())
+                                .map(|t| {
+                                    t.text
+                                        .trim()
+                                        .chars()
+                                        .take(48)
+                                        .map(|c| if c.is_whitespace() { ' ' } else { c })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        }),
+                        run_id: s.run_id.clone(),
+                        flow_name: s.flow_name.clone(),
+                        status: format!("{:?}", s.status).to_lowercase(),
+                        updated_at: s.updated_at,
+                        created_at: s.created_at,
+                        activity_at: emitter.effective_activity_at(s),
+                        nodes: s.nodes.len(),
+                    },
+                )
             })
         })
         .collect();
-    out.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
-    Json(out)
+    out.sort_by(|(key_a, a), (key_b, b)| key_b.cmp(key_a).then_with(|| b.run_id.cmp(&a.run_id)));
+    Json(out.into_iter().map(|(_, summary)| summary).collect())
 }
 
 pub(super) async fn boot(
@@ -690,6 +699,7 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     snap.recompute_status();
     if interrupted {
         snap.updated_at = recovered_at;
+        snap.activity_at = Some(recovered_at);
         if let Err(e) = write_state_snapshot(&dir.join("state.json"), &snap).await {
             eprintln!("warning: persisting recovered run '{}': {e}", snap.run_id);
         }

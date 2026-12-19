@@ -73,6 +73,10 @@ pub struct RunListItem {
     pub flow_name: String,
     pub status: String,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_at: Option<u64>,
     pub nodes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -527,10 +531,10 @@ fn format_http_error(status: u16, body: &str) -> String {
 // --------------------------------------------------------------------------
 
 fn list_runs_from_disk(runs_root: &Path) -> Result<Vec<RunListItem>> {
-    let mut items = Vec::new();
+    let mut items: Vec<((u64, u64, u64), RunListItem)> = Vec::new();
     let entries = match std::fs::read_dir(runs_root) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(items),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err(e).with_context(|| format!("reading runs dir {}", runs_root.display()))
         }
@@ -550,17 +554,23 @@ fn list_runs_from_disk(runs_root: &Path) -> Result<Vec<RunListItem>> {
         let Ok(s) = serde_json::from_str::<RunState>(&raw) else {
             continue;
         };
-        items.push(RunListItem {
-            run_id: s.run_id,
-            flow_name: s.flow_name,
-            status: format!("{:?}", s.status).to_lowercase(),
-            updated_at: s.updated_at,
-            nodes: s.nodes.len(),
-            source: Some("disk".into()),
-        });
+        let key = s.activity_order_key();
+        items.push((
+            key,
+            RunListItem {
+                run_id: s.run_id,
+                flow_name: s.flow_name,
+                status: format!("{:?}", s.status).to_lowercase(),
+                updated_at: s.updated_at,
+                created_at: Some(key.1),
+                activity_at: Some(key.0),
+                nodes: s.nodes.len(),
+                source: Some("disk".into()),
+            },
+        ));
     }
-    items.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
-    Ok(items)
+    items.sort_by(|(key_a, a), (key_b, b)| key_b.cmp(key_a).then_with(|| b.run_id.cmp(&a.run_id)));
+    Ok(items.into_iter().map(|(_, item)| item).collect())
 }
 
 fn resolve_run_dir(runs_root: &Path, run_id: &str) -> Option<PathBuf> {
@@ -656,6 +666,7 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
         acp_session_costs: BTreeMap::new(),
         created_at: 0,
         updated_at: 0,
+        activity_at: None,
         rev: 0,
     };
     state.recompute_status();
@@ -2230,6 +2241,53 @@ mod tests {
         );
         assert_eq!(unique_node_id(&state, "reviewer"), "reviewer-3");
         assert_eq!(unique_node_id(&state, "Researcher!"), "researcher");
+    }
+
+    #[test]
+    fn disk_run_list_orders_legacy_runs_by_activity_evidence() {
+        let root = std::env::temp_dir().join(crate::artifacts::new_run_id("disk-order"));
+        std::fs::create_dir_all(&root).unwrap();
+        let write_legacy =
+            |name: &str, id_millis: u64, created_at: u64, evidence_at: u64, updated_at: u64| {
+                let run_id = format!("{name}-{id_millis}");
+                let dir = root.join(&run_id);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut state = RunState::new(
+                    run_id,
+                    name.into(),
+                    dir.join("flow.yml"),
+                    Some(dir.clone()),
+                    vec![vec!["a".into()]],
+                    &[("a".into(), "echo".into(), None, false, vec![])],
+                );
+                state.created_at = created_at;
+                state.updated_at = updated_at;
+                state.activity_at = None;
+                state.status = RunStatus::Completed;
+                let node = state.nodes.get_mut("a").unwrap();
+                node.status = TaskStatus::Done;
+                node.finished_at = Some(evidence_at);
+                std::fs::write(
+                    dir.join("state.json"),
+                    serde_json::to_string_pretty(&state).unwrap(),
+                )
+                .unwrap();
+            };
+        write_legacy("disk-old", 1_700_000_000_001, 100, 300, 5_002);
+        write_legacy("disk-fresh", 1_700_000_000_002, 110, 1_000, 5_000);
+        write_legacy("disk-middle", 1_700_000_000_003, 120, 700, 5_001);
+
+        let items = list_runs_from_disk(&root).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.flow_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["disk-fresh", "disk-middle", "disk-old"]
+        );
+        assert_eq!(items[0].activity_at, Some(1_000));
+        assert_eq!(items[0].created_at, Some(110));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

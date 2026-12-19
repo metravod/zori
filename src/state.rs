@@ -1089,6 +1089,8 @@ pub struct RunState {
     pub acp_session_costs: BTreeMap<String, BTreeMap<String, f64>>,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_at: Option<u64>,
     /// Runtime-only publication revision. It is not part of the persisted or
     /// legacy API representation; every mutation increments it under the state lock.
     #[serde(skip)]
@@ -1099,7 +1101,90 @@ pub struct RunState {
 /// (id, harness, model, optional, depends_on).
 pub type TaskMeta = (String, String, Option<String>, bool, Vec<String>);
 
+fn max_opt(activity: &mut u64, ts: Option<u64>) {
+    if let Some(ts) = ts {
+        *activity = (*activity).max(ts);
+    }
+}
+
+fn run_id_numeric_suffix(run_id: &str) -> u64 {
+    run_id
+        .rsplit_once('-')
+        .and_then(|(_, tail)| tail.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 impl RunState {
+    fn inferred_activity_at(&self) -> u64 {
+        let mut activity = self.created_at;
+        for action in &self.pending_actions {
+            activity = activity.max(action.created_at);
+            max_opt(&mut activity, action.resolved_at);
+        }
+        for message in &self.messages {
+            activity = activity.max(message.created_at);
+            max_opt(&mut activity, message.read_at);
+        }
+        for node in self.nodes.values() {
+            max_opt(&mut activity, node.recovered_at);
+            max_opt(&mut activity, node.queued_at);
+            max_opt(&mut activity, node.started_at);
+            max_opt(&mut activity, node.finished_at);
+            for turn in &node.turns {
+                activity = activity.max(turn.ts);
+            }
+            for thought in &node.thoughts {
+                activity = activity.max(thought.ts);
+            }
+            for call in &node.tool_calls {
+                activity = activity.max(call.ts);
+            }
+            if let Some(proposal) = &node.proposal {
+                activity = activity.max(proposal.ts);
+                max_opt(&mut activity, proposal.placed_at);
+            }
+            if let Some(verdict) = &node.review_verdict {
+                activity = activity.max(verdict.ts);
+            }
+            for attempt in &node.attempts {
+                activity = activity.max(attempt.started_at);
+                max_opt(&mut activity, attempt.ended_at);
+                max_opt(&mut activity, attempt.queued_at);
+                max_opt(&mut activity, attempt.execution_ended_at);
+                max_opt(&mut activity, attempt.waiting_ended_at);
+            }
+            for nudge in &node.nudges {
+                activity = activity.max(*nudge);
+            }
+        }
+        activity
+    }
+
+    fn effective_activity_from_evidence(&self, inferred: u64) -> u64 {
+        if let Some(activity) = self.activity_at {
+            return activity;
+        }
+        let live = matches!(self.status, RunStatus::Created | RunStatus::Running)
+            || self.nodes.values().any(|n| n.status.is_active());
+        if live {
+            inferred.max(self.updated_at)
+        } else {
+            inferred
+        }
+    }
+
+    fn effective_activity_at(&self) -> u64 {
+        self.effective_activity_from_evidence(self.inferred_activity_at())
+    }
+
+    pub(crate) fn activity_order_key(&self) -> (u64, u64, u64) {
+        (
+            self.effective_activity_at(),
+            self.created_at,
+            run_id_numeric_suffix(&self.run_id),
+        )
+    }
+
     /// Build the initial state from the flow's tasks and a computed level plan.
     pub fn new(
         run_id: String,
@@ -1132,6 +1217,7 @@ impl RunState {
             acp_session_costs: BTreeMap::new(),
             created_at: now,
             updated_at: now,
+            activity_at: Some(now),
             rev: 0,
         }
     }
@@ -1615,6 +1701,7 @@ fn semantic_signature(state: &RunState) -> SemanticSignature {
 
 struct EmitterInner {
     state: Arc<Mutex<RunState>>,
+    initial_activity_evidence: u64,
     tx: broadcast::Sender<StateChange>,
     compact_tx: broadcast::Sender<Arc<str>>,
     compact_cache: Mutex<(u64, Arc<str>)>,
@@ -1714,6 +1801,11 @@ impl Emitter {
     /// consumers resynchronize from the authoritative state rather than
     /// queueing full snapshots.
     pub fn new(mut initial: RunState) -> Self {
+        let initial_activity_evidence = if initial.activity_at.is_none() {
+            initial.inferred_activity_at()
+        } else {
+            0
+        };
         for node in initial.nodes.values_mut() {
             node.fill_metrics(now_secs());
         }
@@ -1722,6 +1814,7 @@ impl Emitter {
         Emitter {
             inner: Arc::new(EmitterInner {
                 state: Arc::new(Mutex::new(initial)),
+                initial_activity_evidence,
                 tx,
                 compact_tx,
                 compact_cache: Mutex::new((u64::MAX, Arc::from(""))),
@@ -1775,6 +1868,18 @@ impl Emitter {
         f(&state)
     }
 
+    pub(crate) fn effective_activity_at(&self, state: &RunState) -> u64 {
+        state.effective_activity_from_evidence(self.inner.initial_activity_evidence)
+    }
+
+    pub(crate) fn activity_order_key(&self, state: &RunState) -> (u64, u64, u64) {
+        (
+            self.effective_activity_at(state),
+            state.created_at,
+            run_id_numeric_suffix(&state.run_id),
+        )
+    }
+
     /// Subscribe to lightweight revision notices.
     pub fn subscribe(&self) -> broadcast::Receiver<StateChange> {
         self.inner.tx.subscribe()
@@ -1820,6 +1925,14 @@ impl Emitter {
     /// status, then publish a lightweight revision notice. The closure runs
     /// while the lock is held, so keep it cheap.
     pub fn mutate<F: FnOnce(&mut RunState) -> T, T>(&self, f: F) -> T {
+        self.mutate_inner(|st| (f(st), true)).0
+    }
+
+    pub(crate) fn mutate_if_changed<F: FnOnce(&mut RunState) -> bool>(&self, f: F) -> bool {
+        self.mutate_inner(|st| ((), f(st))).1
+    }
+
+    fn mutate_inner<F: FnOnce(&mut RunState) -> (T, bool), T>(&self, f: F) -> (T, bool) {
         let mut st = self.inner.state.lock().unwrap();
         let semantic_before = semantic_signature(&st);
         let before: Vec<_> = st
@@ -1827,7 +1940,10 @@ impl Emitter {
             .iter()
             .map(|(id, n)| (id.clone(), n.status, n.questions.len()))
             .collect();
-        let result = f(&mut st);
+        let (result, changed) = f(&mut st);
+        if !changed {
+            return (result, false);
+        }
         let now = now_secs();
         for (id, was, questions) in before {
             let Some(n) = st.nodes.get_mut(&id) else {
@@ -1874,6 +1990,7 @@ impl Emitter {
         }
         st.recompute_status();
         st.updated_at = now;
+        st.activity_at = Some(now);
         st.rev = st.rev.saturating_add(1);
         let change = StateChange {
             rev: st.rev,
@@ -1885,7 +2002,7 @@ impl Emitter {
         // the mutex guard is released before publishing (RES-1): subscribers
         // never inherit a priority inversion behind state mutation.
         let _ = self.inner.tx.send(change);
-        result
+        (result, true)
     }
 
     pub fn set_status(&self, id: &str, status: TaskStatus) {
@@ -1966,6 +2083,89 @@ mod tests {
         assert_eq!(st.nodes.len(), 2);
         assert_eq!(st.nodes["a"].status, TaskStatus::Pending);
         assert_eq!(st.nodes["a"].harness, "echo");
+    }
+
+    fn legacy_terminal_state() -> RunState {
+        let mut st = state();
+        st.created_at = 100;
+        st.updated_at = 5_000;
+        st.activity_at = None;
+        st.status = RunStatus::Completed;
+        for node in st.nodes.values_mut() {
+            node.status = TaskStatus::Done;
+        }
+        st
+    }
+
+    #[test]
+    fn terminal_legacy_activity_comes_from_run_evidence_not_updated_at() {
+        let mut st = legacy_terminal_state();
+        st.nodes.get_mut("a").unwrap().turns.push(Turn {
+            role: Role::Agent,
+            text: "reply".into(),
+            ts: 900,
+        });
+        st.nodes.get_mut("a").unwrap().nudges.push(950);
+        st.nodes.get_mut("b").unwrap().attempts.push(AttemptSpan {
+            started_at: 800,
+            ended_at: Some(1_000),
+            status: Some("done".into()),
+            verdict: None,
+            queued_at: Some(700),
+            execution_ended_at: Some(990),
+            waiting_ended_at: None,
+        });
+        st.messages.push(AgentMessage {
+            id: "msg-1".into(),
+            from: "a".into(),
+            to: "b".into(),
+            body: "note".into(),
+            created_at: 1_100,
+            read_at: Some(1_200),
+        });
+        let mut action = escalation_action(None);
+        action.created_at = 300;
+        action.resolved_at = Some(1_300);
+        st.pending_actions.push(action);
+
+        assert_eq!(st.inferred_activity_at(), 1_300);
+        assert_eq!(st.effective_activity_at(), 1_300);
+    }
+
+    #[test]
+    fn live_legacy_activity_keeps_updated_at_for_untimestamped_progress() {
+        let mut st = legacy_terminal_state();
+        st.status = RunStatus::Running;
+        st.nodes.get_mut("a").unwrap().status = TaskStatus::Running;
+        st.nodes.get_mut("a").unwrap().started_at = Some(1_000);
+
+        assert_eq!(st.inferred_activity_at(), 1_000);
+        assert_eq!(st.effective_activity_at(), 5_000);
+    }
+
+    #[test]
+    fn mutation_refreshes_the_trusted_activity_timestamp() {
+        let mut initial = state();
+        initial.activity_at = Some(10);
+        let em = Emitter::new(initial);
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 42;
+        });
+        let snap = em.snapshot();
+        assert!(snap.activity_at.unwrap() > 10);
+        assert_eq!(snap.activity_at, Some(snap.updated_at));
+        assert_eq!(snap.effective_activity_at(), snap.activity_at.unwrap());
+    }
+
+    #[test]
+    fn legacy_state_without_activity_at_deserializes_as_legacy() {
+        let mut legacy = state();
+        legacy.activity_at = None;
+        let json = serde_json::to_value(legacy).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("activity_at"));
+        let back: RunState = serde_json::from_value(json).unwrap();
+        assert_eq!(back.activity_at, None);
+        assert_eq!(back.effective_activity_at(), back.created_at);
     }
 
     #[test]

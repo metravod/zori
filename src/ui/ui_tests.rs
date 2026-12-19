@@ -566,6 +566,212 @@ async fn wait_for_persisted_snapshot(emitter: &Emitter) {
     .expect("run snapshot persisted");
 }
 
+async fn teardown_run_fixtures(state: &AppState, runs: Vec<(String, RunHandle)>, dir: PathBuf) {
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), state.drivers.closed())
+            .await
+            .is_ok(),
+        "test drivers did not settle before cleanup"
+    );
+    for (run_id, m) in runs {
+        let persister = runs_guard(&state.runs)
+            .remove(&run_id)
+            .map(|mr| mr.persister);
+        drop(m);
+        if let Some(persister) = persister {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), persister.finished())
+                    .await
+                    .is_ok(),
+                "run persister did not exit before directory cleanup"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_without_pending_actions_or_live_nodes_preserves_state_and_file() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("shutdown-noop"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: shutdown-noop
+cwd: __CWD__
+tasks:
+  - {id: a, harness: echo, in: hi}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "a", TaskStatus::Done).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), state.drivers.closed())
+            .await
+            .is_ok(),
+        "echo driver did not settle"
+    );
+    wait_for_persisted_snapshot(&m.emitter).await;
+
+    let state_handle = m.emitter.state_handle();
+    let before = {
+        let st = state_handle.lock().unwrap();
+        (st.updated_at, st.activity_at, st.rev)
+    };
+    let state_path = m
+        .emitter
+        .snapshot()
+        .out_dir
+        .as_ref()
+        .unwrap()
+        .join("state.json");
+    let canonical = std::fs::read(&state_path).unwrap();
+    let mut padded = canonical.clone();
+    padded.extend_from_slice(b"\n\n");
+    std::fs::write(&state_path, &padded).unwrap();
+    drop(m);
+
+    router::settle_shutdown(&state).await;
+
+    let after = {
+        let st = state_handle.lock().unwrap();
+        (st.updated_at, st.activity_at, st.rev)
+    };
+    assert_eq!(after, before);
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        padded,
+        "a no-op shutdown flush must not rewrite state.json"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn insert_legacy_summary_run(
+    state: &AppState,
+    name: &str,
+    id_millis: u64,
+    created_at: u64,
+    evidence_at: u64,
+    updated_at: u64,
+) -> (String, RunHandle) {
+    let yaml = format!("name: {name}\ntasks:\n  - {{id: a, harness: echo, in: hi}}\n");
+    let flow = spec(&yaml);
+    let run_plan = plan(&flow).unwrap();
+    let run_id = format!("{name}-{id_millis}");
+    let run_dir = state.runs_root.join(&run_id);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let flow_path = run_dir.join("flow.yml");
+    std::fs::write(&flow_path, &yaml).unwrap();
+    let ownership = super::runs::lock_run_directory(&run_dir).unwrap();
+    let tracked = TrackedRun::new(
+        flow.clone(),
+        run_plan.clone(),
+        &[],
+        run_dir.clone(),
+        run_dir.join("sessions"),
+    )
+    .unwrap()
+    .with_external_shutdown();
+    let mut snapshot = RunState::new(
+        run_id.clone(),
+        flow.name.clone(),
+        flow_path,
+        Some(run_dir.clone()),
+        run_plan.levels.clone(),
+        &[("a".into(), "echo".into(), None, false, vec![])],
+    );
+    snapshot.created_at = created_at;
+    snapshot.updated_at = updated_at;
+    snapshot.activity_at = None;
+    snapshot.status = crate::state::RunStatus::Completed;
+    let node = snapshot.nodes.get_mut("a").unwrap();
+    node.status = TaskStatus::Done;
+    node.finished_at = Some(evidence_at);
+
+    let emitter = Emitter::new(snapshot);
+    let persister = spawn_persister(emitter.clone(), run_dir, ownership);
+    runs_guard(&state.runs).insert(
+        run_id.clone(),
+        ManagedRun {
+            emitter,
+            tracked,
+            persister,
+        },
+    );
+    let handle = lookup(state, &run_id).unwrap();
+    (run_id, handle)
+}
+
+#[tokio::test]
+async fn runs_list_orders_legacy_history_by_activity_evidence_and_new_activity() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("runs-order"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let now = epoch_secs();
+    let old_evidence = now - 4_000;
+    let fresh_evidence = now - 1_000;
+    let middle_evidence = now - 2_000;
+    let corrupted = now - 30;
+    let mut runs = Vec::new();
+    for (idx, (name, created, evidence, updated)) in [
+        ("order-old", now - 5_000, old_evidence, corrupted + 2),
+        ("order-fresh", now - 4_500, fresh_evidence, corrupted),
+        ("order-middle", now - 3_000, middle_evidence, corrupted + 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        runs.push(insert_legacy_summary_run(
+            &state,
+            name,
+            now * 1_000 + idx as u64,
+            created,
+            evidence,
+            updated,
+        ));
+    }
+
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let ids = |body: &serde_json::Value| {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["run_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let (status, body) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        ids(&body),
+        vec![runs[1].0.clone(), runs[2].0.clone(), runs[0].0.clone()],
+        "close mass-updated timestamps must not override activity evidence: {body}"
+    );
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows[0]["activity_at"], fresh_evidence);
+    assert_eq!(rows[1]["activity_at"], middle_evidence);
+    assert_eq!(rows[2]["activity_at"], old_evidence);
+
+    runs[0].1.emitter.mutate(|st| {
+        st.nodes.get_mut("a").unwrap().progress.bytes = 99;
+    });
+    let (status, body) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        ids(&body),
+        vec![runs[0].0.clone(), runs[1].0.clone(), runs[2].0.clone()],
+        "a real untimestamped progress mutation must raise the run: {body}"
+    );
+    assert!(body.as_array().unwrap()[0]["activity_at"]
+        .as_u64()
+        .is_some_and(|ts| ts > corrupted + 2));
+
+    teardown_run_fixtures(&state, runs, dir).await;
+}
+
 #[tokio::test]
 async fn corrected_model_rejoins_the_active_level_before_the_join() {
     let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("retry-in-level"));
