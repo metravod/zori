@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-12-18
-by: devin/swe-2-1-high
+updated: 2026-12-19
+by: agy/gemini-4-neon-medium
 ---
 # Node-level pipeline operations
 
@@ -413,11 +413,19 @@ Gates: fmt, clippy green (only the pre-existing tower-http manifest
 warning), `cargo test --locked` 497 lib + 8/9 ACP + 17 CLI, all 12 web
 suites (no web changes), `node --check`, `git diff --check`.
 
+**Release v0.7.5 (2026-12-19):** round-9 review (`review-v9`) confirmed both
+round-8 fixes closed and raised one remaining legacy edge-case (`src/runner/paths.rs:247`:
+restoring both v0.7.4 attempt directories via plain `cp -R` without preserving mtimes
+can invert the tie-break order on a same-second legacy journal). Operator accepted
+this legacy edge-case risk and approved shipping `v0.7.5` from `620fe5e`
+(fast-forwarded onto `main`).
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent
-smoke of the new buttons is still desirable. The rebased compact-stream
-integration has not yet had its formal independent review.
+smoke of the new buttons is still desirable. Legacy same-second v0.7.4
+attempt-directory mtime inversion after non-preserving `cp -R` remains a
+known accepted edge case.
 
-**Next step:** formally review `feat/node-level-operations` and address any
-findings. After that consider CLI flags and a live browser smoke.
+**Next step:** consider CLI flags (`--mode continue`, pending node edits),
+live browser smoke, and optional per-node `approve: true` gate in a follow-up.
