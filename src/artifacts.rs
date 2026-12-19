@@ -251,7 +251,17 @@ impl RunDirs {
     /// the same second — or a restart that lands on the same second — get
     /// `t<secs>`, `t<secs>-2`, … instead of the second wiping the first's
     /// prompt/out/meta and its manifest record (review F03).
-    pub fn claim_attempt(&self, task_id: &str, base: &str) -> Result<(PathBuf, String)> {
+    /// The `recorded` check extends the reservation to nonces the manifest
+    /// already carries: a nonce keys the attempt's journal record, so reusing
+    /// one — possible when the artifact directory itself is missing — would
+    /// silently overwrite the original record, destroying exactly the
+    /// evidence the journal exists to preserve.
+    pub fn claim_attempt(
+        &self,
+        task_id: &str,
+        base: &str,
+        recorded: impl Fn(&str) -> bool,
+    ) -> Result<(PathBuf, String)> {
         let task = self.task_dir(task_id);
         std::fs::create_dir_all(&task)
             .with_context(|| format!("creating task dir {}", task.display()))?;
@@ -261,6 +271,9 @@ impl RunDirs {
             } else {
                 format!("{base}-{}", i + 1)
             };
+            if recorded(&nonce) {
+                continue;
+            }
             match std::fs::create_dir(task.join(&nonce)) {
                 Ok(()) => return Ok((task.join(&nonce), nonce)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -705,7 +718,7 @@ mod tests {
             dirs.work_dir("review #2").is_dir(),
             "work dir created with the task"
         );
-        let (att, _) = dirs.claim_attempt("review #2", "r0").unwrap();
+        let (att, _) = dirs.claim_attempt("review #2", "r0", |_| false).unwrap();
         assert_eq!(att, task.join("r0"));
         assert_eq!(
             dirs.relative(&att.join("out.txt")),
@@ -846,7 +859,7 @@ mod tests {
         // and the temp never survives a success.
         let root = temp_root();
         let dirs = RunDirs::open(reserve_run_dir(&root, "demo-meta").unwrap().0);
-        let (att, _) = dirs.claim_attempt("a", "r0").unwrap();
+        let (att, _) = dirs.claim_attempt("a", "r0", |_| false).unwrap();
         let meta = AttemptMeta {
             harness: "coddy".into(),
             model: Some("m1".into()),

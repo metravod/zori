@@ -7105,6 +7105,239 @@ async fn continue_of_an_unorderable_v074_journal_is_refused_without_touching_the
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Strip every insertion sequence and align the consumer's success and
+/// failure records to one `ended_at` second — the exact shape a v0.7.4
+/// journal has after the fast conflicted-restart sequence.
+fn downgrade_journal_to_v074(manifest_path: &std::path::Path) {
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    for entry in manifest["tasks"].as_object_mut().unwrap().values_mut() {
+        for attempt in entry["attempts"].as_object_mut().unwrap().values_mut() {
+            attempt.as_object_mut().unwrap().remove("seq");
+        }
+    }
+    let consumer = manifest["tasks"]["consumer"]["attempts"]
+        .as_object()
+        .unwrap();
+    let ended = consumer["r0-2"]["ended_at"].clone();
+    manifest["tasks"]["consumer"]["attempts"]["r0"]["ended_at"] = ended;
+    std::fs::write(
+        manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Simulate the upgrade: the run state persists, the process restarts, and
+/// the new version adopts the legacy journal from disk.
+fn adopt_upgraded_run(
+    dir: &std::path::Path,
+    flow: &Flow,
+    state: RunState,
+) -> (TrackedRun, Emitter) {
+    let plan = plan(flow).unwrap();
+    let tr = TrackedRun::new(
+        flow.clone(),
+        plan,
+        &[],
+        dir.join("run"),
+        dir.join("sessions"),
+    )
+    .unwrap();
+    (tr, Emitter::new(state))
+}
+
+/// Drive the patch chain into the exact v0.7.4 damage shape: consumer done
+/// with both patches, conflicted restart dead on the mandatory patch, both
+/// stale corroborated records back in place, the checkout carrying only the
+/// first patch — and the journal downgraded to the sequence-less,
+/// single-second v0.7.4 form.
+async fn conflicted_v074_journal(
+    dir: &std::path::Path,
+    flow: &Flow,
+) -> (TrackedRun, std::sync::Arc<Emitter>) {
+    let (tr, em) = patch_chain_run(dir, flow);
+    tr.launch(&em, "head").await;
+    tr.launch(&em, "tail").await;
+    tr.launch(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Done);
+    let task_dir = tr.art.dirs.task_dir("consumer");
+    let stale_provenance = std::fs::read(task_dir.join("worktree.json")).unwrap();
+    let stale_tree = std::fs::read(task_dir.join("post-deps.tree")).unwrap();
+    std::fs::write(dir.join("conflict"), "").unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    let _ = tr.rerun(&em, "consumer").await;
+    assert_eq!(em.snapshot().nodes["consumer"].status, TaskStatus::Failed);
+    std::fs::write(task_dir.join("worktree.json"), &stale_provenance).unwrap();
+    std::fs::write(task_dir.join("post-deps.tree"), &stale_tree).unwrap();
+    std::fs::write(
+        tr.art.dirs.worktree_dir("consumer").join("file.txt"),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    )
+    .unwrap();
+    downgrade_journal_to_v074(&tr.art.dirs.manifest_path());
+    (tr, em)
+}
+
+async fn continue_once(tr: &TrackedRun, em: &Emitter) {
+    let (claim, prior) = {
+        let _admission = tr.lock_graph();
+        tr.claim_manual_continue_locked(em, "consumer")
+            .expect("failed node can be continued")
+    };
+    let _ = tr.continue_claimed(em, claim, prior).await;
+}
+
+#[tokio::test]
+async fn continue_of_a_v074_journal_with_a_lost_failure_dir_is_refused_with_the_checkout_intact() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("legacy-partial-evidence"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = conflicted_v074_journal(&dir, &flow).await;
+
+    // The reviewer's first archive shape: the journal and the successful
+    // attempt's directory survive, the failed preparation's directory is
+    // gone. The surviving mtime says when the SUCCESS ended — nothing about
+    // the failure, which may well be the later attempt.
+    std::fs::remove_dir_all(tr.art.dirs.attempt_dir("consumer", "r0-2")).unwrap();
+    let state = em.snapshot();
+    drop(em);
+    drop(tr);
+    let (tr, em) = adopt_upgraded_run(&dir, &flow, state);
+
+    continue_once(&tr, &em).await;
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(
+        node.status,
+        TaskStatus::Failed,
+        "incomplete ordering evidence must refuse the continuation — before          the fix the surviving success evidence outranked the unevidenced          failure and the continue completed done in the partially patched          checkout"
+    );
+    assert!(
+        tr.art.manifest.snapshot().tasks["consumer"]
+            .attempts
+            .values()
+            .any(|a| a
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("workspace-ambiguous"))),
+        "the refusal names the ambiguity"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tr.art.dirs.worktree_dir("consumer").join("file.txt")).unwrap(),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+        "the checkout is preserved exactly as the refusal found it"
+    );
+
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    tr.rerun(&em, "consumer").await.unwrap();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "the deliberate rerun reinitializes with both mandatory patches: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_refusal_preserves_the_legacy_records_so_repeated_continues_keep_the_checkout() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("legacy-refusal-records"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = patch_chain_fixture(&dir);
+    let (tr, em) = conflicted_v074_journal(&dir, &flow).await;
+
+    // The reviewer's second archive shape: both artifact directories are
+    // gone. The first continuation is correctly refused — but its own record
+    // must not reuse a journal nonce: the original records are the only
+    // evidence the ambiguity exists at all.
+    for nonce in ["r0", "r0-2"] {
+        std::fs::remove_dir_all(tr.art.dirs.attempt_dir("consumer", nonce)).unwrap();
+    }
+    // An ignored file the worktree accumulated while it was healthy —
+    // invisible to every backup mechanism.
+    let worktree = tr.art.dirs.worktree_dir("consumer");
+    std::fs::write(worktree.join("cache.local"), "expensive local state\n").unwrap();
+    let state = em.snapshot();
+    drop(em);
+    drop(tr);
+    let (tr, em) = adopt_upgraded_run(&dir, &flow, state);
+
+    continue_once(&tr, &em).await;
+    let snap = tr.art.manifest.snapshot();
+    let consumer = &snap.tasks["consumer"];
+    assert_eq!(
+        consumer.attempts["r0"].status, "done",
+        "the refusal's own record must not overwrite the original successful          attempt — before the fix the reused nonce destroyed it: {:?}",
+        consumer.attempts.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        consumer.attempts["r0-2"]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("patch-conflict")),
+        "the original failure record survives as well"
+    );
+    assert!(
+        consumer
+            .attempts
+            .keys()
+            .all(|nonce| nonce != "r0" || consumer.attempts.len() > 2),
+        "the refusal records land on fresh nonces: {:?}",
+        consumer.attempts.keys().collect::<Vec<_>>()
+    );
+
+    // The second continuation faces the same unchanged ambiguity and is
+    // refused again — before the fix the overwritten journal read as
+    // LatestFailure, reinitialized the checkout and `git clean -fdx` deleted
+    // the ignored file.
+    continue_once(&tr, &em).await;
+    let snap = tr.art.manifest.snapshot();
+    let refusals = snap.tasks["consumer"]
+        .attempts
+        .values()
+        .filter(|a| {
+            a.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("workspace-ambiguous"))
+        })
+        .count();
+    assert_eq!(refusals, 2, "the second continue is refused again");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("cache.local"))
+            .ok()
+            .as_deref(),
+        Some("expensive local state\n"),
+        "the preserved checkout keeps its ignored files across both refusals"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("file.txt")).unwrap(),
+        "HEAD-EDIT\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+        "and its exact content"
+    );
+
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    tr.rerun(&em, "tail").await.unwrap();
+    tr.rerun(&em, "consumer").await.unwrap();
+    let node = &em.snapshot().nodes["consumer"];
+    assert_eq!(node.status, TaskStatus::Done, "stderr: {}", node.stderr);
+    assert!(
+        node.output.contains("HEAD-EDIT") && node.output.contains("TAIL-EDIT"),
+        "the deliberate rerun reinitializes with both mandatory patches: {}",
+        node.output
+    );
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .current_dir(&dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn autonomous_iteration_chains_worktree_delta_patches_without_conflicts() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-worktree"));

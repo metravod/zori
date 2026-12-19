@@ -146,11 +146,12 @@ pub(super) const AMBIGUOUS_WORKSPACE_ERROR: &str = "workspace-ambiguous";
 /// Order the preparation-relevant attempts of one task and report how the
 /// latest one ended. Sequenced records (written since the sequence was
 /// introduced) order exactly by insertion and always after sequence-less
-/// legacy ones. Legacy records order by second-granular `ended_at` with the
-/// attempt directory's modification time — written as the attempt's own
-/// artifacts land, at filesystem precision — breaking the frequent
-/// same-second ties of fast failure/recovery sequences. Only a tie surviving
-/// even that is ambiguous.
+/// legacy ones. Legacy records order by second-granular `ended_at`; inside
+/// one second the artifact timeline — the attempt directories' modification
+/// times, written as each attempt's own artifacts land — breaks the tie, but
+/// only when EVERY attempt in the tie carries that evidence: a missing
+/// directory says nothing about its attempt's position, so a mixed-kinds tie
+/// with incomplete evidence is as unorderable as one without any.
 pub(super) fn preparation_ordering(
     manifest: &artifacts::Manifest,
     task_id: &str,
@@ -171,26 +172,18 @@ pub(super) fn preparation_ordering(
     let Some(entry) = manifest.tasks.get(task_id) else {
         return PreparationOrdering::NoEvidence;
     };
-    let ordering_key = |(nonce, attempt): (&String, &artifacts::AttemptRecord)| {
-        match attempt.details.seq {
-            Some(seq) => (1u8, seq, None),
-            None => {
-                let dir = dirs.attempt_dir(task_id, nonce);
-                // The current attempt's own directory is no evidence for any
-                // journal record: it was claimed moments ago, and when a
-                // missing artifact directory lets the claim reuse an old
-                // nonce its fresh modification time would otherwise read as
-                // proof that the recorded attempt is the newest one.
-                let modified = if dir == current_attempt_dir {
-                    None
-                } else {
-                    std::fs::metadata(&dir)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                };
-                (0u8, attempt.ended_at.unwrap_or_default(), modified)
-            }
+    // The attempt directory's modification time is evidence only when it
+    // predates this execution: the current attempt's own directory was
+    // claimed moments ago and can never prove anything about a journal
+    // record.
+    let artifact_mtime = |nonce: &str| -> Option<std::time::SystemTime> {
+        let dir = dirs.attempt_dir(task_id, nonce);
+        if dir == current_attempt_dir {
+            return None;
         }
+        std::fs::metadata(&dir)
+            .and_then(|meta| meta.modified())
+            .ok()
     };
     let relevant: Vec<(&String, &artifacts::AttemptRecord)> = entry
         .attempts
@@ -198,30 +191,73 @@ pub(super) fn preparation_ordering(
         .filter(|(_, attempt)| attempt.ended_at.is_some())
         .filter(|(_, attempt)| execution_evidence(attempt) || failed_preparation(attempt))
         .collect();
-    let mut relevant = relevant.into_iter().peekable();
-    let Some(first) = relevant.next() else {
+    if relevant.is_empty() {
         return PreparationOrdering::NoEvidence;
-    };
-    let max_key = ordering_key(first);
-    let mut latest = vec![first];
-    let mut max_key = max_key;
-    for item in relevant {
-        let key = ordering_key(item);
-        if key > max_key {
-            max_key = key;
-            latest.clear();
-            latest.push(item);
-        } else if key == max_key {
-            latest.push(item);
-        }
     }
-    let failures = latest
+    let kind = |attempt: &artifacts::AttemptRecord| {
+        if failed_preparation(attempt) {
+            PreparationOrdering::LatestFailure
+        } else {
+            PreparationOrdering::LatestExecution
+        }
+    };
+    // Sequenced records order exactly by insertion, and every one of them is
+    // written after the whole sequence-less legacy journal (they only exist
+    // since the upgrade).
+    if let Some((_, attempt)) = relevant
+        .iter()
+        .filter(|(_, attempt)| attempt.details.seq.is_some())
+        .max_by_key(|(_, attempt)| attempt.details.seq.unwrap_or_default())
+    {
+        return kind(attempt);
+    }
+    // Legacy records: only the attempts tied at the newest second can be the
+    // latest one.
+    let max_ended = relevant
+        .iter()
+        .map(|(_, attempt)| attempt.ended_at.unwrap_or_default())
+        .max()
+        .unwrap_or_default();
+    let group: Vec<(&String, &artifacts::AttemptRecord)> = relevant
+        .iter()
+        .filter(|(_, attempt)| attempt.ended_at.unwrap_or_default() == max_ended)
+        .copied()
+        .collect();
+    let failures = group
         .iter()
         .filter(|(_, attempt)| failed_preparation(attempt))
         .count();
-    if failures == latest.len() {
+    if failures == group.len() {
+        return PreparationOrdering::LatestFailure;
+    }
+    if failures == 0 {
+        return PreparationOrdering::LatestExecution;
+    }
+    // Mixed kinds inside one second: the artifact timeline is the only
+    // remaining ordering evidence, and a missing directory is no evidence at
+    // all — its attempt may well be the latest one, so the order stays
+    // ambiguous unless every member of the tie carries a modification time.
+    let evidence: Vec<Option<std::time::SystemTime>> = group
+        .iter()
+        .map(|(nonce, _)| artifact_mtime(nonce))
+        .collect();
+    if evidence.iter().any(|mtime| mtime.is_none()) {
+        return PreparationOrdering::Ambiguous;
+    }
+    let max_mtime = evidence.iter().flatten().max().copied();
+    let winners = group
+        .iter()
+        .zip(evidence.iter())
+        .filter(|(_, mtime)| **mtime == max_mtime)
+        .map(|(item, _)| item)
+        .collect::<Vec<_>>();
+    let winner_failures = winners
+        .iter()
+        .filter(|(_, attempt)| failed_preparation(attempt))
+        .count();
+    if winner_failures == winners.len() {
         PreparationOrdering::LatestFailure
-    } else if failures == 0 {
+    } else if winner_failures == 0 {
         PreparationOrdering::LatestExecution
     } else {
         PreparationOrdering::Ambiguous
@@ -771,6 +807,78 @@ mod ordering_tests {
             ),
             PreparationOrdering::Ambiguous,
             "the refusal itself must not resolve the ambiguity either way"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_artifact_evidence_keeps_a_mixed_tie_ambiguous() {
+        let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("ordering-partial"));
+        let dirs = dirs_at(&dir);
+        // Only the success's artifact directory survives: its modification
+        // time says when the SUCCESS ended, but nothing about the failure —
+        // which may well be the later attempt. The missing evidence must not
+        // sort below the present one.
+        let exec_dir = dirs.attempt_dir("consumer", "r0");
+        std::fs::create_dir_all(&exec_dir).unwrap();
+        std::fs::write(exec_dir.join("out.txt"), "done").unwrap();
+        let manifest = journal(vec![
+            ("r0", record(None, "done", true, 1000)),
+            ("r0-2", record(None, "failed", false, 1000)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs,
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::Ambiguous,
+            "the unevidenced failure may be the latest attempt — the tie is unorderable"
+        );
+        // Same shape with the kinds swapped: the unevidenced execution may
+        // be the latest recovery.
+        let manifest = journal(vec![
+            ("r0", record(None, "failed", false, 1000)),
+            ("r0-2", record(None, "done", true, 1000)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs,
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::Ambiguous
+        );
+        // A single-kind tie needs no ordering evidence at all: whichever of
+        // them is latest, the outcome is the same.
+        let manifest = journal(vec![
+            ("r0", record(None, "failed", false, 1000)),
+            ("r0-2", record(None, "failed", false, 999)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs,
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestFailure
+        );
+        let manifest = journal(vec![
+            ("r0", record(None, "failed", false, 1000)),
+            ("r0-2", record(None, "failed", false, 1000)),
+        ]);
+        assert_eq!(
+            preparation_ordering(
+                &manifest,
+                "consumer",
+                &dirs,
+                Path::new("/nonexistent-current")
+            ),
+            PreparationOrdering::LatestFailure,
+            "even tied in one second, two failures need no tiebreak"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2457,7 +2457,14 @@ impl TrackedRun {
         // fresh attempts, t<secs> per steer/watchdog resume — the old flat
         // nonce-suffixed names, now one directory per attempt).
         let task_dir = self.art.dirs.ensure_task(&task.id)?;
-        let (attempt_dir, attempt_nonce) = self.art.dirs.claim_attempt(&task.id, nonce)?;
+        let journal = self.art.manifest.snapshot();
+        let (attempt_dir, attempt_nonce) =
+            self.art.dirs.claim_attempt(&task.id, nonce, |nonce| {
+                journal
+                    .tasks
+                    .get(&task.id)
+                    .is_some_and(|entry| entry.attempts.contains_key(nonce))
+            })?;
         let is_retry = nonce.starts_with('r') && nonce != "r0";
         let nonce = attempt_nonce;
         // Continue iterations start in a fresh workspace (the next review

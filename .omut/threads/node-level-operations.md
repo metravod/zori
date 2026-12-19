@@ -373,6 +373,46 @@ Gates: fmt, clippy green (only the pre-existing tower-http manifest
 warning), `cargo test --locked` 494 lib + 8/9 ACP + 17 CLI, all 12 web
 suites (no web changes this round), `node --check`, `git diff --check`.
 
+Iteration v9 (round-8 findings) — fixed, one commit pending on top of the
+v8 commit:
+
+- HIGH incomplete artifact evidence (`src/runner/paths.rs`): in a
+  sequence-less same-second tie, `None` modification times sorted below
+  `Some` — so an archive holding the successful attempt's directory but not
+  the later failed preparation's one read the success as the latest and the
+  continue completed `done` with one of two mandatory patches. The rewritten
+  `preparation_ordering` treats the artifact timeline as ordering evidence
+  only when it is COMPLETE across the tie: a missing directory says nothing
+  about its attempt's position, so a mixed-kinds tie with any missing
+  evidence is ambiguous and the continuation is refused before the checkout
+  is touched. Single-kind ties still need no evidence at all, and complete
+  evidence still resolves exactly.
+- HIGH journal-record overwrite (`src/artifacts.rs`, `src/runner/run.rs`):
+  `claim_attempt` reserved nonces only by directory presence, but a nonce
+  also keys the attempt's manifest record — with both artifact directories
+  missing, the first (correctly refused) continuation re-claimed `r0` and
+  its refusal record silently overwrote the original successful entry; the
+  second continue no longer saw the ambiguity, reinitialized the checkout
+  and deleted the ignored file. The claim now skips every nonce the
+  manifest already carries, so refusal (and any later) records land on fresh
+  nonces and the original evidence survives indefinitely.
+- Regressions, both verified to FAIL on pre-fix code:
+  `continue_of_a_v074_journal_with_a_lost_failure_dir_is_refused_with_the_checkout_intact`
+  (pre-fix: `left: Done` in the partially patched checkout) and
+  `a_refusal_preserves_the_legacy_records_so_repeated_continues_keep_the_checkout`
+  (pre-fix: the r0 record read `failed` where `done` was — overwritten —
+  keys `["r0", "r0-2"]` only). The fixed runs refuse twice with the original
+  records and the planted gitignored `cache.local` intact, and the
+  deliberate-rerun escape completes with both patches. Shared helpers
+  `conflicted_v074_journal`, `downgrade_journal_to_v074`,
+  `adopt_upgraded_run`, `continue_once` now carry the v0.7.4 simulation.
+  New unit test `incomplete_artifact_evidence_keeps_a_mixed_tie_ambiguous`
+  covers partial evidence in both kind orders plus single-kind ties.
+
+Gates: fmt, clippy green (only the pre-existing tower-http manifest
+warning), `cargo test --locked` 497 lib + 8/9 ACP + 17 CLI, all 12 web
+suites (no web changes), `node --check`, `git diff --check`.
+
 **Open:** the original per-node `approve: true` review gate is still not
 implemented. Runtime CLI does not yet expose `--mode continue` or pending
 node edit flags (control-plane API and console do). A browser/live-agent
