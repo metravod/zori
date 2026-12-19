@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-19
-verified: 2026-12-08
+verified: 2026-12-19
 dreamed: 2026-12-08
 by: devin/swe-2-1-high
 ---
@@ -13,16 +13,14 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-08
+- [Release v0.7.6](https://github.com/metravod/zori/releases/tag/v0.7.6), four native archives and SHA256SUMS · how: gh release view v0.7.6 --repo metravod/zori · seen 2026-12-19
 - [Release v0.7.5](https://github.com/metravod/zori/releases/tag/v0.7.5), four native archives and SHA256SUMS · how: gh release view v0.7.5 --repo metravod/zori · seen 2026-12-19
-- [Release v0.7.4](https://github.com/metravod/zori/releases/tag/v0.7.4), four native archives and SHA256SUMS · how: gh release view v0.7.4 --repo metravod/zori · seen 2026-12-18
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-19
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.6 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-19
 
 ## Now
-**In flight:** releasing **v0.7.6**, the run-history ordering fix: no-op requests no longer rewrite untouched runs, recovery cancellation survives restarts, and legacy history orders by persisted-or-inferred activity. Gates green; tag/release pending. [Thread](threads/history-ordering-regression.md)
+**Latest release: v0.7.6** on `main` (`c9e942a` + `86b20da`, bump/tag `38a3025`/`v0.7.6`): the v0.7.5 run-history ordering fix. No-op shutdowns, empty/error HTTP requests and recovery cancellation no longer rewrite untouched runs or mint false activity; additive trusted `activity_at` plus inferred legacy evidence drives `/api/runs`, the offline CLI and the Runs panel. Main CI (`50482071595`), Release (`50482073999`, 4 native targets + publish + `SHA256SUMS`) and tap update (`50483341724`, `Formula/zori.rb` URLs/digests) are green; linux x86_64 archive checksum verified, extracted binary reports `zori 0.7.6`, echo smoke passed 5/5. Accepted limits: exact pre-corruption activity is unrecoverable without internal legacy timestamps; live legacy runs use `updated_at` as fallback until their first trusted post-fix mutation. [Thread](threads/history-ordering-regression.md)
 
-**Latest release: v0.7.5** on `main` (bump `74dd27a`, macOS release-CI test fixes `eb4bf19` and `4fa218e`, tag `v0.7.5` → `4fa218e`): runtime node-level operations — atomic pending-node live edits (`POST /api/runs/:id/update-node` + per-run `<run>/flow.yml` persistence), cross-harness/model `rerun` `mode: "continue"` with workspace/artifact handoff, Derby blind-dossier freshness & watchdog ASK chronology across transcript resets, legacy v0.7.4 workspace-trust hardening (write-ahead incomplete stamping, per-task attempt sequence numbers, refusal on unorderable journals), and console Brief/RerunMenu controls. Main CI (`50459756051`), Release (`50459948313`, all 4 native targets + publish + `SHA256SUMS`), and Homebrew tap (`50461107925`, `Formula/zori.rb` on `v0.7.5`) all green; linux x86_64 archive checksum + `zori 0.7.5` + `smoke-echo.yml` (5/5) verified. Accepted edge case from `review-v9`: restoring both legacy v0.7.4 attempt directories via non-preserving `cp -R` can invert mtime tie-breaking on a same-second journal. [Thread](threads/node-level-operations.md)
-
-**Previous release: v0.7.4** on `main` (`94ddc55`, tag `v0.7.4`): compact browser state synchronization (lightweight revision notices + shared/coalesced compact SSE + lazy per-node details) and the duplicate-`reason` escalation-serialization fix. Next: Task 2 for **v0.8.0** — headless dynamic orchestration in `zori run` + Workflow Capture («Save as workflow»); then the P1 resource-management items from the workhorse analysis (tool_calls/stderr artifact offload, zori-owned scratch/build dirs, retention/gc). [Thread](threads/compact-ui-stream.md)
+**Previous release: v0.7.5** on `main` (`4fa218e`): runtime node-level operations — atomic pending-node edits, cross-harness continue handoff, legacy workspace-trust hardening and console controls. Its accepted edge case is `cp -R` mtime inversion on same-second v0.7.4 journals. [Thread](threads/node-level-operations.md)
 
 **Recent releases** (details in [log.md](log.md)):
 - **v0.7.3** (`67a4848`): Task 1 of the v0.8.0 autonomous agents finish plan — draft canvas `orchestration` controls, canvas `continues` iteration folding, lightweight inter-agent messaging. [Thread](threads/v0.8-autonomous-finish.md)
