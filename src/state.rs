@@ -2647,7 +2647,7 @@ mod tests {
             em.mutate(|st| {
                 st.nodes.get_mut("a").unwrap().progress.bytes = i;
             });
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let frame_left = tokio::time::timeout(std::time::Duration::from_secs(1), left.recv())
             .await
