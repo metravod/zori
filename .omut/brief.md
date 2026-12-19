@@ -3,7 +3,7 @@ status: active
 updated: 2026-12-19
 verified: 2026-12-08
 dreamed: 2026-12-08
-by: agy/gemini-4-neon-medium
+by: devin/swe-2-1-high
 ---
 ## Why
 From running agents to engineering workflows: design, execute, observe and compare AI coding workflows across local CLI agents without juggling terminals. The design grows from real tasks.
@@ -18,7 +18,7 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-19
 
 ## Now
-**In flight:** v0.7.5 run-history ordering regression fix on `zori/fix-2dzori-2dhistory-2dorder-1797671577569/implement-2dordering-2dfix`: no-op shutdown/stop cancellation no longer rewrites or republishes untouched runs, and legacy corrupted history is ordered by persisted-or-inferred activity evidence without modifying live user data. Local Rust/web gates are green; downstream review/merge is pending. [Thread](threads/history-ordering-regression.md)
+**In flight:** v0.7.5 history-ordering fix is merge-ready on the apply-review-fixes branch: no-op requests no longer rewrite untouched runs, recovery cancellation survives restarts, and legacy history orders by persisted-or-inferred activity. Gates green; merge pending. [Thread](threads/history-ordering-regression.md)
 
 **Latest release: v0.7.5** on `main` (bump `74dd27a`, macOS release-CI test fixes `eb4bf19` and `4fa218e`, tag `v0.7.5` → `4fa218e`): runtime node-level operations — atomic pending-node live edits (`POST /api/runs/:id/update-node` + per-run `<run>/flow.yml` persistence), cross-harness/model `rerun` `mode: "continue"` with workspace/artifact handoff, Derby blind-dossier freshness & watchdog ASK chronology across transcript resets, legacy v0.7.4 workspace-trust hardening (write-ahead incomplete stamping, per-task attempt sequence numbers, refusal on unorderable journals), and console Brief/RerunMenu controls. Main CI (`50459756051`), Release (`50459948313`, all 4 native targets + publish + `SHA256SUMS`), and Homebrew tap (`50461107925`, `Formula/zori.rb` on `v0.7.5`) all green; linux x86_64 archive checksum + `zori 0.7.5` + `smoke-echo.yml` (5/5) verified. Accepted edge case from `review-v9`: restoring both legacy v0.7.4 attempt directories via non-preserving `cp -R` can invert mtime tie-breaking on a same-second journal. [Thread](threads/node-level-operations.md)
 

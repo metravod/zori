@@ -205,21 +205,24 @@ pub(super) fn place_proposal_transition(
     node: &str,
     hash: &str,
 ) -> PlaceProposalOutcome {
-    emitter.mutate(|st| {
-        let Some(n) = st.nodes.get_mut(node) else {
-            return PlaceProposalOutcome::Missing;
-        };
-        let Some(p) = n.proposal.as_mut() else {
-            return PlaceProposalOutcome::Missing;
-        };
-        if p.hash != hash {
-            return PlaceProposalOutcome::Changed;
-        }
-        if p.placed_at.is_none() {
-            p.placed_at = Some(epoch_secs());
-        }
-        PlaceProposalOutcome::Placed
-    })
+    emitter
+        .mutate_if_changed_result(|st| {
+            let Some(n) = st.nodes.get_mut(node) else {
+                return (PlaceProposalOutcome::Missing, false);
+            };
+            let Some(p) = n.proposal.as_mut() else {
+                return (PlaceProposalOutcome::Missing, false);
+            };
+            if p.hash != hash {
+                return (PlaceProposalOutcome::Changed, false);
+            }
+            let changed = p.placed_at.is_none();
+            if changed {
+                p.placed_at = Some(epoch_secs());
+            }
+            (PlaceProposalOutcome::Placed, changed)
+        })
+        .0
 }
 
 pub(super) async fn place_proposal(

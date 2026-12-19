@@ -506,9 +506,15 @@ fn place_proposal_transition_is_hash_guarded_and_independent_of_status() {
             ts: 0,
         });
     });
+    let before_changed = em.snapshot().rev;
     assert_eq!(
         proposal::place_proposal_transition(&em, "a", "other"),
         proposal::PlaceProposalOutcome::Changed
+    );
+    assert_eq!(
+        em.snapshot().rev,
+        before_changed,
+        "a hash mismatch must not publish a mutation"
     );
     assert_eq!(
         em.snapshot().nodes["a"].proposal.as_ref().unwrap().status,
@@ -521,10 +527,16 @@ fn place_proposal_transition_is_hash_guarded_and_independent_of_status() {
     let placed = em.snapshot().nodes["a"].proposal.as_ref().unwrap().clone();
     assert_eq!(placed.status, crate::state::ProposalStatus::Proposed);
     assert!(placed.placed_at.is_some());
+    let before_repeat = em.snapshot().rev;
     assert_eq!(
         proposal::place_proposal_transition(&em, "a", "h1"),
         proposal::PlaceProposalOutcome::Placed,
         "marking the same proposal placed twice is harmless"
+    );
+    assert_eq!(
+        em.snapshot().rev,
+        before_repeat,
+        "an already-placed marker must not publish a mutation"
     );
     em.mutate(|st| {
         let p = st.nodes.get_mut("a").unwrap().proposal.as_mut().unwrap();
@@ -539,9 +551,15 @@ fn place_proposal_transition_is_hash_guarded_and_independent_of_status() {
     let placed = em.snapshot().nodes["a"].proposal.as_ref().unwrap().clone();
     assert_eq!(placed.status, crate::state::ProposalStatus::Launched);
     assert!(placed.placed_at.is_some());
+    let before_missing = em.snapshot().rev;
     assert_eq!(
         proposal::place_proposal_transition(&em, "missing", "h1"),
         proposal::PlaceProposalOutcome::Missing
+    );
+    assert_eq!(
+        em.snapshot().rev,
+        before_missing,
+        "a missing proposal must not publish a mutation"
     );
 }
 
@@ -566,6 +584,21 @@ async fn wait_for_persisted_snapshot(emitter: &Emitter) {
     .expect("run snapshot persisted");
 }
 
+async fn unload_run(state: &AppState, run_id: &str, handle: RunHandle) {
+    let managed = runs_guard(&state.runs).remove(run_id);
+    drop(handle);
+    if let Some(managed) = managed {
+        let persister = managed.persister.clone();
+        drop(managed);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), persister.finished())
+                .await
+                .is_ok(),
+            "run persister did not exit"
+        );
+    }
+}
+
 async fn teardown_run_fixtures(state: &AppState, runs: Vec<(String, RunHandle)>, dir: PathBuf) {
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(5), state.drivers.closed())
@@ -573,19 +606,8 @@ async fn teardown_run_fixtures(state: &AppState, runs: Vec<(String, RunHandle)>,
             .is_ok(),
         "test drivers did not settle before cleanup"
     );
-    for (run_id, m) in runs {
-        let persister = runs_guard(&state.runs)
-            .remove(&run_id)
-            .map(|mr| mr.persister);
-        drop(m);
-        if let Some(persister) = persister {
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_secs(5), persister.finished())
-                    .await
-                    .is_ok(),
-                "run persister did not exit before directory cleanup"
-            );
-        }
+    for (run_id, handle) in runs {
+        unload_run(state, &run_id, handle).await;
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -649,15 +671,16 @@ tasks:
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn insert_legacy_summary_run(
+fn insert_legacy_run(
     state: &AppState,
     name: &str,
     id_millis: u64,
     created_at: u64,
-    evidence_at: u64,
     updated_at: u64,
+    node_id: &str,
+    configure: impl FnOnce(&mut RunState),
 ) -> (String, RunHandle) {
-    let yaml = format!("name: {name}\ntasks:\n  - {{id: a, harness: echo, in: hi}}\n");
+    let yaml = format!("name: {name}\ntasks:\n  - {{id: {node_id}, harness: echo, in: hi}}\n");
     let flow = spec(&yaml);
     let run_plan = plan(&flow).unwrap();
     let run_id = format!("{name}-{id_millis}");
@@ -681,15 +704,14 @@ fn insert_legacy_summary_run(
         flow_path,
         Some(run_dir.clone()),
         run_plan.levels.clone(),
-        &[("a".into(), "echo".into(), None, false, vec![])],
+        &[(node_id.into(), "echo".into(), None, false, vec![])],
     );
     snapshot.created_at = created_at;
     snapshot.updated_at = updated_at;
     snapshot.activity_at = None;
     snapshot.status = crate::state::RunStatus::Completed;
-    let node = snapshot.nodes.get_mut("a").unwrap();
-    node.status = TaskStatus::Done;
-    node.finished_at = Some(evidence_at);
+    snapshot.nodes.get_mut(node_id).unwrap().status = TaskStatus::Done;
+    configure(&mut snapshot);
 
     let emitter = Emitter::new(snapshot);
     let persister = spawn_persister(emitter.clone(), run_dir, ownership);
@@ -703,6 +725,27 @@ fn insert_legacy_summary_run(
     );
     let handle = lookup(state, &run_id).unwrap();
     (run_id, handle)
+}
+
+fn insert_legacy_summary_run(
+    state: &AppState,
+    name: &str,
+    id_millis: u64,
+    created_at: u64,
+    evidence_at: u64,
+    updated_at: u64,
+) -> (String, RunHandle) {
+    insert_legacy_run(
+        state,
+        name,
+        id_millis,
+        created_at,
+        updated_at,
+        "a",
+        |snapshot| {
+            snapshot.nodes.get_mut("a").unwrap().finished_at = Some(evidence_at);
+        },
+    )
 }
 
 #[tokio::test]
@@ -770,6 +813,193 @@ async fn runs_list_orders_legacy_history_by_activity_evidence_and_new_activity()
         .is_some_and(|ts| ts > corrupted + 2));
 
     teardown_run_fixtures(&state, runs, dir).await;
+}
+
+#[tokio::test]
+async fn runs_list_orders_legacy_chat_by_last_turn_evidence() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("runs-chat-order"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let now = epoch_secs();
+    let corrupted = now - 30;
+    let pipeline_evidence = now - 2_000;
+    let chat_turn = now - 1_000;
+    let pipeline = insert_legacy_summary_run(
+        &state,
+        "order-pipeline",
+        now * 1_000 + 1,
+        now - 4_000,
+        pipeline_evidence,
+        corrupted,
+    );
+    let chat = insert_legacy_run(
+        &state,
+        "order-chat",
+        now * 1_000 + 2,
+        now - 5_000,
+        corrupted + 1,
+        "chat",
+        |snapshot| {
+            snapshot.is_chat = true;
+            let node = snapshot.nodes.get_mut("chat").unwrap();
+            node.turns.push(crate::state::Turn {
+                role: crate::state::Role::Human,
+                text: "build it".into(),
+                ts: now - 4_500,
+            });
+            node.turns.push(crate::state::Turn {
+                role: crate::state::Role::Agent,
+                text: "proposal".into(),
+                ts: chat_turn,
+            });
+        },
+    );
+
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let (status, body) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{body}");
+    let rows = body.as_array().unwrap();
+    let ids = rows
+        .iter()
+        .map(|row| row["run_id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec![chat.0.clone(), pipeline.0.clone()],
+        "the last legacy chat turn must outrank the older pipeline despite corrupted updated_at: {body}"
+    );
+    assert_eq!(rows[0]["activity_at"], chat_turn);
+    assert_eq!(rows[1]["activity_at"], pipeline_evidence);
+
+    teardown_run_fixtures(&state, vec![pipeline, chat], dir).await;
+}
+
+#[tokio::test]
+async fn no_op_http_requests_preserve_revision_ordering_and_state_file() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("runs-noop-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let now = epoch_secs();
+    let corrupted = now - 30;
+    let pipeline = insert_legacy_summary_run(
+        &state,
+        "noop-pipeline",
+        now * 1_000 + 1,
+        now - 5_000,
+        now - 4_000,
+        corrupted,
+    );
+    let chat = insert_legacy_run(
+        &state,
+        "noop-chat",
+        now * 1_000 + 2,
+        now - 4_500,
+        corrupted + 1,
+        "chat",
+        |snapshot| {
+            snapshot.is_chat = true;
+            snapshot
+                .nodes
+                .get_mut("chat")
+                .unwrap()
+                .turns
+                .push(crate::state::Turn {
+                    role: crate::state::Role::Agent,
+                    text: "proposal".into(),
+                    ts: now - 3_000,
+                });
+        },
+    );
+    let comparator = insert_legacy_summary_run(
+        &state,
+        "noop-fresh",
+        now * 1_000 + 3,
+        now - 2_500,
+        now - 1_000,
+        corrupted + 2,
+    );
+    let mut files = Vec::new();
+    let mut before = Vec::new();
+    for (run_id, handle) in [&pipeline, &chat] {
+        let snapshot = handle.emitter.snapshot();
+        let path = snapshot.out_dir.as_ref().unwrap().join("state.json");
+        super::runs::write_state_snapshot(&path, &snapshot)
+            .await
+            .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"\n\n");
+        std::fs::write(&path, &bytes).unwrap();
+        files.push((run_id.to_string(), path, bytes));
+        before.push((
+            run_id.to_string(),
+            snapshot.updated_at,
+            snapshot.activity_at,
+            snapshot.rev,
+        ));
+    }
+
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let ordered_ids = |body: &serde_json::Value| {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["run_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let (status, initial_list) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{initial_list}");
+    assert_eq!(
+        ordered_ids(&initial_list),
+        vec![comparator.0.clone(), chat.0.clone(), pipeline.0.clone()]
+    );
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{}/place-proposal", chat.0),
+        None,
+        serde_json::json!({"node": "chat", "hash": "missing"}),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{}/patch", pipeline.0),
+        None,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    for (run_id, _) in [&pipeline, &chat] {
+        let persister = runs_guard(&state.runs)[run_id].persister.clone();
+        assert!(persister.flush().await, "persister flush for {run_id}");
+    }
+    let (status, final_list) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{final_list}");
+    assert_eq!(
+        ordered_ids(&final_list),
+        ordered_ids(&initial_list),
+        "error/empty requests must not reorder history: {final_list}"
+    );
+    for (run_id, updated_at, activity_at, rev) in before {
+        let snapshot = lookup(&state, &run_id).unwrap().emitter.snapshot();
+        assert_eq!(
+            (snapshot.updated_at, snapshot.activity_at, snapshot.rev),
+            (updated_at, activity_at, rev),
+            "no-op request changed run metadata for {run_id}"
+        );
+    }
+    for (run_id, path, bytes) in files {
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "no-op request rewrote state.json for {run_id}"
+        );
+    }
+
+    teardown_run_fixtures(&state, vec![pipeline, chat, comparator], dir).await;
 }
 
 #[tokio::test]
@@ -1672,6 +1902,117 @@ tasks:
     assert_eq!(em.snapshot().nodes["c"].status, TaskStatus::Stale);
     claim_node(&em, "a", NodeAction::Rerun).unwrap();
     wait_for_persisted_snapshot(&em).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_cancellation_is_persisted_and_not_repeated_on_reload() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("reload-cancel-action"));
+    let run_id = "recovery-1000".to_string();
+    let run_dir = dir.join("runs").join(&run_id);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let flow_path = run_dir.join("flow.yml");
+    std::fs::write(
+        &flow_path,
+        "name: recovery\ntasks:\n  - {id: a, harness: echo, in: root}\n",
+    )
+    .unwrap();
+    let mut snapshot = RunState::new(
+        run_id.clone(),
+        "recovery".into(),
+        flow_path,
+        Some(run_dir.clone()),
+        vec![vec!["a".into()]],
+        &[("a".into(), "echo".into(), None, false, vec![])],
+    );
+    snapshot.created_at = 100;
+    snapshot.updated_at = 200;
+    snapshot.activity_at = None;
+    snapshot.status = crate::state::RunStatus::Stopped;
+    let node = snapshot.nodes.get_mut("a").unwrap();
+    node.status = TaskStatus::Stale;
+    node.recovered_at = Some(150);
+    node.finished_at = Some(150);
+    snapshot.pending_actions.push(crate::state::PendingAction {
+        id: "act-recovery".into(),
+        status: crate::state::PendingActionStatus::Pending,
+        requested_by: "a".into(),
+        reason: None,
+        created_at: 160,
+        resolved_at: None,
+        resolution: None,
+        payload: crate::state::PendingActionKind::Spawn {
+            task: Box::new(serde_yaml::from_str("id: helper\nharness: echo\nin: help\n").unwrap()),
+            depth: 1,
+            review_round: 0,
+            held_downstream: vec![],
+        },
+    });
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec_pretty(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let state = orchestration_test_state(&dir);
+
+    let first_id = load_run(state.clone(), &run_dir).await.unwrap();
+    assert_eq!(first_id, run_id);
+    let first_handle = lookup(&state, &run_id).unwrap();
+    let first = first_handle.emitter.snapshot();
+    assert_eq!(
+        first.pending_actions[0].status,
+        crate::state::PendingActionStatus::Cancelled
+    );
+    let resolved_at = first.pending_actions[0].resolved_at.unwrap();
+    assert_eq!(first.activity_at, Some(resolved_at));
+    let persisted_first: RunState =
+        serde_json::from_slice(&std::fs::read(run_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(
+        persisted_first.pending_actions[0].status,
+        crate::state::PendingActionStatus::Cancelled,
+        "the recovery cancellation must reach disk before shutdown"
+    );
+    assert_eq!(
+        persisted_first.pending_actions[0].resolved_at,
+        Some(resolved_at)
+    );
+    assert_eq!(persisted_first.activity_at, Some(resolved_at));
+    let canonical_after_first = std::fs::read(run_dir.join("state.json")).unwrap();
+    unload_run(&state, &run_id, first_handle).await;
+
+    let second_id = load_run(state.clone(), &run_dir).await.unwrap();
+    assert_eq!(second_id, run_id);
+    let second_handle = lookup(&state, &run_id).unwrap();
+    let second = second_handle.emitter.snapshot();
+    assert_eq!(
+        second.pending_actions[0].status,
+        crate::state::PendingActionStatus::Cancelled
+    );
+    assert_eq!(
+        second.pending_actions[0].resolved_at,
+        Some(resolved_at),
+        "a second start must not resolve the same action again"
+    );
+    assert_eq!(second.activity_at, Some(resolved_at));
+    assert_eq!(
+        std::fs::read(run_dir.join("state.json")).unwrap(),
+        canonical_after_first,
+        "reloading the already-recovered action must not rewrite the snapshot"
+    );
+
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+    let (status, body) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{body}");
+    let row = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == run_id)
+        .unwrap();
+    assert_eq!(row["activity_at"], resolved_at);
+
+    unload_run(&state, &run_id, second_handle).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 

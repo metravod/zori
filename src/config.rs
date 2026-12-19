@@ -212,7 +212,7 @@ pub(crate) fn step_refs(text: &str) -> Vec<String> {
 }
 
 /// One node in the DAG: one prompt to one harness+model.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Task {
     /// Unique id; referenced as `${steps.<id>.output}` and in `depends_on`.
     pub id: String,

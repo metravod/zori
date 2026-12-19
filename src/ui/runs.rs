@@ -697,9 +697,9 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
         }
     }
     snap.recompute_status();
-    if interrupted {
-        snap.updated_at = recovered_at;
-        snap.activity_at = Some(recovered_at);
+    if interrupted || !cancelled.is_empty() {
+        snap.updated_at = now;
+        snap.activity_at = Some(now);
         if let Err(e) = write_state_snapshot(&dir.join("state.json"), &snap).await {
             eprintln!("warning: persisting recovered run '{}': {e}", snap.run_id);
         }

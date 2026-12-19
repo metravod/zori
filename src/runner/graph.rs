@@ -312,6 +312,9 @@ impl TrackedRun {
             }
         }
 
+        if before == graph && patch.add.is_empty() && patch.remove.is_empty() {
+            return Ok(Vec::new());
+        }
         let added = added_ids;
         let rewired = self.commit_graph_changes(
             emitter,

@@ -1929,7 +1929,14 @@ impl Emitter {
     }
 
     pub(crate) fn mutate_if_changed<F: FnOnce(&mut RunState) -> bool>(&self, f: F) -> bool {
-        self.mutate_inner(|st| ((), f(st))).1
+        self.mutate_if_changed_result(|st| ((), f(st))).1
+    }
+
+    pub(crate) fn mutate_if_changed_result<F: FnOnce(&mut RunState) -> (T, bool), T>(
+        &self,
+        f: F,
+    ) -> (T, bool) {
+        self.mutate_inner(f)
     }
 
     fn mutate_inner<F: FnOnce(&mut RunState) -> (T, bool), T>(&self, f: F) -> (T, bool) {
@@ -2103,7 +2110,7 @@ mod tests {
         st.nodes.get_mut("a").unwrap().turns.push(Turn {
             role: Role::Agent,
             text: "reply".into(),
-            ts: 900,
+            ts: 1_400,
         });
         st.nodes.get_mut("a").unwrap().nudges.push(950);
         st.nodes.get_mut("b").unwrap().attempts.push(AttemptSpan {
@@ -2128,8 +2135,8 @@ mod tests {
         action.resolved_at = Some(1_300);
         st.pending_actions.push(action);
 
-        assert_eq!(st.inferred_activity_at(), 1_300);
-        assert_eq!(st.effective_activity_at(), 1_300);
+        assert_eq!(st.inferred_activity_at(), 1_400);
+        assert_eq!(st.effective_activity_at(), 1_400);
     }
 
     #[test]
