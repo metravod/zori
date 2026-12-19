@@ -6975,8 +6975,8 @@ async fn continue_of_an_unorderable_v074_journal_is_refused_without_touching_the
     for nonce in ["r0", "r0-2"] {
         let status = std::process::Command::new("touch")
             .args([
-                "-d",
-                "@1600000000.5",
+                "-t",
+                "202009131226.40",
                 &tr.art.dirs.attempt_dir("consumer", nonce).to_string_lossy(),
             ])
             .status()
