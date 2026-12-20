@@ -704,8 +704,14 @@ tasks:
         .await
         .unwrap()
         .unwrap();
-    let mut state = em.snapshot();
-    assert!(state.nodes["join"].output.contains("review complete"));
+    assert!(em.snapshot().nodes["join"]
+        .output
+        .contains("review complete"));
+    let mut state = em.persistence_snapshot();
+    assert!(
+        state.nodes["swe"].output.is_empty(),
+        "the persisted projection exercises journal-backed transcript recovery"
+    );
     assert!(state.nodes["swe"]
         .questions
         .iter()
@@ -788,6 +794,46 @@ tasks:
     assert_eq!(after.nodes["swe"].output, "ZORI-PROBE-CONTENT-7");
     assert!(
         matches!(&after.nodes["swe"].session, Some(SessionRef::Acp { harness, id }) if harness == "devin" && id == "showy-redcurrant")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_harness_receives_zori_owned_execution_environment() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("acp-zori-env"));
+    let agent = fake_acp_agent_path();
+    let flow: Flow = serde_yaml::from_str(&format!(
+        r#"
+name: acp-zori-env
+harnesses:
+  devin:
+    command: [python3, "{}", --mode, env_echo]
+tasks:
+  - {{id: swe, harness: devin, in: report env}}
+"#,
+        agent.display()
+    ))
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    let node = &snap.nodes["swe"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    assert!(
+        node.output.contains("/zori-owned/tmp/swe/r0"),
+        "ACP child received controlled TMPDIR: {}",
+        node.output
+    );
+    assert!(
+        node.output.contains("/zori-owned/build/swe/cargo-target"),
+        "ACP child received controlled CARGO_TARGET_DIR: {}",
+        node.output
+    );
+    assert!(
+        dir.join("run/zori-owned/inventory/swe/r0.json").is_file(),
+        "ACP execution is inventoried"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -955,7 +1001,8 @@ tasks:
         st.acp_session_costs
             .get_mut("opencode")
             .and_then(|sessions| sessions.remove(&sid));
-    });
+    })
+    .unwrap();
     tr.steer(&em, "swe", "second turn after legacy migration", None)
         .await
         .unwrap();
@@ -2178,7 +2225,8 @@ tasks:
         for id in ["a", "b"] {
             st.nodes.get_mut(id).unwrap().status = TaskStatus::Stale;
         }
-    });
+    })
+    .unwrap();
     let mut updates = em.subscribe();
     let refresh = tokio::spawn({
         let (tr, em) = (tr.clone(), em.clone());
@@ -2844,7 +2892,8 @@ async fn rerun_picks_up_operator_override() {
         let n = st.nodes.get_mut("a").unwrap();
         n.status = TaskStatus::Failed;
         n.output.clear();
-    });
+    })
+    .unwrap();
 
     // The operator's fix: same id/deps, corrected prompt.
     let mut fixed = tr.task("a").unwrap();
@@ -2965,7 +3014,8 @@ async fn rerun_refuses_unfinished_deps_before_wiping_the_node() {
         let b = s.nodes.get_mut("b").unwrap();
         b.status = TaskStatus::Skipped;
         b.output = "precious earlier transcript".into();
-    });
+    })
+    .unwrap();
     let e = tr.rerun(&em, "b").await.unwrap_err();
     assert!(
         e.to_string().contains("unfinished dependencies: a"),
@@ -3030,7 +3080,8 @@ async fn rerun_stale_holds_back_nodes_with_unfinished_deps() {
     em.mutate(|s| {
         s.nodes.get_mut("a").unwrap().status = TaskStatus::Failed;
         s.nodes.get_mut("b").unwrap().status = TaskStatus::Stale;
-    });
+    })
+    .unwrap();
     tr.rerun_stale(&em).await;
     let s = em.snapshot();
     assert_eq!(s.nodes["b"].status, TaskStatus::Stale, "held back, not run");
@@ -3173,7 +3224,7 @@ async fn chat_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter, Task)
         &[("chat".into(), "echo".into(), None, false, vec![])],
     );
     let em = Emitter::new(state);
-    em.mutate(|st| st.is_chat = true);
+    em.mutate(|st| st.is_chat = true).unwrap();
     (tr, em, task)
 }
 
@@ -3188,7 +3239,8 @@ fn set_chat_reply(em: &Emitter, output: &str) {
             ts: now_secs(),
         });
         n.session = Some(SessionRef::Echo);
-    });
+    })
+    .unwrap();
 }
 
 const VALID_GRAPH: &str =
@@ -3345,7 +3397,8 @@ async fn gate_stops_repairing_once_the_budget_is_spent() {
             run_id: None,
             ts: 0,
         });
-    });
+    })
+    .unwrap();
     let fix = tr.proposal_gate(&em, &task).await;
     assert!(fix.is_none(), "budget exhausted → no further repair turn");
     let s = em.snapshot();
@@ -3379,7 +3432,7 @@ async fn gate_ignores_a_reply_without_a_block() {
 async fn gate_is_a_noop_for_non_chat_runs() {
     let dir = std::env::temp_dir().join(format!("zori-gate-nonchat-{}", now_secs()));
     let (tr, em, task) = chat_gate_fixture(&dir).await;
-    em.mutate(|st| st.is_chat = false);
+    em.mutate(|st| st.is_chat = false).unwrap();
     set_chat_reply(&em, VALID_GRAPH);
     let fix = tr.proposal_gate(&em, &task).await;
     assert!(fix.is_none());
@@ -4139,7 +4192,8 @@ exit 1
                 ts: now_secs(),
             });
         }
-    });
+    })
+    .unwrap();
 
     tr.rerun(&em, "compare").await.unwrap();
     let node = &em.snapshot().nodes["compare"];
@@ -4707,8 +4761,8 @@ async fn handoff_continue_of_a_derby_judge_rebuilds_a_stale_dossier() {
     // A successful participant rerun invalidates the judge. The echo arms are
     // deterministic, so simulate the rerun's visible effect exactly where the
     // dossier reads it: the participant's final output in the run state.
-    em.mutate(|st| {
-        st.nodes.get_mut("a").unwrap().output = "rewritten arm report after rerun".into();
+    let _ = em.mutate_node_detail("a", |n| {
+        n.replace_output("rewritten arm report after rerun");
     });
 
     let (claim, prior) = {
@@ -4857,7 +4911,8 @@ fn mark_done(em: &Emitter, id: &str, output: &str) {
         n.status = TaskStatus::Done;
         n.output = output.into();
         n.session = Some(SessionRef::Echo);
-    });
+    })
+    .unwrap();
 }
 
 fn reviewer_task(id: &str, target: &str) -> Task {
@@ -4865,6 +4920,50 @@ fn reviewer_task(id: &str, target: &str) -> Task {
     reviewer.reviews = Some(target.into());
     reviewer.in_field = format!("review {target} and submit a structured verdict");
     reviewer
+}
+
+#[tokio::test]
+async fn upstream_detail_hydration_error_fails_admission_instead_of_empty_input() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-strict-hydration"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Assisted).await;
+    let _ = em.mutate_node_detail("executor", |n| {
+        n.replace_output("authoritative upstream output".to_owned());
+    });
+    em.set_status("executor", TaskStatus::Done);
+    em.read(|st| {
+        let node = &st.nodes["executor"];
+        assert!(node.detail.as_ref().is_some_and(|detail| detail.synced));
+        assert!(node.output.is_empty(), "terminal detail must be evicted");
+    });
+    std::fs::rename(
+        dir.join("run/tasks/executor/activity.jsonl"),
+        dir.join("run/tasks/executor/activity.jsonl.missing"),
+    )
+    .unwrap();
+
+    let task = tr.task("deploy").unwrap();
+    let error = match tr.initial_mode_for_task(&em, &task) {
+        Err(error) => error,
+        Ok(_) => panic!("missing upstream journal must fail admission"),
+    };
+    let rendered = format!("{error:#}");
+    assert!(
+        rendered.contains("executor"),
+        "strict hydration error identifies the unreadable upstream node: {rendered}"
+    );
+
+    std::fs::rename(
+        dir.join("run/tasks/executor/activity.jsonl.missing"),
+        dir.join("run/tasks/executor/activity.jsonl"),
+    )
+    .unwrap();
+    match tr.initial_mode_for_task(&em, &task) {
+        Ok(ExecMode::FirstRun { outputs, .. }) => assert_eq!(
+            outputs.get("executor").map(String::as_str),
+            Some("authoritative upstream output")
+        ),
+        _ => panic!("restored journal must hydrate into upstream execution input"),
+    }
 }
 
 #[tokio::test]
@@ -4903,7 +5002,8 @@ async fn autonomous_spawn_and_verdict_build_versioned_iteration_chain() {
         snap.nodes["deploy"].depends_on
     );
 
-    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Running);
+    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Running)
+        .unwrap();
     let outcome = tr
         .submit_verdict(
             &em,
@@ -4999,11 +5099,11 @@ async fn autonomous_spawn_and_verdict_build_versioned_iteration_chain() {
     // resuming the previous session handle.
     let continued_task = tr.task("executor-v2").unwrap();
     match tr.initial_mode_for_task(&em, &continued_task) {
-        ExecMode::Continue {
+        Ok(ExecMode::Continue {
             source_node,
             session,
             ..
-        } => {
+        }) => {
             assert_eq!(source_node, "executor");
             assert!(matches!(session, SessionRef::Echo));
         }
@@ -5020,9 +5120,9 @@ async fn autonomous_spawn_and_verdict_build_versioned_iteration_chain() {
         },
     );
     match fallback {
-        ExecMode::FirstRun {
+        Ok(ExecMode::FirstRun {
             operator_context, ..
-        } => {
+        }) => {
             let context = operator_context.expect("fallback carries prior context");
             assert!(context.contains("# Original task from the first iteration"));
             assert!(context.contains("implement the feature"));
@@ -5210,7 +5310,8 @@ async fn assisted_feedback_iteration_commits_v2_pair_on_approval() {
         let n = st.nodes.get_mut("deploy").unwrap();
         n.status = TaskStatus::Stale;
         n.recovered_at = Some(now_secs());
-    });
+    })
+    .unwrap();
     let approved = tr
         .approve_action(&em, "act-1", None, None)
         .expect("approve iteration");
@@ -5261,7 +5362,8 @@ async fn assisted_approval_can_rewire_restart_stale_downstream() {
         let n = st.nodes.get_mut("deploy").unwrap();
         n.status = TaskStatus::Stale;
         n.recovered_at = Some(now_secs());
-    });
+    })
+    .unwrap();
     let approved = tr
         .approve_action(&em, "act-1", None, None)
         .expect("stale downstream may be rewired after restart recovery");
@@ -7443,7 +7545,8 @@ tasks:
         )
         .expect("spawn reviewer");
     assert_eq!(spawn.added, vec!["reviewer"]);
-    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Running);
+    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Running)
+        .unwrap();
     let outcome = tr
         .submit_verdict(
             &em,
@@ -7459,7 +7562,8 @@ tasks:
         )
         .expect("iteration spawned");
     assert_eq!(outcome.spawned_nodes, vec!["executor-v2", "reviewer-v2"]);
-    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Done);
+    em.mutate(|st| st.nodes.get_mut("reviewer").unwrap().status = TaskStatus::Done)
+        .unwrap();
 
     tr.launch(&em, "executor-v2").await;
     let snap = em.snapshot();
@@ -7575,6 +7679,229 @@ async fn review_round_limit_escalates_and_continue_resolution_unblocks() {
 }
 
 #[tokio::test]
+async fn steering_fails_closed_until_a_terminal_journal_is_readable() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("steer-journal-read-failure"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: steer-journal-read-failure
+tasks:
+  - {id: a, harness: echo, in: first turn}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let _ = em.mutate_node_detail("a", |node| {
+        node.session = Some(SessionRef::Echo);
+        node.push_turn(crate::state::Role::Agent, "original answer");
+        node.replace_output("original output".to_owned());
+    });
+    em.set_status("a", TaskStatus::Done);
+    assert!(em.persistence_snapshot().nodes["a"].output.is_empty());
+
+    let journal = dir.join("run/tasks/a/activity.jsonl");
+    let saved = dir.join("run/tasks/a/activity.saved");
+    std::fs::rename(&journal, &saved).unwrap();
+    let err = tr
+        .steer(&em, "a", "must not be launched", None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("detail journal"),
+        "unexpected steer error: {err:#}"
+    );
+    assert_eq!(
+        em.persistence_snapshot().nodes["a"].status,
+        TaskStatus::Done
+    );
+    assert!(
+        !em.snapshot().nodes["a"]
+            .turns
+            .iter()
+            .any(|turn| turn.text == "must not be launched"),
+        "the unlaunched steering input is not fabricated into history"
+    );
+
+    std::fs::rename(&saved, &journal).unwrap();
+    tr.steer(&em, "a", "follow up after restore", None)
+        .await
+        .unwrap();
+    let full = em.snapshot();
+    assert_eq!(full.nodes["a"].status, TaskStatus::Done);
+    assert!(
+        full.nodes["a"]
+            .turns
+            .iter()
+            .any(|turn| turn.role == crate::state::Role::Human
+                && turn.text == "follow up after restore"),
+        "once access returns the real steer is journaled: {:?}",
+        full.nodes["a"].turns
+    );
+    assert!(
+        full.nodes["a"]
+            .turns
+            .iter()
+            .any(|turn| turn.text == "original answer"),
+        "the pre-failure history survived the temporary read error"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn graph_remove_and_readd_starts_a_new_detail_journal_generation() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("graph-node-id-reuse"));
+    let flow: Flow = serde_yaml::from_str(
+        r#"
+name: node-id-reuse
+tasks:
+  - {id: a, harness: echo, in: first generation}
+"#,
+    )
+    .unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let _ = em.mutate_node_detail("a", |node| {
+        node.push_turn(crate::state::Role::Agent, "old-turn-1");
+        node.push_turn(crate::state::Role::Agent, "old-turn-2");
+        node.replace_output("old-output".to_owned());
+    });
+    em.set_status("a", TaskStatus::Done);
+
+    tr.apply_patch(
+        &em,
+        &GraphPatch {
+            remove: vec!["a".into()],
+            ..Default::default()
+        },
+    )
+    .expect("terminal node can be removed");
+    tr.apply_patch(
+        &em,
+        &GraphPatch {
+            add: vec![echo_task("a", &[])],
+            ..Default::default()
+        },
+    )
+    .expect("the same id can be reintroduced as a fresh generation");
+    let _ = em.mutate_node_detail("a", |node| {
+        node.push_turn(crate::state::Role::Agent, "new-turn");
+        node.replace_output("new-output".to_owned());
+    });
+    em.set_status("a", TaskStatus::Done);
+
+    let full = em.snapshot();
+    assert_eq!(full.nodes["a"].turns.len(), 1);
+    assert_eq!(full.nodes["a"].turns[0].text, "new-turn");
+    assert_eq!(full.nodes["a"].output, "new-output");
+    let raw = std::fs::read_to_string(dir.join("run/tasks/a/activity.jsonl")).unwrap();
+    assert!(raw.contains("old-turn-1"), "old evidence stays append-only");
+    assert!(raw.matches(r#""op":"reset""#).count() >= 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn finish_with_refresh_publishes_upstream_and_descendants_in_one_revision() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("finish-refresh-atomic"));
+    let (tr, em) = orchestration_fixture(&dir, crate::config::OrchestrationMode::Autonomous).await;
+    mark_done(&em, "executor", "implementation v1");
+    mark_done(&em, "deploy", "deployed v1");
+    let claim = tr
+        .claim_manual(&em, "executor", NodeAction::Rerun)
+        .expect("executor can be claimed for a rerun");
+    let before = em.persistence_snapshot().rev;
+
+    tr.finish_node(&em, &claim, TaskStatus::Done, None, true);
+    let snap = em.persistence_snapshot();
+    assert_eq!(
+        snap.rev,
+        before + 1,
+        "terminal upstream state and descendant invalidation share one restart boundary"
+    );
+    assert_eq!(snap.nodes["executor"].status, TaskStatus::Done);
+    assert_eq!(snap.nodes["deploy"].status, TaskStatus::Stale);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rejecting_review_escalation_commits_status_and_diagnostic_in_one_revision() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-reject-atomic"));
+    let mut flow = orchestrated_echo_flow(crate::config::OrchestrationMode::Autonomous);
+    flow.orchestration.as_mut().unwrap().max_review_rounds = Some(0);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    mark_done(&em, "executor", "implementation v1");
+    tr.orchestrated_spawn(
+        &em,
+        OrchestrationCaller::Operator,
+        reviewer_task("reviewer", "executor"),
+        None,
+    )
+    .unwrap();
+    let outcome = tr
+        .submit_verdict(
+            &em,
+            "reviewer",
+            None,
+            crate::state::VerdictKind::ChangesRequested,
+            Some("still broken".into()),
+            vec![],
+            None,
+            OrchestrationCaller::Agent {
+                node_id: "reviewer",
+            },
+        )
+        .unwrap();
+    assert!(outcome.escalated);
+    assert_eq!(em.snapshot().nodes["deploy"].status, TaskStatus::Pending);
+
+    // Mixed held sets are possible when an earlier dependency decision already
+    // skipped one downstream node. Rejecting this escalation must not overwrite
+    // that node's unrelated historical diagnostic.
+    em.mutate_control(|st| {
+        let mut old = crate::state::TaskNode::new("held-old", "echo", None, false, vec![]);
+        old.status = TaskStatus::Skipped;
+        old.stderr = "skipped before this review gate".to_string();
+        st.nodes.insert("held-old".to_string(), old);
+        if let crate::state::PendingActionKind::ReviewEscalation {
+            held_downstream, ..
+        } = &mut st.pending_actions[0].payload
+        {
+            held_downstream.push("held-old".to_string());
+        }
+    });
+
+    let before = em.snapshot().rev;
+    tr.reject_action(&em, "act-1", Some("not worth another round"))
+        .expect("operator rejection");
+    let snap = em.snapshot();
+    assert_eq!(
+        snap.rev,
+        before + 1,
+        "action resolution, Skipped status and stderr are one published revision"
+    );
+    assert_eq!(
+        snap.pending_actions[0].status,
+        crate::state::PendingActionStatus::Rejected
+    );
+    assert_eq!(snap.nodes["deploy"].status, TaskStatus::Skipped);
+    assert_eq!(
+        snap.nodes["deploy"].stderr,
+        "review gate rejected by operator"
+    );
+    assert_eq!(snap.nodes["held-old"].status, TaskStatus::Skipped);
+    assert_eq!(
+        snap.nodes["held-old"].stderr, "skipped before this review gate",
+        "nodes already skipped for another reason keep their diagnostic"
+    );
+    let projected = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+    assert!(
+        projected.contains("review gate rejected by operator")
+            || std::fs::read_to_string(dir.join("run/tasks/deploy/activity.jsonl"))
+                .unwrap()
+                .contains("review gate rejected by operator"),
+        "the diagnostic is durable either inline or in the node journal"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn autonomous_spawn_rejects_a_second_active_formal_reviewer_for_same_target() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-orch-duplicate"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -7639,7 +7966,8 @@ async fn review_gate_nudges_once_then_escalates_missing_verdict() {
         let n = st.nodes.get_mut("reviewer").unwrap();
         n.status = TaskStatus::Done;
         n.session = Some(SessionRef::Echo);
-    });
+    })
+    .unwrap();
     let task = tr.task("reviewer").unwrap();
     match tr.review_gate(&em, &task, TaskStatus::Done, false) {
         super::orchestration::ReviewGate::Nudge(ExecMode::Resume(_, text)) => {
@@ -7835,7 +8163,8 @@ async fn spawn_batch_revalidates_holds_and_commits_one_reviewable_graph() {
         let n = st.nodes.get_mut("deploy").unwrap();
         n.status = TaskStatus::Stale;
         n.recovered_at = Some(123);
-    });
+    })
+    .unwrap();
     let result = tr.approve_action(&em, &action.id, None, None).unwrap();
     assert_eq!(
         result.added,
@@ -7968,13 +8297,13 @@ async fn spawn_batch_failures_preserve_graph_budget_and_pending_decision() {
         .to_string()
         .contains("max_nodes"));
     let created = em.snapshot().created_at;
-    em.mutate(|st| st.created_at = 0);
+    em.mutate(|st| st.created_at = 0).unwrap();
     assert!(tr
         .approve_action(&em, &action.id, None, None)
         .unwrap_err()
         .to_string()
         .contains("timeout"));
-    em.mutate(|st| st.created_at = created);
+    em.mutate(|st| st.created_at = created).unwrap();
     // Persistence failure is recoverable without a partial in-memory commit.
     let path = dir.join("run/flow.yml");
     std::fs::create_dir(&path).unwrap();

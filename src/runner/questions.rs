@@ -6,7 +6,7 @@ pub(super) fn publish_questions(emitter: &Emitter, id: &str, text: &str, fence: 
         .filter_map(|l| crate::watchdog::protocol_line(l, fence))
         .filter_map(crate::watchdog::question_line)
     {
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             let Some(n) = st.nodes.get_mut(id) else {
                 return;
             };
@@ -32,7 +32,7 @@ pub(super) fn question_verdict(
     if matches!(verdict, Verdict::Retry(_) | Verdict::Incomplete) {
         return verdict;
     }
-    if let Some(q) = emitter.snapshot().nodes[id]
+    if let Some(q) = emitter.persistence_snapshot().nodes[id]
         .questions
         .iter()
         .find(|q| !q.closed)

@@ -12,7 +12,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -821,6 +822,93 @@ pub fn settle_pending_actions(
     changed
 }
 
+/// Durable metadata for a node's heavy activity detail. The payloads
+/// themselves live in `<run>/tasks/<node>/activity.jsonl`; this compact record
+/// is what `state.json`, compact frames, recovery and terminal-run startup need
+/// in memory. `synced` is the correctness gate: when false, the in-memory
+/// payloads must still be serialized inline because the journal is not known to
+/// represent them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NodeDetailMeta {
+    /// Version of this metadata/journal contract. v1 was unframed JSONL; v2
+    /// frames each mutation batch and records its committed byte boundary.
+    /// Both are additive: snapshots before either simply have no `detail`
+    /// field and inline payloads.
+    pub schema: u32,
+    /// Run-relative append-only JSONL journal path.
+    pub journal: PathBuf,
+    /// True when every payload mutation through the recorded event count was
+    /// appended successfully. False forces inline persistence fallback.
+    #[serde(default)]
+    pub synced: bool,
+    /// Number of journal events successfully appended by zori. It is diagnostic
+    /// metadata, not a correctness cursor: replay is idempotent and a repair
+    /// snapshot starts with `reset`.
+    #[serde(default)]
+    pub events: u64,
+    /// Byte offset immediately after the last committed batch frame. Readers
+    /// must stop at this boundary: later bytes may be a torn write or a newer
+    /// mutation published after a metadata snapshot was cloned.
+    #[serde(default)]
+    pub journal_bytes: u64,
+    /// Number of committed batch frames written by this build's journal format.
+    /// Legacy v1 journals consist of unframed events and simply have zero here.
+    #[serde(default)]
+    pub batches: u64,
+    #[serde(default)]
+    pub turns: usize,
+    #[serde(default)]
+    pub thoughts: usize,
+    #[serde(default)]
+    pub tool_calls: usize,
+    #[serde(default)]
+    pub output_bytes: usize,
+    #[serde(default)]
+    pub stderr_bytes: usize,
+    #[serde(default)]
+    pub output_preview: String,
+    #[serde(default)]
+    pub stderr_preview: String,
+    #[serde(default)]
+    pub first_turn_preview: String,
+    #[serde(default)]
+    pub detail_version: u64,
+    #[serde(default)]
+    pub transcript_version: u64,
+    #[serde(default)]
+    pub output_version: u64,
+    #[serde(default)]
+    pub stderr_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_activity_at: Option<u64>,
+}
+
+impl NodeDetailMeta {
+    fn new(journal: PathBuf) -> Self {
+        Self {
+            schema: 2,
+            journal,
+            synced: false,
+            events: 0,
+            journal_bytes: 0,
+            batches: 0,
+            turns: 0,
+            thoughts: 0,
+            tool_calls: 0,
+            output_bytes: 0,
+            stderr_bytes: 0,
+            output_preview: String::new(),
+            stderr_preview: String::new(),
+            first_turn_preview: String::new(),
+            detail_version: 0,
+            transcript_version: 0,
+            output_version: 0,
+            stderr_version: 0,
+            detail_activity_at: None,
+        }
+    }
+}
+
 /// One DAG node: its identity, status, session handle, transcript and result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskNode {
@@ -872,6 +960,10 @@ pub struct TaskNode {
     pub tool_calls: Vec<ToolCallNode>,
     pub output: String,
     pub stderr: String,
+    /// Compact journal metadata when this node's detail is offloaded. Old
+    /// snapshots do not have it; their inline payloads remain fully valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<NodeDetailMeta>,
     pub exit_code: Option<i32>,
     pub progress: Progress,
     /// Runtime-only epoch incremented when the heavy detail fields are reset.
@@ -921,10 +1013,6 @@ impl TaskNode {
         *current = next;
     }
 
-    pub(crate) fn replace_output(&mut self, next: String) {
-        Self::replace_detail_text(&mut self.output, next, &mut self.detail_epoch);
-    }
-
     pub(crate) fn replace_stderr(&mut self, next: String) {
         Self::replace_detail_text(&mut self.stderr, next, &mut self.detail_epoch);
     }
@@ -959,6 +1047,7 @@ impl TaskNode {
             tool_calls: Vec::new(),
             output: String::new(),
             stderr: String::new(),
+            detail: None,
             exit_code: None,
             progress: Progress::default(),
             detail_epoch: 0,
@@ -975,6 +1064,63 @@ impl TaskNode {
             nudges: Vec::new(),
         }
     }
+    pub(crate) fn turns_count(&self) -> usize {
+        self.detail
+            .as_ref()
+            .filter(|meta| meta.synced)
+            .map_or(self.turns.len(), |meta| meta.turns)
+    }
+
+    pub(crate) fn thoughts_count(&self) -> usize {
+        self.detail
+            .as_ref()
+            .filter(|meta| meta.synced)
+            .map_or(self.thoughts.len(), |meta| meta.thoughts)
+    }
+
+    pub(crate) fn tool_calls_count(&self) -> usize {
+        self.detail
+            .as_ref()
+            .filter(|meta| meta.synced)
+            .map_or(self.tool_calls.len(), |meta| meta.tool_calls)
+    }
+
+    pub(crate) fn output_len(&self) -> usize {
+        self.detail
+            .as_ref()
+            .filter(|meta| meta.synced)
+            .map_or(self.output.len(), |meta| meta.output_bytes)
+    }
+
+    pub(crate) fn stderr_len(&self) -> usize {
+        self.detail
+            .as_ref()
+            .filter(|meta| meta.synced)
+            .map_or(self.stderr.len(), |meta| meta.stderr_bytes)
+    }
+
+    pub(crate) fn output_preview(&self) -> String {
+        self.detail.as_ref().filter(|meta| meta.synced).map_or_else(
+            || preview_text(&self.output, 240),
+            |meta| meta.output_preview.clone(),
+        )
+    }
+
+    pub(crate) fn stderr_preview(&self) -> String {
+        self.detail.as_ref().filter(|meta| meta.synced).map_or_else(
+            || preview_text(&self.stderr, 500),
+            |meta| meta.stderr_preview.clone(),
+        )
+    }
+
+    pub(crate) fn first_turn_preview(&self) -> Option<&str> {
+        if let Some(meta) = self.detail.as_ref().filter(|meta| meta.synced) {
+            return (!meta.first_turn_preview.is_empty())
+                .then_some(meta.first_turn_preview.as_str());
+        }
+        self.turns.first().map(|turn| turn.text.as_str())
+    }
+
     /// Copy non-scheduling relation metadata from the task specification.
     /// Depth/iteration/review-round are runtime concepts and are set by the
     /// orchestration commit path rather than copied blindly here.
@@ -1126,6 +1272,9 @@ impl RunState {
             max_opt(&mut activity, message.read_at);
         }
         for node in self.nodes.values() {
+            if let Some(meta) = &node.detail {
+                max_opt(&mut activity, meta.detail_activity_at);
+            }
             max_opt(&mut activity, node.recovered_at);
             max_opt(&mut activity, node.queued_at);
             max_opt(&mut activity, node.started_at);
@@ -1352,6 +1501,18 @@ fn mix(h: u64, v: u64) -> u64 {
 }
 
 pub(crate) fn detail_versions(node: &TaskNode) -> DetailVersions {
+    if let Some(meta) = node.detail.as_ref().filter(|meta| meta.synced) {
+        return DetailVersions {
+            detail: meta.detail_version,
+            transcript: meta.transcript_version,
+            output: meta.output_version,
+            stderr: meta.stderr_version,
+        };
+    }
+    raw_detail_versions(node)
+}
+
+fn raw_detail_versions(node: &TaskNode) -> DetailVersions {
     let mut transcript = node.turns.len() as u64;
     for turn in &node.turns {
         transcript = mix(transcript, turn.ts);
@@ -1373,6 +1534,2229 @@ pub(crate) fn detail_versions(node: &TaskNode) -> DetailVersions {
         transcript,
         output,
         stderr,
+    }
+}
+
+// --------------------------------------------------------------------------
+// Node detail journals
+// --------------------------------------------------------------------------
+//
+// Heavy activity (transcript turns, ACP thoughts/tool calls, captured final
+// output and stderr) is append-only run evidence, not scheduling metadata.
+// Every mutation goes through `DetailOps` and is first represented as a small
+// JSONL event under `tasks/<node>/activity.jsonl`. `state.json` then stores
+// only `NodeDetailMeta` plus an empty placeholder payload. If journaling fails
+// the node is marked unsynced and the next snapshot keeps the inline payload:
+// artifact offload must never trade correctness for size.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+enum DetailEvent {
+    /// Start of one atomically committed mutation batch. `count` excludes the
+    /// frame markers themselves. Framing keeps a torn write inside one mutation
+    /// from applying only a prefix of that mutation.
+    BatchStart {
+        id: u64,
+        count: u64,
+    },
+    /// Commit marker for the matching batch. Replay applies buffered events
+    /// only when id/count match and every line inside the frame parsed.
+    BatchEnd {
+        id: u64,
+        count: u64,
+    },
+    Reset,
+    Turn {
+        index: usize,
+        role: Role,
+        ts: u64,
+        text: String,
+    },
+    TurnAppend {
+        index: usize,
+        text: String,
+    },
+    TurnsClear,
+    Thought {
+        index: usize,
+        ts: u64,
+        text: String,
+    },
+    ThoughtAppend {
+        index: usize,
+        text: String,
+    },
+    ThoughtsClear,
+    Tool {
+        index: usize,
+        call: ToolCallNode,
+    },
+    ToolMeta {
+        index: usize,
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    ToolOutputAppend {
+        index: usize,
+        text: String,
+    },
+    ToolOutputSet {
+        index: usize,
+        text: String,
+    },
+    ToolsClear,
+    OutputSet {
+        text: String,
+    },
+    OutputAppend {
+        text: String,
+    },
+    OutputClear,
+    StderrSet {
+        text: String,
+    },
+    StderrAppend {
+        text: String,
+    },
+    StderrClear,
+}
+
+fn detail_event_op(event: &DetailEvent) -> &'static str {
+    match event {
+        DetailEvent::BatchStart { .. } => "batch-start",
+        DetailEvent::BatchEnd { .. } => "batch-end",
+        DetailEvent::Reset => "reset",
+        DetailEvent::Turn { .. } => "turn",
+        DetailEvent::TurnAppend { .. } => "turn-append",
+        DetailEvent::TurnsClear => "turns-clear",
+        DetailEvent::Thought { .. } => "thought",
+        DetailEvent::ThoughtAppend { .. } => "thought-append",
+        DetailEvent::ThoughtsClear => "thoughts-clear",
+        DetailEvent::Tool { .. } => "tool",
+        DetailEvent::ToolMeta { .. } => "tool-meta",
+        DetailEvent::ToolOutputAppend { .. } => "tool-output-append",
+        DetailEvent::ToolOutputSet { .. } => "tool-output-set",
+        DetailEvent::ToolsClear => "tools-clear",
+        DetailEvent::OutputSet { .. } => "output-set",
+        DetailEvent::OutputAppend { .. } => "output-append",
+        DetailEvent::OutputClear => "output-clear",
+        DetailEvent::StderrSet { .. } => "stderr-set",
+        DetailEvent::StderrAppend { .. } => "stderr-append",
+        DetailEvent::StderrClear => "stderr-clear",
+    }
+}
+
+/// Append-side performance hint for lazy channel reads. The journal remains
+/// the sole correctness authority: every indexed frame and every materialized
+/// payload line is re-read and decoded from it, counts/framing must still form
+/// an anchored replay, and any index mismatch falls back to the sequential
+/// reader. Offsets are absolute byte positions in `activity.jsonl` and lengths
+/// include the terminating newline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DetailIndexRecord {
+    offset: u64,
+    len: u64,
+    op: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DetailIndexBatch {
+    v: u8,
+    batch: u64,
+    records: Vec<DetailIndexRecord>,
+}
+
+/// The replayed heavy detail for one node.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeDetailSnapshot {
+    pub(crate) turns: Vec<Turn>,
+    pub(crate) thoughts: Vec<ThoughtEntry>,
+    pub(crate) tool_calls: Vec<ToolCallNode>,
+    pub(crate) output: String,
+    pub(crate) stderr: String,
+}
+
+pub(crate) fn detail_journal_rel_path(node_id: &str) -> PathBuf {
+    PathBuf::from("tasks")
+        .join(crate::artifacts::sanitize_component(node_id))
+        .join("activity.jsonl")
+}
+
+fn valid_journal_rel_path(path: &Path) -> bool {
+    path.is_relative()
+        && path.components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
+fn detail_journal_path(run_dir: &Path, node: &TaskNode) -> PathBuf {
+    if let Some(meta) = &node.detail {
+        if valid_journal_rel_path(&meta.journal) {
+            return run_dir.join(&meta.journal);
+        }
+    }
+    run_dir.join(detail_journal_rel_path(&node.id))
+}
+
+fn detail_index_path(run_dir: &Path, node: &TaskNode) -> PathBuf {
+    let mut rel = if let Some(meta) = &node.detail {
+        if valid_journal_rel_path(&meta.journal) {
+            meta.journal.clone()
+        } else {
+            detail_journal_rel_path(&node.id)
+        }
+    } else {
+        detail_journal_rel_path(&node.id)
+    };
+    rel.set_extension("index");
+    run_dir.join(rel)
+}
+
+fn upsert_at<T>(items: &mut Vec<T>, index: usize, value: T) {
+    if index == items.len() {
+        items.push(value);
+    } else if let Some(slot) = items.get_mut(index) {
+        *slot = value;
+    }
+}
+
+fn apply_detail_event(detail: &mut NodeDetailSnapshot, event: DetailEvent) {
+    match event {
+        // Frame markers are interpreted by the streaming replayer itself.
+        DetailEvent::BatchStart { .. } | DetailEvent::BatchEnd { .. } => {}
+        DetailEvent::Reset => *detail = NodeDetailSnapshot::default(),
+        DetailEvent::Turn {
+            index,
+            role,
+            ts,
+            text,
+        } => upsert_at(&mut detail.turns, index, Turn { role, text, ts }),
+        DetailEvent::TurnAppend { index, text } => {
+            if let Some(turn) = detail.turns.get_mut(index) {
+                turn.text.push_str(&text);
+            }
+        }
+        DetailEvent::TurnsClear => detail.turns.clear(),
+        DetailEvent::Thought { index, ts, text } => {
+            upsert_at(&mut detail.thoughts, index, ThoughtEntry { text, ts })
+        }
+        DetailEvent::ThoughtAppend { index, text } => {
+            if let Some(thought) = detail.thoughts.get_mut(index) {
+                thought.text.push_str(&text);
+            }
+        }
+        DetailEvent::ThoughtsClear => detail.thoughts.clear(),
+        DetailEvent::Tool { index, call } => upsert_at(&mut detail.tool_calls, index, call),
+        DetailEvent::ToolMeta {
+            index,
+            id,
+            title,
+            kind,
+            status,
+            exit_code,
+        } => {
+            if let Some(call) = detail.tool_calls.get_mut(index) {
+                if call.id == id {
+                    if let Some(title) = title {
+                        call.title = Some(title);
+                    }
+                    if let Some(kind) = kind {
+                        call.kind = Some(kind);
+                    }
+                    if let Some(status) = status {
+                        call.status = Some(status);
+                    }
+                    if let Some(exit_code) = exit_code {
+                        call.exit_code = Some(exit_code);
+                    }
+                }
+            }
+        }
+        DetailEvent::ToolOutputAppend { index, text } => {
+            if let Some(call) = detail.tool_calls.get_mut(index) {
+                call.output.push_str(&text);
+            }
+        }
+        DetailEvent::ToolOutputSet { index, text } => {
+            if let Some(call) = detail.tool_calls.get_mut(index) {
+                call.output = text;
+            }
+        }
+        DetailEvent::ToolsClear => detail.tool_calls.clear(),
+        DetailEvent::OutputSet { text } => detail.output = text,
+        DetailEvent::OutputAppend { text } => detail.output.push_str(&text),
+        DetailEvent::OutputClear => detail.output.clear(),
+        DetailEvent::StderrSet { text } => detail.stderr = text,
+        DetailEvent::StderrAppend { text } => detail.stderr.push_str(&text),
+        DetailEvent::StderrClear => detail.stderr.clear(),
+    }
+}
+
+/// The result of replaying as much committed journal content as is readable.
+/// Malformed bytes are not silently treated as EOF: later complete frames are
+/// still considered, while incomplete batch frames are discarded atomically.
+#[derive(Debug, Default)]
+pub(crate) struct DetailJournalReplay {
+    pub(crate) detail: NodeDetailSnapshot,
+    pub(crate) corrupt_lines: usize,
+    pub(crate) discarded_batches: usize,
+    /// Payload events whose syntax was validated but whose heavy fields were
+    /// not materialized because the consumer asked for another channel.
+    pub(crate) skipped_channel_events: usize,
+    /// Bytes in those skipped events. This is regression evidence that large
+    /// excluded channels are streamed past rather than retained whole.
+    pub(crate) skipped_channel_bytes: usize,
+    /// True when record selection came from the append-side channel index
+    /// rather than a sequential compatibility scan.
+    pub(crate) indexed: bool,
+    /// True when corruption or a missing batch means the replayed value is not
+    /// known to descend from the last intact generation. A valid reset snapshot
+    /// after the damage clears this flag; until then dependent deltas are not
+    /// treated as authoritative.
+    pub(crate) unanchored: bool,
+}
+
+struct PendingDetailBatch {
+    id: u64,
+    count: u64,
+    seen: u64,
+    events: Vec<DetailEvent>,
+    corrupt: bool,
+}
+
+fn detail_payload_op(op: &str) -> bool {
+    matches!(
+        op,
+        "reset"
+            | "turn"
+            | "turn-append"
+            | "turns-clear"
+            | "thought"
+            | "thought-append"
+            | "thoughts-clear"
+            | "tool"
+            | "tool-meta"
+            | "tool-output-append"
+            | "tool-output-set"
+            | "tools-clear"
+            | "output-set"
+            | "output-append"
+            | "output-clear"
+            | "stderr-set"
+            | "stderr-append"
+            | "stderr-clear"
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct DetailEventTag<'a> {
+    #[serde(borrow)]
+    op: &'a str,
+}
+
+enum DetailLineRecord {
+    Line(Vec<u8>),
+    SkippedPayload { bytes: usize },
+    Corrupt,
+}
+
+fn canonical_detail_op(prefix: &[u8]) -> Option<&str> {
+    const MAGIC: &[u8] = br#"{"op":""#;
+    let rest = prefix.strip_prefix(MAGIC)?;
+    let end = rest.iter().position(|b| *b == b'"')?;
+    let op = rest.get(..end)?;
+    if op.is_empty() || op.len() > 64 || !op.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        return None;
+    }
+    std::str::from_utf8(op).ok()
+}
+
+fn discard_line_remainder<R: BufRead>(reader: &mut R) -> std::io::Result<usize> {
+    let mut bytes = 0usize;
+    loop {
+        let (take, done) = {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(bytes);
+            }
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (buf.len(), false),
+            }
+        };
+        reader.consume(take);
+        bytes = bytes.saturating_add(take);
+        if done {
+            return Ok(bytes);
+        }
+    }
+}
+
+fn append_line_remainder<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> std::io::Result<()> {
+    loop {
+        let done = {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(());
+            }
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(pos) => {
+                    line.extend_from_slice(&buf[..=pos]);
+                    reader.consume(pos + 1);
+                    true
+                }
+                None => {
+                    line.extend_from_slice(buf);
+                    let len = buf.len();
+                    reader.consume(len);
+                    false
+                }
+            }
+        };
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+/// Read one logical JSONL record while decoding just enough of its canonical
+/// prefix to route channels. Unwanted payload records are discarded in fixed
+/// BufRead chunks, so a multi-MiB thought/tool event does not allocate or parse
+/// its payload merely to be excluded from a browser detail response.
+fn read_detail_record<R: BufRead>(
+    reader: &mut R,
+    wants: &mut impl FnMut(&str) -> bool,
+) -> std::io::Result<Option<DetailLineRecord>> {
+    const PREFIX_CAP: usize = 256;
+    let mut prefix = Vec::new();
+    loop {
+        let saw_newline = {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                return if prefix.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(DetailLineRecord::Line(prefix)))
+                };
+            }
+            let scan = buf.len().min(PREFIX_CAP - prefix.len());
+            match buf[..scan].iter().position(|b| *b == b'\n') {
+                Some(pos) => {
+                    prefix.extend_from_slice(&buf[..=pos]);
+                    reader.consume(pos + 1);
+                    true
+                }
+                None => {
+                    prefix.extend_from_slice(&buf[..scan]);
+                    reader.consume(scan);
+                    false
+                }
+            }
+        };
+        if saw_newline {
+            return Ok(Some(DetailLineRecord::Line(prefix)));
+        }
+        if prefix.len() < PREFIX_CAP {
+            continue;
+        }
+
+        let Some(op) = canonical_detail_op(&prefix) else {
+            // A valid journal written by zori starts with the internally tagged
+            // `op` field in canonical serde order. A huge non-canonical line is
+            // treated as corruption (fail-closed) rather than buffered whole.
+            discard_line_remainder(reader)?;
+            return Ok(Some(DetailLineRecord::Corrupt));
+        };
+        if detail_payload_op(op) && !wants(op) {
+            let rest = discard_line_remainder(reader)?;
+            return Ok(Some(DetailLineRecord::SkippedPayload {
+                bytes: PREFIX_CAP.saturating_add(rest),
+            }));
+        }
+        if matches!(op, "batch-start" | "batch-end" | "reset") {
+            // Valid frame/reset records are small. If one reaches the prefix
+            // cap it is structurally corrupt; do not allocate attacker-sized
+            // bytes in the name of validation.
+            discard_line_remainder(reader)?;
+            return Ok(Some(DetailLineRecord::Corrupt));
+        }
+        append_line_remainder(reader, &mut prefix)?;
+        return Ok(Some(DetailLineRecord::Line(prefix)));
+    }
+}
+
+fn replay_detail_lines_filtered<R: BufRead>(
+    mut reader: R,
+    mut wants: impl FnMut(&str) -> bool,
+) -> std::io::Result<DetailJournalReplay> {
+    let mut replay = DetailJournalReplay::default();
+    let mut pending: Option<PendingDetailBatch> = None;
+    let mut last_batch: Option<u64> = None;
+    loop {
+        let raw = match read_detail_record(&mut reader, &mut wants)? {
+            None => break,
+            Some(DetailLineRecord::SkippedPayload { bytes }) => {
+                if let Some(batch) = pending.as_mut() {
+                    batch.seen = batch.seen.saturating_add(1);
+                }
+                replay.skipped_channel_events += 1;
+                replay.skipped_channel_bytes = replay.skipped_channel_bytes.saturating_add(bytes);
+                continue;
+            }
+            Some(DetailLineRecord::Corrupt) => {
+                if let Some(batch) = pending.as_mut() {
+                    batch.corrupt = true;
+                } else {
+                    replay.corrupt_lines += 1;
+                    replay.unanchored = true;
+                }
+                continue;
+            }
+            Some(DetailLineRecord::Line(raw)) => raw,
+        };
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let tag = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|line| serde_json::from_str::<DetailEventTag<'_>>(line).ok());
+        let Some(tag) = tag else {
+            if let Some(batch) = pending.as_mut() {
+                batch.corrupt = true;
+            } else {
+                replay.corrupt_lines += 1;
+                replay.unanchored = true;
+            }
+            continue;
+        };
+        match tag.op {
+            "batch-start" | "batch-end" => {
+                let parsed = serde_json::from_slice::<DetailEvent>(&raw).ok();
+                let Some(event) = parsed else {
+                    if let Some(batch) = pending.as_mut() {
+                        batch.corrupt = true;
+                    } else {
+                        replay.corrupt_lines += 1;
+                        replay.unanchored = true;
+                    }
+                    continue;
+                };
+                match event {
+                    DetailEvent::BatchStart { id, count } => {
+                        if pending
+                            .replace(PendingDetailBatch {
+                                id,
+                                count,
+                                seen: 0,
+                                events: Vec::new(),
+                                corrupt: false,
+                            })
+                            .is_some()
+                        {
+                            // A superseded frame never committed. Even when a later id
+                            // happens to line up, dependent deltas are not authoritative
+                            // until a reset snapshot re-anchors the journal.
+                            replay.discarded_batches += 1;
+                            replay.unanchored = true;
+                        }
+                    }
+                    DetailEvent::BatchEnd { id, count } => {
+                        if let Some(batch) = pending.take() {
+                            if batch.id == id
+                                && batch.count == count
+                                && batch.seen == count
+                                && !batch.corrupt
+                            {
+                                let starts_reset =
+                                    matches!(batch.events.first(), Some(DetailEvent::Reset));
+                                let continuous = match last_batch {
+                                    None => true,
+                                    // A reset is a generation boundary: node-id reuse or
+                                    // repair may start a new id sequence after older bytes.
+                                    Some(_) if starts_reset => true,
+                                    Some(last) => batch.id == last + 1,
+                                };
+                                if continuous && (!replay.unanchored || starts_reset) {
+                                    for event in batch.events {
+                                        apply_detail_event(&mut replay.detail, event);
+                                    }
+                                    if starts_reset {
+                                        replay.unanchored = false;
+                                    }
+                                    last_batch = Some(batch.id);
+                                } else {
+                                    // A missing/torn batch invalidates dependent deltas.
+                                    // Only a later reset snapshot can re-anchor replay.
+                                    replay.discarded_batches += 1;
+                                    replay.unanchored = true;
+                                }
+                            } else {
+                                replay.discarded_batches += 1;
+                                replay.unanchored = true;
+                            }
+                        } else {
+                            // An orphan commit marker is structural corruption. In
+                            // particular, payload lines of a batch whose start marker
+                            // was torn must never be mistaken for legacy v1 events.
+                            replay.corrupt_lines += 1;
+                            replay.unanchored = true;
+                        }
+                    }
+                    _ => unreachable!("frame op decoded as payload"),
+                }
+            }
+            op if detail_payload_op(op) => {
+                let wanted = wants(op);
+                if let Some(batch) = pending.as_mut() {
+                    batch.seen = batch.seen.saturating_add(1);
+                    if wanted {
+                        match serde_json::from_slice::<DetailEvent>(&raw) {
+                            Ok(event) => batch.events.push(event),
+                            Err(_) => batch.corrupt = true,
+                        }
+                    } else {
+                        replay.skipped_channel_events += 1;
+                    }
+                } else if wanted {
+                    match serde_json::from_slice::<DetailEvent>(&raw) {
+                        Ok(event) => {
+                            let is_reset = matches!(event, DetailEvent::Reset);
+                            if !replay.unanchored || is_reset {
+                                apply_detail_event(&mut replay.detail, event);
+                                if is_reset {
+                                    replay.unanchored = false;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            replay.corrupt_lines += 1;
+                            replay.unanchored = true;
+                        }
+                    }
+                } else {
+                    replay.skipped_channel_events += 1;
+                }
+            }
+            _ => {
+                if let Some(batch) = pending.as_mut() {
+                    batch.corrupt = true;
+                } else {
+                    replay.corrupt_lines += 1;
+                    replay.unanchored = true;
+                }
+            }
+        }
+    }
+    if pending.is_some() {
+        replay.discarded_batches += 1;
+        replay.unanchored = true;
+    }
+    Ok(replay)
+}
+
+fn read_indexed_record(
+    file: &mut std::fs::File,
+    record: &DetailIndexRecord,
+    boundary: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let Some(end) = record.offset.checked_add(record.len) else {
+        return Ok(None);
+    };
+    if end > boundary || record.len == 0 || record.len > usize::MAX as u64 {
+        return Ok(None);
+    }
+    if matches!(record.op.as_str(), "batch-start" | "batch-end" | "reset") && record.len > 4096 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(record.offset))?;
+    let mut raw = Vec::with_capacity(record.len as usize);
+    if file.take(record.len).read_to_end(&mut raw)? != record.len as usize {
+        return Ok(None);
+    }
+    Ok(Some(raw))
+}
+
+fn indexed_gaps_are_only_separators(
+    file: &mut std::fs::File,
+    records: &[(u64, DetailIndexRecord)],
+    boundary: u64,
+) -> std::io::Result<bool> {
+    fn whitespace_range(file: &mut std::fs::File, start: u64, len: u64) -> std::io::Result<bool> {
+        if len == 0 {
+            return Ok(true);
+        }
+        if len > 4096 {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        if file.take(len).read_to_end(&mut bytes)? != len as usize {
+            return Ok(false);
+        }
+        Ok(bytes.iter().all(|b| b.is_ascii_whitespace()))
+    }
+
+    let Some(first) = records.first() else {
+        return Ok(false);
+    };
+    if !whitespace_range(file, 0, first.1.offset)? {
+        return Ok(false);
+    }
+    for pair in records.windows(2) {
+        let Some(end) = pair[0].1.offset.checked_add(pair[0].1.len) else {
+            return Ok(false);
+        };
+        if pair[1].1.offset < end {
+            return Ok(false);
+        }
+        if !whitespace_range(file, end, pair[1].1.offset - end)? {
+            return Ok(false);
+        }
+    }
+    let Some(last) = records.last() else {
+        return Ok(false);
+    };
+    Ok(last.1.offset.saturating_add(last.1.len) == boundary)
+}
+
+fn indexed_record_has_line_end(
+    file: &mut std::fs::File,
+    record: &DetailIndexRecord,
+    boundary: u64,
+) -> std::io::Result<bool> {
+    let Some(end) = record.offset.checked_add(record.len) else {
+        return Ok(false);
+    };
+    if end > boundary || record.len < 2 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(end - 1))?;
+    let mut newline = [0u8; 1];
+    file.read_exact(&mut newline)?;
+    Ok(newline[0] == b'\n')
+}
+
+fn indexed_record_channel_matches(
+    file: &mut std::fs::File,
+    record: &DetailIndexRecord,
+    boundary: u64,
+) -> std::io::Result<bool> {
+    let Some(end) = record.offset.checked_add(record.len) else {
+        return Ok(false);
+    };
+    if end > boundary || record.len < 2 {
+        return Ok(false);
+    }
+    let prefix_len = record.len.min(96);
+    file.seek(SeekFrom::Start(record.offset))?;
+    let mut prefix = Vec::with_capacity(prefix_len as usize);
+    if file.take(prefix_len).read_to_end(&mut prefix)? != prefix_len as usize {
+        return Ok(false);
+    }
+    if canonical_detail_op(&prefix) != Some(record.op.as_str()) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Replay through the append-side channel index. Every frame and every line
+/// the caller will materialize is still read from the authoritative journal;
+/// only excluded payload bytes are never read. Any inconsistency returns
+/// `None`, letting the caller fall back to the sequential compatibility path.
+fn replay_detail_journal_indexed(
+    journal_path: &Path,
+    index_path: &Path,
+    boundary: u64,
+    mut wants: impl FnMut(&str) -> bool,
+) -> std::io::Result<Option<DetailJournalReplay>> {
+    let Ok(index_file) = std::fs::File::open(index_path) else {
+        return Ok(None);
+    };
+    let mut journal = std::fs::File::open(journal_path)?;
+    let mut records = Vec::new();
+    for line in std::io::BufReader::new(index_file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(batch) = serde_json::from_str::<DetailIndexBatch>(&line) else {
+            return Ok(None);
+        };
+        if batch.v != 1 {
+            return Ok(None);
+        }
+        // An index line must describe one whole framed mutation. In
+        // particular it may not omit the commit frames and trick legacy
+        // compatibility into applying the payload events as unframed lines.
+        let well_formed = batch.records.len() >= 2
+            && batch.records.first().is_some_and(|r| r.op == "batch-start")
+            && batch.records.last().is_some_and(|r| r.op == "batch-end")
+            && batch.records[1..batch.records.len() - 1]
+                .iter()
+                .all(|r| !matches!(r.op.as_str(), "batch-start" | "batch-end"));
+        if !well_formed {
+            return Ok(None);
+        }
+        records.extend(
+            batch
+                .records
+                .into_iter()
+                .map(|record| (batch.batch, record)),
+        );
+    }
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let mut previous_end = 0u64;
+    for (_, record) in &records {
+        let Some(end) = record.offset.checked_add(record.len) else {
+            return Ok(None);
+        };
+        if record.offset < previous_end || end > boundary {
+            return Ok(None);
+        }
+        previous_end = end;
+    }
+    if !indexed_gaps_are_only_separators(&mut journal, &records, boundary)? {
+        return Ok(None);
+    }
+
+    let mut replay = DetailJournalReplay::default();
+    let mut pending: Option<PendingDetailBatch> = None;
+    let mut last_batch: Option<u64> = None;
+    for (indexed_batch, record) in records {
+        // Record lengths are part of the journal's line structure, not just
+        // lookup hints. Overwriting a terminator must fall back to sequential
+        // parsing rather than letting two physical lines be reinterpreted.
+        if !indexed_record_has_line_end(&mut journal, &record, boundary)? {
+            return Ok(None);
+        }
+        let op = record.op.as_str();
+        let is_frame = matches!(op, "batch-start" | "batch-end");
+        let wanted = detail_payload_op(op) && wants(op);
+        if !is_frame && !wanted {
+            if detail_payload_op(op) {
+                // The sidecar is not trusted to classify channels. Read only the
+                // small canonical header and terminating newline of an excluded
+                // line; its multi-megabyte payload bytes remain unread.
+                if !indexed_record_channel_matches(&mut journal, &record, boundary)? {
+                    return Ok(None);
+                }
+                if let Some(batch) = pending.as_mut() {
+                    batch.seen = batch.seen.saturating_add(1);
+                }
+                replay.skipped_channel_events += 1;
+                replay.skipped_channel_bytes = replay
+                    .skipped_channel_bytes
+                    .saturating_add(record.len as usize);
+            } else {
+                return Ok(None);
+            }
+            continue;
+        }
+        let Some(raw) = read_indexed_record(&mut journal, &record, boundary)? else {
+            return Ok(None);
+        };
+        let tag = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|line| serde_json::from_str::<DetailEventTag<'_>>(line).ok());
+        if tag.is_none_or(|tag| tag.op != op) {
+            return Ok(None);
+        }
+        let Ok(event) = serde_json::from_slice::<DetailEvent>(&raw) else {
+            return Ok(None);
+        };
+        if is_frame {
+            match event {
+                DetailEvent::BatchStart { id, count } => {
+                    if id != indexed_batch {
+                        return Ok(None);
+                    }
+                    if pending
+                        .replace(PendingDetailBatch {
+                            id,
+                            count,
+                            seen: 0,
+                            events: Vec::new(),
+                            corrupt: false,
+                        })
+                        .is_some()
+                    {
+                        replay.discarded_batches += 1;
+                        replay.unanchored = true;
+                    }
+                }
+                DetailEvent::BatchEnd { id, count } => {
+                    if id != indexed_batch {
+                        return Ok(None);
+                    }
+                    if let Some(batch) = pending.take() {
+                        if batch.id == id
+                            && batch.count == count
+                            && batch.seen == count
+                            && !batch.corrupt
+                        {
+                            let starts_reset =
+                                matches!(batch.events.first(), Some(DetailEvent::Reset));
+                            let continuous = match last_batch {
+                                None => true,
+                                Some(_) if starts_reset => true,
+                                Some(last) => batch.id == last + 1,
+                            };
+                            if continuous && (!replay.unanchored || starts_reset) {
+                                for event in batch.events {
+                                    apply_detail_event(&mut replay.detail, event);
+                                }
+                                if starts_reset {
+                                    replay.unanchored = false;
+                                }
+                                last_batch = Some(batch.id);
+                            } else {
+                                replay.discarded_batches += 1;
+                                replay.unanchored = true;
+                            }
+                        } else {
+                            replay.discarded_batches += 1;
+                            replay.unanchored = true;
+                        }
+                    } else {
+                        replay.corrupt_lines += 1;
+                        replay.unanchored = true;
+                    }
+                }
+                _ => return Ok(None),
+            }
+            continue;
+        }
+
+        if let Some(batch) = pending.as_mut() {
+            batch.seen = batch.seen.saturating_add(1);
+            batch.events.push(event);
+        } else {
+            let is_reset = matches!(event, DetailEvent::Reset);
+            if !replay.unanchored || is_reset {
+                apply_detail_event(&mut replay.detail, event);
+                if is_reset {
+                    replay.unanchored = false;
+                }
+            }
+        }
+    }
+    if pending.is_some() {
+        replay.discarded_batches += 1;
+        replay.unanchored = true;
+    }
+    if replay.unanchored || replay.corrupt_lines > 0 || replay.discarded_batches > 0 {
+        return Ok(None);
+    }
+    replay.indexed = true;
+    Ok(Some(replay))
+}
+
+fn replay_detail_lines<R: BufRead>(reader: R) -> std::io::Result<DetailJournalReplay> {
+    replay_detail_lines_filtered(reader, |_| true)
+}
+
+/// Channels a lazy consumer actually materializes. Raw ACP thoughts/tool calls
+/// are large and absent from the browser detail response, so endpoint-specific
+/// replay can avoid retaining them while still validating batch framing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DetailChannels {
+    pub(crate) turns: bool,
+    pub(crate) thoughts: bool,
+    pub(crate) tool_calls: bool,
+    pub(crate) output: bool,
+    pub(crate) stderr: bool,
+}
+
+impl DetailChannels {
+    fn selects_all(&self) -> bool {
+        self.turns && self.thoughts && self.tool_calls && self.output && self.stderr
+    }
+
+    pub(crate) const UI_DETAIL: Self = Self {
+        turns: true,
+        thoughts: false,
+        tool_calls: false,
+        output: true,
+        stderr: true,
+    };
+
+    pub(crate) const OUTPUT_ONLY: Self = Self {
+        turns: false,
+        thoughts: false,
+        tool_calls: false,
+        output: true,
+        stderr: false,
+    };
+
+    fn wants_op(&self, op: &str) -> bool {
+        match op {
+            "turn" | "turn-append" | "turns-clear" => self.turns,
+            "thought" | "thought-append" | "thoughts-clear" => self.thoughts,
+            "tool" | "tool-meta" | "tool-output-append" | "tool-output-set" | "tools-clear" => {
+                self.tool_calls
+            }
+            "output-set" | "output-append" | "output-clear" => self.output,
+            "stderr-set" | "stderr-append" | "stderr-clear" => self.stderr,
+            "reset" => true,
+            _ => false,
+        }
+    }
+}
+
+fn detail_journal_read_limit(file: &std::fs::File, node: &TaskNode) -> std::io::Result<u64> {
+    let len = file.metadata()?.len();
+    let Some(boundary) = node
+        .detail
+        .as_ref()
+        .filter(|meta| meta.journal_bytes > 0)
+        .map(|meta| meta.journal_bytes)
+    else {
+        // Legacy v1 snapshots predate the boundary field and are read to EOF
+        // as a compatibility fallback.
+        return Ok(len);
+    };
+    if len < boundary {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("journal is shorter than its committed boundary: {len} < {boundary} bytes"),
+        ));
+    }
+    Ok(boundary)
+}
+
+/// Replay one node's journal up to the byte boundary published in its metadata.
+/// Later bytes may be a torn write or a mutation newer than the cloned metadata;
+/// neither may leak into a projection made for the older revision. Legacy v1
+/// snapshots predate the boundary field and are read to EOF as a compatibility
+/// fallback.
+fn require_anchored_replay(replay: DetailJournalReplay) -> std::io::Result<NodeDetailSnapshot> {
+    if replay.unanchored {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "journal has {} corrupt line(s) and {} discarded batch(es) without a later reset",
+                replay.corrupt_lines, replay.discarded_batches
+            ),
+        ));
+    }
+    Ok(replay.detail)
+}
+
+pub(crate) fn read_detail_journal_replay(
+    run_dir: &Path,
+    node: &TaskNode,
+) -> std::io::Result<DetailJournalReplay> {
+    let path = detail_journal_path(run_dir, node);
+    let file = std::fs::File::open(&path)?;
+    let limit = detail_journal_read_limit(&file, node)?;
+    replay_detail_lines(std::io::BufReader::new(file.take(limit)))
+}
+
+/// Validate that the committed journal still replays to the exact payload
+/// captured before the current mutation. A dependent delta is meaningful only
+/// against that pre-image; any truncation, in-place corruption, torn frame or
+/// semantically divergent valid JSON forces the mutation to publish a repair
+/// snapshot instead of a dependent batch.
+fn committed_journal_matches(
+    run_dir: &Path,
+    node: &TaskNode,
+    expected: [u8; 32],
+) -> std::io::Result<bool> {
+    // Replaying through the committed boundary validates framing, continuity,
+    // truncation, in-place corruption, and semantic content in one pass. A
+    // short file is never repairable from the committed journal itself, so it
+    // is a hard validation error even when memory currently holds a full copy.
+    match read_detail_journal_replay(run_dir, node) {
+        Ok(replay) => Ok(!replay.unanchored && detail_snapshot_audit(&replay.detail) == expected),
+        // Structural corruption is reported in the replay itself. Any I/O
+        // error means the committed pre-image could not be audited at all, so
+        // a dependent write must fail closed rather than re-anchor history
+        // from whichever bytes happen to remain in memory.
+        Err(e) => Err(e),
+    }
+}
+fn committed_detail_invalid(
+    run_dir: Option<&Path>,
+    node: &TaskNode,
+    repair: bool,
+    first_generation: bool,
+) -> std::io::Result<bool> {
+    if repair || first_generation || node.detail.is_none() {
+        return Ok(false);
+    }
+    let Some(run_dir) = run_dir else {
+        return Ok(false);
+    };
+    committed_journal_matches(run_dir, node, detail_payload_audit(node)).map(|valid| !valid)
+}
+
+/// Replay one node's journal. Unframed legacy events apply line by line;
+/// framed batches apply only when their commit marker and count are intact.
+#[cfg(test)]
+pub(crate) fn read_detail_journal(
+    run_dir: &Path,
+    node: &TaskNode,
+) -> std::io::Result<NodeDetailSnapshot> {
+    Ok(read_detail_journal_replay(run_dir, node)?.detail)
+}
+
+pub(crate) fn read_detail_journal_channels(
+    run_dir: &Path,
+    node: &TaskNode,
+    channels: DetailChannels,
+) -> std::io::Result<NodeDetailSnapshot> {
+    let path = detail_journal_path(run_dir, node);
+    let file = std::fs::File::open(&path)?;
+    let limit = detail_journal_read_limit(&file, node)?;
+    let indexed = (!channels.selects_all()).then(|| {
+        replay_detail_journal_indexed(&path, &detail_index_path(run_dir, node), limit, |op| {
+            channels.wants_op(op)
+        })
+    });
+    if let Some(result) = indexed {
+        if let Some(replay) = result? {
+            return require_anchored_replay(replay);
+        }
+    }
+    require_anchored_replay(replay_detail_lines_filtered(
+        std::io::BufReader::new(file.take(limit)),
+        |op| channels.wants_op(op),
+    )?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DetailJournalFingerprint {
+    len: u64,
+    modified: (i64, i64),
+    inode: u64,
+    change: (i64, i64),
+    sample: [u8; 32],
+}
+
+fn detail_journal_sample(path: &Path, len: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::Digest;
+    const WINDOW: u64 = 4096;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(len.to_le_bytes());
+    let mut positions = vec![0, len / 2, len.saturating_sub(WINDOW)];
+    positions.sort_unstable();
+    positions.dedup();
+    for position in positions {
+        file.seek(SeekFrom::Start(position))?;
+        let mut remaining = WINDOW.min(len.saturating_sub(position));
+        let mut offset = position;
+        let mut buf = [0u8; 4096];
+        while remaining > 0 {
+            let wanted = remaining.min(buf.len() as u64) as usize;
+            let read = file.read(&mut buf[..wanted])?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(offset.to_le_bytes());
+            hasher.update(&buf[..read]);
+            offset = offset.saturating_add(read as u64);
+            remaining = remaining.saturating_sub(read as u64);
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn detail_journal_fingerprint(path: &Path) -> std::io::Result<DetailJournalFingerprint> {
+    let meta = std::fs::metadata(path)?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| (duration.as_secs() as i64, duration.subsec_nanos() as i64))
+        .unwrap_or((0, 0));
+    let sample = detail_journal_sample(path, meta.len())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(DetailJournalFingerprint {
+            len: meta.len(),
+            modified,
+            inode: meta.ino(),
+            change: (meta.ctime(), meta.ctime_nsec()),
+            sample,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(DetailJournalFingerprint {
+            len: meta.len(),
+            modified,
+            inode: 0,
+            change: (0, 0),
+            sample,
+        })
+    }
+}
+
+/// Last journal prefix this emitter either fully replayed or wrote itself.
+/// This makes steady-state streaming validation incremental instead of
+/// replaying the whole committed prefix for every chunk. An ordinary external
+/// append, replace or truncation changes the fingerprint and forces the
+/// next mutation back through full replay validation. Bounded head/middle/tail
+/// sampling also catches ordinary same-length edits near those windows without
+/// reintroducing linear IO. An edit elsewhere that also preserves timestamps is
+/// outside this non-adversarial integrity cache; readers still diagnose
+/// corruption when they replay the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DetailJournalTrust {
+    fingerprint: DetailJournalFingerprint,
+    journal_bytes: u64,
+    batches: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DetailAppend {
+    events: u64,
+    end_offset: u64,
+    batch: u64,
+}
+
+fn encode_indexed_detail_line(
+    encoded: &mut Vec<u8>,
+    records: &mut Vec<DetailIndexRecord>,
+    start_offset: u64,
+    event: &DetailEvent,
+) -> std::io::Result<()> {
+    let offset = start_offset.saturating_add(encoded.len() as u64);
+    serde_json::to_writer(&mut *encoded, event).map_err(std::io::Error::other)?;
+    encoded.push(b'\n');
+    let end = start_offset.saturating_add(encoded.len() as u64);
+    records.push(DetailIndexRecord {
+        offset,
+        len: end.saturating_sub(offset),
+        op: detail_event_op(event).to_owned(),
+    });
+    Ok(())
+}
+
+fn append_detail_events(
+    run_dir: &Path,
+    node: &TaskNode,
+    events: &[DetailEvent],
+    batch: u64,
+) -> std::io::Result<DetailAppend> {
+    if events.is_empty() {
+        let path = detail_journal_path(run_dir, node);
+        let end_offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        return Ok(DetailAppend {
+            events: 0,
+            end_offset,
+            batch: batch.saturating_sub(1),
+        });
+    }
+    let path = detail_journal_path(run_dir, node);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existed = std::fs::symlink_metadata(&path).is_ok();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let start_offset = file.metadata()?.len();
+    let count = events.len() as u64;
+    let mut encoded = Vec::new();
+    let mut records = Vec::with_capacity(events.len() + 2);
+    // Always start at a fresh line. If the previous write was torn before its
+    // newline, this separator closes that unreadable fragment instead of
+    // concatenating the next batch header onto it. The separator itself is not
+    // an indexed event record.
+    encoded.push(b'\n');
+    encode_indexed_detail_line(
+        &mut encoded,
+        &mut records,
+        start_offset,
+        &DetailEvent::BatchStart { id: batch, count },
+    )?;
+    for event in events {
+        encode_indexed_detail_line(&mut encoded, &mut records, start_offset, event)?;
+    }
+    encode_indexed_detail_line(
+        &mut encoded,
+        &mut records,
+        start_offset,
+        &DetailEvent::BatchEnd { id: batch, count },
+    )?;
+    file.write_all(&encoded)?;
+    file.flush()?;
+    file.sync_data()?;
+    #[cfg(unix)]
+    if !existed {
+        // `sync_data` orders the file's contents, but not necessarily the
+        // directory entry that first named it. A journal boundary is allowed
+        // to be old; it must never point at a file creation a power loss can
+        // still roll back.
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+    }
+
+    // The sidecar index is a performance hint, not a second correctness
+    // authority. It is therefore best-effort: a missing/torn/mismatched index
+    // merely falls back to the sequential reader, while an intact one lets a
+    // lazy terminal-detail response skip multi-megabyte excluded channels.
+    let index = DetailIndexBatch {
+        v: 1,
+        batch,
+        records,
+    };
+    match serde_json::to_vec(&index) {
+        Ok(mut line) => {
+            line.push(b'\n');
+            let index_path = detail_index_path(run_dir, node);
+            let write = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&index_path)
+                .and_then(|mut index_file| {
+                    index_file.write_all(&line)?;
+                    index_file.flush()
+                });
+            if let Err(e) = write {
+                eprintln!(
+                    "warning: appending detail channel index for '{}': {e}",
+                    node.id
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: encoding detail channel index for '{}': {e}",
+                node.id
+            );
+        }
+    }
+
+    let end_offset = file.metadata()?.len();
+    Ok(DetailAppend {
+        events: count,
+        end_offset,
+        batch,
+    })
+}
+
+/// A detail mutation was not applied because the authoritative journal-backed
+/// payload could not be read. This is deliberately distinct from an append
+/// failure: append failure falls back to inline persistence after a complete
+/// in-memory mutation, while a hydration/read failure means the mutation input
+/// itself was incomplete and must be retried unchanged.
+#[derive(Debug)]
+pub enum DetailMutationError {
+    Hydrate(std::io::Error),
+    Validate(std::io::Error),
+}
+
+impl fmt::Display for DetailMutationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hydrate(e) => write!(f, "reading detail journal: {e}"),
+            Self::Validate(e) => write!(f, "validating committed detail journal: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DetailMutationError {}
+
+fn audit_text(hasher: &mut sha2::Sha256, text: &str) {
+    use sha2::Digest;
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
+}
+
+fn audit_opt_text(hasher: &mut sha2::Sha256, text: &Option<String>) {
+    use sha2::Digest;
+    match text {
+        Some(text) => {
+            hasher.update([1]);
+            audit_text(hasher, text);
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn audit_detail_fields(
+    turns: &[Turn],
+    thoughts: &[ThoughtEntry],
+    tool_calls: &[ToolCallNode],
+    output: &str,
+    stderr: &str,
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"zori-detail-v1\0");
+    hasher.update((turns.len() as u64).to_le_bytes());
+    for turn in turns {
+        hasher.update((turn.role as u8).to_le_bytes());
+        hasher.update(turn.ts.to_le_bytes());
+        audit_text(&mut hasher, &turn.text);
+    }
+    hasher.update(b"thoughts\0");
+    hasher.update((thoughts.len() as u64).to_le_bytes());
+    for thought in thoughts {
+        hasher.update(thought.ts.to_le_bytes());
+        audit_text(&mut hasher, &thought.text);
+    }
+    hasher.update(b"tool-calls\0");
+    hasher.update((tool_calls.len() as u64).to_le_bytes());
+    for call in tool_calls {
+        audit_text(&mut hasher, &call.id);
+        audit_opt_text(&mut hasher, &call.title);
+        audit_opt_text(&mut hasher, &call.kind);
+        audit_opt_text(&mut hasher, &call.status);
+        hasher.update(
+            call.exit_code
+                .map(|v| v as i64 as u64)
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        hasher.update(call.ts.to_le_bytes());
+        audit_text(&mut hasher, &call.output);
+    }
+    hasher.update(b"output\0");
+    audit_text(&mut hasher, output);
+    hasher.update(b"stderr\0");
+    audit_text(&mut hasher, stderr);
+    hasher.finalize().into()
+}
+
+/// Full-content digest used only to detect writes that bypass DetailOps. The
+/// compact UI versions deliberately remain sampled/cheap; this audit is the
+/// correctness boundary and is not exposed to clients.
+fn detail_payload_audit(node: &TaskNode) -> [u8; 32] {
+    audit_detail_fields(
+        &node.turns,
+        &node.thoughts,
+        &node.tool_calls,
+        &node.output,
+        &node.stderr,
+    )
+}
+
+fn detail_snapshot_audit(detail: &NodeDetailSnapshot) -> [u8; 32] {
+    audit_detail_fields(
+        &detail.turns,
+        &detail.thoughts,
+        &detail.tool_calls,
+        &detail.output,
+        &detail.stderr,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct DetailAuditBaseline {
+    digest: [u8; 32],
+    offloaded: bool,
+}
+
+fn detail_audit_baselines(state: &RunState) -> BTreeMap<String, DetailAuditBaseline> {
+    state
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.detail.as_ref().is_some_and(|meta| meta.synced))
+        .map(|(id, node)| {
+            (
+                id.clone(),
+                DetailAuditBaseline {
+                    digest: detail_payload_audit(node),
+                    offloaded: detail_is_offloaded(node),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Re-anchor a direct edit made against an offloaded compact shell. The shell
+/// intentionally contains no sibling bytes, so the post-mutation value alone
+/// cannot distinguish "editor replaced output" from "all other channels are
+/// empty". Non-empty post-mutation channels are the editor's overlay; every
+/// channel left empty is restored from the journaled pre-image. If that
+/// journal cannot be replayed, keep the exact edited shell rather than
+/// inventing data.
+fn merge_offloaded_direct_edit(run_dir: &Path, node: &mut TaskNode) {
+    let overlay = take_detail_payload(node);
+    let Ok(replay) = read_detail_journal_replay(run_dir, node) else {
+        restore_detail_payload(node, overlay);
+        return;
+    };
+    if replay.unanchored {
+        restore_detail_payload(node, overlay);
+        return;
+    }
+    let mut detail = replay.detail;
+    if !overlay.turns.is_empty() {
+        detail.turns = overlay.turns;
+    }
+    if !overlay.thoughts.is_empty() {
+        detail.thoughts = overlay.thoughts;
+    }
+    if !overlay.tool_calls.is_empty() {
+        detail.tool_calls = overlay.tool_calls;
+    }
+    if !overlay.output.is_empty() {
+        detail.output = overlay.output;
+    }
+    if !overlay.stderr.is_empty() {
+        detail.stderr = overlay.stderr;
+    }
+    restore_detail_payload(node, detail);
+}
+
+fn journal_last_batch(run_dir: &Path, node: &TaskNode) -> u64 {
+    let path = detail_journal_path(run_dir, node);
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return 0;
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return 0;
+    };
+    let boundary = node
+        .detail
+        .as_ref()
+        .filter(|meta| meta.journal_bytes > 0)
+        .map_or(len, |meta| meta.journal_bytes.min(len));
+    if boundary == 0 {
+        return 0;
+    }
+    const TAIL: u64 = 8192;
+    let start = boundary.saturating_sub(TAIL);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return 0;
+    }
+    let mut bytes = Vec::new();
+    if file.take(boundary - start).read_to_end(&mut bytes).is_err() {
+        return 0;
+    }
+    let mut last = 0;
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        if let Ok(DetailEvent::BatchEnd { id, .. }) = serde_json::from_str::<DetailEvent>(text) {
+            last = last.max(id);
+        }
+    }
+    last
+}
+
+fn next_detail_batch(run_dir: &Path, node: &TaskNode) -> u64 {
+    let recorded = node.detail.as_ref().map_or(0, |meta| meta.batches);
+    recorded.max(journal_last_batch(run_dir, node)) + 1
+}
+
+fn detail_journal_tail_diverged(run_dir: &Path, node: &TaskNode) -> bool {
+    let Some(meta) = node.detail.as_ref().filter(|meta| meta.synced) else {
+        return false;
+    };
+    if meta.journal_bytes == 0 {
+        // Pre-boundary journals are a compatibility case; replay reads them to
+        // EOF and the next successful append republishes an exact boundary.
+        return false;
+    }
+    match std::fs::metadata(detail_journal_path(run_dir, node)) {
+        // Extra bytes may be a torn tail and are superseded by a repair reset.
+        // A short file is not merely tail divergence: it means the committed
+        // prefix itself is gone, so validation/hydration must hard-fail rather
+        // than overwriting that fact with a reset derived from whatever memory
+        // happens to remain.
+        Ok(file) => file.len() > meta.journal_bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn detail_activity_at(node: &TaskNode) -> Option<u64> {
+    let mut latest = None;
+    let mut add = |ts: u64| {
+        latest = Some(latest.map_or(ts, |old: u64| old.max(ts)));
+    };
+    for turn in &node.turns {
+        add(turn.ts);
+    }
+    for thought in &node.thoughts {
+        add(thought.ts);
+    }
+    for call in &node.tool_calls {
+        add(call.ts);
+    }
+    latest
+}
+
+fn refresh_detail_meta(node: &mut TaskNode, synced: bool, append: Option<DetailAppend>) {
+    let versions = raw_detail_versions(node);
+    let journal = node
+        .detail
+        .as_ref()
+        .map(|meta| meta.journal.clone())
+        .unwrap_or_else(|| detail_journal_rel_path(&node.id));
+    let output_preview = preview_text(&node.output, 240);
+    let stderr_preview = preview_text(&node.stderr, 500);
+    let first_turn_preview = node
+        .turns
+        .first()
+        .map(|turn| preview_text(&turn.text, 96))
+        .unwrap_or_default();
+    let activity = detail_activity_at(node);
+    let turns = node.turns.len();
+    let thoughts = node.thoughts.len();
+    let tool_calls = node.tool_calls.len();
+    let output_bytes = node.output.len();
+    let stderr_bytes = node.stderr.len();
+    let meta = node
+        .detail
+        .get_or_insert_with(|| NodeDetailMeta::new(journal));
+    meta.schema = 2;
+    meta.synced = synced;
+    if synced {
+        if let Some(append) = append {
+            meta.events = meta.events.saturating_add(append.events);
+            meta.journal_bytes = append.end_offset;
+            meta.batches = meta.batches.max(append.batch);
+        }
+    }
+    meta.turns = turns;
+    meta.thoughts = thoughts;
+    meta.tool_calls = tool_calls;
+    meta.output_bytes = output_bytes;
+    meta.stderr_bytes = stderr_bytes;
+    meta.output_preview = output_preview;
+    meta.stderr_preview = stderr_preview;
+    meta.first_turn_preview = first_turn_preview;
+    meta.detail_version = versions.detail;
+    meta.transcript_version = versions.transcript;
+    meta.output_version = versions.output;
+    meta.stderr_version = versions.stderr;
+    meta.detail_activity_at = activity;
+}
+
+fn has_detail_payload(node: &TaskNode) -> bool {
+    !node.turns.is_empty()
+        || !node.thoughts.is_empty()
+        || !node.tool_calls.is_empty()
+        || !node.output.is_empty()
+        || !node.stderr.is_empty()
+}
+
+fn clear_detail_payload(node: &mut TaskNode) {
+    // Rebind rather than clear: eviction is the memory bound, so the backing
+    // allocations themselves must be dropped instead of retaining capacity.
+    node.turns = Vec::new();
+    node.thoughts = Vec::new();
+    node.tool_calls = Vec::new();
+    node.output = String::new();
+    node.stderr = String::new();
+}
+
+pub(crate) fn detail_is_offloaded(node: &TaskNode) -> bool {
+    let Some(meta) = node.detail.as_ref().filter(|meta| meta.synced) else {
+        return false;
+    };
+    let recorded = meta.turns > 0
+        || meta.thoughts > 0
+        || meta.tool_calls > 0
+        || meta.output_bytes > 0
+        || meta.stderr_bytes > 0;
+    recorded
+        && node.turns.is_empty()
+        && node.thoughts.is_empty()
+        && node.tool_calls.is_empty()
+        && node.output.is_empty()
+        && node.stderr.is_empty()
+}
+
+/// Whether the compact metadata still describes the payload currently inline.
+/// Detail mutations are supposed to go through `DetailOps`; this check is the
+/// safety net for recovery code or a future callsite that edits the legacy
+/// fields directly. Such a write must degrade to inline persistence, never be
+/// silently dropped because a stale journal happens to exist.
+fn detail_meta_matches_payload(node: &TaskNode) -> bool {
+    let Some(meta) = node.detail.as_ref().filter(|meta| meta.synced) else {
+        return false;
+    };
+    if detail_is_offloaded(node) {
+        return true;
+    }
+    let versions = raw_detail_versions(node);
+    // The composite detail version also mixes the runtime-only reset epoch;
+    // after a reload that epoch intentionally starts at zero. The three
+    // payload versions are the durable content check here.
+    meta.turns == node.turns.len()
+        && meta.thoughts == node.thoughts.len()
+        && meta.tool_calls == node.tool_calls.len()
+        && meta.output_bytes == node.output.len()
+        && meta.stderr_bytes == node.stderr.len()
+        && meta.transcript_version == versions.transcript
+        && meta.output_version == versions.output
+        && meta.stderr_version == versions.stderr
+}
+
+fn detail_journal_current(node: &TaskNode) -> bool {
+    node.detail.as_ref().is_some_and(|meta| meta.synced) && detail_meta_matches_payload(node)
+}
+
+fn evict_node_detail_if_terminal(node: &mut TaskNode) {
+    if !node.status.is_terminal() || !has_detail_payload(node) {
+        return;
+    }
+    if detail_journal_current(node) {
+        clear_detail_payload(node);
+    } else if let Some(meta) = node.detail.as_mut().filter(|meta| meta.synced) {
+        // A direct legacy-field edit is not represented by the journal. Keep
+        // the bytes inline until the next journaling mutation writes a repair
+        // snapshot; dropping them here would be silent data loss.
+        meta.synced = false;
+    }
+}
+
+/// Mark externally edited inline detail as not represented by the journal.
+/// Recovery code sometimes has to patch a just-loaded snapshot before an
+/// Emitter exists; the next emitter migration re-anchors it with one repair
+/// snapshot instead of silently trusting a stale journal.
+pub(crate) fn mark_detail_unsynced(node: &mut TaskNode) {
+    if let Some(meta) = &mut node.detail {
+        meta.synced = false;
+    }
+}
+
+fn read_detail_output(run_dir: &Path, node: &TaskNode) -> std::io::Result<String> {
+    read_detail_journal_channels(run_dir, node, DetailChannels::OUTPUT_ONLY)
+        .map(|detail| detail.output)
+}
+
+/// Digest the final output without materializing transcript/thought/tool-call
+/// history. Transcript-chat recovery uses this at startup: restoring a session
+/// handle is control metadata, not a reason to hydrate every terminal payload.
+pub(crate) fn detail_output_sha256_for_recovery(
+    run_dir: &Path,
+    node: &TaskNode,
+) -> std::io::Result<String> {
+    if detail_is_offloaded(node) {
+        let output = read_detail_output(run_dir, node)?;
+        return Ok(crate::artifacts::sha256_hex(output.as_bytes()));
+    }
+    Ok(crate::artifacts::sha256_hex(node.output.as_bytes()))
+}
+
+/// Hydrate one offloaded node in place. Returns true when bytes were loaded.
+/// Nodes whose payloads are already inline are left untouched.
+pub(crate) fn hydrate_node_detail(run_dir: &Path, node: &mut TaskNode) -> std::io::Result<bool> {
+    if !detail_is_offloaded(node) {
+        return Ok(false);
+    }
+    let replay = read_detail_journal_replay(run_dir, node)?;
+    if replay.unanchored {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "journal has {} corrupt line(s) and {} discarded batch(es) without a later reset",
+                replay.corrupt_lines, replay.discarded_batches
+            ),
+        ));
+    }
+    let detail = replay.detail;
+    node.turns = detail.turns;
+    node.thoughts = detail.thoughts;
+    node.tool_calls = detail.tool_calls;
+    node.output = detail.output;
+    node.stderr = detail.stderr;
+    Ok(true)
+}
+
+/// A required detail payload could not be reconstructed from its journal.
+/// Unlike the legacy best-effort snapshot path, execution inputs must not
+/// treat this as an empty string: the node id is part of the error so callers
+/// can fail the correct admission/retry boundary.
+#[derive(Debug)]
+pub(crate) struct DetailHydrationError {
+    pub(crate) node_id: String,
+    pub(crate) journal: PathBuf,
+    pub(crate) source: std::io::Error,
+}
+
+impl fmt::Display for DetailHydrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "loading detail journal for '{}' ({}): {}",
+            self.node_id,
+            self.journal.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for DetailHydrationError {}
+
+/// Strict selective hydration for payload-required consumers. The first read
+/// error is propagated; no successful empty payload is fabricated for it.
+pub(crate) fn hydrate_run_details_selective_strict(
+    run_dir: &Path,
+    state: &mut RunState,
+    only: Option<&std::collections::HashSet<String>>,
+) -> std::result::Result<usize, DetailHydrationError> {
+    let mut hydrated = 0;
+    for node in state.nodes.values_mut() {
+        if only.is_some_and(|wanted| !wanted.contains(&node.id)) {
+            continue;
+        }
+        match hydrate_node_detail(run_dir, node) {
+            Ok(true) => hydrated += 1,
+            Ok(false) => {}
+            Err(source) => {
+                return Err(DetailHydrationError {
+                    node_id: node.id.clone(),
+                    journal: detail_journal_path(run_dir, node),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(hydrated)
+}
+
+/// Hydrate offloaded nodes in a cloned/full representation. Missing or corrupt
+/// journals are reported and leave the compact metadata visible rather than
+/// fabricating empty payloads as success. `only` restricts journal IO to nodes
+/// whose payload the caller will actually consume.
+pub fn hydrate_run_details_selective(
+    run_dir: &Path,
+    state: &mut RunState,
+    only: Option<&std::collections::HashSet<String>>,
+) -> usize {
+    let mut hydrated = 0;
+    for node in state.nodes.values_mut() {
+        if only.is_some_and(|wanted| !wanted.contains(&node.id)) {
+            continue;
+        }
+        match hydrate_node_detail(run_dir, node) {
+            Ok(true) => hydrated += 1,
+            Ok(false) => {}
+            Err(e) => eprintln!("warning: loading detail journal for '{}': {e}", node.id),
+        }
+    }
+    hydrated
+}
+
+pub fn hydrate_run_details(state: &mut RunState) -> usize {
+    let Some(run_dir) = state.out_dir.clone() else {
+        return 0;
+    };
+    hydrate_run_details_selective(&run_dir, state, None)
+}
+
+fn take_detail_payload(node: &mut TaskNode) -> NodeDetailSnapshot {
+    NodeDetailSnapshot {
+        turns: std::mem::take(&mut node.turns),
+        thoughts: std::mem::take(&mut node.thoughts),
+        tool_calls: std::mem::take(&mut node.tool_calls),
+        output: std::mem::take(&mut node.output),
+        stderr: std::mem::take(&mut node.stderr),
+    }
+}
+
+fn restore_detail_payload(node: &mut TaskNode, detail: NodeDetailSnapshot) {
+    node.turns = detail.turns;
+    node.thoughts = detail.thoughts;
+    node.tool_calls = detail.tool_calls;
+    node.output = detail.output;
+    node.stderr = detail.stderr;
+}
+
+/// Clone the persistence projection without cloning journaled payloads. The
+/// authoritative state is borrowed mutably only long enough to move those
+/// payloads aside, clone the now-small shell, and move the same allocations
+/// back. This is the key persister-churn invariant: a 26 MiB streaming detail
+/// must not be deep-copied once per second merely to be omitted from JSON.
+fn clone_projected_detail_except(
+    state: &mut RunState,
+    keep: Option<&std::collections::HashSet<String>>,
+) -> RunState {
+    let mut parked = Vec::new();
+    for (id, node) in &mut state.nodes {
+        if detail_journal_current(node)
+            && has_detail_payload(node)
+            && !keep.is_some_and(|keep| keep.contains(id))
+        {
+            parked.push((id.clone(), take_detail_payload(node)));
+        }
+    }
+    let projected = state.clone();
+    for (id, detail) in parked {
+        if let Some(node) = state.nodes.get_mut(&id) {
+            restore_detail_payload(node, detail);
+        }
+    }
+    projected
+}
+
+pub(crate) fn clone_projected_for_persist(state: &mut RunState) -> RunState {
+    clone_projected_detail_except(state, None)
+}
+
+/// The representation safe to write as `state.json`: full scheduling and
+/// control metadata, but no copy of detail payloads already present in the
+/// append-only journal. Unsynced/legacy payloads stay inline as a correctness
+/// fallback and are migrated when the run is next loaded or mutated.
+pub(crate) fn projected_for_persist(state: &RunState) -> RunState {
+    let mut projected = state.clone();
+    for node in projected.nodes.values_mut() {
+        if detail_journal_current(node) {
+            clear_detail_payload(node);
+        }
+    }
+    projected
+}
+
+fn detail_snapshot_events(node: &TaskNode) -> Vec<DetailEvent> {
+    let mut events = vec![DetailEvent::Reset];
+    events.extend(
+        node.turns
+            .iter()
+            .enumerate()
+            .map(|(index, turn)| DetailEvent::Turn {
+                index,
+                role: turn.role,
+                ts: turn.ts,
+                text: turn.text.clone(),
+            }),
+    );
+    events.extend(
+        node.thoughts
+            .iter()
+            .enumerate()
+            .map(|(index, thought)| DetailEvent::Thought {
+                index,
+                ts: thought.ts,
+                text: thought.text.clone(),
+            }),
+    );
+    events.extend(
+        node.tool_calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| DetailEvent::Tool {
+                index,
+                call: call.clone(),
+            }),
+    );
+    if !node.output.is_empty() {
+        events.push(DetailEvent::OutputSet {
+            text: node.output.clone(),
+        });
+    }
+    if !node.stderr.is_empty() {
+        events.push(DetailEvent::StderrSet {
+            text: node.stderr.clone(),
+        });
+    }
+    events
+}
+
+/// Mutation helper for the heavy detail fields. It applies changes to the
+/// in-memory node while recording the smallest journal events that reproduce
+/// them. Non-detail fields remain reachable through `DerefMut` so one state
+/// mutation (and therefore one revision) can commit a whole attempt.
+pub(crate) struct DetailOps<'a> {
+    node: &'a mut TaskNode,
+    events: Vec<DetailEvent>,
+}
+
+impl std::ops::Deref for DetailOps<'_> {
+    type Target = TaskNode;
+
+    fn deref(&self) -> &Self::Target {
+        self.node
+    }
+}
+
+impl std::ops::DerefMut for DetailOps<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.node
+    }
+}
+
+impl<'a> DetailOps<'a> {
+    fn new(node: &'a mut TaskNode) -> Self {
+        Self {
+            node,
+            events: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_turn(&mut self, role: Role, text: impl Into<String>) -> usize {
+        let turn = Turn {
+            role,
+            text: text.into(),
+            ts: now_secs(),
+        };
+        let index = self.node.turns.len();
+        self.events.push(DetailEvent::Turn {
+            index,
+            role: turn.role,
+            ts: turn.ts,
+            text: turn.text.clone(),
+        });
+        self.node.turns.push(turn);
+        index
+    }
+
+    pub(crate) fn append_turn_text(&mut self, index: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(turn) = self.node.turns.get_mut(index) {
+            turn.text.push_str(text);
+            self.events.push(DetailEvent::TurnAppend {
+                index,
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    pub(crate) fn replace_turn_text(&mut self, index: usize, next: impl Into<String>) {
+        let next = next.into();
+        let Some(turn) = self.node.turns.get_mut(index) else {
+            return;
+        };
+        if !next.starts_with(turn.text.as_str()) {
+            self.node.detail_epoch = self.node.detail_epoch.saturating_add(1);
+            turn.text = next.clone();
+            self.events.push(DetailEvent::Turn {
+                index,
+                role: turn.role,
+                ts: turn.ts,
+                text: next,
+            });
+        } else if next.len() > turn.text.len() {
+            let append = next[turn.text.len()..].to_owned();
+            turn.text.push_str(&append);
+            self.events.push(DetailEvent::TurnAppend {
+                index,
+                text: append,
+            });
+        }
+    }
+
+    pub(crate) fn replace_last_agent_turn(&mut self, next: impl Into<String>) -> usize {
+        let next = next.into();
+        if let Some(index) = self
+            .node
+            .turns
+            .iter()
+            .rposition(|turn| turn.role == Role::Agent)
+        {
+            self.replace_turn_text(index, next);
+            index
+        } else {
+            self.push_turn(Role::Agent, next)
+        }
+    }
+
+    pub(crate) fn push_thought(&mut self, text: impl Into<String>) -> usize {
+        let thought = ThoughtEntry {
+            text: text.into(),
+            ts: now_secs(),
+        };
+        let index = self.node.thoughts.len();
+        self.events.push(DetailEvent::Thought {
+            index,
+            ts: thought.ts,
+            text: thought.text.clone(),
+        });
+        self.node.thoughts.push(thought);
+        index
+    }
+
+    pub(crate) fn append_thought_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let index = self.node.thoughts.len().saturating_sub(1);
+        if let Some(thought) = self.node.thoughts.last_mut() {
+            thought.text.push_str(text);
+            self.events.push(DetailEvent::ThoughtAppend {
+                index,
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    pub(crate) fn push_tool_call(&mut self, call: ToolCallNode) -> usize {
+        let index = self.node.tool_calls.len();
+        self.events.push(DetailEvent::Tool {
+            index,
+            call: call.clone(),
+        });
+        self.node.tool_calls.push(call);
+        index
+    }
+
+    pub(crate) fn ensure_tool_call(&mut self, id: &str) -> usize {
+        if let Some(index) = self.node.tool_calls.iter().position(|call| call.id == id) {
+            return index;
+        }
+        self.push_tool_call(ToolCallNode {
+            id: id.to_owned(),
+            title: None,
+            kind: None,
+            status: None,
+            exit_code: None,
+            output: String::new(),
+            ts: now_secs(),
+        })
+    }
+
+    pub(crate) fn patch_tool_call(
+        &mut self,
+        index: usize,
+        title: Option<String>,
+        kind: Option<String>,
+        status: Option<String>,
+        exit_code: Option<i32>,
+    ) {
+        let Some(call) = self.node.tool_calls.get_mut(index) else {
+            return;
+        };
+        let id = call.id.clone();
+        let mut changed = false;
+        if let Some(title) = &title {
+            call.title = Some(title.clone());
+            changed = true;
+        }
+        if let Some(kind) = &kind {
+            call.kind = Some(kind.clone());
+            changed = true;
+        }
+        if let Some(status) = &status {
+            call.status = Some(status.clone());
+            changed = true;
+        }
+        if let Some(exit_code) = exit_code {
+            call.exit_code = Some(exit_code);
+            changed = true;
+        }
+        if changed {
+            self.events.push(DetailEvent::ToolMeta {
+                index,
+                id,
+                title,
+                kind,
+                status,
+                exit_code,
+            });
+        }
+    }
+
+    pub(crate) fn append_tool_output(&mut self, index: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(call) = self.node.tool_calls.get_mut(index) {
+            call.output.push_str(text);
+            self.events.push(DetailEvent::ToolOutputAppend {
+                index,
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    pub(crate) fn set_tool_output(&mut self, index: usize, next: impl Into<String>) {
+        let next = next.into();
+        let Some(call) = self.node.tool_calls.get_mut(index) else {
+            return;
+        };
+        if next == call.output {
+            return;
+        }
+        if next.starts_with(call.output.as_str()) {
+            let append = next[call.output.len()..].to_owned();
+            call.output.push_str(&append);
+            self.events.push(DetailEvent::ToolOutputAppend {
+                index,
+                text: append,
+            });
+        } else {
+            call.output = next.clone();
+            self.events
+                .push(DetailEvent::ToolOutputSet { index, text: next });
+        }
+    }
+
+    fn set_detail_text(
+        current: &mut String,
+        epoch: &mut u64,
+        next: String,
+    ) -> (Option<String>, bool) {
+        if next == *current {
+            return (None, false);
+        }
+        if next.starts_with(current.as_str()) {
+            let append = next[current.len()..].to_owned();
+            current.push_str(&append);
+            (Some(append), true)
+        } else {
+            *epoch = epoch.saturating_add(1);
+            *current = next.clone();
+            (Some(next), false)
+        }
+    }
+
+    pub(crate) fn replace_output(&mut self, next: impl Into<String>) {
+        let next = next.into();
+        let (payload, appended) =
+            Self::set_detail_text(&mut self.node.output, &mut self.node.detail_epoch, next);
+        match (payload, appended) {
+            (Some(text), true) => self.events.push(DetailEvent::OutputAppend { text }),
+            (Some(text), false) => self.events.push(DetailEvent::OutputSet { text }),
+            (None, _) => {}
+        }
+    }
+
+    pub(crate) fn replace_stderr(&mut self, next: impl Into<String>) {
+        let next = next.into();
+        let (payload, appended) =
+            Self::set_detail_text(&mut self.node.stderr, &mut self.node.detail_epoch, next);
+        match (payload, appended) {
+            (Some(text), true) => self.events.push(DetailEvent::StderrAppend { text }),
+            (Some(text), false) => self.events.push(DetailEvent::StderrSet { text }),
+            (None, _) => {}
+        }
+    }
+
+    pub(crate) fn clear_details(&mut self, transcript: bool) {
+        self.node.detail_epoch = self.node.detail_epoch.saturating_add(1);
+        if transcript {
+            self.node.turns = Vec::new();
+            self.events.push(DetailEvent::TurnsClear);
+        }
+        self.node.output = String::new();
+        self.node.stderr = String::new();
+        self.node.thoughts = Vec::new();
+        self.node.tool_calls = Vec::new();
+        self.events.extend([
+            DetailEvent::OutputClear,
+            DetailEvent::StderrClear,
+            DetailEvent::ThoughtsClear,
+            DetailEvent::ToolsClear,
+        ]);
     }
 }
 
@@ -1553,13 +3937,13 @@ pub(crate) fn compact_node_json(state: &RunState, node: &TaskNode) -> serde_json
     put(&mut obj, "metrics", &node.metrics);
     put(&mut obj, "attempts", &node.attempts);
     put(&mut obj, "nudges", &node.nudges);
-    put(&mut obj, "turns_count", &node.turns.len());
-    put(&mut obj, "thoughts_count", &node.thoughts.len());
-    put(&mut obj, "tool_calls_count", &node.tool_calls.len());
-    put(&mut obj, "output_len", &node.output.len());
-    put(&mut obj, "stderr_len", &node.stderr.len());
-    put(&mut obj, "output_preview", &preview_text(&node.output, 240));
-    put(&mut obj, "stderr_preview", &preview_text(&node.stderr, 500));
+    put(&mut obj, "turns_count", &node.turns_count());
+    put(&mut obj, "thoughts_count", &node.thoughts_count());
+    put(&mut obj, "tool_calls_count", &node.tool_calls_count());
+    put(&mut obj, "output_len", &node.output_len());
+    put(&mut obj, "stderr_len", &node.stderr_len());
+    put(&mut obj, "output_preview", &node.output_preview());
+    put(&mut obj, "stderr_preview", &node.stderr_preview());
     put(&mut obj, "proposal_present", &node.proposal.is_some());
     if let Some(proposal) = &node.proposal {
         // Hidden planner panels need the decision indicator without downloading
@@ -1707,6 +4091,8 @@ struct EmitterInner {
     compact_cache: Mutex<(u64, Arc<str>)>,
     compact_encodings: std::sync::atomic::AtomicU64,
     compact_pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    detail_journal_trust: Mutex<std::collections::HashMap<String, DetailJournalTrust>>,
+    detail_journal_full_validations: std::sync::atomic::AtomicU64,
     stream_instance: u64,
 }
 
@@ -1783,6 +4169,39 @@ async fn compact_pump(
     }
 }
 
+fn migrate_detail_journals(initial: &mut RunState) -> bool {
+    let Some(run_dir) = initial.out_dir.clone() else {
+        return false;
+    };
+    let mut migrated = false;
+    for node in initial.nodes.values_mut() {
+        if node.detail.as_ref().is_some_and(|meta| meta.synced) {
+            evict_node_detail_if_terminal(node);
+            continue;
+        }
+        if !has_detail_payload(node) {
+            continue;
+        }
+        // Legacy snapshots carry detail inline. The first load under v1 copies
+        // that detail once into the append-only journal. This is a repair
+        // snapshot (`reset` + complete objects), so a torn earlier journal can
+        // never leak bytes from a superseded attempt into the replayed state.
+        let events = detail_snapshot_events(node);
+        match append_detail_events(&run_dir, node, &events, next_detail_batch(&run_dir, node)) {
+            Ok(appended) => {
+                refresh_detail_meta(node, true, Some(appended));
+                evict_node_detail_if_terminal(node);
+                migrated = true;
+            }
+            Err(e) => {
+                refresh_detail_meta(node, false, None);
+                eprintln!("warning: migrating detail journal for '{}': {e}", node.id);
+            }
+        }
+    }
+    migrated
+}
+
 /// The shared, observable handle to a run: the authoritative `RunState` behind a
 /// lock, plus a lightweight revision broadcast. Legacy consumers read the full
 /// state after a notice; browser consumers use the compact frame pump, which
@@ -1794,6 +4213,7 @@ async fn compact_pump(
 pub struct Emitter {
     inner: Arc<EmitterInner>,
     event_handler: Option<Arc<EventHandler>>,
+    detail_migration_dirty: bool,
 }
 
 impl Emitter {
@@ -1801,6 +4221,7 @@ impl Emitter {
     /// consumers resynchronize from the authoritative state rather than
     /// queueing full snapshots.
     pub fn new(mut initial: RunState) -> Self {
+        let detail_migration_dirty = migrate_detail_journals(&mut initial);
         let initial_activity_evidence = if initial.activity_at.is_none() {
             initial.inferred_activity_at()
         } else {
@@ -1820,9 +4241,12 @@ impl Emitter {
                 compact_cache: Mutex::new((u64::MAX, Arc::from(""))),
                 compact_encodings: std::sync::atomic::AtomicU64::new(0),
                 compact_pump: Mutex::new(None),
+                detail_journal_trust: Mutex::new(std::collections::HashMap::new()),
+                detail_journal_full_validations: std::sync::atomic::AtomicU64::new(0),
                 stream_instance: next_stream_instance(),
             }),
             event_handler: None,
+            detail_migration_dirty,
         }
     }
 
@@ -1851,7 +4275,141 @@ impl Emitter {
     /// The current snapshot (cloned out of the lock). Legacy CLI/API consumers
     /// still use this full representation; browser UI consumers do not.
     pub fn snapshot(&self) -> RunState {
-        self.inner.state.lock().unwrap().clone()
+        let mut snapshot = self.inner.state.lock().unwrap().clone();
+        hydrate_run_details(&mut snapshot);
+        snapshot
+    }
+
+    /// Strict full legacy representation: every journal-backed payload is either
+    /// hydrated or the caller receives the first per-node storage error. This is
+    /// the mutation-acknowledgement contract; a response must not silently
+    /// fabricate empty detail when its journal is temporarily unavailable.
+    pub(crate) fn try_snapshot(&self) -> std::result::Result<RunState, DetailHydrationError> {
+        let mut snapshot = self.inner.state.lock().unwrap().clone();
+        if let Some(run_dir) = snapshot.out_dir.clone() {
+            hydrate_run_details_selective_strict(&run_dir, &mut snapshot, None)?;
+        }
+        Ok(snapshot)
+    }
+
+    /// Full representation while hydrating only the nodes whose heavy payload
+    /// the caller will consume. The projection step does not deep-copy journaled
+    /// payloads of neighbouring nodes, and their journal files are never opened.
+    pub(crate) fn snapshot_hydrating<I, S>(&self, ids: I) -> RunState
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let wanted: std::collections::HashSet<String> =
+            ids.into_iter().map(|id| id.as_ref().to_owned()).collect();
+        let mut snapshot = {
+            let mut state = self.inner.state.lock().unwrap();
+            // Requested nodes keep any memory-resident bytes: a transient
+            // journal read error must not erase detail the authoritative
+            // state still has. Only neighbours are projected away unread.
+            clone_projected_detail_except(&mut state, Some(&wanted))
+        };
+        if let Some(run_dir) = snapshot.out_dir.clone() {
+            hydrate_run_details_selective(&run_dir, &mut snapshot, Some(&wanted));
+        }
+        snapshot
+    }
+
+    /// Strict variant of [`Self::snapshot_hydrating`] for consumers that will
+    /// execute or evaluate using the payload. A missing/corrupt journal is an
+    /// error at the admission boundary rather than an authoritative empty input.
+    pub(crate) fn try_snapshot_hydrating<I, S>(
+        &self,
+        ids: I,
+    ) -> std::result::Result<RunState, DetailHydrationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let wanted: std::collections::HashSet<String> =
+            ids.into_iter().map(|id| id.as_ref().to_owned()).collect();
+        let mut snapshot = {
+            let mut state = self.inner.state.lock().unwrap();
+            clone_projected_detail_except(&mut state, Some(&wanted))
+        };
+        if let Some(run_dir) = snapshot.out_dir.clone() {
+            hydrate_run_details_selective_strict(&run_dir, &mut snapshot, Some(&wanted))?;
+        }
+        Ok(snapshot)
+    }
+
+    fn mark_detail_journal_trusted(&self, run_dir: &Path, node: &TaskNode) {
+        let Some(meta) = node.detail.as_ref().filter(|meta| meta.synced) else {
+            return;
+        };
+        let Ok(fingerprint) = detail_journal_fingerprint(&detail_journal_path(run_dir, node))
+        else {
+            return;
+        };
+        self.inner.detail_journal_trust.lock().unwrap().insert(
+            node.id.clone(),
+            DetailJournalTrust {
+                fingerprint,
+                journal_bytes: meta.journal_bytes,
+                batches: meta.batches,
+            },
+        );
+    }
+
+    fn invalidate_detail_journal_trust(&self, node_id: &str) {
+        self.inner
+            .detail_journal_trust
+            .lock()
+            .unwrap()
+            .remove(node_id);
+    }
+
+    fn detail_journal_trusted(&self, run_dir: &Path, node: &TaskNode) -> bool {
+        let Some(meta) = node.detail.as_ref().filter(|meta| meta.synced) else {
+            return false;
+        };
+        let Ok(fingerprint) = detail_journal_fingerprint(&detail_journal_path(run_dir, node))
+        else {
+            return false;
+        };
+        self.inner
+            .detail_journal_trust
+            .lock()
+            .unwrap()
+            .get(&node.id)
+            .is_some_and(|trusted| {
+                trusted.fingerprint == fingerprint
+                    && trusted.journal_bytes == meta.journal_bytes
+                    && trusted.batches == meta.batches
+            })
+    }
+
+    fn committed_detail_invalid_incremental(
+        &self,
+        run_dir: Option<&Path>,
+        node: &TaskNode,
+        repair: bool,
+        first_generation: bool,
+    ) -> std::io::Result<bool> {
+        if repair || first_generation || node.detail.is_none() {
+            return Ok(false);
+        }
+        if let Some(run_dir) = run_dir {
+            if self.detail_journal_trusted(run_dir, node) {
+                return Ok(false);
+            }
+        }
+        self.inner
+            .detail_journal_full_validations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        committed_detail_invalid(run_dir, node, repair, first_generation)
+    }
+
+    #[cfg(test)]
+    fn detail_journal_full_validation_count(&self) -> u64 {
+        self.inner
+            .detail_journal_full_validations
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Persistence-only access to the authoritative state. Unlike an `Emitter`
@@ -1859,6 +4417,20 @@ impl Emitter {
     /// the run still closes subscriptions and lets the writer exit.
     pub(crate) fn state_handle(&self) -> Arc<Mutex<RunState>> {
         self.inner.state.clone()
+    }
+
+    /// Whether construction migrated legacy inline detail into journals. The
+    /// loader uses this to write the compact projection once; constructors do
+    /// not publish a synthetic mutation because migration is a storage-format
+    /// change, not run activity.
+    pub(crate) fn detail_migration_dirty(&self) -> bool {
+        self.detail_migration_dirty
+    }
+
+    /// The current bounded persistence projection without hydrating detail.
+    pub fn persistence_snapshot(&self) -> RunState {
+        let mut state = self.inner.state.lock().unwrap();
+        clone_projected_for_persist(&mut state)
     }
 
     /// Read the authoritative state without cloning neighbouring nodes. Keep
@@ -1923,25 +4495,70 @@ impl Emitter {
 
     /// Mutate the state under the lock, stamp `updated_at`, recompute the run
     /// status, then publish a lightweight revision notice. The closure runs
-    /// while the lock is held, so keep it cheap.
-    pub fn mutate<F: FnOnce(&mut RunState) -> T, T>(&self, f: F) -> T {
-        self.mutate_inner(|st| (f(st), true)).0
+    /// while the lock is held, so keep it cheap. This legacy detail-capable
+    /// funnel is fallible: if a journal-backed payload cannot first be
+    /// reconstructed, the closure is not run at all rather than letting it
+    /// operate on an incomplete compact shell.
+    pub fn mutate<F: FnOnce(&mut RunState) -> T, T>(
+        &self,
+        f: F,
+    ) -> std::result::Result<T, DetailMutationError> {
+        self.mutate_inner(true, |st| (f(st), true))
+            .map(|(result, _)| result)
     }
 
-    pub(crate) fn mutate_if_changed<F: FnOnce(&mut RunState) -> bool>(&self, f: F) -> bool {
-        self.mutate_if_changed_result(|st| ((), f(st))).1
+    /// Control-plane mutation whose caller guarantees that no heavy detail
+    /// field is touched. This bypasses the exact direct-write audit needed by
+    /// the general `mutate` funnel; high-frequency progress bookkeeping would
+    /// otherwise rescan multi-megabyte output once per heartbeat.
+    pub(crate) fn mutate_control<F: FnOnce(&mut RunState) -> T, T>(&self, f: F) -> T {
+        self.mutate_inner(false, |st| (f(st), true))
+            .expect("control-only mutations never hydrate detail journals")
+            .0
     }
 
-    pub(crate) fn mutate_if_changed_result<F: FnOnce(&mut RunState) -> (T, bool), T>(
+    pub(crate) fn mutate_control_if_changed<F: FnOnce(&mut RunState) -> bool>(&self, f: F) -> bool {
+        self.mutate_control_if_changed_result(|st| ((), f(st))).1
+    }
+
+    pub(crate) fn mutate_control_if_changed_result<F: FnOnce(&mut RunState) -> (T, bool), T>(
         &self,
         f: F,
     ) -> (T, bool) {
-        self.mutate_inner(f)
+        self.mutate_inner(false, f)
+            .expect("control-only mutations never hydrate detail journals")
     }
 
-    fn mutate_inner<F: FnOnce(&mut RunState) -> (T, bool), T>(&self, f: F) -> (T, bool) {
+    fn mutate_inner<F: FnOnce(&mut RunState) -> (T, bool), T>(
+        &self,
+        audit_detail_writes: bool,
+        f: F,
+    ) -> std::result::Result<(T, bool), DetailMutationError> {
         let mut st = self.inner.state.lock().unwrap();
+        if audit_detail_writes {
+            // `mutate` is the legacy detail-capable funnel. Once a terminal
+            // payload is journal-owned, an empty in-memory shell is not a
+            // authoritative complete value: hydrating first is the only
+            // unambiguous ownership rule. In particular, direct replacement
+            // with an empty string must mean "clear this channel", not
+            // "the compact shell happened to be empty". Control-only callers
+            // use `mutate_control` and do not pay this journal IO.
+            if let Some(run_dir) = st.out_dir.clone() {
+                for node in st.nodes.values_mut() {
+                    if detail_is_offloaded(node) {
+                        if let Err(e) = hydrate_node_detail(&run_dir, node) {
+                            eprintln!(
+                                "warning: hydrating detail journal before legacy mutation for '{}': {e}",
+                                node.id
+                            );
+                            return Err(DetailMutationError::Hydrate(e));
+                        }
+                    }
+                }
+            }
+        }
         let semantic_before = semantic_signature(&st);
+        let detail_before = audit_detail_writes.then(|| detail_audit_baselines(&st));
         let before: Vec<_> = st
             .nodes
             .iter()
@@ -1949,7 +4566,33 @@ impl Emitter {
             .collect();
         let (result, changed) = f(&mut st);
         if !changed {
-            return (result, false);
+            return Ok((result, false));
+        }
+        if let Some(before) = detail_before {
+            let run_dir = st.out_dir.clone();
+            for (id, was) in before {
+                if let Some(node) = st.nodes.get_mut(&id) {
+                    if detail_payload_audit(node) != was.digest {
+                        // A direct write cannot reuse the old lazy-detail cursors:
+                        // unlike DetailOps it carries no append/replace distinction.
+                        // Conservatively reset the client epoch even when the edit
+                        // happened to be a suffix append.
+                        node.detail_epoch = node.detail_epoch.saturating_add(1);
+                        if was.offloaded {
+                            if let Some(run_dir) = run_dir.as_deref() {
+                                merge_offloaded_direct_edit(run_dir, node);
+                            }
+                        }
+                        if let Some(meta) = node.detail.as_mut().filter(|meta| meta.synced) {
+                            // A write bypassed DetailOps. It may be perfectly
+                            // legitimate recovery/editor code, but the journal
+                            // does not represent it; keep the bytes inline until
+                            // the next journaled mutation writes a repair.
+                            meta.synced = false;
+                        }
+                    }
+                }
+            }
         }
         let now = now_secs();
         for (id, was, questions) in before {
@@ -1993,6 +4636,7 @@ impl Emitter {
             }
         }
         for node in st.nodes.values_mut() {
+            evict_node_detail_if_terminal(node);
             node.fill_metrics(now);
         }
         st.recompute_status();
@@ -2009,11 +4653,308 @@ impl Emitter {
         // the mutex guard is released before publishing (RES-1): subscribers
         // never inherit a priority inversion behind state mutation.
         let _ = self.inner.tx.send(change);
-        (result, true)
+        Ok((result, true))
+    }
+
+    /// Mutate one node's heavy detail through the journaling helper. The
+    /// journal append happens in the same critical section as the memory
+    /// mutation. That keeps the ordering requirement simple and auditable:
+    /// once a revision is visible, either its detail events are durable in the
+    /// journal (`synced`) or the next state projection must inline the payloads
+    /// as a fallback (`!synced`). If the journal cannot be read to reconstruct
+    /// the pre-mutation payload, the closure is not run at all: appending a
+    /// delta or reset derived from the empty compact shell would destroy the
+    /// last trustworthy journal reference.
+    fn mutate_node_detail_core<F, G, R>(
+        &self,
+        id: &str,
+        f: F,
+        after_node: G,
+        skip_terminal_before_hydration: bool,
+    ) -> std::result::Result<(Option<R>, bool), DetailMutationError>
+    where
+        F: FnOnce(&mut DetailOps<'_>) -> (R, bool),
+        G: FnOnce(&mut RunState),
+    {
+        self.mutate_inner(false, |st| {
+            if !st.nodes.contains_key(id) {
+                return (Ok((None, false)), false);
+            }
+            if skip_terminal_before_hydration
+                && st
+                    .nodes
+                    .get(id)
+                    .is_some_and(|node| node.status.is_terminal())
+            {
+                return (Ok((None, false)), false);
+            }
+            if st.nodes.get(id).is_some_and(detail_is_offloaded) {
+                let Some(run_dir) = st.out_dir.clone() else {
+                    return (
+                        Err(DetailMutationError::Hydrate(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "run directory is not recorded",
+                        ))),
+                        false,
+                    );
+                };
+                let node = st.nodes.get_mut(id).expect("existence checked");
+                if let Err(e) = hydrate_node_detail(&run_dir, node) {
+                    eprintln!("warning: hydrating detail journal for '{id}': {e}");
+                    self.invalidate_detail_journal_trust(id);
+                    return (Err(DetailMutationError::Hydrate(e)), false);
+                }
+                self.mark_detail_journal_trusted(&run_dir, node);
+            }
+            let Some(node) = st.nodes.get_mut(id) else {
+                return (Ok((None, false)), false);
+            };
+            let run_dir = st.out_dir.clone();
+            let tail_diverged = run_dir
+                .as_deref()
+                .is_some_and(|dir| detail_journal_tail_diverged(dir, node));
+            let first_generation = node.detail.is_none();
+            let repair = tail_diverged
+                || node.detail.as_ref().is_some_and(|meta| !meta.synced)
+                || node.detail.as_ref().is_some_and(|meta| meta.schema < 2)
+                || (node.detail.as_ref().is_some_and(|meta| meta.synced)
+                    && !detail_meta_matches_payload(node))
+                || (node.detail.is_none() && has_detail_payload(node));
+            let committed_invalid = match self.committed_detail_invalid_incremental(
+                run_dir.as_deref(),
+                node,
+                repair,
+                first_generation,
+            ) {
+                Ok(invalid) => invalid,
+                Err(e) => return (Err(DetailMutationError::Validate(e)), false),
+            };
+            let (result, mut events, changed) = {
+                let mut ops = DetailOps::new(node);
+                let (result, changed) = f(&mut ops);
+                (result, ops.events, changed)
+            };
+            if !changed {
+                return (Ok((Some(result), false)), false);
+            }
+            if let Some(run_dir) = run_dir {
+                if repair {
+                    // After an I/O failure, direct legacy edit, or a torn tail
+                    // the exact event boundary is unknowable. Re-anchor the
+                    // journal with one reset snapshot of the post-mutation
+                    // detail; subsequent changes are small append events again.
+                    events = detail_snapshot_events(node);
+                } else if first_generation && !events.is_empty() {
+                    // A node id's journal file can survive graph removal and
+                    // re-addition. Every new logical generation therefore starts
+                    // with an explicit reset even when the freshly added node
+                    // itself was still empty.
+                    events.insert(0, DetailEvent::Reset);
+                }
+                let starts_generation = matches!(events.first(), Some(DetailEvent::Reset));
+                if committed_invalid && !starts_generation {
+                    // Never publish a delta against a committed prefix that no
+                    // longer replays to its pre-image. Corruption may be in the
+                    // middle of the file even when the tail length still matches.
+                    events = detail_snapshot_events(node);
+                }
+                if !events.is_empty() {
+                    let batch = next_detail_batch(&run_dir, node);
+                    match append_detail_events(&run_dir, node, &events, batch) {
+                        Ok(appended) => {
+                            refresh_detail_meta(node, true, Some(appended));
+                            self.mark_detail_journal_trusted(&run_dir, node);
+                        }
+                        Err(e) => {
+                            refresh_detail_meta(node, false, None);
+                            self.invalidate_detail_journal_trust(id);
+                            eprintln!("warning: appending detail journal for '{id}': {e}");
+                        }
+                    }
+                }
+            }
+            evict_node_detail_if_terminal(node);
+            after_node(st);
+            (Ok((Some(result), true)), true)
+        })
+        .expect("control-only mutations never hydrate detail journals")
+        .0
+    }
+
+    pub(crate) fn mutate_node_detail<F, R>(
+        &self,
+        id: &str,
+        f: F,
+    ) -> std::result::Result<Option<R>, DetailMutationError>
+    where
+        F: FnOnce(&mut DetailOps<'_>) -> R,
+    {
+        self.mutate_node_detail_core(id, |ops| (f(ops), true), |_| {}, false)
+            .map(|(result, _)| result)
+    }
+
+    /// Mutate the detail of several nodes plus graph control state in one
+    /// revision. Hydration is intentionally a separate fail-closed phase: if
+    /// any journal cannot be read, no node closure and no control hook runs.
+    /// Once closures run, an append failure is represented as that node's
+    /// inline fallback, so it cannot split the control revision.
+    pub(crate) fn mutate_nodes_detail_with_state<F, G>(
+        &self,
+        ids: &[String],
+        mut f: F,
+        after_nodes: G,
+    ) -> std::result::Result<bool, DetailMutationError>
+    where
+        F: FnMut(&str, &mut DetailOps<'_>),
+        G: FnOnce(&mut RunState),
+    {
+        self.mutate_inner(false, |st| {
+            let mut unique = Vec::new();
+            for id in ids {
+                if !unique.iter().any(|seen| seen == id) {
+                    unique.push(id.clone());
+                }
+            }
+            let run_dir = st.out_dir.clone();
+            for id in &unique {
+                if st.nodes.get(id).is_some_and(detail_is_offloaded) {
+                    let Some(run_dir) = run_dir.as_deref() else {
+                        return (
+                            Err(DetailMutationError::Hydrate(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "run directory is not recorded",
+                            ))),
+                            false,
+                        );
+                    };
+                    let node = st.nodes.get_mut(id).expect("existence checked");
+                    if let Err(e) = hydrate_node_detail(run_dir, node) {
+                        eprintln!("warning: hydrating detail journal for '{id}': {e}");
+                        self.invalidate_detail_journal_trust(id);
+                        return (Err(DetailMutationError::Hydrate(e)), false);
+                    }
+                    self.mark_detail_journal_trusted(run_dir, node);
+                }
+            }
+
+            let mut committed_invalid = std::collections::HashMap::new();
+            for id in &unique {
+                let Some(node) = st.nodes.get(id) else {
+                    continue;
+                };
+                let tail_diverged = run_dir
+                    .as_deref()
+                    .is_some_and(|dir| detail_journal_tail_diverged(dir, node));
+                let first_generation = node.detail.is_none();
+                let repair = tail_diverged
+                    || node.detail.as_ref().is_some_and(|meta| !meta.synced)
+                    || node.detail.as_ref().is_some_and(|meta| meta.schema < 2)
+                    || (node.detail.as_ref().is_some_and(|meta| meta.synced)
+                        && !detail_meta_matches_payload(node))
+                    || (node.detail.is_none() && has_detail_payload(node));
+                match self.committed_detail_invalid_incremental(
+                    run_dir.as_deref(),
+                    node,
+                    repair,
+                    first_generation,
+                ) {
+                    Ok(invalid) => {
+                        committed_invalid.insert(id.clone(), invalid);
+                    }
+                    Err(e) => return (Err(DetailMutationError::Validate(e)), false),
+                }
+            }
+
+            for id in &unique {
+                let Some(node) = st.nodes.get_mut(id) else {
+                    continue;
+                };
+                let tail_diverged = run_dir
+                    .as_deref()
+                    .is_some_and(|dir| detail_journal_tail_diverged(dir, node));
+                let first_generation = node.detail.is_none();
+                let repair = tail_diverged
+                    || node.detail.as_ref().is_some_and(|meta| !meta.synced)
+                    || node.detail.as_ref().is_some_and(|meta| meta.schema < 2)
+                    || (node.detail.as_ref().is_some_and(|meta| meta.synced)
+                        && !detail_meta_matches_payload(node))
+                    || (node.detail.is_none() && has_detail_payload(node));
+                let mut events = {
+                    let mut ops = DetailOps::new(node);
+                    f(id, &mut ops);
+                    ops.events
+                };
+                if events.is_empty() {
+                    continue;
+                }
+                if repair {
+                    events = detail_snapshot_events(node);
+                } else if first_generation {
+                    events.insert(0, DetailEvent::Reset);
+                }
+                let starts_generation = matches!(events.first(), Some(DetailEvent::Reset));
+                if committed_invalid.get(id).copied().unwrap_or(false) && !starts_generation {
+                    events = detail_snapshot_events(node);
+                }
+                if let Some(run_dir) = run_dir.as_deref() {
+                    let batch = next_detail_batch(run_dir, node);
+                    match append_detail_events(run_dir, node, &events, batch) {
+                        Ok(appended) => {
+                            refresh_detail_meta(node, true, Some(appended));
+                            self.mark_detail_journal_trusted(run_dir, node);
+                        }
+                        Err(e) => {
+                            refresh_detail_meta(node, false, None);
+                            self.invalidate_detail_journal_trust(id);
+                            eprintln!("warning: appending detail journal for '{id}': {e}");
+                        }
+                    }
+                }
+                evict_node_detail_if_terminal(node);
+            }
+            after_nodes(st);
+            (Ok(true), true)
+        })
+        .expect("control-only mutations never hydrate detail journals")
+        .0
+    }
+
+    /// Same-node detail mutation plus additional whole-graph scheduling edits,
+    /// committed in the same critical section and therefore the same revision.
+    /// The hook runs after the node-local journal append and before the common
+    /// status/metrics bookkeeping, so dependent statuses cannot be persisted a
+    /// revision apart from the upstream verdict that invalidated them.
+    pub(crate) fn mutate_node_detail_with_state<F, G, R>(
+        &self,
+        id: &str,
+        f: F,
+        after_node: G,
+    ) -> std::result::Result<Option<R>, DetailMutationError>
+    where
+        F: FnOnce(&mut DetailOps<'_>) -> R,
+        G: FnOnce(&mut RunState),
+    {
+        self.mutate_node_detail_core(id, |ops| (f(ops), true), after_node, false)
+            .map(|(result, _)| result)
+    }
+
+    /// Detail mutation variant for control loops that must not mint a revision
+    /// when a worker concurrently reached a terminal state first. The closure
+    /// returns whether it actually changed the node.
+    pub(crate) fn mutate_node_detail_if_changed<F>(
+        &self,
+        id: &str,
+        f: F,
+    ) -> std::result::Result<bool, DetailMutationError>
+    where
+        F: FnOnce(&mut DetailOps<'_>) -> bool,
+    {
+        self.mutate_node_detail_core(id, |ops| ((), f(ops)), |_| {}, true)
+            .map(|(_, changed)| changed)
     }
 
     pub fn set_status(&self, id: &str, status: TaskStatus) {
-        self.mutate(|st| {
+        self.mutate_control(|st| {
             if let Some(n) = st.nodes.get_mut(id) {
                 n.status = status;
             }
@@ -2021,7 +4962,7 @@ impl Emitter {
     }
 
     pub(crate) fn start_execution(&self, id: &str, started_at: u64) {
-        let harness = self.mutate(|st| {
+        let harness = self.mutate_control(|st| {
             let n = st.nodes.get_mut(id).expect("claimed node");
             n.status = TaskStatus::Running;
             n.started_at = Some(started_at);
@@ -2040,7 +4981,7 @@ impl Emitter {
     }
 
     pub(crate) fn end_execution(&self, id: &str, ended_at: u64) {
-        self.mutate(|st| {
+        self.mutate_control(|st| {
             let n = st.nodes.get_mut(id).expect("claimed node");
             if let Some(a) = n.attempts.last_mut() {
                 a.execution_ended_at = Some(ended_at);
@@ -2052,14 +4993,8 @@ impl Emitter {
     /// Record a transcript turn on a node.
     pub fn append_turn(&self, id: &str, role: Role, text: impl Into<String>) {
         let text = text.into();
-        self.mutate(|st| {
-            if let Some(n) = st.nodes.get_mut(id) {
-                n.turns.push(Turn {
-                    role,
-                    text,
-                    ts: now_secs(),
-                });
-            }
+        let _ = self.mutate_node_detail(id, |node| {
+            node.push_turn(role, text);
         });
     }
 }
@@ -2157,7 +5092,8 @@ mod tests {
         let em = Emitter::new(initial);
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().progress.bytes = 42;
-        });
+        })
+        .unwrap();
         let snap = em.snapshot();
         assert!(snap.activity_at.unwrap() > 10);
         assert_eq!(snap.activity_at, Some(snap.updated_at));
@@ -2326,7 +5262,8 @@ mod tests {
                 Some(TokenUsage::default()),
                 Some(0.0),
             );
-        });
+        })
+        .unwrap();
         em.set_status("a", TaskStatus::Done);
         em.set_status("b", TaskStatus::Done);
         let snapshot = em.snapshot();
@@ -2362,6 +5299,1208 @@ mod tests {
             SessionRef::Codex { thread_id } => assert_eq!(thread_id, "tid-1"),
             other => panic!("wrong session kind: {other:?}"),
         }
+    }
+
+    fn journal_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(crate::artifacts::new_run_id(label));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detail_journal_offloads_terminal_payload_and_roundtrips_projection() {
+        let dir = journal_temp_dir("detail-journal");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let large = "x".repeat(100_000);
+
+        let _ = em.mutate_node_detail("a", |n| {
+            let turn = n.push_turn(Role::Agent, "start");
+            n.append_turn_text(turn, "-tail");
+            n.push_thought("thinking");
+            let tool = n.push_tool_call(ToolCallNode {
+                id: "tool-1".into(),
+                title: Some("shell".into()),
+                kind: None,
+                status: Some("running".into()),
+                exit_code: None,
+                output: String::new(),
+                ts: now_secs(),
+            });
+            n.append_tool_output(tool, "tool bytes");
+            n.replace_output(large.clone());
+            n.replace_stderr("diagnostic");
+        });
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let before_append = std::fs::metadata(&journal).unwrap().len();
+        let extended = format!("{large}+tail");
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output(extended.clone());
+        });
+        let append_growth = std::fs::metadata(&journal).unwrap().len() - before_append;
+        assert!(
+            append_growth < 200,
+            "a strict output extension appends only its suffix/event framing, grew by {append_growth}"
+        );
+        em.read(|st| assert_eq!(st.nodes["a"].output, extended));
+        let active_projection = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(
+            !active_projection.contains("+tail"),
+            "even active journaled output stays out of state.json"
+        );
+        assert!(
+            active_projection.len() < 20_000,
+            "active projection stays bounded while memory owns the live detail: {} bytes",
+            active_projection.len()
+        );
+        em.set_status("a", TaskStatus::Done);
+
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert!(node.output.is_empty(), "terminal output is evicted");
+            assert!(node.turns.is_empty(), "terminal transcript is evicted");
+            let meta = node.detail.as_ref().expect("detail metadata");
+            assert!(meta.synced);
+            assert_eq!(meta.output_bytes, extended.len());
+            assert_eq!(meta.turns, 1);
+            assert_eq!(meta.thoughts, 1);
+            assert_eq!(meta.tool_calls, 1);
+        });
+
+        let lines = std::fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines.len(),
+            15,
+            "two atomically framed batches: first-generation reset + seven detail events, then one append"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains(r#""op":"batch-start""#))
+                .count(),
+            2,
+            "each mutation has exactly one atomic batch frame"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains(r#""op":"turn-append""#))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains(r#""op":"tool-output-append""#))
+                .count(),
+            1
+        );
+
+        let persisted = em.persistence_snapshot();
+        assert!(persisted.nodes["a"].output.is_empty());
+        let json = serde_json::to_string(&persisted).unwrap();
+        assert!(
+            json.len() < 20_000,
+            "projected state must stay bounded, got {} bytes",
+            json.len()
+        );
+        assert!(!json.contains(&"x".repeat(1_024)));
+
+        em.read(|st| {
+            assert_eq!(
+                detail_output_sha256_for_recovery(&dir, &st.nodes["a"]).unwrap(),
+                crate::artifacts::sha256_hex(extended.as_bytes()),
+                "transcript-chat recovery can hash output without hydrating the transcript"
+            );
+        });
+        let mut restored: RunState = serde_json::from_str(&json).unwrap();
+        assert!(restored.nodes["a"].output.is_empty());
+        assert_eq!(hydrate_run_details(&mut restored), 1);
+        assert_eq!(restored.nodes["a"].output, extended);
+        assert_eq!(restored.nodes["a"].turns[0].text, "start-tail");
+        assert_eq!(restored.nodes["a"].thoughts[0].text, "thinking");
+        assert_eq!(restored.nodes["a"].tool_calls[0].output, "tool bytes");
+        assert_eq!(restored.nodes["a"].stderr, "diagnostic");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_inline_detail_migrates_to_journal_without_losing_api_shape() {
+        let dir = journal_temp_dir("detail-legacy");
+        let mut legacy = state();
+        legacy.out_dir = Some(dir.clone());
+        let node = legacy.nodes.get_mut("a").unwrap();
+        node.status = TaskStatus::Done;
+        node.turns.push(Turn {
+            role: Role::Agent,
+            text: "legacy answer".into(),
+            ts: 42,
+        });
+        node.output = format!("legacy output\n{}TAIL-MARKER", "x".repeat(100_000));
+        node.stderr = "legacy diagnostic".into();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains(r#""detail""#));
+
+        // The exact pre-v1 JSON shape still deserializes, then migration moves
+        // terminal payloads out of authoritative memory and the persistence projection.
+        let restored: RunState = serde_json::from_str(&legacy_json).unwrap();
+        assert!(restored.nodes["a"].detail.is_none());
+        let em = Emitter::new(restored);
+        assert!(em.detail_migration_dirty());
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert!(node.output.is_empty());
+            assert!(node.turns.is_empty());
+            assert_eq!(node.detail.as_ref().unwrap().output_bytes, 100_025);
+        });
+        let full = em.snapshot();
+        assert!(full.nodes["a"].output.ends_with("TAIL-MARKER"));
+        assert_eq!(full.nodes["a"].turns[0].text, "legacy answer");
+        let persisted = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(!persisted.contains("TAIL-MARKER"));
+        assert!(
+            persisted.len() < 20_000,
+            "legacy migration must compact state.json, got {} bytes",
+            persisted.len()
+        );
+        assert!(dir.join("tasks/a/activity.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn journal_write_failure_keeps_inline_persistence_fallback() {
+        let not_a_dir = journal_temp_dir("detail-io-error").join("file");
+        std::fs::write(&not_a_dir, "occupied").unwrap();
+        let mut legacy = state();
+        legacy.out_dir = Some(not_a_dir.clone());
+        let node = legacy.nodes.get_mut("a").unwrap();
+        node.status = TaskStatus::Done;
+        node.output = "must stay inline".into();
+
+        let em = Emitter::new(legacy);
+        assert!(!em.detail_migration_dirty());
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert_eq!(node.output, "must stay inline");
+            assert!(!node.detail.as_ref().unwrap().synced);
+        });
+        let persisted = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(
+            persisted.contains("must stay inline"),
+            "unsynced detail is never dropped from state.json"
+        );
+        let _ = std::fs::remove_dir_all(not_a_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn journal_append_failure_falls_back_inline_then_next_mutation_repairs() {
+        let dir = journal_temp_dir("detail-repair");
+        let journal = dir.join("tasks/a/activity.jsonl");
+        std::fs::create_dir_all(&journal).unwrap();
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first");
+        });
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert_eq!(node.output, "first", "failed appends stay in memory");
+            assert!(!node.detail.as_ref().unwrap().synced);
+        });
+        let inline = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(
+            inline.contains("first"),
+            "unsynced detail remains inline in the compatibility fallback"
+        );
+
+        std::fs::remove_dir(&journal).unwrap();
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output(format!("first-more\n{}REPAIR-TAIL", "x".repeat(1_000)));
+        });
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert!(node.detail.as_ref().unwrap().synced);
+            assert!(node.output.ends_with("REPAIR-TAIL"));
+        });
+        let projected = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(
+            !projected.contains("REPAIR-TAIL"),
+            "a successful repair re-anchors the journal and bounded projection"
+        );
+        let mut restored: RunState = serde_json::from_str(&projected).unwrap();
+        assert_eq!(hydrate_run_details(&mut restored), 1);
+        assert!(restored.nodes["a"].output.ends_with("REPAIR-TAIL"));
+        assert!(
+            std::fs::read_to_string(&journal)
+                .unwrap()
+                .contains(r#""op":"reset""#),
+            "the repair starts from a reset snapshot rather than trusting a torn journal"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn direct_legacy_field_edit_is_not_dropped_behind_a_stale_journal() {
+        let dir = journal_temp_dir("detail-direct-edit");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("journaled original");
+        });
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| assert!(st.nodes["a"].output.is_empty()));
+
+        // Recovery/editor code may still use the legacy fields directly. The
+        // offload layer must degrade to inline persistence instead of evicting
+        // bytes the journal does not contain.
+        let direct = format!("direct\n{}DIRECT-TAIL", "d".repeat(1_000));
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().output = direct.clone();
+        })
+        .unwrap();
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert_eq!(node.output, direct);
+            assert!(!node.detail.as_ref().unwrap().synced);
+        });
+        let inline = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(inline.contains("DIRECT-TAIL"));
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output(format!("{direct}\nrepaired"));
+        });
+        let projected = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(!projected.contains("DIRECT-TAIL"));
+        let mut restored: RunState = serde_json::from_str(&projected).unwrap();
+        assert_eq!(hydrate_run_details(&mut restored), 1);
+        assert!(restored.nodes["a"].output.ends_with("repaired"));
+        assert!(restored.nodes["a"].output.contains("DIRECT-TAIL"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn torn_tail_and_torn_utf8_are_repaired_before_synced_replay() {
+        let dir = journal_temp_dir("detail-torn-tail");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        for (id, first) in [("a", "json-first"), ("b", "utf8-first")] {
+            let _ = em.mutate_node_detail(id, |n| {
+                n.replace_output(first.to_owned());
+            });
+        }
+        let journal_a = dir.join("tasks/a/activity.jsonl");
+        let journal_b = dir.join("tasks/b/activity.jsonl");
+        // A partial JSON write and a partial UTF-8 sequence are both crash
+        // shapes. They sit after the committed boundary and must not make the
+        // next good append unreachable.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_a)
+            .unwrap()
+            .write_all(br#"{"op":"output-append","text":"uncommitted"#)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_b)
+            .unwrap()
+            .write_all(&[b'\n', 0xf0, 0x9f])
+            .unwrap();
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("json-first json-second".to_owned());
+        });
+        let _ = em.mutate_node_detail("b", |n| {
+            n.replace_output("utf8-first utf8-second".to_owned());
+        });
+
+        for (id, expected) in [
+            ("a", "json-first json-second"),
+            ("b", "utf8-first utf8-second"),
+        ] {
+            em.read(|st| {
+                let replay = read_detail_journal_replay(&dir, &st.nodes[id]).unwrap();
+                assert_eq!(replay.detail.output, expected, "{id} replay");
+                assert!(
+                    !replay.unanchored,
+                    "{id}: repair reset re-anchors replay after the torn bytes"
+                );
+                assert!(replay.corrupt_lines >= 1, "{id}: torn bytes diagnosed");
+            });
+        }
+        let projected = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        let mut restored: RunState = serde_json::from_str(&projected).unwrap();
+        hydrate_run_details(&mut restored);
+        assert_eq!(restored.nodes["a"].output, "json-first json-second");
+        assert_eq!(restored.nodes["b"].output, "utf8-first utf8-second");
+        // A restart starts from the compact projection plus the repaired
+        // journal; no second migration or rewrite is needed.
+        let restored: RunState = serde_json::from_str(&projected).unwrap();
+        let restarted = Emitter::new(restored);
+        assert!(!restarted.detail_migration_dirty());
+        let full = restarted.snapshot();
+        assert_eq!(full.nodes["a"].output, "json-first json-second");
+        assert_eq!(full.nodes["b"].output, "utf8-first utf8-second");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_unframed_v1_journal_hydrates_and_next_mutation_framed_repairs() {
+        let dir = journal_temp_dir("detail-v1-compat");
+        let journal = dir.join("tasks/a/activity.jsonl");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(
+            &journal,
+            format!(
+                "{}\n",
+                serde_json::to_string(&DetailEvent::OutputSet { text: "old".into() }).unwrap()
+            ),
+        )
+        .unwrap();
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        {
+            let node = initial.nodes.get_mut("a").unwrap();
+            node.status = TaskStatus::Done;
+            let mut meta = NodeDetailMeta::new(PathBuf::from("tasks/a/activity.jsonl"));
+            meta.schema = 1;
+            meta.synced = true;
+            meta.output_bytes = 3;
+            node.detail = Some(meta);
+        }
+        let em = Emitter::new(initial);
+        assert_eq!(em.snapshot().nodes["a"].output, "old");
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("new".to_owned());
+        });
+        em.read(|st| {
+            let meta = st.nodes["a"].detail.as_ref().unwrap();
+            assert_eq!(meta.schema, 2);
+            assert!(meta.journal_bytes > 0);
+            assert!(meta.batches >= 1);
+        });
+        let raw = std::fs::read_to_string(&journal).unwrap();
+        assert!(raw.contains(r#""op":"batch-start""#));
+        assert!(raw.contains(r#""op":"reset""#));
+        assert_eq!(em.snapshot().nodes["a"].output, "new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_payload_is_not_replayed_as_legacy_when_its_start_frame_is_corrupt() {
+        let dir = journal_temp_dir("detail-corrupt-batch-start");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("framed payload".to_owned());
+        });
+
+        // If the start marker is damaged, the batch's payload lines must not
+        // fall through to the legacy unframed replay path merely because they
+        // are valid JSON. The orphan end marker is structural corruption and
+        // makes hydration fail closed until a reset generation re-anchors.
+        let raw = std::fs::read_to_string(&journal).unwrap();
+        assert!(raw.contains(r#""op":"batch-start""#));
+        std::fs::write(
+            &journal,
+            raw.replacen(r#""op":"batch-start""#, r#""op":"batch-stXrt""#, 1),
+        )
+        .unwrap();
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| {
+            let replay = read_detail_journal_replay(&dir, &st.nodes["a"]).unwrap();
+            assert!(replay.unanchored);
+            assert!(replay.corrupt_lines >= 1);
+            let mut shell = st.nodes["a"].clone();
+            assert!(hydrate_node_detail(&dir, &mut shell).is_err());
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn partial_batch_is_discarded_and_next_append_writes_a_reset_snapshot() {
+        let dir = journal_temp_dir("detail-partial-batch");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let journal = dir.join("tasks/a/activity.jsonl");
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first".to_owned());
+        });
+        let first_boundary = em.read(|st| st.nodes["a"].detail.as_ref().unwrap().journal_bytes);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first second".to_owned());
+        });
+        // Simulate a crash/power failure in the middle of the second batch. In
+        // the surviving projection the first batch remains the only committed
+        // generation; the extra sixteen bytes are an unpublished torn tail.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&journal)
+            .unwrap();
+        file.set_len(first_boundary + 16).unwrap();
+        drop(file);
+        em.mutate_control(|st| {
+            let meta = st.nodes.get_mut("a").unwrap().detail.as_mut().unwrap();
+            meta.journal_bytes = first_boundary;
+            meta.batches = 1;
+        });
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first second third".to_owned());
+        });
+        em.read(|st| {
+            let replay = read_detail_journal_replay(&dir, &st.nodes["a"]).unwrap();
+            assert_eq!(replay.detail.output, "first second third");
+            assert!(!replay.unanchored);
+            assert!(replay.corrupt_lines >= 1);
+        });
+        let raw = std::fs::read_to_string(&journal).unwrap();
+        assert!(
+            raw.matches(r#""op":"reset""#).count() >= 2,
+            "first generation plus repair generation are explicit reset snapshots"
+        );
+        let projected = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        let restored: RunState = serde_json::from_str(&projected).unwrap();
+        let restarted = Emitter::new(restored);
+        assert!(!restarted.detail_migration_dirty());
+        assert_eq!(restarted.snapshot().nodes["a"].output, "first second third");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_journal_fails_closed_and_restored_access_recovers_history() {
+        let dir = journal_temp_dir("detail-read-failure");
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let saved = dir.join("tasks/a/activity.saved");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("trusted history".to_owned());
+        });
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| assert!(st.nodes["a"].output.is_empty()));
+
+        std::fs::rename(&journal, &saved).unwrap();
+        let err = em
+            .mutate_node_detail("a", |n| {
+                n.replace_output("must not be written".to_owned());
+            })
+            .unwrap_err();
+        assert!(matches!(err, DetailMutationError::Hydrate(_)));
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert!(
+                node.output.is_empty(),
+                "a failed hydrate must not fabricate an empty mutable payload"
+            );
+            assert!(
+                node.detail.as_ref().unwrap().synced,
+                "the last trustworthy journal reference is retained"
+            );
+        });
+
+        std::fs::rename(&saved, &journal).unwrap();
+        let changed = em
+            .mutate_node_detail("a", |n| {
+                n.replace_output("trusted history restored".to_owned());
+            })
+            .unwrap();
+        assert!(changed.is_some());
+        let projected = em.persistence_snapshot();
+        let mut restored: RunState =
+            serde_json::from_str(&serde_json::to_string(&projected).unwrap()).unwrap();
+        assert_eq!(hydrate_run_details(&mut restored), 1);
+        assert_eq!(restored.nodes["a"].output, "trusted history restored");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn short_committed_journal_hard_fails_before_stale_prefix_repair() {
+        let dir = journal_temp_dir("detail-short-boundary");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first".to_owned());
+        });
+        let first_boundary = em.read(|st| st.nodes["a"].detail.as_ref().unwrap().journal_bytes);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first second".to_owned());
+        });
+        em.set_status("a", TaskStatus::Done);
+        let journal = dir.join("tasks/a/activity.jsonl");
+        std::fs::File::options()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(first_boundary)
+            .unwrap();
+
+        let mut projected = em.persistence_snapshot().nodes["a"].clone();
+        let err = hydrate_node_detail(&dir, &mut projected).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let len_before = std::fs::metadata(&journal).unwrap().len();
+        let err = em
+            .mutate_node_detail("a", |n| {
+                n.replace_output("must not be written".to_owned());
+            })
+            .unwrap_err();
+        assert!(matches!(err, DetailMutationError::Hydrate(_)));
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), len_before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn short_committed_journal_fails_before_active_memory_repair() {
+        let dir = journal_temp_dir("detail-short-active-repair");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first".to_owned());
+        });
+        let first_boundary = em.read(|st| st.nodes["a"].detail.as_ref().unwrap().journal_bytes);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("first second".to_owned());
+        });
+        let journal = dir.join("tasks/a/activity.jsonl");
+        std::fs::File::options()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(first_boundary)
+            .unwrap();
+        let len_before = std::fs::metadata(&journal).unwrap().len();
+
+        let err = em
+            .mutate_node_detail("a", |n| {
+                n.replace_output("must not be written".to_owned());
+            })
+            .unwrap_err();
+        assert!(matches!(err, DetailMutationError::Validate(_)));
+        em.read(|st| {
+            assert_eq!(st.nodes["a"].output, "first second");
+        });
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), len_before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn in_place_committed_corruption_forces_reset_before_dependent_append() {
+        let dir = journal_temp_dir("detail-inplace-corruption");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("base".to_owned());
+        });
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("base steady".to_owned());
+        });
+        assert_eq!(
+            em.detail_journal_full_validation_count(),
+            0,
+            "steady-state streaming must reuse the incrementally trusted journal boundary"
+        );
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let raw = std::fs::read_to_string(&journal).unwrap();
+        std::fs::write(
+            &journal,
+            raw.replacen(r#""op":"batch-start""#, r#""op":"batch-stxrt""#, 1),
+        )
+        .unwrap();
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("base+".to_owned());
+        });
+        assert_eq!(
+            em.detail_journal_full_validation_count(),
+            1,
+            "a changed journal fingerprint falls back to full committed-prefix validation"
+        );
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            let replay = read_detail_journal_replay(&dir, node).unwrap();
+            assert!(
+                !replay.unanchored,
+                "repair reset must re-anchor the committed journal"
+            );
+            assert_eq!(replay.detail.output, "base+");
+            assert!(node.detail.as_ref().unwrap().synced);
+        });
+        let raw = std::fs::read_to_string(&journal).unwrap();
+        assert!(
+            raw.matches(r#""op":"reset""#).count() >= 2,
+            "the dependent append was replaced by a full reset repair"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_offloaded_detail_fails_legacy_mutation_before_closure() {
+        let dir = journal_temp_dir("detail-legacy-hydrate-failure");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.push_turn(Role::Agent, "turn evidence");
+            n.replace_output("old output".to_owned());
+            n.replace_stderr("stderr evidence".to_owned());
+        });
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| {
+            assert!(detail_is_offloaded(&st.nodes["a"]));
+        });
+        let journal = dir.join("tasks/a/activity.jsonl");
+        std::fs::remove_file(&journal).unwrap();
+        let rev_before = em.read(|st| st.rev);
+
+        let err = em
+            .mutate(|st| {
+                st.nodes.get_mut("a").unwrap().output = "must not be written".into();
+            })
+            .unwrap_err();
+        assert!(matches!(err, DetailMutationError::Hydrate(_)));
+        em.read(|st| {
+            assert_eq!(
+                st.rev, rev_before,
+                "failed hydration must not mint a revision"
+            );
+            assert!(
+                st.nodes["a"].output.is_empty(),
+                "the compact shell remains untouched; the closure never ran"
+            );
+            assert!(
+                st.nodes["a"].detail.as_ref().unwrap().synced,
+                "the last trusted journal metadata is not overwritten by a partial shell"
+            );
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn post_eviction_direct_edit_restores_sibling_channels_before_repair() {
+        let dir = journal_temp_dir("detail-post-eviction-edit");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.push_turn(Role::Agent, "turn evidence");
+            n.push_thought("thought evidence");
+            n.push_tool_call(ToolCallNode {
+                id: "tool-1".into(),
+                title: Some("shell".into()),
+                kind: None,
+                status: Some("done".into()),
+                exit_code: Some(0),
+                output: "tool evidence".into(),
+                ts: 1,
+            });
+            n.replace_output("old output".to_owned());
+            n.replace_stderr("stderr evidence".to_owned());
+        });
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| {
+            assert!(detail_is_offloaded(&st.nodes["a"]));
+        });
+
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().output = "edited output".into();
+        })
+        .unwrap();
+        let full = em.snapshot();
+        let node = &full.nodes["a"];
+        assert_eq!(node.output, "edited output");
+        assert_eq!(node.turns[0].text, "turn evidence");
+        assert_eq!(node.thoughts[0].text, "thought evidence");
+        assert_eq!(node.tool_calls[0].output, "tool evidence");
+        assert_eq!(node.stderr, "stderr evidence");
+
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().output.clear();
+        })
+        .unwrap();
+        let cleared = em.snapshot();
+        assert_eq!(cleared.nodes["a"].output, "");
+        assert_eq!(cleared.nodes["a"].turns[0].text, "turn evidence");
+        assert_eq!(cleared.nodes["a"].stderr, "stderr evidence");
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().output = "edited output".into();
+        })
+        .unwrap();
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_stderr("stderr evidence repaired".to_owned());
+        });
+        let repaired = em.snapshot();
+        let node = &repaired.nodes["a"];
+        assert_eq!(node.output, "edited output");
+        assert_eq!(node.turns[0].text, "turn evidence");
+        assert_eq!(node.thoughts[0].text, "thought evidence");
+        assert_eq!(node.tool_calls[0].output, "tool evidence");
+        assert_eq!(node.stderr, "stderr evidence repaired");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn multi_node_validation_failure_applies_no_detail_or_control_mutation() {
+        let dir = journal_temp_dir("detail-multi-prevalidate");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("a-base".to_owned());
+        });
+        let _ = em.mutate_node_detail("b", |n| {
+            n.replace_output("b-first".to_owned());
+        });
+        let first_boundary = em.read(|st| st.nodes["b"].detail.as_ref().unwrap().journal_bytes);
+        let _ = em.mutate_node_detail("b", |n| {
+            n.replace_output("b-second".to_owned());
+        });
+        let journal = dir.join("tasks/b/activity.jsonl");
+        std::fs::File::options()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(first_boundary)
+            .unwrap();
+
+        let mut detail_ran = false;
+        let mut control_ran = false;
+        let ids = vec!["a".to_owned(), "b".to_owned()];
+        let err = em
+            .mutate_nodes_detail_with_state(
+                &ids,
+                |id, ops| {
+                    detail_ran = true;
+                    ops.replace_output(format!("{id}-must-not-commit"));
+                },
+                |_| control_ran = true,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DetailMutationError::Validate(_)));
+        assert!(!detail_ran, "validation precedes every detail closure");
+        assert!(!control_ran, "validation precedes the shared control hook");
+        em.read(|st| {
+            assert_eq!(st.nodes["a"].output, "a-base");
+            assert_eq!(st.nodes["b"].output, "b-second");
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn channel_filtered_replay_does_not_decode_large_raw_tool_payloads() {
+        let dir = journal_temp_dir("detail-channel-decode");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let large_tool = format!("{}TOOL-TAIL", "x".repeat(2 * 1024 * 1024));
+        let _ = em.mutate_node_detail("a", |n| {
+            n.push_tool_call(ToolCallNode {
+                id: "tool-large".into(),
+                title: Some("shell".into()),
+                kind: None,
+                status: Some("done".into()),
+                exit_code: Some(0),
+                output: large_tool,
+                ts: 1,
+            });
+            n.push_thought(format!("{}THOUGHT-TAIL", "t".repeat(1024 * 1024)));
+            n.replace_output("wanted output".to_owned());
+        });
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("wanted output plus".to_owned());
+        });
+        em.set_status("a", TaskStatus::Done);
+
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let index = dir.join("tasks/a/activity.index");
+        let boundary = em.read(|st| st.nodes["a"].detail.as_ref().unwrap().journal_bytes);
+        assert!(
+            std::fs::metadata(&index).unwrap().len() < 8 * 1024,
+            "the channel index stays small even for multi-MiB payload lines"
+        );
+        let replay = replay_detail_journal_indexed(&journal, &index, boundary, |op| {
+            DetailChannels::UI_DETAIL.wants_op(op)
+        })
+        .unwrap()
+        .expect("append-side channel index is usable");
+        assert!(!replay.unanchored);
+        assert!(replay.indexed);
+        assert_eq!(replay.detail.output, "wanted output plus");
+        assert!(replay.detail.tool_calls.is_empty());
+        assert!(replay.detail.thoughts.is_empty());
+        assert!(
+            replay.skipped_channel_events >= 2,
+            "large thought/tool payload events were skipped before full DetailEvent decoding"
+        );
+        assert!(
+            replay.skipped_channel_bytes >= 2 * 1024 * 1024,
+            "the excluded bytes were skipped from the channel index without reading their payloads"
+        );
+
+        // A frameless sidecar batch must not reclassify framed schema-2 events
+        // as legacy unframed lines; reject the hint and use sequential replay.
+        let first_index_line = std::fs::read_to_string(&index)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut frameless: serde_json::Value = serde_json::from_str(&first_index_line).unwrap();
+        frameless["records"].as_array_mut().unwrap().remove(0);
+        std::fs::write(&index, format!("{frameless}\n")).unwrap();
+        assert!(
+            replay_detail_journal_indexed(&journal, &index, boundary, |op| {
+                DetailChannels::UI_DETAIL.wants_op(op)
+            })
+            .unwrap()
+            .is_none()
+        );
+
+        // The sidecar is only a performance hint. Corrupting it must not lose
+        // the authoritative journal or change the lazy channel response.
+        std::fs::write(&index, b"not an index\n").unwrap();
+        em.read(|st| {
+            let detail =
+                read_detail_journal_channels(&dir, &st.nodes["a"], DetailChannels::UI_DETAIL)
+                    .unwrap();
+            assert_eq!(detail.output, "wanted output plus");
+            assert!(detail.tool_calls.is_empty());
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reused_node_id_starts_a_new_journal_generation() {
+        let dir = journal_temp_dir("detail-node-reuse");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.push_turn(Role::Agent, "old-turn-1");
+            n.push_turn(Role::Agent, "old-turn-2");
+            n.replace_output("old-output".to_owned());
+        });
+
+        // Graph editing may remove a node and later add another task with the
+        // same id. Its first detail mutation is a generation boundary even
+        // though the deterministic journal path still contains the old evidence.
+        em.mutate(|st| {
+            st.nodes.remove("a");
+            st.nodes
+                .insert("a".into(), TaskNode::new("a", "echo", None, false, vec![]));
+        })
+        .unwrap();
+        let _ = em.mutate_node_detail("a", |n| {
+            n.push_turn(Role::Agent, "new-turn");
+            n.replace_output("new-output".to_owned());
+        });
+
+        em.read(|st| {
+            let detail = read_detail_journal(&dir, &st.nodes["a"]).unwrap();
+            assert_eq!(detail.turns.len(), 1);
+            assert_eq!(detail.turns[0].text, "new-turn");
+            assert_eq!(detail.output, "new-output");
+        });
+        let raw = std::fs::read_to_string(dir.join("tasks/a/activity.jsonl")).unwrap();
+        assert!(
+            raw.contains("old-turn-1"),
+            "old evidence remains append-only in the journal"
+        );
+        assert!(raw.matches(r#""op":"reset""#).count() >= 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn direct_equal_length_edit_outside_version_samples_is_detected_exactly() {
+        let dir = journal_temp_dir("detail-hidden-direct-edit");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let original = "a".repeat(4_096);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output(original.clone());
+        });
+
+        // Offset 1024 is outside the first/last/middle sample windows used by
+        // the compact UI version hash, and the edit keeps the exact byte length.
+        // Exact ownership auditing must still see it while the pre-edit payload
+        // is inline; otherwise terminal eviction would drop the new byte behind
+        // the stale journal.
+        let mut edited = original.into_bytes();
+        edited[1024] = b'b';
+        let edited = String::from_utf8(edited).unwrap();
+        let version_before = em.read(|st| {
+            compact_node_json(st, &st.nodes["a"])["detail_version"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        em.mutate(|st| {
+            st.nodes.get_mut("a").unwrap().output = edited.clone();
+        })
+        .unwrap();
+        em.read(|st| {
+            let version_after = compact_node_json(st, &st.nodes["a"])["detail_version"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(
+                version_before, version_after,
+                "even a sampled-hash collision must invalidate lazy detail clients"
+            );
+        });
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert_eq!(node.output, edited);
+            assert!(!node.detail.as_ref().unwrap().synced);
+        });
+        let projected = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(
+            projected.contains(&edited),
+            "the hidden direct byte remains in the inline correctness fallback"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn journal_reads_stop_at_the_last_committed_boundary() {
+        let dir = journal_temp_dir("detail-read-boundary");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("committed".to_owned());
+        });
+
+        // A concurrently written but not yet published batch is physically valid
+        // JSONL. Snapshots must still use the byte boundary pinned in the state
+        // revision they cloned, rather than whichever bytes exist when replay
+        // gets scheduled.
+        let batch = [
+            serde_json::to_string(&DetailEvent::BatchStart { id: 99, count: 2 }).unwrap(),
+            serde_json::to_string(&DetailEvent::Reset).unwrap(),
+            serde_json::to_string(&DetailEvent::OutputSet {
+                text: "uncommitted".into(),
+            })
+            .unwrap(),
+            serde_json::to_string(&DetailEvent::BatchEnd { id: 99, count: 2 }).unwrap(),
+        ]
+        .join("\n");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap()
+            .write_all(format!("\n{batch}\n\n").as_bytes())
+            .unwrap();
+        assert_eq!(em.snapshot().nodes["a"].output, "committed");
+
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("committed next".to_owned());
+        });
+        assert_eq!(em.snapshot().nodes["a"].output, "committed next");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn direct_edit_of_existing_tool_output_and_thought_is_roundtripped() {
+        let dir = journal_temp_dir("detail-direct-tool-edit");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.push_thought("old thought");
+            n.push_tool_call(ToolCallNode {
+                id: "tool-1".into(),
+                title: Some("shell".into()),
+                kind: None,
+                status: Some("done".into()),
+                exit_code: Some(0),
+                output: "old tool output".into(),
+                ts: 1,
+            });
+        });
+        // The legacy whole-state mutation API remains supported for editor and
+        // recovery code. Mutating existing raw ACP records before terminal
+        // eviction must not be hidden behind count-only or sampled journal
+        // ownership checks once the task is later evicted.
+        em.mutate(|st| {
+            let node = st.nodes.get_mut("a").unwrap();
+            node.thoughts[0].text = "new thought".into();
+            node.tool_calls[0].output = "new tool output".into();
+        })
+        .unwrap();
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert_eq!(node.thoughts[0].text, "new thought");
+            assert_eq!(node.tool_calls[0].output, "new tool output");
+            assert!(!node.detail.as_ref().unwrap().synced);
+        });
+        let full = em.snapshot();
+        assert_eq!(full.nodes["a"].thoughts[0].text, "new thought");
+        assert_eq!(full.nodes["a"].tool_calls[0].output, "new tool output");
+        let projected = serde_json::to_string(&em.persistence_snapshot()).unwrap();
+        assert!(projected.contains("new thought"));
+        assert!(projected.contains("new tool output"));
+
+        // The next ordinary journaled write re-anchors the complete post-edit
+        // payload, after which terminal eviction is safe again.
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_stderr("repair trigger".to_owned());
+        });
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert!(node.thoughts.is_empty());
+            assert!(node.tool_calls.is_empty());
+            assert!(node.detail.as_ref().unwrap().synced);
+        });
+        let full = em.snapshot();
+        assert_eq!(full.nodes["a"].thoughts[0].text, "new thought");
+        assert_eq!(full.nodes["a"].tool_calls[0].output, "new tool output");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn terminal_eviction_drops_string_and_vec_capacity() {
+        let dir = journal_temp_dir("detail-capacity-live");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("o".repeat(4 * 1024 * 1024));
+            n.replace_stderr("e".repeat(2 * 1024 * 1024));
+            n.push_turn(Role::Agent, "large transcript");
+        });
+        em.set_status("a", TaskStatus::Done);
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert_eq!(node.output.capacity(), 0);
+            assert_eq!(node.stderr.capacity(), 0);
+            assert_eq!(node.turns.capacity(), 0);
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_terminal_migration_drops_string_and_vec_capacity() {
+        let dir = journal_temp_dir("detail-capacity-legacy");
+        let mut legacy = state();
+        legacy.out_dir = Some(dir.clone());
+        let node = legacy.nodes.get_mut("a").unwrap();
+        node.status = TaskStatus::Done;
+        node.output = "o".repeat(4 * 1024 * 1024);
+        node.stderr = "e".repeat(2 * 1024 * 1024);
+        node.turns.push(Turn {
+            role: Role::Agent,
+            text: "large transcript".into(),
+            ts: 1,
+        });
+        let em = Emitter::new(legacy);
+        em.read(|st| {
+            let node = &st.nodes["a"];
+            assert_eq!(node.output.capacity(), 0);
+            assert_eq!(node.stderr.capacity(), 0);
+            assert_eq!(node.turns.capacity(), 0);
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selective_snapshot_hydrates_only_requested_node_payloads() {
+        let dir = journal_temp_dir("detail-selective-snapshot");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        for id in ["a", "b"] {
+            let _ = em.mutate_node_detail(id, |n| {
+                n.replace_output(format!("output-{id}"));
+            });
+            em.set_status(id, TaskStatus::Done);
+        }
+        let snap = em.snapshot_hydrating(["a"]);
+        assert_eq!(snap.nodes["a"].output, "output-a");
+        assert!(
+            snap.nodes["b"].output.is_empty(),
+            "the neighbouring terminal journal is neither read nor materialized"
+        );
+        assert_eq!(snap.nodes["b"].detail.as_ref().unwrap().output_bytes, 8);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selective_snapshot_keeps_memory_resident_detail_when_the_journal_is_damaged() {
+        let dir = journal_temp_dir("detail-selective-memory-fallback");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("memory-resident".to_owned());
+        });
+        // While a node is active its bytes are authoritative in memory as well
+        // as in the journal. Selective reads must copy those requested bytes
+        // instead of projecting them away and then depending on a disk re-read.
+        let raw = std::fs::read_to_string(&journal).unwrap();
+        std::fs::write(
+            &journal,
+            raw.replacen(r#""op":"batch-start""#, r#""op":"batch-stXrt""#, 1),
+        )
+        .unwrap();
+        let snap = em.snapshot_hydrating(["a"]);
+        assert_eq!(snap.nodes["a"].output, "memory-resident");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn terminal_shutdown_noop_does_not_hydrate_or_publish_a_revision() {
+        let dir = journal_temp_dir("detail-shutdown-noop");
+        let journal = dir.join("tasks/a/activity.jsonl");
+        let saved = dir.join("tasks/a/activity.saved");
+        let mut initial = state();
+        initial.out_dir = Some(dir.clone());
+        let em = Emitter::new(initial);
+        let _ = em.mutate_node_detail("a", |n| {
+            n.replace_output("terminal".to_owned());
+        });
+        em.set_status("a", TaskStatus::Done);
+        let before = em.persistence_snapshot().rev;
+        std::fs::rename(&journal, &saved).unwrap();
+        let changed = em
+            .mutate_node_detail_if_changed("a", |n| {
+                if n.status.is_terminal() {
+                    return false;
+                }
+                n.replace_stderr("must not run".to_owned());
+                true
+            })
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(
+            em.persistence_snapshot().rev,
+            before,
+            "a worker that won the terminal race first causes no shutdown revision"
+        );
+        std::fs::rename(&saved, &journal).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2735,7 +6874,11 @@ mod tests {
         node.output = "abcdef".into();
         node.stderr = "diag".into();
         let epoch = node.detail_epoch;
-        node.replace_output("abcdef-more".into());
+        TaskNode::replace_detail_text(
+            &mut node.output,
+            "abcdef-more".into(),
+            &mut node.detail_epoch,
+        );
         assert_eq!(
             node.detail_epoch, epoch,
             "a strict append keeps cursors valid"
@@ -2764,7 +6907,8 @@ mod tests {
         assert!(frames.iter().all(|frame| Arc::ptr_eq(frame, &frames[0])));
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().progress.bytes = 1;
-        });
+        })
+        .unwrap();
         let mut handles = Vec::new();
         for _ in 0..8 {
             let em = em.clone();
@@ -2786,7 +6930,8 @@ mod tests {
 
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().progress.bytes = 1;
-        });
+        })
+        .unwrap();
         assert!(
             !legacy.try_recv().unwrap().urgent,
             "plain progress stays coalescible"
@@ -2794,25 +6939,30 @@ mod tests {
 
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().harness = "probe".into();
-        });
+        })
+        .unwrap();
         assert!(
             legacy.try_recv().unwrap().urgent,
             "harness edits bypass the progress window and flush persistence"
         );
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().model = Some("m".into());
-        });
+        })
+        .unwrap();
         assert!(legacy.try_recv().unwrap().urgent);
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().optional = true;
-        });
+        })
+        .unwrap();
         assert!(legacy.try_recv().unwrap().urgent);
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().permission_mode =
                 Some(crate::config::PermissionMode::Plan);
-        });
+        })
+        .unwrap();
         assert!(legacy.try_recv().unwrap().urgent);
-        em.mutate(|st| st.flow_path = PathBuf::from("/run-owned/flow.yml"));
+        em.mutate(|st| st.flow_path = PathBuf::from("/run-owned/flow.yml"))
+            .unwrap();
         assert!(
             legacy.try_recv().unwrap().urgent,
             "switching recovery to the run-owned effective flow must flush promptly"
@@ -2825,7 +6975,8 @@ mod tests {
         let mut rx = em.subscribe_compact();
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().progress.bytes = 1;
-        });
+        })
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("first compact frame")
@@ -2834,7 +6985,8 @@ mod tests {
         drop(rx);
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().progress.bytes = 2;
-        });
+        })
+        .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         assert_eq!(
             em.compact_encoding_count(),
@@ -2853,7 +7005,8 @@ mod tests {
         for i in 1..=20 {
             em.mutate(|st| {
                 st.nodes.get_mut("a").unwrap().progress.bytes = i;
-            });
+            })
+            .unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let frame_left = tokio::time::timeout(std::time::Duration::from_secs(1), left.recv())
@@ -2883,7 +7036,8 @@ mod tests {
         while legacy.try_recv().is_ok() {}
         em.mutate(|st| {
             st.nodes.get_mut("a").unwrap().progress.bytes = 21;
-        });
+        })
+        .unwrap();
         let progress_notice = legacy.recv().await.unwrap();
         assert!(!progress_notice.urgent, "plain progress is coalescible");
         let started = std::time::Instant::now();
@@ -2956,7 +7110,8 @@ mod tests {
         for i in 1..=CHANGES {
             em.mutate(|st| {
                 st.nodes.get_mut("a").unwrap().progress.bytes = i;
-            });
+            })
+            .unwrap();
             for (rx, log) in receivers.iter_mut().zip(logs.iter_mut()) {
                 while let Ok(frame) = rx.try_recv() {
                     log.push(frame);

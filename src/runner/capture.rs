@@ -233,7 +233,7 @@ pub(super) async fn spawn_captured(
             Some(s) => (s.bytes as usize, s.messages, s.line.clone()),
             None => (out_buf.bytes(), out_buf.lines(), activity_line()),
         };
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             if let Some(n) = st.nodes.get_mut(node_id) {
                 n.progress.bytes = bytes;
                 n.progress.lines = lines;
@@ -301,7 +301,7 @@ pub(super) async fn spawn_captured(
                         let note = format!("[watchdog] {reason}. Deadline extended by 10 minutes.");
                         emitter.emit(RunEvent::Notice(node_id, &note));
                         emitter.append_turn(node_id, Role::System, note);
-                        emitter.mutate(|st| if let Some(n) = st.nodes.get_mut(node_id) { n.nudges.push(now_secs()) });
+                        emitter.mutate_control(|st| if let Some(n) = st.nodes.get_mut(node_id) { n.nudges.push(now_secs()) });
                     } else {
                         timed_out = true;
                     }

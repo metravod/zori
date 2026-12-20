@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-12-19
-verified: 2026-12-19
+updated: 2026-12-20
+verified: 2026-12-20
 dreamed: 2026-12-08
 by: devin/swe-2-1-high
 ---
@@ -18,6 +18,8 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.6 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-19
 
 ## Now
+**In flight (uncommitted, not approved):** cumulative backend-review round-2 remediation is complete in the fresh `retention-gc-v3` worktree. Round-1 layers remain in force (Git environment isolation, fail-closed provenance/inventory, composite cache protections, unregistered worktree apply consistency, protective unknown ref age, Windows `TEMP`/`TMP` plus AF_UNIX docs, strict ACK ordering, strict API/SSE hydration, fallible legacy mutation, incremental journal trust). Round-2 closes the last two HIGH findings: zori's own `worktrees/README.md` no longer becomes a phantom worktree/branch that permanently protects every real worktree run (symlinked/unreadable README still fails closed), and CLI run inspection can no longer fabricate empty payloads — offline disk reads hydrate strictly, and a live console's HTTP 500 storage failure is authoritative instead of falling back to disk. Gates are green, but nothing is committed or approved; next step is `backend-review-v3`. [Artifact thread](threads/artifact-offload.md) · [env/capture thread](threads/execution-env-capture.md) · [retention gc thread](threads/retention-gc.md)
+
 **Latest release: v0.7.6** on `main` (`c9e942a` + `86b20da`, bump/tag `38a3025`/`v0.7.6`): the v0.7.5 run-history ordering fix. No-op shutdowns, empty/error HTTP requests and recovery cancellation no longer rewrite untouched runs or mint false activity; additive trusted `activity_at` plus inferred legacy evidence drives `/api/runs`, the offline CLI and the Runs panel. Main CI (`50482071595`), Release (`50482073999`, 4 native targets + publish + `SHA256SUMS`) and tap update (`50483341724`, `Formula/zori.rb` URLs/digests) are green; linux x86_64 archive checksum verified, extracted binary reports `zori 0.7.6`, echo smoke passed 5/5. Accepted limits: exact pre-corruption activity is unrecoverable without internal legacy timestamps; live legacy runs use `updated_at` as fallback until their first trusted post-fix mutation. [Thread](threads/history-ordering-regression.md)
 
 **Previous release: v0.7.5** on `main` (`4fa218e`): runtime node-level operations — atomic pending-node edits, cross-harness continue handoff, legacy workspace-trust hardening and console controls. Its accepted edge case is `cp -R` mtime inversion on same-second v0.7.4 journals. [Thread](threads/node-level-operations.md)

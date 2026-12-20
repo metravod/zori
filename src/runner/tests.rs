@@ -265,6 +265,143 @@ async fn artifacts_land_in_per_task_attempt_dirs() {
     );
 }
 
+#[tokio::test]
+async fn execution_environment_is_zori_owned_inventoried_and_meta_recorded() {
+    let root = test_runs_root();
+    let flow = sh_flow(
+        "env-layout",
+        "only",
+        r#"set -eu
+test -d "$TMPDIR"
+test -d "$CARGO_TARGET_DIR"
+case "$TMPDIR" in "$ZORI_OWNED_DIR"/tmp/only/r0) ;; *) echo "bad TMPDIR=$TMPDIR"; exit 9;; esac
+case "$ZORI_TMPDIR" in "$ZORI_OWNED_DIR"/tmp/only/r0) ;; *) exit 10;; esac
+case "$ZORI_BUILD_DIR" in "$ZORI_OWNED_DIR"/build/only) ;; *) exit 11;; esac
+case "$CARGO_TARGET_DIR" in "$ZORI_BUILD_DIR"/cargo-target) ;; *) exit 12;; esac
+printf 'tmp=%s
+build=%s
+' "$TMPDIR" "$ZORI_BUILD_DIR"
+"#,
+    );
+    let report = run_fixture(&flow, &root).await;
+    let node = &report.nodes["only"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    let run_dir = report.out_dir.clone().expect("run dir recorded");
+    let owned = run_dir.join("zori-owned");
+    assert!(owned.join("README.md").is_file());
+    assert!(owned.join("tmp/only/r0").is_dir());
+    assert!(owned.join("build/only/cargo-target").is_dir());
+    let inventory: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(owned.join("inventory/only/r0.json")).expect("env inventory"),
+    )
+    .unwrap();
+    assert_eq!(inventory["schema"], 1);
+    assert_eq!(inventory["paths"]["tmp"], "zori-owned/tmp/only/r0");
+    assert_eq!(
+        inventory["paths"]["cargo_target"],
+        "zori-owned/build/only/cargo-target"
+    );
+    assert!(
+        inventory["absolute_paths_at_creation"]["tmp"]
+            .as_str()
+            .unwrap()
+            .starts_with('/'),
+        "diagnostic absolute tmp path: {inventory}"
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("tasks/only/r0/meta.json")).unwrap())
+            .unwrap();
+    let keys: Vec<&str> = meta["env_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for key in [
+        "ZORI_OWNED_DIR",
+        "ZORI_TMPDIR",
+        "TMPDIR",
+        "ZORI_BUILD_DIR",
+        "CARGO_TARGET_DIR",
+    ] {
+        assert!(keys.contains(&key), "meta env keys miss {key}: {keys:?}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn task_env_can_deliberately_override_zori_temp_and_cargo_defaults() {
+    let root = test_runs_root();
+    let custom_tmp = root.join("operator-tmp");
+    let custom_target = root.join("operator-cargo");
+    std::fs::create_dir_all(&custom_tmp).unwrap();
+    std::fs::create_dir_all(&custom_target).unwrap();
+    let mut flow = sh_flow(
+        "env-override",
+        "override",
+        r#"set -eu
+printf 'tmp=%s
+cargo=%s
+' "$TMPDIR" "$CARGO_TARGET_DIR"
+"#,
+    );
+    flow.tasks[0]
+        .env
+        .insert("TMPDIR".into(), custom_tmp.display().to_string());
+    flow.tasks[0].env.insert(
+        "CARGO_TARGET_DIR".into(),
+        custom_target.display().to_string(),
+    );
+    let report = run_fixture(&flow, &root).await;
+    let node = &report.nodes["override"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    assert!(
+        node.output
+            .contains(&format!("tmp={}", custom_tmp.display())),
+        "operator TMPDIR wins after the zori default: {}",
+        node.output
+    );
+    assert!(
+        node.output
+            .contains(&format!("cargo={}", custom_target.display())),
+        "operator CARGO_TARGET_DIR wins after the zori default: {}",
+        node.output
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn retry_reuses_task_build_cache_but_not_attempt_tmpdir() {
+    let root = test_runs_root();
+    let flow = sh_flow(
+        "env-retry",
+        "retry",
+        r#"set -eu
+if [ ! -e "$ZORI_TASK_DIR/attempted" ]; then
+  echo reused > "$CARGO_TARGET_DIR/incremental-token"
+  printf '%s' "$TMPDIR" > "$ZORI_TASK_DIR/tmp-r0"
+  printf '%s' "$CARGO_TARGET_DIR" > "$ZORI_TASK_DIR/cargo-r0"
+  touch "$ZORI_TASK_DIR/attempted"
+  exit 7
+fi
+test "$(cat "$CARGO_TARGET_DIR/incremental-token")" = reused
+printf '%s' "$TMPDIR" > "$ZORI_TASK_DIR/tmp-r1"
+printf '%s' "$CARGO_TARGET_DIR" > "$ZORI_TASK_DIR/cargo-r1"
+test "$(cat "$ZORI_TASK_DIR/tmp-r0")" != "$TMPDIR"
+test "$(cat "$ZORI_TASK_DIR/cargo-r0")" = "$CARGO_TARGET_DIR"
+echo retry-ok
+"#,
+    );
+    let report = run_fixture(&flow, &root).await;
+    let node = &report.nodes["retry"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    assert!(node.output.contains("retry-ok"));
+    let run_dir = report.out_dir.clone().expect("run dir");
+    assert!(run_dir.join("zori-owned/inventory/retry/r0.json").is_file());
+    assert!(run_dir.join("zori-owned/inventory/retry/r1.json").is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// `workspace: task`: the child actually runs inside its
 /// isolated work dir — the fix for agents writing into the repo root.
 #[tokio::test]
@@ -1841,6 +1978,132 @@ esac
 }
 
 #[tokio::test]
+async fn worktree_capture_excludes_generated_dirs_but_keeps_source_and_binary_files() {
+    let test = WorktreeFixture::new();
+    std::fs::create_dir_all(test.repo.join("target")).unwrap();
+    std::fs::write(
+        test.repo.join("target/tracked.txt"),
+        "tracked-before
+",
+    )
+    .unwrap();
+    git_test(&test.repo, &["add", "target/tracked.txt"]);
+    git_test(
+        &test.repo,
+        &["commit", "-qm", "track intentional target file"],
+    );
+    let flow = git_flow(
+        &test.repo,
+        r#"set -eu
+mkdir -p target/debug node_modules/pkg .venv/lib src crates/api/target/debug src/targets
+echo rust-build > target/debug/build-output
+echo tracked-after >> target/tracked.txt
+echo nested-rust-build > crates/api/target/debug/output
+echo dependency > node_modules/pkg/index.js
+echo second-dependency > node_modules/pkg/second.js
+echo virtualenv > .venv/lib/python.o
+echo meaningful > src/meaningful.txt
+echo plural-not-excluded > src/targets/meaningful.txt
+printf '\000\377binary' > src/blob.bin
+echo deliberate > target/deliberately-staged.txt
+git add target/deliberately-staged.txt
+"#,
+    );
+    let state = run_fixture(&flow, &test.root).await;
+    let node = &state.nodes["a.b"];
+    assert_eq!(node.status, TaskStatus::Done, "{}", node.stderr);
+    let dirs = RunDirs::open(state.out_dir.clone().unwrap());
+    let task_dir = dirs.task_dir("a.b");
+    for name in [
+        "r0/changes.patch",
+        "r0/delta.patch",
+        "result.patch",
+        "delta.patch",
+    ] {
+        let patch = std::fs::read(task_dir.join(name)).unwrap();
+        let text = String::from_utf8_lossy(&patch);
+        for generated in [
+            "target/debug/build-output",
+            "crates/api/target/debug/output",
+            "node_modules/pkg/index.js",
+            "node_modules/pkg/second.js",
+            ".venv/lib/python.o",
+        ] {
+            assert!(
+                !text.contains(generated),
+                "{name} must not contain generated path {generated}"
+            );
+        }
+        assert!(
+            text.contains("src/meaningful.txt"),
+            "{name} keeps meaningful untracked source"
+        );
+        assert!(
+            text.contains("target/tracked.txt"),
+            "{name} keeps tracked content even below a generated directory"
+        );
+        assert!(
+            text.contains("target/deliberately-staged.txt"),
+            "{name} keeps explicit index intent as the documented escape hatch"
+        );
+    }
+    let patch = std::fs::read(task_dir.join("r0/changes.patch")).unwrap();
+    assert!(
+        patch
+            .windows(b"GIT binary patch".len())
+            .any(|w| w == b"GIT binary patch"),
+        "binary-capable capture is preserved"
+    );
+    let stat: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(task_dir.join("r0/diffstat.json")).unwrap()).unwrap();
+    assert_eq!(
+        stat["untracked"],
+        serde_json::json!([
+            "src/blob.bin",
+            "src/meaningful.txt",
+            "src/targets/meaningful.txt"
+        ])
+    );
+    assert_eq!(stat["capture_exclusions"]["count"], 4);
+    assert_eq!(stat["capture_exclusions"]["truncated"], false);
+    let examples = stat["capture_exclusions"]["examples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    for collapsed in [
+        ".venv/",
+        "crates/api/target/",
+        "node_modules/",
+        "target/debug/",
+    ] {
+        assert!(
+            examples.contains(&collapsed),
+            "collapsed generated audit misses {collapsed}: {examples:?}"
+        );
+    }
+    let rules = stat["capture_exclusions"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(rules.iter().any(|r| r.starts_with("target:")), "{rules:?}");
+    assert!(
+        rules.iter().any(|r| r.starts_with("node_modules:")),
+        "{rules:?}"
+    );
+    assert!(rules.iter().any(|r| r.starts_with(".venv:")), "{rules:?}");
+    let worktree = dirs.worktree_dir("a.b");
+    assert!(worktree.join("target/debug/build-output").is_file());
+    assert!(worktree.join("crates/api/target/debug/output").is_file());
+    assert!(worktree.join("node_modules/pkg/index.js").is_file());
+    assert!(worktree.join("node_modules/pkg/second.js").is_file());
+    assert!(worktree.join(".venv/lib/python.o").is_file());
+}
+
+#[tokio::test]
 async fn retried_worktree_captures_failure_before_reset_and_accepts_fresh_result() {
     let test = WorktreeFixture::new();
     let mut flow = git_flow(
@@ -1903,9 +2166,16 @@ harnesses:
       - -c
       - |
         if test -f marker; then
+          test -f "$CARGO_TARGET_DIR/steer-cache"
           printf 'second\n' >> marker
+          printf '%s' "$TMPDIR" > "$ZORI_TASK_DIR/tmp-steer"
+          printf '%s' "$CARGO_TARGET_DIR" > "$ZORI_TASK_DIR/cargo-steer"
           echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
         else
+          mkdir -p "$CARGO_TARGET_DIR"
+          echo cache > "$CARGO_TARGET_DIR/steer-cache"
+          printf '%s' "$TMPDIR" > "$ZORI_TASK_DIR/tmp-first"
+          printf '%s' "$CARGO_TARGET_DIR" > "$ZORI_TASK_DIR/cargo-first"
           printf 'first\n' > marker
           echo '{"type":"thread.started","thread_id":"mock-thread"}'
           echo '{"type":"turn.completed","usage":{"input_tokens":4,"output_tokens":1,"cached_input_tokens":0}}'
@@ -1950,6 +2220,26 @@ tasks:
     assert_eq!(
         std::fs::read_to_string(checkout.join("marker")).unwrap(),
         "first\nsecond\n"
+    );
+    let task_dir = dirs.task_dir("agent");
+    assert_ne!(
+        std::fs::read_to_string(task_dir.join("tmp-first")).unwrap(),
+        std::fs::read_to_string(task_dir.join("tmp-steer")).unwrap(),
+        "a steer gets fresh attempt-local temp state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(task_dir.join("cargo-first")).unwrap(),
+        std::fs::read_to_string(task_dir.join("cargo-steer")).unwrap(),
+        "a steer keeps the task-shared incremental build cache"
+    );
+    let inventory_dir = dirs.zori_owned_dir().join("inventory/agent");
+    assert!(inventory_dir.join("r0.json").is_file());
+    assert!(
+        std::fs::read_dir(&inventory_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with('t')),
+        "the steer execution has its own env inventory"
     );
 
     std::fs::write(checkout.join("unsaved.txt"), "after last capture\n").unwrap();

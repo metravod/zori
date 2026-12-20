@@ -140,7 +140,7 @@ impl RuntimeClient {
             .read_to_string()
             .with_context(|| format!("reading response from GET {url}"))?;
         if !(200..300).contains(&status) {
-            bail!("{}", format_http_error(status, &text));
+            return Err(http_status_error(status, &text));
         }
         serde_json::from_str(&text).with_context(|| format!("parsing JSON from GET {url}"))
     }
@@ -167,7 +167,7 @@ impl RuntimeClient {
             .read_to_string()
             .with_context(|| format!("reading response from POST {url}"))?;
         if !(200..300).contains(&status) {
-            bail!("{}", format_http_error(status, &text));
+            return Err(http_status_error(status, &text));
         }
         serde_json::from_str(&text).with_context(|| format!("parsing JSON from POST {url}"))
     }
@@ -196,7 +196,19 @@ impl RuntimeClient {
             match self.get_json::<RunState>(&format!("/api/runs/{run_id}")) {
                 Ok(state) => return Ok(state),
                 Err(e) if self.explicit_endpoint_error(&e) => return Err(e),
-                Err(_) => {}
+                Err(e) => {
+                    // Disk fallback is legitimate only when the live console
+                    // cannot answer for this run at all: the server is
+                    // unreachable (stale control file, no HTTP status) or it
+                    // does not manage the run (404). Any other HTTP response
+                    // is authoritative — in particular a 500 strict-hydration
+                    // storage failure must never be masked by a best-effort
+                    // disk reread, which could present fabricated empty
+                    // payloads or stale data as a successful answer.
+                    if !matches!(http_error_status(&e), None | Some(404)) {
+                        return Err(e);
+                    }
+                }
             }
         }
         load_run_from_disk(&self.runs_root, run_id)
@@ -512,6 +524,38 @@ fn validate_path_segment(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// HTTP failure returned by a live console. Unlike a transport error (server
+/// unreachable, stale control file), a status response means the server is
+/// alive and its answer is authoritative, so callers can decide not to mask
+/// it with an offline disk fallback. The rendered message keeps the exact
+/// `HTTP <status>: <body>` shape operators already see.
+#[derive(Debug)]
+struct HttpStatusError {
+    status: u16,
+    rendered: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.rendered)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+fn http_status_error(status: u16, body: &str) -> anyhow::Error {
+    HttpStatusError {
+        status,
+        rendered: format_http_error(status, body),
+    }
+    .into()
+}
+
+fn http_error_status(err: &anyhow::Error) -> Option<u16> {
+    err.downcast_ref::<HttpStatusError>()
+        .map(|error| error.status)
+}
+
 fn format_http_error(status: u16, body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(msg) = val.get("error").and_then(|e| e.as_str()) {
@@ -598,8 +642,21 @@ fn load_run_from_disk(runs_root: &Path, run_id: &str) -> Result<RunState> {
     if state_path.is_file() {
         let raw = std::fs::read_to_string(&state_path)
             .with_context(|| format!("reading {}", state_path.display()))?;
-        return serde_json::from_str(&raw)
-            .with_context(|| format!("parsing {}", state_path.display()));
+        let mut state: RunState = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing {}", state_path.display()))?;
+        // The embedded absolute out_dir is provenance from the original
+        // machine/run. A copy inspected through --runs-root must hydrate its
+        // own journals, never the original directory named by the snapshot.
+        state.out_dir = Some(crate::artifacts::absolute(&dir));
+        // `runs list` parses the same bounded file without hydrating. This
+        // explicit single-run inspection path is the lazy point at which the
+        // offline CLI materializes journal-backed transcripts/output. The
+        // read is strict, mirroring `GET /api/runs/:id` on the live console:
+        // a missing or corrupt journal is an error, never a successfully
+        // rendered empty payload.
+        crate::state::hydrate_run_details_selective_strict(&dir, &mut state, None)
+            .with_context(|| format!("hydrating detail journals for run '{run_id}'"))?;
+        return Ok(state);
     }
     // Headless `zori run` writes `manifest.json` without `state.json`.
     let manifest_path = dir.join("manifest.json");
@@ -2287,6 +2344,165 @@ mod tests {
         );
         assert_eq!(items[0].activity_at, Some(1_000));
         assert_eq!(items[0].created_at, Some(110));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_disk_inspection_hydrates_the_selected_runs_root_copy() {
+        let root = std::env::temp_dir().join(crate::artifacts::new_run_id("disk-copy-hydrate"));
+        let original_root = root.join("original");
+        let copy_root = root.join("copy");
+        let run_id = "same-copy".to_string();
+        let original_dir = original_root.join(&run_id);
+        let copy_dir = copy_root.join(&run_id);
+        std::fs::create_dir_all(&original_dir).unwrap();
+        std::fs::create_dir_all(&copy_dir).unwrap();
+
+        let make = |dir: &Path, output: &str| {
+            let mut state = RunState::new(
+                run_id.clone(),
+                "copy".into(),
+                dir.join("flow.yml"),
+                Some(dir.to_path_buf()),
+                vec![vec!["a".into()]],
+                &[("a".into(), "echo".into(), None, false, vec![])],
+            );
+            state.status = RunStatus::Completed;
+            let emitter = crate::state::Emitter::new(state);
+            let _ = emitter.mutate_node_detail("a", |node| {
+                node.replace_output(output.to_owned());
+            });
+            emitter.set_status("a", TaskStatus::Done);
+            emitter.persistence_snapshot()
+        };
+        let _original_projection = make(&original_dir, "ORIGINAL-OUTPUT");
+        let mut copied_projection = make(&copy_dir, "COPY-OUTPUT");
+        // The copied state deliberately retains the original absolute out_dir,
+        // as an old state.json does after `cp -a`. Its journal metadata still
+        // belongs to the copied journal bytes; offline inspection must rebind
+        // only the provenance path to the directory selected through --runs-root.
+        copied_projection.out_dir = Some(original_dir.clone());
+        std::fs::write(
+            copy_dir.join("state.json"),
+            serde_json::to_vec_pretty(&copied_projection).unwrap(),
+        )
+        .unwrap();
+
+        let inspected = load_run_from_disk(&copy_root, &run_id).unwrap();
+        assert_eq!(inspected.nodes["a"].output, "COPY-OUTPUT");
+        std::fs::remove_dir_all(&original_root).unwrap();
+        let inspected = load_run_from_disk(&copy_root, &run_id).unwrap();
+        assert_eq!(
+            inspected.nodes["a"].output, "COPY-OUTPUT",
+            "the copied journal remains sufficient after the original disappears"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_journaled_run(root: &Path, run_id: &str, output: &str) -> PathBuf {
+        let run_dir = root.join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let mut state = RunState::new(
+            run_id.to_string(),
+            "strict".into(),
+            run_dir.join("flow.yml"),
+            Some(run_dir.clone()),
+            vec![vec!["a".into()]],
+            &[("a".into(), "echo".into(), None, false, vec![])],
+        );
+        state.status = RunStatus::Completed;
+        let emitter = crate::state::Emitter::new(state);
+        let _ = emitter.mutate_node_detail("a", |node| {
+            node.replace_output(output.to_owned());
+        });
+        emitter.set_status("a", TaskStatus::Done);
+        std::fs::write(
+            run_dir.join("state.json"),
+            serde_json::to_vec_pretty(&emitter.persistence_snapshot()).unwrap(),
+        )
+        .unwrap();
+        run_dir
+    }
+
+    #[test]
+    fn offline_disk_inspection_fails_closed_when_a_detail_journal_is_missing() {
+        let root = std::env::temp_dir().join(crate::artifacts::new_run_id("disk-strict-hydrate"));
+        std::fs::create_dir_all(&root).unwrap();
+        let run_id = "strict-run";
+        let run_dir = write_journaled_run(&root, run_id, &"x".repeat(128));
+        let journal = run_dir.join("tasks/a/activity.jsonl");
+        assert!(journal.is_file(), "fixture must really be journaled");
+        std::fs::remove_file(&journal).unwrap();
+
+        let error = load_run_from_disk(&root, run_id).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("loading detail journal for 'a'"),
+            "error must name the unreadable journal, got: {rendered}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn serve_one_http_response(status_line: &str, body: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn client_for(endpoint: &str, runs_root: &Path) -> RuntimeClient {
+        RuntimeClient::new(&RuntimeOpts {
+            endpoint: Some(endpoint.to_string()),
+            runs_root: Some(runs_root.to_path_buf()),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn live_server_500_is_not_masked_by_a_disk_fallback() {
+        let root = std::env::temp_dir().join(crate::artifacts::new_run_id("live-500-fallback"));
+        std::fs::create_dir_all(&root).unwrap();
+        let run_id = "live-strict-run";
+        write_journaled_run(&root, run_id, "DISK-OUTPUT");
+        let endpoint = serve_one_http_response(
+            "HTTP/1.1 500 Internal Server Error",
+            r#"{"error":"loading detail journal for 'a': No such file or directory"}"#,
+        );
+        let client = client_for(&endpoint, &root);
+        let error = client.get_run(run_id).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("HTTP 500"),
+            "the server storage failure must surface instead of a disk fallback: {rendered}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_server_404_still_falls_back_to_disk() {
+        let root = std::env::temp_dir().join(crate::artifacts::new_run_id("live-404-fallback"));
+        std::fs::create_dir_all(&root).unwrap();
+        let run_id = "live-404-run";
+        write_journaled_run(&root, run_id, "DISK-OUTPUT");
+        let endpoint =
+            serve_one_http_response("HTTP/1.1 404 Not Found", r#"{"error":"run not loaded"}"#);
+        let client = client_for(&endpoint, &root);
+        let state = client
+            .get_run(run_id)
+            .expect("a run the server does not manage remains offline-inspectable");
+        assert_eq!(state.nodes["a"].output, "DISK-OUTPUT");
         std::fs::remove_dir_all(root).unwrap();
     }
 

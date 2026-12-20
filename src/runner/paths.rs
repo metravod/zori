@@ -104,6 +104,7 @@ pub(super) struct AttemptWorkspace {
     pub checkout: Option<Checkout>,
     pub fallback: Option<String>,
     pub skipped_patches: Vec<String>,
+    pub execution_env: artifacts::ExecutionEnv,
 }
 
 pub(super) struct Captured {
@@ -310,6 +311,17 @@ impl RunArtifacts {
     ) -> Result<AttemptWorkspace> {
         let task_dir = self.dirs.task_dir(&task.id);
         let work = self.dirs.work_dir(&task.id);
+        let attempt_nonce = attempt_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .context("attempt directory has no nonce component")?;
+        // Allocate the controlled execution environment before touching the
+        // workspace. If zori cannot even create its own temp/build root, the
+        // child must not fall back to ambient `/tmp` or an in-repo `target/`.
+        let execution_env = self
+            .dirs
+            .prepare_execution_env(&task.id, &attempt_nonce)
+            .context("preparing zori-owned execution environment")?;
         let saved = if fresh {
             None
         } else {
@@ -494,6 +506,7 @@ impl RunArtifacts {
                         checkout: Some(checkout),
                         fallback: None,
                         skipped_patches,
+                        execution_env,
                     });
                 }
                 Ok(None) => {}
@@ -539,6 +552,7 @@ impl RunArtifacts {
             checkout: None,
             fallback,
             skipped_patches: vec![],
+            execution_env,
         })
     }
 }

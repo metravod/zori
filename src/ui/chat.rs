@@ -54,16 +54,28 @@ pub(super) fn planner_run_context(state: &AppState, id: Option<&str>) -> Result<
     let Some(id) = id else {
         return Ok(String::new());
     };
-    let snap = lookup(state, id)?.emitter.snapshot();
+    // Steering calls this helper before spawning the planner. It needs only
+    // control metadata plus bounded diagnostics, so use the compact projection
+    // and journal previews instead of hydrating every terminal payload.
+    let snap = lookup(state, id)?.emitter.persistence_snapshot();
     let dir = crate::artifacts::absolute(&state.runs_root.join(id));
     let nodes: Vec<_> = snap
         .nodes
         .values()
         .map(|n| {
+            let (diagnostic, output_chars) =
+                if let Some(meta) = n.detail.as_ref().filter(|m| m.synced) {
+                    (meta.stderr_preview.clone(), meta.output_bytes)
+                } else {
+                    (
+                        n.stderr.chars().take(320).collect::<String>(),
+                        n.output.chars().count(),
+                    )
+                };
             json!({
                 "node": n.id, "status": n.status, "exit": n.exit_code,
-                "diagnostic": n.stderr.chars().take(320).collect::<String>(),
-                "output_chars": n.output.chars().count(),
+                "diagnostic": diagnostic,
+                "output_chars": output_chars,
             })
         })
         .collect();

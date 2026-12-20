@@ -1,6 +1,12 @@
 use super::*;
 use crate::runner::{rerunnable, NodeAction};
 
+fn legacy_mutation_snapshot(m: &RunHandle) -> Result<RunState, ApiError> {
+    m.emitter
+        .try_snapshot()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))
+}
+
 /// A boot request: a flow file path plus optional `--input` overrides.
 #[derive(Deserialize)]
 pub(super) struct BootReq {
@@ -219,7 +225,8 @@ pub(super) async fn steer(
     // also refuses without a session, but this makes the intent explicit.
     // A Waiting node is not steered — it is ANSWERED (the parked watchdog
     // loop resumes the session itself; /steer would double-drive it).
-    let status = m.emitter.snapshot().nodes.get(&req.node).map(|n| n.status);
+    let gate = m.emitter.persistence_snapshot();
+    let status = gate.nodes.get(&req.node).map(|n| n.status);
     match status {
         Some(TaskStatus::Done) => {}
         // Stopped/failed nodes keep the session handle from their last attempt
@@ -227,7 +234,7 @@ pub(super) async fn steer(
         // ran has no session — the steer would die inside the worker AFTER the
         // claim flipped the node to Queued, so refuse here instead.
         Some(TaskStatus::Stopped | TaskStatus::Failed)
-            if m.emitter.snapshot().nodes.get(&req.node).is_some_and(|n| n.session.is_some()) => {}
+            if gate.nodes.get(&req.node).is_some_and(|n| n.session.is_some()) => {}
         Some(TaskStatus::Waiting) => {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -250,16 +257,25 @@ pub(super) async fn steer(
     }
 
     let context = planner_run_context(&state, req.attached_run.as_deref())?;
+    // Strictly prove that the legacy ACK representation can be hydrated before
+    // claiming. Once the claim is won there is no rollback path, so an
+    // unrelated unreadable journal must fail admission here rather than leave
+    // the node permanently queued. The post-claim ACK is generated only after
+    // the driver has been spawned for the same reason.
+    let _ack_preflight = legacy_mutation_snapshot(&m)?;
     let emitter = m.emitter.clone();
     let claim = m
         .tracked
         .claim_manual(&emitter, &req.node, NodeAction::Steer)
         .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
-    let ack = emitter.snapshot();
     // Tracked as a driver so a console shutdown waits for it to settle. The
     // worker itself always releases the claim (panic included).
+    let driver = RunHandle {
+        emitter: m.emitter.clone(),
+        tracked: m.tracked.clone(),
+    };
     state.spawn_driver(async move {
-        if let Err(e) = m
+        if let Err(e) = driver
             .tracked
             .steer_claimed(&emitter, claim, &req.text, req.graph, &context)
             .await
@@ -267,6 +283,7 @@ pub(super) async fn steer(
             eprintln!("steer '{}' failed: {e:#}", req.node);
         }
     });
+    let ack = legacy_mutation_snapshot(&m)?;
     Ok(Json(ack))
 }
 
@@ -285,7 +302,7 @@ pub(super) async fn answer(
     m.tracked
         .answer_question(&m.emitter, &req.node, req.question_id, &req.text, req.graph)
         .map_err(|e| ApiError(StatusCode::CONFLICT, format!("{e:#}")))?;
-    Ok(Json(m.emitter.snapshot()))
+    Ok(Json(legacy_mutation_snapshot(&m)?))
 }
 
 pub(super) async fn rerun(
@@ -317,9 +334,17 @@ pub(super) async fn rerun(
     let had_edit = incoming.is_some();
 
     let emitter = m.emitter.clone();
+    // Hydration of the legacy ACK is an admission precondition, not a step
+    // between claiming and spawning: there is no claim rollback if an
+    // unrelated journal is unreadable. See the post-claim ordering below too.
+    let _ack_preflight = legacy_mutation_snapshot(&m)?;
     let (claim, prior) = {
         let _admission = m.tracked.lock_graph();
-        let prev = emitter.snapshot().nodes.get(&req.node).map(|n| n.status);
+        let prev = emitter
+            .persistence_snapshot()
+            .nodes
+            .get(&req.node)
+            .map(|n| n.status);
         match prev {
             Some(s) if rerunnable(s) => {}
             Some(other) => {
@@ -376,7 +401,7 @@ pub(super) async fn rerun(
         if let Some(incoming) = incoming {
             m.tracked.override_task(incoming.clone());
             // Keep the observable meta honest (the Chat head shows harness·model).
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 if let Some(n) = st.nodes.get_mut(&req.node) {
                     n.harness = incoming.harness.clone();
                     n.model = incoming.model.clone();
@@ -395,19 +420,29 @@ pub(super) async fn rerun(
         persist_task_edit_flow(&m, "rerun");
     }
 
-    let ack = emitter.snapshot();
-    // Tracked as a driver so a console shutdown waits for it to settle.
+    // Tracked as a driver so a console shutdown waits for it to settle. Spawn
+    // before the strict ACK read: after a successful claim there is no safe
+    // rollback, and a transient journal error must never strand the node in
+    // Queued merely because the legacy response could not be materialized.
+    let driver = RunHandle {
+        emitter: m.emitter.clone(),
+        tracked: m.tracked.clone(),
+    };
     state.spawn_driver(async move {
         let result = match (req.mode, prior) {
             (RerunMode::Continue, Some(prior)) => {
-                m.tracked.continue_claimed(&emitter, claim, prior).await
+                driver
+                    .tracked
+                    .continue_claimed(&emitter, claim, prior)
+                    .await
             }
-            _ => m.tracked.rerun_claimed(&emitter, claim).await,
+            _ => driver.tracked.rerun_claimed(&emitter, claim).await,
         };
         if let Err(e) = result {
             eprintln!("rerun '{}' failed: {e:#}", req.node);
         }
     });
+    let ack = legacy_mutation_snapshot(&m)?;
     Ok(Json(ack))
 }
 
@@ -445,7 +480,7 @@ pub(super) async fn update_node(
             .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
     }
     persist_task_edit_flow(&m, "update-node");
-    Ok(Json(m.emitter.snapshot()))
+    Ok(Json(legacy_mutation_snapshot(&m)?))
 }
 
 pub(super) async fn rerun_stale(
@@ -454,7 +489,7 @@ pub(super) async fn rerun_stale(
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
     let epoch = m.tracked.epoch();
-    let ack = m.emitter.snapshot();
+    let ack = legacy_mutation_snapshot(&m)?;
     // Tracked as a driver so a console shutdown waits for the sweep; each
     // node it claims settles through the same worker path as a manual rerun.
     state.spawn_driver(async move {
@@ -624,7 +659,7 @@ fn generated_spawn_id(m: &RunHandle, req: &SingleSpawnReq) -> String {
         m.tracked.tasks().into_iter().map(|t| t.id).collect();
     for action in m
         .emitter
-        .snapshot()
+        .persistence_snapshot()
         .pending_actions
         .iter()
         .filter(|a| a.is_pending())
@@ -726,7 +761,7 @@ pub(super) fn launch_added_nodes(
 /// console shuts down. The action log remains visible as provenance, but no
 /// approval can resurrect work after the owning run was interrupted.
 pub(super) fn cancel_pending_actions(emitter: &Emitter, resolution: &str) {
-    emitter.mutate_if_changed(|st| {
+    emitter.mutate_control_if_changed(|st| {
         crate::state::settle_pending_actions(
             st,
             crate::state::PendingActionStatus::Cancelled,
@@ -751,7 +786,12 @@ pub(super) async fn stop(
             cancel_pending_actions(&m.emitter, "run stopped");
         }
         Some(node) => {
-            let status = m.emitter.snapshot().nodes.get(&node).map(|n| n.status);
+            let status = m
+                .emitter
+                .persistence_snapshot()
+                .nodes
+                .get(&node)
+                .map(|n| n.status);
             match status {
                 Some(s) if !s.is_terminal() => m
                     .tracked
@@ -767,7 +807,7 @@ pub(super) async fn stop(
             }
         }
     }
-    Ok(Json(m.emitter.snapshot()))
+    Ok(Json(legacy_mutation_snapshot(&m)?))
 }
 
 /// Edit a live run's graph (D12 as amended): add nodes, wire/unwire, remove,
@@ -780,7 +820,7 @@ pub(super) async fn patch_graph(
     Json(mut patch): Json<crate::runner::GraphPatch>,
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
-    if m.emitter.snapshot().is_chat {
+    if m.emitter.persistence_snapshot().is_chat {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "a planner chat has no editable graph".into(),
@@ -800,7 +840,7 @@ pub(super) async fn patch_graph(
         persist_run_flow(&m);
     }
     launch_added_nodes(&state, &m, epoch, added);
-    Ok(Json(m.emitter.snapshot()))
+    Ok(Json(legacy_mutation_snapshot(&m)?))
 }
 
 /// Narrow dynamic-graph mutation available to scoped agents: propose or
@@ -814,7 +854,7 @@ pub(super) async fn spawn_node(
     Json(req): Json<SpawnReq>,
 ) -> Result<axum::response::Response, ApiError> {
     let m = lookup(&state, &id)?;
-    let snap = m.emitter.snapshot();
+    let snap = m.emitter.persistence_snapshot();
     if snap.is_chat {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -876,7 +916,7 @@ pub(super) async fn spawn_node(
     } else {
         launch_added_nodes(&state, &m, epoch, outcome.added);
         body["status"] = json!("spawned");
-        body["state"] = json!(m.emitter.snapshot());
+        body["state"] = json!(legacy_mutation_snapshot(&m)?);
         StatusCode::CREATED
     };
     Ok((status, Json(body)).into_response())
@@ -925,7 +965,7 @@ pub(super) async fn submit_verdict(
         persist_run_flow(&m);
         launch_added_nodes(&state, &m, epoch, outcome.added.clone());
     }
-    let state_now = m.emitter.snapshot();
+    let state_now = legacy_mutation_snapshot(&m)?;
     if outcome.verdict.verdict == crate::state::VerdictKind::Approved {
         return Ok(Json(json!({
             "status": "approved",
@@ -999,7 +1039,7 @@ pub(super) async fn send_message(
     Json(req): Json<SendMessageReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let m = lookup(&state, &id)?;
-    let snap = m.emitter.snapshot();
+    let snap = m.emitter.persistence_snapshot();
     if snap.is_chat {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -1038,7 +1078,7 @@ pub(super) async fn send_message(
     let to = to.to_string();
     let body = req.body;
     let created_at = epoch_secs();
-    let message = m.emitter.mutate(|st| {
+    let message = m.emitter.mutate_control(|st| {
         let mut next = st.messages.len() + 1;
         let msg_id = loop {
             let candidate = format!("msg-{next}");
@@ -1085,7 +1125,7 @@ pub(super) async fn list_messages(
     let only_unread = query.unread == Some(true);
     let mark_read = query.mark_read == Some(true);
 
-    let initial_snap = m.emitter.snapshot();
+    let initial_snap = m.emitter.persistence_snapshot();
     let needs_mark = mark_read
         && initial_snap.messages.iter().any(|msg| {
             msg.read_at.is_none()
@@ -1095,7 +1135,7 @@ pub(super) async fn list_messages(
 
     let messages: Vec<crate::state::AgentMessage> = if needs_mark {
         let now = epoch_secs();
-        m.emitter.mutate(|st| {
+        m.emitter.mutate_control(|st| {
             let mut out = Vec::new();
             for msg in &mut st.messages {
                 let matches_filter = effective_to.as_deref().is_none_or(|t| msg.to == t)
@@ -1128,7 +1168,7 @@ pub(super) async fn list_actions(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<Vec<crate::state::PendingAction>>, ApiError> {
     let m = lookup(&state, &id)?;
-    Ok(Json(m.emitter.snapshot().pending_actions))
+    Ok(Json(m.emitter.persistence_snapshot().pending_actions))
 }
 
 pub(super) async fn approve_action(
@@ -1162,7 +1202,7 @@ pub(super) async fn approve_action(
     )
     .then(|| outcome.added.clone());
     launch_added_nodes(&state, &m, epoch, outcome.added);
-    let snap = m.emitter.snapshot();
+    let snap = legacy_mutation_snapshot(&m)?;
     let action = snap
         .pending_actions
         .iter()
@@ -1190,7 +1230,7 @@ pub(super) async fn reject_action(
             req.reason.as_deref().or(req.note.as_deref()),
         )
         .map_err(orchestration_error)?;
-    let snap = m.emitter.snapshot();
+    let snap = legacy_mutation_snapshot(&m)?;
     let action = snap
         .pending_actions
         .iter()
@@ -1219,7 +1259,9 @@ pub(super) async fn team_context(
     AxPath((id, node)): AxPath<(String, String)>,
 ) -> Result<Json<crate::team::TeamContext>, ApiError> {
     let m = lookup(&state, &id)?;
-    let snap = m.emitter.snapshot();
+    // Team context consumes graph/status/message metadata and task specs, not
+    // journal payloads; keep it on the compact projection.
+    let snap = m.emitter.persistence_snapshot();
     let flow = crate::team::with_runtime_inputs(&m.tracked.effective_flow(), &m.tracked.inputs);
     crate::team::build_team_context(&snap, &flow, &node, None)
         .map(Json)
@@ -1245,7 +1287,7 @@ fn persist_task_edit_flow(m: &RunHandle, operation: &str) {
     // order: the loser may write a snapshot that does not yet contain the
     // winner's override, so a restart silently reverts one correction.
     let _admission = m.tracked.lock_graph();
-    if m.emitter.snapshot().out_dir.is_some() {
+    if m.emitter.persistence_snapshot().out_dir.is_some() {
         persist_run_flow_locked(m);
     } else {
         eprintln!(
@@ -1263,7 +1305,7 @@ fn persist_run_flow(m: &RunHandle) {
 /// the effective-flow snapshot and the atomic file write one serialization
 /// point with graph/task mutations.
 fn persist_run_flow_locked(m: &RunHandle) {
-    let Some(dir) = m.emitter.snapshot().out_dir else {
+    let Some(dir) = m.emitter.persistence_snapshot().out_dir else {
         return;
     };
     let path = dir.join("flow.yml");
@@ -1274,7 +1316,7 @@ fn persist_run_flow_locked(m: &RunHandle) {
                 .map_err(|e| format!("writing {}: {e}", path.display()))
         });
     match written {
-        Ok(()) => m.emitter.mutate(|st| st.flow_path = path.clone()),
+        Ok(()) => m.emitter.mutate_control(|st| st.flow_path = path.clone()),
         Err(e) => eprintln!("warning: could not persist the edited graph: {e}"),
     }
 }
@@ -1444,7 +1486,7 @@ pub(super) async fn boot_flow(
     let epoch = tracked.epoch();
     // A supervisor can die as soon as the first child spawns. Leave a
     // recoverable snapshot even if the asynchronous writer never gets a turn.
-    super::runs::write_state_snapshot(&run_dir.join("state.json"), &emitter.snapshot())
+    super::runs::write_state_snapshot(&run_dir.join("state.json"), &emitter.persistence_snapshot())
         .await
         .context("persisting the initial run state")?;
 
@@ -1576,7 +1618,7 @@ mod cancel_pending_actions_tests {
         let emitter = emitter();
         let mut rx = emitter.subscribe();
         cancel_pending_actions(&emitter, "run stopped");
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         assert_eq!(snap.updated_at, 100);
         assert_eq!(snap.activity_at, Some(100));
         assert_eq!(snap.rev, 0);
@@ -1589,10 +1631,10 @@ mod cancel_pending_actions_tests {
     #[test]
     fn pending_cancellation_still_publishes_a_real_revision() {
         let emitter = emitter();
-        emitter.mutate(|st| st.pending_actions.push(pending_action()));
-        let before = emitter.snapshot().rev;
+        emitter.mutate_control(|st| st.pending_actions.push(pending_action()));
+        let before = emitter.persistence_snapshot().rev;
         cancel_pending_actions(&emitter, "run stopped");
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         assert_eq!(snap.rev, before + 1);
         assert_eq!(
             snap.pending_actions[0].status,

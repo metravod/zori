@@ -185,6 +185,27 @@ pub fn reserve_run_dir(runs_root: &Path, base_id: &str) -> Result<(PathBuf, Stri
     }
 }
 
+/// Take the cross-process ownership lock for a run directory. The console and
+/// terminal runner hold this for their whole lifetime; GC probes the same
+/// kernel lock and treats contention as active/unknown, never as permission
+/// to delete. On Unix the directory itself is locked; elsewhere a small
+/// `.console.lock` file inside the run is used because directories cannot be
+/// opened as lockable files portably.
+pub fn lock_run_directory(dir: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    let lock = std::fs::File::open(dir)?;
+    #[cfg(not(unix))]
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".console.lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("cannot take ownership of {}", dir.display()))?;
+    Ok(lock)
+}
+
 /// Paths for one run. Cheap to construct; creation is explicit so `--dry-run`
 /// never touches the disk.
 #[derive(Debug, Clone)]
@@ -235,6 +256,136 @@ impl RunDirs {
     /// One attempt's directory (`r0`, `t<secs>`, …).
     pub fn attempt_dir(&self, task_id: &str, nonce: &str) -> PathBuf {
         self.task_dir(task_id).join(nonce)
+    }
+
+    /// Root of zori-owned execution-environment artifacts for this run.
+    /// Everything under it is disposable/rebuildable and is laid out for a
+    /// later retention/GC pass without scanning user worktrees.
+    pub fn zori_owned_dir(&self) -> PathBuf {
+        self.root.join("zori-owned")
+    }
+
+    /// Attempt-local temporary directory. The attempt nonce is already
+    /// unique per execution (`r0`, `r1`, `t<secs>` including collision
+    /// suffixes), so a retry never inherits mutable temp state by accident.
+    pub fn execution_tmp_dir(&self, task_id: &str, nonce: &str) -> PathBuf {
+        self.zori_owned_dir()
+            .join("tmp")
+            .join(sanitize_component(task_id))
+            .join(sanitize_component(nonce))
+    }
+
+    /// Task-shared build directory. Unlike temp state this deliberately
+    /// survives retries/steers inside the run so incremental build systems do
+    /// not pay a cold build for every watchdog retry.
+    pub fn execution_build_dir(&self, task_id: &str) -> PathBuf {
+        self.zori_owned_dir()
+            .join("build")
+            .join(sanitize_component(task_id))
+    }
+
+    /// Rust compile artifacts for this task, shared across its attempts.
+    pub fn execution_cargo_target_dir(&self, task_id: &str) -> PathBuf {
+        self.execution_build_dir(task_id).join("cargo-target")
+    }
+
+    fn execution_inventory_path(&self, task_id: &str, nonce: &str) -> PathBuf {
+        self.zori_owned_dir()
+            .join("inventory")
+            .join(sanitize_component(task_id))
+            .join(format!("{}.json", sanitize_component(nonce)))
+    }
+
+    /// Allocate and inventory the controlled execution environment for one
+    /// attempt. This is idempotent for independent attempts and safe under
+    /// concurrent tasks: every attempt writes only its own inventory file.
+    pub fn prepare_execution_env(&self, task_id: &str, nonce: &str) -> Result<ExecutionEnv> {
+        let owned = self.zori_owned_dir();
+        let tmp = self.execution_tmp_dir(task_id, nonce);
+        let build = self.execution_build_dir(task_id);
+        let cargo_target = self.execution_cargo_target_dir(task_id);
+        create_owned_dir_all(&self.root, &tmp)
+            .with_context(|| format!("creating zori tmp dir {}", tmp.display()))?;
+        create_owned_dir_all(&self.root, &cargo_target).with_context(|| {
+            format!("creating zori cargo target dir {}", cargo_target.display())
+        })?;
+        let readme = owned.join("README.md");
+        if !readme.exists() {
+            let _ = write_atomic(&readme, ZORI_OWNED_README.as_bytes());
+        }
+        let inventory_path = self.execution_inventory_path(task_id, nonce);
+        if let Some(parent) = inventory_path.parent() {
+            create_owned_dir_all(&self.root, parent)
+                .with_context(|| format!("creating env inventory dir {}", parent.display()))?;
+        }
+        let rel = |path: &Path| {
+            path.strip_prefix(&self.root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        let mut env_defaults: Vec<String> = [
+            "ZORI_OWNED_DIR",
+            "ZORI_TMPDIR",
+            "TMPDIR",
+            "ZORI_BUILD_DIR",
+            "CARGO_TARGET_DIR",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        if cfg!(windows) {
+            env_defaults.push("TEMP".into());
+            env_defaults.push("TMP".into());
+        }
+        let inventory = ExecutionEnvInventory {
+            schema: 1,
+            run_id: self.run_id(),
+            task_id: task_id.to_string(),
+            attempt: nonce.to_string(),
+            created_at: now_millis() / 1000,
+            paths: ExecutionEnvInventoryPaths {
+                owned: rel(&owned),
+                tmp: rel(&tmp),
+                build: rel(&build),
+                cargo_target: rel(&cargo_target),
+            },
+            absolute_paths_at_creation: ExecutionEnvInventoryPaths {
+                owned: absolute(&owned).display().to_string(),
+                tmp: absolute(&tmp).display().to_string(),
+                build: absolute(&build).display().to_string(),
+                cargo_target: absolute(&cargo_target).display().to_string(),
+            },
+            ownership: "zori",
+            disposable: true,
+            user_source_allowed: false,
+            retention: ExecutionEnvRetention {
+                tmp: ExecutionEnvRetentionRule {
+                    scope: "attempt",
+                    reusable_across_attempts: false,
+                    safe_to_remove_after: "attempt-terminal",
+                },
+                build: ExecutionEnvRetentionRule {
+                    scope: "task",
+                    reusable_across_attempts: true,
+                    safe_to_remove_after: "task-inactive",
+                },
+                cargo_target: ExecutionEnvRetentionRule {
+                    scope: "task",
+                    reusable_across_attempts: true,
+                    safe_to_remove_after: "task-inactive",
+                },
+            },
+            env_defaults,
+        };
+        write_atomic(&inventory_path, &serde_json::to_vec_pretty(&inventory)?)?;
+        Ok(ExecutionEnv {
+            owned_dir: absolute(&owned),
+            tmp_dir: absolute(&tmp),
+            build_dir: absolute(&build),
+            cargo_target_dir: absolute(&cargo_target),
+            inventory_path: absolute(&inventory_path),
+        })
     }
 
     /// Create the task subtree and its work dir; returns the task dir.
@@ -572,6 +723,169 @@ impl ManifestStore {
             .with_context(|| format!("renaming into {}", self.path.display()))?;
         Ok(())
     }
+}
+
+const ZORI_OWNED_README: &str = r#"# Zori-owned execution environment
+
+This directory is owned by zori, not by the agent's checkout. It is the
+inventory boundary a later retention/GC implementation may scan without
+walking user source trees.
+
+Layout:
+
+- `tmp/<task>/<attempt>/` — attempt-local process temporary directories
+  (`TMPDIR` / `ZORI_TMPDIR`; `TEMP` / `TMP` on Windows). A fresh execution
+  never inherits temp state from a failed attempt.
+- `build/<task>/` — task-shared build root (`ZORI_BUILD_DIR`). It is reused
+  by retries and steers so incremental builds do not become cold builds.
+- `build/<task>/cargo-target/` — the default Rust `CARGO_TARGET_DIR` for
+  the task. `CARGO_HOME` is intentionally left alone so dependency/registry
+  caches keep their normal user-level reuse.
+- `inventory/<task>/<attempt>.json` — one small schema-1 record per attempt.
+  Its `paths` are relative to the run directory and are the authoritative
+  inventory; `absolute_paths_at_creation` are diagnostics only because run
+  directories may move. `env_defaults` records which zori-owned defaults were
+  allocated, even when connector/task env deliberately overrides one of them.
+
+Everything here is reproducible disposable state, not user work. Do not put
+source edits here. These paths are zori-owned by convention, not an OS
+sandbox boundary. Because this root lives below the run directory, very long
+run paths can make Unix sockets created directly in TMPDIR exceed the small
+AF_UNIX sun_path limit; such tools need an explicitly configured shorter
+operator-managed TMPDIR rather than a silent ambient-/tmp fallback.
+"#;
+
+/// Concrete zori-owned paths allocated for one task attempt.
+#[derive(Debug, Clone)]
+pub struct ExecutionEnv {
+    pub owned_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub build_dir: PathBuf,
+    pub cargo_target_dir: PathBuf,
+    pub inventory_path: PathBuf,
+}
+
+impl ExecutionEnv {
+    /// Default environment pairs injected for every harness execution.
+    /// Connector/task `env` is applied after these pairs, preserving the
+    /// existing per-key override contract for operators who deliberately
+    /// want another temp or build location.
+    pub fn pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = vec![
+            (
+                "ZORI_OWNED_DIR".into(),
+                self.owned_dir.display().to_string(),
+            ),
+            ("ZORI_TMPDIR".into(), self.tmp_dir.display().to_string()),
+            ("TMPDIR".into(), self.tmp_dir.display().to_string()),
+            (
+                "ZORI_BUILD_DIR".into(),
+                self.build_dir.display().to_string(),
+            ),
+            (
+                "CARGO_TARGET_DIR".into(),
+                self.cargo_target_dir.display().to_string(),
+            ),
+        ];
+        if cfg!(windows) {
+            // Windows toolchains do not honor POSIX TMPDIR. Give them the
+            // same zori-owned boundary through both conventional variables.
+            pairs.push(("TEMP".into(), self.tmp_dir.display().to_string()));
+            pairs.push(("TMP".into(), self.tmp_dir.display().to_string()));
+        }
+        pairs
+    }
+}
+
+#[derive(Serialize)]
+struct ExecutionEnvInventory {
+    schema: u8,
+    run_id: String,
+    task_id: String,
+    attempt: String,
+    created_at: u64,
+    ownership: &'static str,
+    /// Everything named here is reproducible cache/temp state. Source edits do
+    /// not belong under these paths, which is what makes them GC candidates.
+    disposable: bool,
+    user_source_allowed: bool,
+    /// Run-relative authoritative paths.
+    paths: ExecutionEnvInventoryPaths,
+    /// Diagnostic absolute paths; stale after moving the run directory.
+    absolute_paths_at_creation: ExecutionEnvInventoryPaths,
+    retention: ExecutionEnvRetention,
+    /// Names of zori-owned defaults. Connector/task env may deliberately
+    /// override the effective child value without changing these allocations.
+    env_defaults: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ExecutionEnvInventoryPaths {
+    owned: String,
+    tmp: String,
+    build: String,
+    cargo_target: String,
+}
+
+#[derive(Serialize)]
+struct ExecutionEnvRetention {
+    tmp: ExecutionEnvRetentionRule,
+    build: ExecutionEnvRetentionRule,
+    cargo_target: ExecutionEnvRetentionRule,
+}
+
+#[derive(Serialize)]
+struct ExecutionEnvRetentionRule {
+    /// `attempt` means fresh per execution; `task` means deliberately reused
+    /// by this task's retries/steers for incremental-build cost control.
+    scope: &'static str,
+    reusable_across_attempts: bool,
+    /// Machine-readable lifecycle hint for a future retention implementation.
+    safe_to_remove_after: &'static str,
+}
+
+/// Create a zori-owned directory below `base`, refusing pre-existing
+/// symlinks or non-directories in the controlled portion of the path. This is
+/// not a sandbox (a child can still mutate the tree afterwards), but zori must
+/// not itself follow a planted link and write outside the run inventory.
+fn create_owned_dir_all(base: &Path, path: &Path) -> Result<()> {
+    let relative = path.strip_prefix(base).with_context(|| {
+        format!(
+            "owned path {} escapes run directory {}",
+            path.display(),
+            base.display()
+        )
+    })?;
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!("refusing symlink in zori-owned path: {}", current.display())
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => anyhow::bail!(
+                "zori-owned path component is not a directory: {}",
+                current.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&current)?;
+                        anyhow::ensure!(
+                            meta.is_dir() && !meta.file_type().is_symlink(),
+                            "concurrently created zori-owned path is not a plain directory: {}",
+                            current.display()
+                        );
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -948,6 +1262,73 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn execution_env_layout_is_inventoried_and_refuses_unsafe_owned_paths() {
+        let root = temp_root();
+        let run = root.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let dirs = RunDirs::open(run.clone());
+        let env = dirs.prepare_execution_env("build #1", "r0").unwrap();
+        assert_eq!(
+            env.tmp_dir,
+            absolute(&run.join("zori-owned/tmp/build-20-231/r0"))
+        );
+        assert_eq!(
+            env.cargo_target_dir,
+            absolute(&run.join("zori-owned/build/build-20-231/cargo-target"))
+        );
+        let inventory: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(run.join("zori-owned/inventory/build-20-231/r0.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inventory["schema"], 1);
+        assert_eq!(inventory["paths"]["tmp"], "zori-owned/tmp/build-20-231/r0");
+        assert_eq!(inventory["ownership"], "zori");
+        assert_eq!(inventory["disposable"], true);
+        assert_eq!(inventory["user_source_allowed"], false);
+        assert_eq!(inventory["retention"]["tmp"]["scope"], "attempt");
+        assert_eq!(
+            inventory["retention"]["tmp"]["reusable_across_attempts"],
+            false
+        );
+        assert_eq!(inventory["retention"]["cargo_target"]["scope"], "task");
+        assert_eq!(
+            inventory["retention"]["cargo_target"]["reusable_across_attempts"],
+            true
+        );
+
+        let blocked = root.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("zori-owned"), b"not a directory").unwrap();
+        let error = RunDirs::open(blocked)
+            .prepare_execution_env("a", "r0")
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a directory"),
+            "unexpected error: {error:#}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execution_env_refuses_symlinked_owned_components() {
+        let root = temp_root();
+        let run = root.join("run");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(run.join("zori-owned/tmp")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, run.join("zori-owned/tmp/a")).unwrap();
+        let error = RunDirs::open(run)
+            .prepare_execution_env("a", "r0")
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("refusing symlink"),
+            "unexpected error: {error:#}"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

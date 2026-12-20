@@ -505,7 +505,8 @@ fn place_proposal_transition_is_hash_guarded_and_independent_of_status() {
             run_id: None,
             ts: 0,
         });
-    });
+    })
+    .unwrap();
     let before_changed = em.snapshot().rev;
     assert_eq!(
         proposal::place_proposal_transition(&em, "a", "other"),
@@ -542,7 +543,8 @@ fn place_proposal_transition_is_hash_guarded_and_independent_of_status() {
         let p = st.nodes.get_mut("a").unwrap().proposal.as_mut().unwrap();
         p.status = crate::state::ProposalStatus::Launched;
         p.placed_at = None;
-    });
+    })
+    .unwrap();
     assert_eq!(
         proposal::place_proposal_transition(&em, "a", "h1"),
         proposal::PlaceProposalOutcome::Placed,
@@ -570,10 +572,17 @@ async fn wait_for_persisted_snapshot(emitter: &Emitter) {
     let expected = serde_json::to_value(&snapshot).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
+            // state.json is intentionally a compact projection: journaled
+            // detail lives in activity.jsonl. Compare the semantic full state
+            // after hydrating that journal, not the physical JSON bytes.
             let actual = tokio::fs::read_to_string(&path)
                 .await
                 .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+                .and_then(|text| serde_json::from_str::<RunState>(&text).ok())
+                .map(|mut persisted| {
+                    crate::state::hydrate_run_details(&mut persisted);
+                    serde_json::to_value(&persisted).unwrap()
+                });
             if actual.as_ref() == Some(&expected) {
                 return;
             }
@@ -798,9 +807,13 @@ async fn runs_list_orders_legacy_history_by_activity_evidence_and_new_activity()
     assert_eq!(rows[1]["activity_at"], middle_evidence);
     assert_eq!(rows[2]["activity_at"], old_evidence);
 
-    runs[0].1.emitter.mutate(|st| {
-        st.nodes.get_mut("a").unwrap().progress.bytes = 99;
-    });
+    runs[0]
+        .1
+        .emitter
+        .mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 99;
+        })
+        .unwrap();
     let (status, body) = get_json(&base, "/api/runs", None).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -1826,6 +1839,10 @@ tasks:
     .unwrap();
     assert_eq!(steer_ack.nodes["c"].status, TaskStatus::Queued);
     assert_eq!(steer_ack.nodes["c"].attempts.len(), 1);
+    assert!(
+        steer_ack.nodes["c"].output.contains("result"),
+        "legacy mutation ACKs hydrate journaled terminal output"
+    );
     let _ack = patch_graph(
         State(state.clone()),
         AxPath(run.clone()),
@@ -1902,6 +1919,337 @@ tasks:
     assert_eq!(em.snapshot().nodes["c"].status, TaskStatus::Stale);
     claim_node(&em, "a", NodeAction::Rerun).unwrap();
     wait_for_persisted_snapshot(&em).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn copied_legacy_run_migrates_journal_under_the_locked_copy() {
+    let root = std::env::temp_dir().join(crate::artifacts::new_run_id("copy-run-binding"));
+    let copy_root = root.join("runs");
+    let original_root = root.join("original");
+    let run_id = "copied-run".to_string();
+    let original_dir = original_root.join(&run_id);
+    let copy_dir = copy_root.join(&run_id);
+    std::fs::create_dir_all(&original_dir).unwrap();
+    std::fs::create_dir_all(&copy_dir).unwrap();
+    let flow = "name: copied\ntasks:\n  - {id: a, harness: echo, in: hi}\n";
+    std::fs::write(copy_dir.join("flow.yml"), flow).unwrap();
+
+    let mut legacy = RunState::new(
+        run_id.clone(),
+        "copied".into(),
+        original_dir.join("flow.yml"),
+        Some(original_dir.clone()),
+        vec![vec!["a".into()]],
+        &[("a".into(), "echo".into(), None, false, vec![])],
+    );
+    legacy.status = crate::state::RunStatus::Completed;
+    let node = legacy.nodes.get_mut("a").unwrap();
+    node.status = TaskStatus::Done;
+    node.output = format!("{}COPY-TAIL", "x".repeat(30_000));
+    node.turns.push(crate::state::Turn {
+        role: crate::state::Role::Agent,
+        text: "copied transcript".into(),
+        ts: 1,
+    });
+    let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    std::fs::write(original_dir.join("state.json"), &bytes).unwrap();
+    std::fs::write(copy_dir.join("state.json"), &bytes).unwrap();
+
+    let state = orchestration_test_state(&root);
+    let loaded = load_run(state.clone(), &copy_dir).await.unwrap();
+    assert_eq!(loaded, run_id);
+    assert!(
+        copy_dir.join("tasks/a/activity.jsonl").is_file(),
+        "migration writes the journal inside the opened copy"
+    );
+    assert!(
+        !original_dir.join("tasks/a/activity.jsonl").exists(),
+        "the original run named by the stale embedded out_dir is never touched"
+    );
+    let handle = lookup(&state, &run_id).unwrap();
+    assert!(
+        handle.emitter.snapshot().nodes["a"]
+            .output
+            .ends_with("COPY-TAIL"),
+        "the copy hydrates its own journal rather than the original directory"
+    );
+    unload_run(&state, &run_id, handle).await;
+
+    // Same binding when the original directory no longer exists at all: the
+    // embedded provenance is ignored rather than recreated or consulted.
+    let missing_id = "copied-missing-original".to_string();
+    let missing_original = original_root.join(&missing_id);
+    let missing_copy = copy_root.join(&missing_id);
+    std::fs::create_dir_all(&missing_copy).unwrap();
+    std::fs::write(missing_copy.join("flow.yml"), flow).unwrap();
+    legacy.run_id = missing_id.clone();
+    legacy.out_dir = Some(missing_original.clone());
+    std::fs::write(
+        missing_copy.join("state.json"),
+        serde_json::to_vec_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    let loaded = load_run(state.clone(), &missing_copy).await.unwrap();
+    assert_eq!(loaded, missing_id);
+    assert!(missing_copy.join("tasks/a/activity.jsonl").is_file());
+    assert!(!missing_original.exists());
+    let handle = lookup(&state, &missing_id).unwrap();
+    assert!(handle.emitter.snapshot().nodes["a"]
+        .output
+        .ends_with("COPY-TAIL"));
+    unload_run(&state, &missing_id, handle).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_read_failure_preserves_journal_reference_until_access_returns() {
+    let root = std::env::temp_dir().join(crate::artifacts::new_run_id("recovery-hydrate-failure"));
+    let run_id = "recover-journal".to_string();
+    let run_dir = root.join("runs").join(&run_id);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(
+        run_dir.join("flow.yml"),
+        "name: recover\ntasks:\n  - {id: a, harness: echo, in: hi}\n",
+    )
+    .unwrap();
+    let mut initial = RunState::new(
+        run_id.clone(),
+        "recover".into(),
+        run_dir.join("flow.yml"),
+        Some(run_dir.clone()),
+        vec![vec!["a".into()]],
+        &[("a".into(), "echo".into(), None, false, vec![])],
+    );
+    initial.status = crate::state::RunStatus::Running;
+    let emitter = crate::state::Emitter::new(initial);
+    let _ = emitter.mutate_node_detail("a", |node| {
+        node.replace_output("trusted output".to_owned());
+        node.replace_stderr("trusted diagnostic".to_owned());
+    });
+    emitter.set_status("a", TaskStatus::Running);
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec_pretty(&emitter.persistence_snapshot()).unwrap(),
+    )
+    .unwrap();
+    drop(emitter);
+
+    let journal = run_dir.join("tasks/a/activity.jsonl");
+    let saved = run_dir.join("tasks/a/activity.saved");
+    std::fs::rename(&journal, &saved).unwrap();
+    let state = orchestration_test_state(&root);
+    let loaded = load_run(state.clone(), &run_dir).await.unwrap();
+    assert_eq!(loaded, run_id);
+    let handle = lookup(&state, &run_id).unwrap();
+    handle.emitter.read(|st| {
+        let node = &st.nodes["a"];
+        assert_eq!(node.status, TaskStatus::Stale);
+        assert!(
+            !node.stderr.contains("interrupted by zori shutdown"),
+            "recovery must not fabricate authoritative inline detail after a read error: {:?}",
+            node.stderr
+        );
+        assert!(
+            node.detail.as_ref().unwrap().synced,
+            "the compact metadata remains the last trusted journal reference"
+        );
+    });
+
+    std::fs::rename(&saved, &journal).unwrap();
+    handle
+        .emitter
+        .mutate_node_detail("a", |node| {
+            node.replace_output("trusted output recovered".to_owned());
+        })
+        .unwrap();
+    let full = handle.emitter.snapshot();
+    assert_eq!(full.nodes["a"].output, "trusted output recovered");
+    assert_eq!(full.nodes["a"].stderr, "trusted diagnostic");
+    unload_run(&state, &run_id, handle).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn terminal_reload_starts_with_bounded_detail_and_hydrates_api_on_demand() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("reload-lazy-detail"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let run = boot_orchestration_fixture(
+        state.clone(),
+        &dir,
+        r#"
+name: reload-lazy-detail
+cwd: __CWD__
+tasks:
+  - {id: a, harness: echo, in: hi}
+"#,
+    )
+    .await;
+    let m = lookup(&state, &run).unwrap();
+    wait_node_status(&m, "a", TaskStatus::Done).await;
+    let large = format!("{}LAZY-TAIL", "x".repeat(80_000));
+    let _ = m.emitter.mutate_node_detail("a", |n| {
+        n.replace_output(large.clone());
+        n.replace_stderr(format!("{}STDERR-TAIL", "e".repeat(40_000)));
+        n.push_thought(format!("{}THOUGHT-SECRET", "t".repeat(30_000)));
+        let tool = n.push_tool_call(crate::state::ToolCallNode {
+            id: "tool-large".into(),
+            title: Some("shell".into()),
+            kind: None,
+            status: Some("done".into()),
+            exit_code: Some(0),
+            output: String::new(),
+            ts: 1,
+        });
+        n.append_tool_output(tool, &format!("{}TOOL-SECRET", "q".repeat(30_000)));
+    });
+    wait_for_persisted_snapshot(&m.emitter).await;
+    let run_dir = m.emitter.read(|st| st.out_dir.clone().expect("run dir"));
+    let state_bytes = std::fs::read(run_dir.join("state.json")).unwrap();
+    assert!(
+        state_bytes.len() < 20_000,
+        "persisted terminal state stays bounded: {} bytes",
+        state_bytes.len()
+    );
+    unload_run(&state, &run, m).await;
+
+    let reloaded_id = load_run(state.clone(), &run_dir).await.unwrap();
+    assert_eq!(reloaded_id, run);
+    let reloaded = lookup(&state, &run).unwrap();
+    reloaded.emitter.read(|st| {
+        let node = &st.nodes["a"];
+        assert!(node.turns.is_empty(), "terminal transcript is lazy");
+        assert!(node.output.is_empty(), "terminal output is lazy");
+        assert!(node.stderr.is_empty(), "terminal stderr is lazy");
+        let meta = node.detail.as_ref().expect("journal metadata");
+        assert!(meta.synced);
+        assert_eq!(meta.output_bytes, large.len());
+        assert_eq!(meta.turns, 1);
+    });
+
+    let base = format!("http://{}", spawn_test_server(state.clone()).await);
+    let (status, rows) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{rows}");
+    assert!(
+        !rows.to_string().contains("LAZY-TAIL"),
+        "run listing uses bounded metadata only"
+    );
+    let (status, detail) = get_json(&base, &format!("/api/runs/{run}/nodes/a/details"), None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert!(
+        detail["output"].as_str().unwrap().ends_with("LAZY-TAIL"),
+        "lazy detail hydrates the journal on demand"
+    );
+    assert!(
+        detail["stderr"].as_str().unwrap().ends_with("STDERR-TAIL"),
+        "lazy stderr hydrates the journal on demand"
+    );
+    assert!(
+        !detail.to_string().contains("THOUGHT-SECRET")
+            && !detail.to_string().contains("TOOL-SECRET"),
+        "the lazy browser detail channel does not materialize raw ACP thought/tool payloads"
+    );
+    reloaded.emitter.read(|st| {
+        assert!(
+            st.nodes["a"].output.is_empty()
+                && st.nodes["a"].turns.is_empty()
+                && st.nodes["a"].thoughts.is_empty()
+                && st.nodes["a"].tool_calls.is_empty(),
+            "lazy reads hydrate a response clone, never authoritative terminal memory"
+        );
+    });
+    let (status, transcript) =
+        get_json(&base, &format!("/api/runs/{run}/transcript/a"), None).await;
+    assert_eq!(
+        status, 200,
+        "transcript compatibility endpoint: {transcript}"
+    );
+    assert_eq!(
+        transcript["turns"].as_array().unwrap().len(),
+        1,
+        "the legacy transcript endpoint hydrates journal-backed turns"
+    );
+    let (status, full) = get_json(&base, &format!("/api/runs/{run}"), None).await;
+    assert_eq!(status, 200, "full compatibility endpoint: {full}");
+    assert!(
+        full["nodes"]["a"]["output"]
+            .as_str()
+            .unwrap()
+            .ends_with("LAZY-TAIL"),
+        "the legacy full-state API still returns the complete payload"
+    );
+    let (status, ack) = post_json(&base, &format!("/api/runs/{run}/stop"), None, json!({})).await;
+    assert_eq!(status, 200, "no-op terminal stop acknowledgement: {ack}");
+    assert!(
+        ack["nodes"]["a"]["output"]
+            .as_str()
+            .unwrap()
+            .ends_with("LAZY-TAIL")
+            && ack["nodes"]["a"]["stderr"]
+                .as_str()
+                .unwrap()
+                .ends_with("STDERR-TAIL")
+            && ack["nodes"]["a"]["turns"].as_array().unwrap().len() == 1,
+        "legacy mutation acknowledgements remain hydrated RunState responses"
+    );
+
+    let journal = run_dir.join("tasks/a/activity.jsonl");
+    let missing = run_dir.join("tasks/a/activity.jsonl.missing");
+    std::fs::rename(&journal, &missing).unwrap();
+    let (status, error) = post_json(&base, &format!("/api/runs/{run}/stop"), None, json!({})).await;
+    assert_eq!(
+        status, 500,
+        "a legacy mutation acknowledgement must not fabricate empty detail: {error}"
+    );
+    let (status, error) = get_json(&base, &format!("/api/runs/{run}"), None).await;
+    assert_eq!(
+        status, 500,
+        "the legacy full-state endpoint must not fabricate empty detail: {error}"
+    );
+    let (status, error) = post_json(
+        &base,
+        &format!("/api/runs/{run}/rerun"),
+        None,
+        json!({"node":"a"}),
+    )
+    .await;
+    assert_eq!(
+        status, 500,
+        "strict ACK hydration must fail before the rerun claim: {error}"
+    );
+    reloaded.emitter.read(|st| {
+        assert_eq!(
+            st.nodes["a"].status,
+            TaskStatus::Done,
+            "failed ACK hydration must not strand the node in Queued"
+        );
+    });
+    tokio::task::spawn_blocking({
+        let base = base.clone();
+        let run = run.clone();
+        move || {
+            let response = test_http_agent()
+                .get(&format!("{base}/api/runs/{run}/events"))
+                .call()
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                500,
+                "legacy SSE must fail before its first fabricated frame"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    let (status, error) = get_json(&base, &format!("/api/runs/{run}/transcript/a"), None).await;
+    assert_eq!(
+        status, 500,
+        "a payload-required transcript must not fabricate empty turns: {error}"
+    );
+    std::fs::rename(&missing, &journal).unwrap();
+
+    unload_run(&state, &run, reloaded).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2130,7 +2478,8 @@ fn claim_gate_steer_accepts_failed_nodes_with_resumable_sessions() {
     assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Queued);
 
     let em = gate_emitter([TaskStatus::Failed, TaskStatus::Failed, TaskStatus::Skipped]);
-    em.mutate(|st| st.nodes.get_mut("a").unwrap().session = None);
+    em.mutate(|st| st.nodes.get_mut("a").unwrap().session = None)
+        .unwrap();
     let err = claim_node(&em, "a", NodeAction::Steer).unwrap_err();
     assert!(err.contains("no resumable session"), "{err}");
     assert_eq!(em.snapshot().nodes["a"].status, TaskStatus::Failed);
@@ -2205,7 +2554,8 @@ fn claim_gate_rerun_requires_done_deps_first() {
     em.mutate(|s| {
         s.nodes.get_mut("a").unwrap().status = TaskStatus::Failed;
         s.nodes.get_mut("b").unwrap().status = TaskStatus::Skipped;
-    });
+    })
+    .unwrap();
     let e = claim_node(&em, "b", NodeAction::Rerun).unwrap_err();
     assert!(e.contains("unfinished dependencies: a"), "{e}");
     // Refused before the flip: still Skipped, nothing claimed.
@@ -2238,7 +2588,8 @@ fn claim_gate_optional_failed_dep_does_not_block_rerun() {
         s.nodes.get_mut("a").unwrap().status = TaskStatus::Failed;
         s.nodes.get_mut("b").unwrap().status = TaskStatus::Done;
         s.nodes.get_mut("c").unwrap().status = TaskStatus::Done;
-    });
+    })
+    .unwrap();
     claim_node(&em, "b", NodeAction::Rerun).unwrap();
 }
 
@@ -3398,9 +3749,11 @@ tasks:
     assert_eq!(status, 403, "non-agent harnesses are refused: {body}");
 
     let original_created_at = m.emitter.snapshot().created_at;
-    m.emitter.mutate(|st| {
-        st.created_at = super::control::epoch_secs().saturating_sub(120);
-    });
+    m.emitter
+        .mutate(|st| {
+            st.created_at = super::control::epoch_secs().saturating_sub(120);
+        })
+        .unwrap();
     let (status, body) = post_json(
         &base,
         &format!("/api/runs/{run}/spawn"),
@@ -3416,7 +3769,9 @@ tasks:
         .as_str()
         .unwrap_or_default()
         .contains("timeout budget"));
-    m.emitter.mutate(|st| st.created_at = original_created_at);
+    m.emitter
+        .mutate(|st| st.created_at = original_created_at)
+        .unwrap();
 
     let (status, body) = post_json(
         &base,
@@ -3734,9 +4089,11 @@ async fn persister_flush_drains_nonurgent_revision_notices() {
     );
     let emitter = crate::state::Emitter::new(st);
     let writer = spawn_persister(emitter.clone(), dir.clone(), ownership);
-    emitter.mutate(|st| {
-        st.nodes.get_mut("a").unwrap().progress.bytes = 777;
-    });
+    emitter
+        .mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 777;
+        })
+        .unwrap();
     assert!(
         writer.flush().await,
         "flush acknowledges after the final write"
@@ -3836,16 +4193,18 @@ tasks:
         .unwrap();
     let mut published = emitter.compact_encoding_count();
     for i in 0..20u32 {
-        emitter.mutate(|st| {
-            let n = st.nodes.get_mut("a").unwrap();
-            // Urgent semantic flips skip the coalescing window, and waiting for
-            // the encoding counter keeps exactly one revision per frame.
-            n.status = if i % 2 == 0 {
-                TaskStatus::Running
-            } else {
-                TaskStatus::Done
-            };
-        });
+        emitter
+            .mutate(|st| {
+                let n = st.nodes.get_mut("a").unwrap();
+                // Urgent semantic flips skip the coalescing window, and waiting for
+                // the encoding counter keeps exactly one revision per frame.
+                n.status = if i % 2 == 0 {
+                    TaskStatus::Running
+                } else {
+                    TaskStatus::Done
+                };
+            })
+            .unwrap();
         let target = published + 1;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while emitter.compact_encoding_count() < target {
@@ -3928,22 +4287,36 @@ tasks:
     .await;
     let m = lookup(&state, &run).unwrap();
     wait_node_status(&m, "a", TaskStatus::Done).await;
-    m.emitter.mutate(|st| {
-        let n = st.nodes.get_mut("a").unwrap();
-        n.turns.clear();
-        n.turns.push(crate::state::Turn {
-            role: crate::state::Role::Human,
-            text: "hi".into(),
-            ts: 1,
-        });
-        n.turns.push(crate::state::Turn {
-            role: crate::state::Role::Agent,
-            text: "abc".into(),
-            ts: 2,
-        });
-        n.output = format!("{}output-secret", "o".repeat(300));
-        n.stderr = format!("{}stderr-secret", "e".repeat(600));
+    let _ = m.emitter.mutate_node_detail("a", |n| {
+        n.clear_details(true);
+        n.push_turn(crate::state::Role::Human, "hi");
+        n.push_turn(crate::state::Role::Agent, "abc");
+        n.replace_output(format!("{}output-secret", "o".repeat(20_000)));
+        n.replace_stderr(format!("{}stderr-secret", "e".repeat(30_000)));
     });
+    wait_for_persisted_snapshot(&m.emitter).await;
+    let disk_raw = std::fs::read_to_string(
+        m.emitter
+            .read(|st| st.out_dir.clone().unwrap())
+            .join("state.json"),
+    )
+    .unwrap();
+    assert!(
+        disk_raw.len() < 20_000,
+        "state.json keeps journaled detail bounded: {} bytes",
+        disk_raw.len()
+    );
+    assert!(!disk_raw.contains("output-secret"));
+    assert!(!disk_raw.contains("stderr-secret"));
+    let journal = m
+        .emitter
+        .read(|st| st.out_dir.clone().unwrap())
+        .join("tasks/a/activity.jsonl");
+    assert!(
+        std::fs::metadata(&journal).unwrap().len() >= 50_000,
+        "the append-only detail journal carries the large payloads"
+    );
+
     let issued = state
         .agent_tokens
         .issue(crate::control::AgentClaims {
@@ -3987,8 +4360,8 @@ tasks:
             assert!(node.get("output").is_none(), "{node}");
             assert!(node.get("stderr").is_none(), "{node}");
             assert_eq!(node["turns_count"], 2);
-            assert_eq!(node["output_len"], 313);
-            assert_eq!(node["stderr_len"], 613);
+            assert_eq!(node["output_len"], 20_013);
+            assert_eq!(node["stderr_len"], 30_013);
             assert!(node["detail_version"].as_str().unwrap().len() >= 8);
             node["detail_version"].as_str().unwrap().to_owned()
         }
@@ -3998,10 +4371,9 @@ tasks:
 
     // Use short deterministic payloads for the append-cursor assertions; the
     // compact frame above has already proven that long payloads stay out.
-    m.emitter.mutate(|st| {
-        let n = st.nodes.get_mut("a").unwrap();
-        n.output = "out-".into();
-        n.stderr = "err".into();
+    let _ = m.emitter.mutate_node_detail("a", |n| {
+        n.replace_output("out-");
+        n.replace_stderr("err");
     });
     let (detail_version, detail_epoch) = m.emitter.read(|st| {
         (
@@ -4041,10 +4413,10 @@ tasks:
 
     // Only the final turn and the append-only output move in place. Cursors
     // turn the next detail read into a suffix rather than another full copy.
-    m.emitter.mutate(|st| {
-        let n = st.nodes.get_mut("a").unwrap();
-        n.turns[1].text.push('!');
-        n.output.push_str("++");
+    let _ = m.emitter.mutate_node_detail("a", |n| {
+        n.append_turn_text(1, "!");
+        let next = format!("{}++", n.output);
+        n.replace_output(next);
     });
     tokio::task::spawn_blocking({
         let base = base.clone();
@@ -4146,7 +4518,7 @@ tasks:
     }
     // The run still serves consistent state after the impossible-cursor
     // requests above: the mutex was not poisoned by a panic.
-    let consistent = m.emitter.read(|st| st.nodes["a"].output.clone());
+    let consistent = m.emitter.snapshot().nodes["a"].output.clone();
     assert_eq!(consistent, "out-++");
 
     // Compact frames and detail responses share one stream instance, and a
@@ -4262,9 +4634,11 @@ tasks:
     })
     .await
     .unwrap();
-    m.emitter.mutate(|st| {
-        st.nodes.get_mut("a").unwrap().progress.bytes = 42;
-    });
+    m.emitter
+        .mutate(|st| {
+            st.nodes.get_mut("a").unwrap().progress.bytes = 42;
+        })
+        .unwrap();
     let reconnected_compact = tokio::task::spawn_blocking({
         let base = base.clone();
         let run = run.clone();

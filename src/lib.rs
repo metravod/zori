@@ -24,6 +24,7 @@ pub mod control;
 pub mod dag;
 pub mod derby;
 pub mod fleet;
+pub mod gc;
 pub mod husky;
 pub mod models;
 pub mod proposal;

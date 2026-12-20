@@ -371,7 +371,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn pid_is_alive(pid: u32) -> bool {
+pub(crate) fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -383,7 +383,7 @@ fn pid_is_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn pid_is_alive(pid: u32) -> bool {
+pub(crate) fn pid_is_alive(pid: u32) -> bool {
     pid != 0
 }
 

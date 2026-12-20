@@ -8,14 +8,24 @@ pub(super) fn env_keys(conn: &Connector, task: &Task) -> Vec<String> {
             keys.push(k.clone());
         }
     }
-    for k in [
+    let mut controlled = vec![
         "ZORI_RUN_DIR",
         "ZORI_TASK_DIR",
         "ZORI_TASK_WORK",
         "ZORI_PROJECT_DIR",
+        "ZORI_OWNED_DIR",
+        "ZORI_TMPDIR",
+        "TMPDIR",
+        "ZORI_BUILD_DIR",
+        "CARGO_TARGET_DIR",
         crate::control::ENV_RUN_ID,
         crate::control::ENV_NODE_ID,
-    ] {
+    ];
+    if cfg!(windows) {
+        controlled.push("TEMP");
+        controlled.push("TMP");
+    }
+    for k in controlled {
         if !keys.iter().any(|e| e == k) {
             keys.push(k.to_string());
         }
@@ -60,6 +70,16 @@ pub(crate) fn effective_permission_mode(
     task.permission_mode
         .or(legacy_opencode_mode)
         .or(flow.permission_mode)
+}
+
+/// Overlay spawn env pairs with last-wins semantics made explicit. Relying
+/// on duplicate keys in `Command::env` would make the security/order contract
+/// platform-dependent and much harder to audit.
+pub(super) fn extend_env_pairs(base: &mut Vec<(String, String)>, overlay: Vec<(String, String)>) {
+    for (key, value) in overlay {
+        base.retain(|(existing, _)| existing != &key);
+        base.push((key, value));
+    }
 }
 
 /// Merge connector-level and task-level env into spawn pairs (task wins).

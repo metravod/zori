@@ -10,11 +10,21 @@ for `ui`):
 zori-runs/<flow>-<unix-millis>/
   manifest.json                provenance index: inputs, levels, per-attempt
                                status/timings/checksums (atomic rewrites)
-  state.json                   the ui server's live state (zori ui runs)
+  state.json                   bounded ui/recovery state: scheduling metadata
+                               plus per-node detail journal references (zori ui runs)
   sessions/                    coddy session storage for this run
   worktrees/<task>/             retained Git checkout for the task
+  zori-owned/README.md           execution-environment ownership/layout contract
+  zori-owned/tmp/<task>/<attempt>/
+                                 attempt-local TMPDIR (no reuse across retries)
+  zori-owned/build/<task>/cargo-target/
+                                 task-shared Rust target cache across retries/steers
+  zori-owned/inventory/<task>/<attempt>.json
+                                 schema-1 inventory of zori-owned env paths
   tasks/<task>/work/             isolated scratch directory
   tasks/<task>/                 worktree.json, branch, base, result.json, result.patch
+  tasks/<task>/activity.jsonl   append-only transcript/output/stderr detail journal
+  tasks/<task>/activity.index   best-effort byte-offset channel index for lazy reads
   tasks/<task>/<attempt>/       r0 = first run, later IDs = follow-up attempts
     prompt.txt  out.txt  err.txt  meta.json  diffstat.json  changes.patch
 ```
@@ -29,9 +39,111 @@ zori-runs/<flow>-<unix-millis>/
   zori's own), `${task.dir}`, `${task.work}`, and `${steps.<id>.dir}` — the
   upstream task's artifact subtree. Use `${steps.a.dir}/work/note.txt` for an
   upstream scratch file. Children also get `ZORI_RUN_DIR`,
-  `ZORI_TASK_DIR`, `ZORI_TASK_WORK`, `ZORI_PROJECT_DIR` in their env.
+  `ZORI_TASK_DIR`, `ZORI_TASK_WORK`, `ZORI_PROJECT_DIR` plus the execution
+  environment variables described below.
 * Run ids are millisecond stamps, monotonic in-process — back-to-back boots
   never share a directory.
+* `state.json` is intentionally bounded. Transcript turns, ACP thoughts and
+  tool-call payloads, final output and stderr are appended incrementally to the
+  node's `activity.jsonl`; the state file keeps counts, byte lengths, small
+  previews, versions, the journal path and the committed journal byte boundary
+  needed for rendering and recovery. Older runs with those fields inline in
+  `state.json` remain readable with the same logical content: zori writes a
+  repair snapshot into the journal on first load and only then compacts the
+  state file. If the journal cannot be written, the inline representation
+  remains the correctness fallback. Terminal nodes reload as metadata only; the
+  console/API hydrates one node's journal when its detail, legacy full state,
+  downstream prompt evidence or a transcript-chat session digest is actually
+  needed. `activity.jsonl` is append-only run evidence (it is not a retention
+  or garbage-collection mechanism). Each line is a versioned JSON object with
+  an `op`. Current journals frame one mutation as `batch-start`, the detail
+  events (`turn`, `turn-append`, `tool`, `tool-output-append`, `output-set`,
+  `output-append`, `stderr-set`, clear operations, or `reset` plus a complete
+  repair snapshot) and `batch-end`; the byte boundary published in `state.json`
+  is part of that commit contract. A torn or otherwise incomplete batch is
+  discarded atomically rather than replayed as a prefix, and a later `reset`
+  snapshot starts a clean generation. A file shorter than its published
+  committed boundary is a hard hydration/validation error, not a valid stale
+  prefix. The first dependent mutation that cannot prove the committed
+  boundary from zori's own in-memory append/verification cursor replays that
+  boundary and compares the complete detail payload; truncation, corruption or
+  semantic divergence forces a full `reset` repair instead. Steady-state
+  streaming then uses that incremental cursor (byte boundary, file fingerprint
+  and bounded head/middle/tail samples) rather than rereading the whole journal
+  for every chunk, so hot append paths stay linear in the new events instead of
+  quadratic in the stream. A changed fingerprint falls back to full replay. The
+  cursor is a non-adversarial integrity cache, not a substitute for reader-side
+  validation: replaying consumers still diagnose framing/corruption from the
+  journal itself. Legacy v1 journals
+  without batch frames remain readable; their next mutation is written as a
+  framed repair snapshot. Execution inputs, continuation handoffs, analytical
+  compare/derby evidence and transcript detail hydrate required journals
+  strictly: a missing or corrupt journal fails the admission/request path
+  rather than becoming an empty authoritative input. Journal
+  writes also maintain an append-side `activity.index` performance hint. Lazy
+  browser detail replay uses it to read batch frames and only the requested
+  channels, skipping excluded raw thought/tool payload bytes without decoding
+  or retaining them; index mismatch/corruption falls back to the sequential
+  journal reader, which itself routes channels from the small canonical `op`
+  prefix and streams excluded events past in bounded chunks. Legacy full-state
+  mutation acknowledgements still hydrate and return the old payload-bearing
+  `RunState` shape; if that hydration fails, the acknowledgement is a storage
+  error rather than a false empty-payload projection. `GET /api/runs/:id` and
+  the legacy `/events` stream use the same strict rule: the initial response is
+  a storage error, or the stream closes with a server-side warning, instead of
+  emitting a real node as an empty payload.
+
+### Zori-owned execution environment
+
+Harness processes inherit zori's normal process environment, minus zori's
+control/auth credentials and plus connector/task `env` pairs. Zori also
+installs controlled defaults before those configured pairs (so an explicit
+connector/task value still wins per key):
+
+| variable | default | lifetime / tradeoff |
+|---|---|---|
+| `ZORI_OWNED_DIR` | `<run>/zori-owned` | root of disposable zori-owned execution state |
+| `TMPDIR`, `ZORI_TMPDIR` | `<run>/zori-owned/tmp/<task>/<attempt>` | fresh for every execution attempt (`r0`, `r1`, steer nonce); prevents a failed attempt's mutable temp files from contaminating the retry |
+| `TEMP`, `TMP` (Windows only) | same attempt-local directory | Windows toolchains generally do not honor POSIX `TMPDIR`; both conventional variables stay inside the same zori-owned boundary |
+| `ZORI_BUILD_DIR` | `<run>/zori-owned/build/<task>` | shared by the task's retries/steers for incremental build reuse |
+| `CARGO_TARGET_DIR` | `<run>/zori-owned/build/<task>/cargo-target` | shared by the task's attempts, avoiding a cold Rust build on every retry without sharing target state between independent tasks |
+
+`CARGO_HOME` is deliberately not redirected: registry/dependency caches keep
+their normal user-level reuse, while compile output no longer lands in the
+checkout's `target/` or in ambient `/tmp`. This is the explicit isolation
+tradeoff: temp state is attempt-local, Rust compile artifacts are task-local
+and reusable, and independent tasks do not contend over one target dir. A
+flow that deliberately wants another location can set `TMPDIR` or
+`CARGO_TARGET_DIR` in connector/task `env`; the value is then outside the
+zori-owned retention boundary by the operator's choice. Only variable names
+are recorded in `meta.json`, never values.
+
+`zori-owned/inventory/<task>/<attempt>.json` is the schema-1 inventory record
+for these allocations. Its `paths` object is relative to the run directory
+and authoritative; `absolute_paths_at_creation` is diagnostic only because a
+run tree can move. `env_defaults` names the variables for which zori-owned
+defaults were allocated; a deliberate connector/task override does not rewrite
+the inventory or bring the external location into that boundary. Machine-readable
+`ownership`, `disposable`, `user_source_allowed` and `retention` fields
+distinguish attempt temp state (`scope: "attempt"`, never reused) from
+reused task build caches (`scope: "task"`), with lifecycle hints such as
+`attempt-terminal` and `task-inactive`. `zori gc` uses those records as the
+only authorization for cache cleanup; it does not infer cache ownership by
+scanning arbitrary user worktrees. This layout is an
+ownership and inventory contract, **not an OS sandbox**: zori refuses
+pre-existing symlinked components when allocating these directories, but agent
+processes still run with their normal filesystem permissions.
+
+One deliberate compatibility limit remains: because the controlled temp root
+lives below the run directory, a long runs-root/run-id/task path can exceed
+the small `AF_UNIX` `sun_path` limit (108 bytes on Linux, 104 on macOS) when a
+tool creates a Unix socket directly inside `$TMPDIR`, even though ordinary
+file creation still works. Zori does not silently fall back to ambient `/tmp`:
+for a tool that needs Unix sockets in its temp directory, set a deliberately
+short `TMPDIR` in connector/task `env` and treat that location as
+operator-managed outside zori's retention boundary. On Windows, zori sets
+`TEMP` and `TMP` as well as `TMPDIR` because many native tools ignore the
+POSIX variable.
 
 ### Workspace modes
 
@@ -66,21 +178,51 @@ attempt's `before-reset/` directory before resetting. Steer resumes in the same
 worktree.
 
 Each worktree attempt records a binary-capable `changes.patch` relative to
-the pinned base, including untracked files Git does not ignore, an incremental
-`delta.patch` relative to the post-dependency tree, and `diffstat.json` with
-counts and post-image hunk ranges. The accepted cumulative result is saved as
-`result.patch` and `result.json`. Zori records it on the
-`zori/<run-id>/<task>` branch, whose name is saved in the task's artifact
-directory. Apply `result.patch` from the original repository with
-`git apply /path/to/result.patch`, merge the result branch, or restore
-selected paths from it with `git checkout <branch> -- <path>`.
+the pinned base, an incremental `delta.patch` relative to the post-dependency
+tree, and `diffstat.json` with counts and post-image hunk ranges. Capture
+includes tracked/index changes and — subject to the generated-artifact
+boundary below — working-tree untracked files that Git does not ignore. The
+accepted cumulative result is saved as `result.patch` and
+`result.json`. Zori records it on the `zori/<run-id>/<task>` branch, whose
+name is saved in the task's artifact directory. Apply `result.patch` from the
+original repository with `git apply /path/to/result.patch`, merge the result
+branch, or restore selected paths from it with
+`git checkout <branch> -- <path>`.
 
-Worktrees, branches and attempts are retained. When discarding a run, remove
-its run directory, then run `git worktree prune --expire now` in each
-affected repository and delete the run's branches tagged with the
-`zori/<run-id>/` prefix. The worktree directory's `README.md` records the
-cleanup commands. An external runs root keeps run artifacts outside the
-project checkout.
+Capture has an explicit generated-artifact boundary. Before zori performs its
+own implicit intent-to-add for capture, it skips working-tree-only files below
+these directory components at any depth: `target`, `node_modules`, `.venv`,
+`venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`,
+`.next`, `.nuxt`, `.turbo`, `.parcel-cache`, `.gradle`, `DerivedData`, `Pods`,
+`coverage` and `zori-owned`. The rules match exact components only: a file or
+directory such as `src/targets` is unaffected, and a plain file named
+`target` is not excluded merely because of its name. Ambiguous names such as
+`build`, `dist` and `out` are
+**not** excluded merely by name because they often contain meaningful source.
+When generated files are skipped, `diffstat.json` carries
+`capture_exclusions` with a count of collapsed skipped paths (a wholly
+untracked generated directory counts once rather than once per file inside),
+up to 32 example paths and the rules that matched. They are therefore visible
+rather than silently dropped, without making capture memory proportional to a
+large generated tree.
+
+The filter never rewrites tracked content or the user's index. Changes to a
+file already tracked by Git are captured even inside one of those directories,
+because tracking it is stronger evidence of intent than the directory name.
+Likewise an agent/operator can deliberately capture an otherwise untracked or
+ignored file by staging it (`git add`, or `git add -f` where an ignore rule
+applies) before the process exits. Without that explicit intent, Git-ignored
+untracked files remain outside patches: ignore rules often protect secrets and
+machine-local state, so zori does not bulk-force them into transferable patch
+artifacts. Meaningful unignored source files outside the narrow generated
+rules, including binary files, remain part of `changes.patch`/`delta.patch` as
+before.
+
+Worktrees, branches and attempts are retained until the operator explicitly
+reclaims them with [`zori gc`](#retention-and-garbage-collection). The command
+unregisters validated zori worktrees, deletes exact `zori/<run-id>/<task>`
+branches and removes terminal run directories as one audited operation. An
+external runs root keeps run artifacts outside the project checkout.
 
 The run state API exposes `nodes[<id>].metrics` with elapsed wall seconds,
 attempts, nudges, retries, ASK count, timeouts, the latest verdict, token usage
@@ -770,7 +912,7 @@ Every live `zori ui` run — and every completed run on disk — can be inspecte
 
 ### Operator commands
 
-`zori ui` writes `<runs_root>/.zori-control.json` (mode `0600`, cleaned up on graceful shutdown) so CLI commands discover the running console automatically. You can also point at a specific server with `--endpoint` / `ZORI_ENDPOINT` and `--token` / `ZORI_TOKEN` (or `ZORI_AUTH_TOKEN`). Read-only commands fall back to `<runs_root>/<id>/state.json` (or `manifest.json`) when no console is running.
+`zori ui` writes `<runs_root>/.zori-control.json` (mode `0600`, cleaned up on graceful shutdown) so CLI commands discover the running console automatically. You can also point at a specific server with `--endpoint` / `ZORI_ENDPOINT` and `--token` / `ZORI_TOKEN` (or `ZORI_AUTH_TOKEN`). Read-only commands fall back to `<runs_root>/<id>/state.json` (or `manifest.json`) when no console answers — the server is unreachable or it does not manage the run (404). Any other live-console response is authoritative: a storage/hydration failure (HTTP 500) surfaces as the command's error instead of being masked by a best-effort disk reread that could substitute stale or fabricated data. `runs list` stays on the bounded metadata; single-run/node inspection hydrates the referenced detail journals strictly, so offline `node output`, `node logs` and transcript inspection keep their full old shape, and a missing or corrupt journal fails the command instead of rendering an empty payload as success.
 
 ```bash
 zori runs [--json]                          # list live or on-disk runs
@@ -789,6 +931,76 @@ zori node rerun <run_id> <node> [--json]
 zori node answer <run_id> <node> "answer" [--question-id N] [--json]
 zori node add <run_id> --husky reviewer --after impl --prompt "Review changes" [--json]
 ```
+
+### Retention and garbage collection
+
+`zori gc` is an offline filesystem operation over `--runs-root` (or
+`ZORI_RUNS_ROOT`, default `zori-runs`). It does not mutate the control plane.
+The first/default mode is a dry run: it prints every candidate or protected
+object, estimated allocated bytes, the reason for the decision and, for a
+whole-run candidate, the contained zori worktrees/branches/caches that will
+disappear.
+
+`--json` emits the same inventory plus per-action apply results in a
+machine-readable report.
+
+```bash
+zori gc                                # inventory only; deletes nothing
+zori gc --json                         # machine-readable inventory
+zori gc --run <run-id>                 # exact run filter; unknown IDs are warnings
+zori gc --kind cache                   # repeatable: run-dir/worktree/branch/cache
+zori gc --min-age-secs 86400           # default is 7 days
+zori gc --apply --yes                  # destructive, explicit non-interactive apply
+```
+
+Deletion is deliberately conservative. A whole run is eligible only when it
+has coherent terminal evidence (`completed`, `failed` or `stopped`, with no
+nonterminal nodes, or equivalent complete manifest evidence), no process holds
+the per-run kernel ownership lock, the newest observed state/manifest/object
+activity is older than `--min-age-secs`, and recursive scanning completed
+without permission or I/O gaps. Malformed or mismatched metadata, missing
+terminal evidence, future timestamps, unreadable content, an unknown lock, or
+recent modification all fail closed. `zori run` holds that kernel lock for the
+process lifetime and `zori ui` holds it for every managed run. On Unix, apply
+also takes the lock for the destructive window, closing the race with a console
+starting after the dry-run. The non-Unix lock-file layout cannot always be held
+while its containing tree is removed, so that platform retains a small
+best-effort race. A live `.zori-control.json` is reported as additional
+context, not treated as a replacement for per-run locks. Because a console
+normally owns locks for its managed runs, stop that console (or otherwise
+unload those runs) before trying to reclaim them; `zori gc` deliberately does
+not ask the server to mutate or unload state on GC's behalf.
+
+Resource matching never leaves the zori-owned namespaces:
+
+- run directories are direct children of the selected runs root with readable
+  zori evidence; unrelated sibling directories are only counted as ignored and
+  are never deleted;
+- worktrees must be recorded by run/task provenance and must still be zori
+  worktrees whose branch matches the same run/task;
+- branches must be exact `zori/<run-id>/<task>` refs in the recorded
+  repositories, with recency taken from ref/reflog storage rather than commit
+  dates and unknown age treated as protective. User branches and other zori
+  runs' branches are never matched;
+- attempt temp/build caches are authorized only by valid schema-1
+  `zori-owned/inventory/<task>/<attempt>.json` records whose run-relative paths
+  stay under canonical `zori-owned/tmp` or `zori-owned/build` locations.
+
+Before any delete, zori revalidates terminal/lock/age evidence and refuses
+symlinked or missing path components rather than following them. When deletion
+candidates exist, `--apply` requires `--yes` in non-interactive use; on a
+terminal it instead requires the operator to type `delete`. Apply is
+best-effort across independent candidates: each action reports `deleted`,
+`protected` or `failed` in the final human/JSON summary, and a failed action
+makes the process exit nonzero. Cache cleanup intentionally leaves the
+inventory records and the rest of the run behind; whole-run cleanup removes
+them together.
+
+This is retention hygiene, not an OS sandbox or a data-loss-proof race-free
+filesystem protocol. Capture exclusions are only capture evidence and never
+authorize deletion by themselves. A deliberate connector/task override that
+moves `TMPDIR` or `CARGO_TARGET_DIR` outside `zori-owned` is outside this
+retention boundary and is not cleaned.
 
 ### Agent commands & scoped tokens
 

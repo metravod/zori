@@ -29,8 +29,8 @@ pub(super) async fn get_derby(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let m = lookup(&state, &id)?;
-    let snap = m.emitter.snapshot();
-    let Some(task_node) = snap.nodes.get(&node) else {
+    let compact = m.emitter.persistence_snapshot();
+    let Some(task_node) = compact.nodes.get(&node) else {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")));
     };
     let task = m.tracked.task(&node);
@@ -85,6 +85,14 @@ pub(super) async fn get_derby(
         return Ok(text_response(text));
     }
 
+    let mut scan_ids = task.depends_on.clone();
+    scan_ids.push(node.clone());
+    scan_ids.sort();
+    scan_ids.dedup();
+    let snap = m
+        .emitter
+        .try_snapshot_hydrating(scan_ids.iter().map(String::as_str))
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let tasks = arm_tasks(&m.tracked, &task);
     let report = crate::derby::build_report(
         &id,

@@ -33,8 +33,7 @@ use crate::artifacts;
 use crate::config::PermissionMode;
 use crate::connectors::CliUsage;
 use crate::state::{
-    Emitter, OperatorQuestion, Role, RunEvent, SessionRef, TaskStatus, ThoughtEntry, TokenUsage,
-    ToolCallNode, Turn,
+    Emitter, OperatorQuestion, Role, RunEvent, SessionRef, TaskStatus, TokenUsage, ToolCallNode,
 };
 use crate::watchdog::activity::{Activity, ObservedOutput, EXTENSION};
 
@@ -148,28 +147,20 @@ impl AcpStreamState {
                 let turn_idx = self.stream_turn_idx;
                 let bytes = self.bytes;
                 let lines = self.lines;
-                let assigned = emitter.mutate(|st| {
-                    let Some(n) = st.nodes.get_mut(node_id) else {
-                        return turn_idx;
-                    };
+                let assigned = match emitter.mutate_node_detail(node_id, |n| {
                     n.progress.bytes = bytes;
                     n.progress.lines = lines;
                     match turn_idx {
                         Some(idx) if idx < n.turns.len() => {
-                            n.turns[idx].text.push_str(text);
+                            n.append_turn_text(idx, text);
                             Some(idx)
                         }
-                        _ => {
-                            let idx = n.turns.len();
-                            n.turns.push(Turn {
-                                role: Role::Agent,
-                                text: text.to_owned(),
-                                ts: now_secs(),
-                            });
-                            Some(idx)
-                        }
+                        _ => Some(n.push_turn(Role::Agent, text.to_owned())),
                     }
-                });
+                }) {
+                    Ok(Some(idx)) => idx,
+                    _ => turn_idx,
+                };
                 self.stream_turn_idx = assigned;
 
                 if self.ask_enabled {
@@ -190,21 +181,13 @@ impl AcpStreamState {
                 self.bytes = self.bytes.saturating_add(text.len());
                 let append = self.in_thought;
                 let bytes = self.bytes;
-                emitter.mutate(|st| {
-                    let Some(n) = st.nodes.get_mut(node_id) else {
-                        return;
-                    };
+                let _ = emitter.mutate_node_detail(node_id, |n| {
                     n.progress.bytes = bytes;
-                    if append {
-                        if let Some(last) = n.thoughts.last_mut() {
-                            last.text.push_str(text);
-                            return;
-                        }
+                    if append && !n.thoughts.is_empty() {
+                        n.append_thought_text(text);
+                    } else {
+                        n.push_thought(text.to_owned());
                     }
-                    n.thoughts.push(ThoughtEntry {
-                        text: text.to_owned(),
-                        ts: now_secs(),
-                    });
                 });
                 self.in_thought = true;
             }
@@ -411,30 +394,22 @@ fn apply_tool_call(emitter: &Emitter, node_id: &str, tc: ToolCall) {
         tc.status.as_ref(),
         None,
     );
-    emitter.mutate(|st| {
-        let Some(n) = st.nodes.get_mut(node_id) else {
-            return;
-        };
+    let status = tc.status.map(|s| s.as_str().to_owned());
+    let _ = emitter.mutate_node_detail(node_id, |n| {
         n.progress.activity = activity;
-        if let Some(existing) = n.tool_calls.iter_mut().find(|c| c.id == tc.tool_call_id) {
-            if tc.title.is_some() {
-                existing.title = tc.title;
-            }
-            if tc.kind.is_some() {
-                existing.kind = tc.kind;
-            }
-            if let Some(s) = tc.status {
-                existing.status = Some(s.as_str().to_owned());
-            }
-            if !output.is_empty() {
-                existing.output.push_str(&output);
-            }
+        if let Some(index) = n
+            .tool_calls
+            .iter()
+            .position(|call| call.id == tc.tool_call_id)
+        {
+            n.patch_tool_call(index, tc.title, tc.kind, status, None);
+            n.append_tool_output(index, &output);
         } else {
-            n.tool_calls.push(ToolCallNode {
+            n.push_tool_call(ToolCallNode {
                 id: tc.tool_call_id,
                 title: tc.title,
                 kind: tc.kind,
-                status: tc.status.map(|s| s.as_str().to_owned()),
+                status,
                 exit_code: None,
                 output,
                 ts: now_secs(),
@@ -451,54 +426,31 @@ fn apply_tool_call_update(
 ) {
     let text_out = tcu.text_output();
     let exit_code = tcu.terminal_exit.as_ref().and_then(|e| e.exit_code);
-    emitter.mutate(|st| {
-        let Some(n) = st.nodes.get_mut(node_id) else {
-            return;
-        };
-        let node = match n.tool_calls.iter_mut().find(|c| c.id == tcu.tool_call_id) {
-            Some(existing) => existing,
-            None => {
-                n.tool_calls.push(ToolCallNode {
-                    id: tcu.tool_call_id.clone(),
-                    title: None,
-                    kind: None,
-                    status: None,
-                    exit_code: None,
-                    output: String::new(),
-                    ts: now_secs(),
-                });
-                n.tool_calls.last_mut().unwrap()
-            }
-        };
-        if tcu.title.is_some() {
-            node.title = tcu.title;
-        }
-        if tcu.kind.is_some() {
-            node.kind = tcu.kind;
-        }
-        if let Some(s) = &tcu.status {
-            node.status = Some(s.as_str().to_owned());
-        }
-        if exit_code.is_some() {
-            node.exit_code = exit_code;
-        }
+    let status_text = tcu.status.as_ref().map(|s| s.as_str().to_owned());
+    let _ = emitter.mutate_node_detail(node_id, |n| {
+        let index = n.ensure_tool_call(&tcu.tool_call_id);
+        n.patch_tool_call(index, tcu.title, tcu.kind, status_text, exit_code);
         if !text_out.is_empty() {
             if cumulative_output {
                 // OpenCode emits cumulative terminal-output snapshots: the
                 // newest non-empty payload replaces the prior snapshot rather
                 // than appending a duplicate of the bytes it already contains.
-                node.output = text_out.clone();
+                // `set_tool_output` still journals only the suffix when one
+                // cumulative snapshot strictly extends the previous one.
+                n.set_tool_output(index, text_out.clone());
             } else {
-                node.output.push_str(&text_out);
+                n.append_tool_output(index, &text_out);
             }
         }
-        n.progress.activity = format_last_tool(
-            node.title.as_deref(),
-            node.kind.as_deref(),
-            Some(&node.id),
+        let call = &n.tool_calls[index];
+        let activity = format_last_tool(
+            call.title.as_deref(),
+            call.kind.as_deref(),
+            Some(&call.id),
             tcu.status.as_ref(),
-            node.exit_code,
+            call.exit_code,
         );
+        n.progress.activity = activity;
     });
 }
 
@@ -839,7 +791,7 @@ where
         .map(permission_option_label)
         .collect();
 
-    let qid = emitter.mutate(|st| {
+    let qid = emitter.mutate_control(|st| {
         let n = st.nodes.get_mut(node_id)?;
         let id = n.questions.len() + 1;
         n.questions.push(OperatorQuestion {
@@ -870,12 +822,16 @@ where
         let notified = answers.notified();
         tokio::pin!(notified);
 
-        let existing = emitter.snapshot().nodes.get(node_id).and_then(|n| {
-            n.questions
-                .iter()
-                .find(|q| q.id == qid)
-                .and_then(|q| q.answer.clone())
-        });
+        let existing = emitter
+            .persistence_snapshot()
+            .nodes
+            .get(node_id)
+            .and_then(|n| {
+                n.questions
+                    .iter()
+                    .find(|q| q.id == qid)
+                    .and_then(|q| q.answer.clone())
+            });
         if let Some(ans) = existing {
             break ans;
         }
@@ -916,7 +872,7 @@ where
 }
 
 fn close_permission_question(emitter: &Emitter, node_id: &str, qid: usize, resume_running: bool) {
-    emitter.mutate(|st| {
+    emitter.mutate_control(|st| {
         if let Some(n) = st.nodes.get_mut(node_id) {
             if let Some(q) = n.questions.iter_mut().find(|q| q.id == qid) {
                 q.closed = true;
@@ -1154,7 +1110,7 @@ pub(super) async fn spawn_acp(
                         harness: spec.harness.clone(),
                         id: ns.session_id,
                     };
-                    emitter.mutate(|st| {
+                    emitter.mutate_control(|st| {
                         if let Some(n) = st.nodes.get_mut(node_id) {
                             n.session = Some(sess);
                         }
@@ -1298,7 +1254,7 @@ pub(super) async fn spawn_acp(
                             let note = format!("[watchdog] {reason}. Deadline extended by 10 minutes.");
                             emitter.emit(RunEvent::Notice(node_id, &note));
                             emitter.append_turn(node_id, Role::System, note);
-                            emitter.mutate(|st| {
+                            emitter.mutate_control(|st| {
                                 if let Some(n) = st.nodes.get_mut(node_id) {
                                     n.nudges.push(now_secs());
                                 }
@@ -1311,7 +1267,7 @@ pub(super) async fn spawn_acp(
                     _ = ticker.tick() => {
                         let secs = start.elapsed().as_secs();
                         emitter.emit(RunEvent::Progress(node_id, secs, stream_state.bytes));
-                        emitter.mutate(|st| {
+                        emitter.mutate_control(|st| {
                             if let Some(n) = st.nodes.get_mut(node_id) {
                                 n.progress.elapsed_secs = secs;
                             }
@@ -1319,7 +1275,7 @@ pub(super) async fn spawn_acp(
                     }
                     _ = live.tick() => {
                         let secs = start.elapsed().as_secs();
-                        emitter.mutate(|st| {
+                        emitter.mutate_control(|st| {
                             if let Some(n) = st.nodes.get_mut(node_id) {
                                 n.progress.elapsed_secs = secs;
                             }
@@ -1423,7 +1379,7 @@ pub(super) async fn spawn_acp(
     let _ = tokio::time::timeout(Duration::from_secs(3), &mut stderr_task).await;
     stderr_task.abort();
 
-    emitter.mutate(|st| {
+    emitter.mutate_control(|st| {
         if let Some(n) = st.nodes.get_mut(node_id) {
             n.progress.elapsed_secs = start.elapsed().as_secs();
             n.progress.bytes = stream_state.bytes;
@@ -1514,7 +1470,7 @@ pub(super) async fn spawn_acp(
         if let (Some(total), Some(sid)) = (persist_total, session_id.as_deref()) {
             let harness = spec.harness.clone();
             let sid = sid.to_owned();
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 st.acp_session_costs
                     .entry(harness)
                     .or_default()

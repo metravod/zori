@@ -43,10 +43,9 @@ pub(super) async fn list_runs(
                         chat_title: s.is_chat.then(|| {
                             s.nodes
                                 .get("chat")
-                                .and_then(|n| n.turns.first())
-                                .map(|t| {
-                                    t.text
-                                        .trim()
+                                .and_then(|n| n.first_turn_preview())
+                                .map(|text| {
+                                    text.trim()
                                         .chars()
                                         .take(48)
                                         .map(|c| if c.is_whitespace() { ' ' } else { c })
@@ -92,7 +91,10 @@ pub(super) async fn get_run(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
-    Ok(Json(m.emitter.snapshot()))
+    m.emitter
+        .try_snapshot()
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))
 }
 
 pub(super) async fn events(
@@ -103,7 +105,9 @@ pub(super) async fn events(
     let m = lookup(&state, &id)?;
     let emitter = m.emitter.clone();
     let rx = emitter.subscribe();
-    let current = emitter.snapshot();
+    let current = emitter
+        .try_snapshot()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let agent_digest = extensions
         .get::<crate::control::AgentTokenDigest>()
         .map(|digest| digest.0);
@@ -148,14 +152,30 @@ pub(super) async fn events(
                                     Err(_) => break,
                                 }
                             }
-                            let snap = emitter.snapshot();
+                            let snap = match emitter.try_snapshot() {
+                                Ok(snap) => snap,
+                                Err(error) => {
+                                    eprintln!(
+                                        "warning: closing legacy events stream for run '{id}': {error:#}"
+                                    );
+                                    break;
+                                }
+                            };
                             yield Ok(snap_event(&snap));
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             if !token_active() {
                                 break;
                             }
-                            let snap = emitter.snapshot();
+                            let snap = match emitter.try_snapshot() {
+                                Ok(snap) => snap,
+                                Err(error) => {
+                                    eprintln!(
+                                        "warning: closing legacy events stream for run '{id}': {error:#}"
+                                    );
+                                    break;
+                                }
+                            };
                             yield Ok(snap_event(&snap));
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -305,6 +325,140 @@ fn suffix_from(text: &str, offset: usize) -> Option<&str> {
     text.get(offset..)
 }
 
+#[derive(Clone)]
+struct LazyDetailVersions {
+    detail: serde_json::Value,
+    transcript: serde_json::Value,
+    output: serde_json::Value,
+    stderr: serde_json::Value,
+}
+
+struct NodeDetailHead<'a> {
+    harness: &'a str,
+    model: &'a Option<String>,
+    status: crate::state::TaskStatus,
+    session: &'a Option<crate::state::SessionRef>,
+    proposal: &'a Option<crate::state::FlowProposal>,
+    detail_epoch: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_node_details_response(
+    node: &str,
+    head: NodeDetailHead<'_>,
+    rev: u64,
+    instance: u64,
+    versions: LazyDetailVersions,
+    messages: Vec<crate::state::AgentMessage>,
+    query: &NodeDetailsQuery,
+    turns: &[crate::state::Turn],
+    output_text: &str,
+    stderr_text: &str,
+) -> serde_json::Value {
+    let output_offset = query.output.unwrap_or(0);
+    let stderr_offset = query.stderr.unwrap_or(0);
+    let client_turns = query.turns.unwrap_or(0);
+    let client_tail = query.tail.unwrap_or(0);
+    let epoch_matches = query.epoch.is_none_or(|epoch| epoch == head.detail_epoch);
+
+    // Omitting the epoch is the explicit full-read form used for the first
+    // lazy load. Cursors are only meaningful together with a known epoch.
+    let mut reset = query.epoch.is_none() || !epoch_matches;
+    let output_suffix = suffix_from(output_text, output_offset);
+    let stderr_suffix = suffix_from(stderr_text, stderr_offset);
+    if output_suffix.is_none() || stderr_suffix.is_none() {
+        reset = true;
+    }
+    if client_turns > turns.len() {
+        reset = true;
+    }
+    let tail_index = client_turns.checked_sub(1);
+    if let Some(idx) = tail_index {
+        // A stale cursor must degrade to a reset, never to a panic.
+        match turns.get(idx) {
+            Some(turn)
+                if client_tail <= turn.text.len()
+                    && suffix_from(&turn.text, client_tail).is_some() => {}
+            _ => reset = true,
+        }
+    }
+
+    let (turns_out, turns_from, tail_turn, output, output_from, stderr, stderr_from) = if reset {
+        (
+            turns.to_vec(),
+            0,
+            serde_json::Value::Null,
+            output_text.to_owned(),
+            0,
+            stderr_text.to_owned(),
+            0,
+        )
+    } else {
+        let tail_turn = tail_index.and_then(|idx| {
+            let turn = turns.get(idx)?;
+            let append = suffix_from(&turn.text, client_tail)?.to_owned();
+            (!append.is_empty()).then(|| {
+                serde_json::json!({
+                    "index": idx,
+                    "text_append": append,
+                    "len": turn.text.len(),
+                })
+            })
+        });
+        (
+            turns.get(client_turns..).unwrap_or_default().to_vec(),
+            client_turns,
+            tail_turn.unwrap_or(serde_json::Value::Null),
+            output_suffix.unwrap_or_default().to_owned(),
+            output_offset,
+            stderr_suffix.unwrap_or_default().to_owned(),
+            stderr_offset,
+        )
+    };
+    serde_json::json!({
+        "node": node,
+        "rev": rev,
+        "instance": instance,
+        "harness": head.harness,
+        "model": head.model,
+        "status": head.status,
+        "session": head.session,
+        "proposal": head.proposal,
+        "detail_epoch": head.detail_epoch,
+        "detail_version": versions.detail,
+        "transcript_version": versions.transcript,
+        "output_version": versions.output,
+        "stderr_version": versions.stderr,
+        "turn_count": turns.len(),
+        // Per-turn byte lengths let the client detect an ACP append to an
+        // earlier turn (after a human/watchdog entry), which the suffix
+        // protocol cannot express: only the client's last turn can grow.
+        "turn_lens": turns.iter().map(|t| t.text.len()).collect::<Vec<_>>(),
+        "output_len": output_text.len(),
+        "stderr_len": stderr_text.len(),
+        "reset": reset,
+        "turns_from": turns_from,
+        "turns": turns_out,
+        "tail_turn": tail_turn,
+        "output_from": output_from,
+        "output": output,
+        "stderr_from": stderr_from,
+        "stderr": stderr,
+        "messages": messages,
+    })
+}
+
+enum PreparedNodeDetails {
+    Inline(serde_json::Value),
+    Offloaded {
+        shell: Box<crate::state::TaskNode>,
+        run_dir: Option<PathBuf>,
+        rev: u64,
+        versions: LazyDetailVersions,
+        messages: Vec<crate::state::AgentMessage>,
+    },
+}
+
 /// Lazy detail for one selected node. The first response (zero cursors) is the
 /// full transcript/output for that node only; later responses carry suffixes
 /// after the client's byte cursors. A reset epoch or impossible cursor returns
@@ -315,71 +469,15 @@ pub(super) async fn node_details(
     Query(query): Query<NodeDetailsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let m = lookup(&state, &id)?;
-    let response = m.emitter.read(|st| {
+    let instance = m.emitter.stream_instance();
+    let prepared = m.emitter.read(|st| {
         let n = st.nodes.get(&node)?;
         let compact = crate::state::compact_node_json(st, n);
-        let output_offset = query.output.unwrap_or(0);
-        let stderr_offset = query.stderr.unwrap_or(0);
-        let client_turns = query.turns.unwrap_or(0);
-        let client_tail = query.tail.unwrap_or(0);
-        let epoch_matches = query.epoch.is_none_or(|epoch| epoch == n.detail_epoch);
-
-        // Omitting the epoch is the explicit full-read form used for the first
-        // lazy load. Cursors are only meaningful together with a known epoch.
-        let mut reset = query.epoch.is_none() || !epoch_matches;
-        let output_suffix = suffix_from(&n.output, output_offset);
-        let stderr_suffix = suffix_from(&n.stderr, stderr_offset);
-        if output_suffix.is_none() || stderr_suffix.is_none() {
-            reset = true;
-        }
-        if client_turns > n.turns.len() {
-            reset = true;
-        }
-        let tail_index = client_turns.checked_sub(1);
-        if let Some(idx) = tail_index {
-            // A stale cursor must degrade to a reset, never to a panic: the
-            // state lock is held here and a poisoned mutex takes the whole run
-            // offline. `client_turns > len` reaches this point because the
-            // reset flag above does not early-return.
-            match n.turns.get(idx) {
-                Some(turn)
-                    if client_tail <= turn.text.len()
-                        && suffix_from(&turn.text, client_tail).is_some() => {}
-                _ => reset = true,
-            }
-        }
-
-        let (turns, turns_from, tail_turn, output, output_from, stderr, stderr_from) = if reset {
-            (
-                n.turns.clone(),
-                0,
-                serde_json::Value::Null,
-                n.output.clone(),
-                0,
-                n.stderr.clone(),
-                0,
-            )
-        } else {
-            let tail_turn = tail_index.and_then(|idx| {
-                let turn = n.turns.get(idx)?;
-                let append = suffix_from(&turn.text, client_tail)?.to_owned();
-                (!append.is_empty()).then(|| {
-                    serde_json::json!({
-                        "index": idx,
-                        "text_append": append,
-                        "len": turn.text.len(),
-                    })
-                })
-            });
-            (
-                n.turns.get(client_turns..).unwrap_or_default().to_vec(),
-                client_turns,
-                tail_turn.unwrap_or(serde_json::Value::Null),
-                output_suffix.unwrap_or_default().to_owned(),
-                output_offset,
-                stderr_suffix.unwrap_or_default().to_owned(),
-                stderr_offset,
-            )
+        let versions = LazyDetailVersions {
+            detail: compact["detail_version"].clone(),
+            transcript: compact["transcript_version"].clone(),
+            output: compact["output_version"].clone(),
+            stderr: compact["stderr_version"].clone(),
         };
         let messages: Vec<_> = st
             .messages
@@ -387,41 +485,87 @@ pub(super) async fn node_details(
             .filter(|message| message.from == node || message.to == node)
             .cloned()
             .collect();
-        Some(serde_json::json!({
-            "node": node,
-            "rev": st.rev,
-            "instance": m.emitter.stream_instance(),
-            "harness": n.harness,
-            "model": n.model,
-            "status": n.status,
-            "session": n.session,
-            "proposal": n.proposal,
-            "detail_epoch": n.detail_epoch,
-            "detail_version": compact["detail_version"],
-            "transcript_version": compact["transcript_version"],
-            "output_version": compact["output_version"],
-            "stderr_version": compact["stderr_version"],
-            "turn_count": n.turns.len(),
-            // Per-turn byte lengths let the client detect an ACP append to an
-            // earlier turn (after a human/watchdog entry), which the suffix
-            // protocol cannot express: only the client's last turn can grow.
-            "turn_lens": n.turns.iter().map(|t| t.text.len()).collect::<Vec<_>>(),
-            "output_len": n.output.len(),
-            "stderr_len": n.stderr.len(),
-            "reset": reset,
-            "turns_from": turns_from,
-            "turns": turns,
-            "tail_turn": tail_turn,
-            "output_from": output_from,
-            "output": output,
-            "stderr_from": stderr_from,
-            "stderr": stderr,
-            "messages": messages,
-        }))
+        if crate::state::detail_is_offloaded(n) {
+            // The shell is compact by definition: payloads were evicted and the
+            // cloned metadata pins the journal byte boundary for this revision.
+            return Some(PreparedNodeDetails::Offloaded {
+                shell: Box::new(n.clone()),
+                run_dir: st.out_dir.clone(),
+                rev: st.rev,
+                versions,
+                messages,
+            });
+        }
+        let body = build_node_details_response(
+            &node,
+            NodeDetailHead {
+                harness: &n.harness,
+                model: &n.model,
+                status: n.status,
+                session: &n.session,
+                proposal: &n.proposal,
+                detail_epoch: n.detail_epoch,
+            },
+            st.rev,
+            instance,
+            versions,
+            messages,
+            &query,
+            &n.turns,
+            &n.output,
+            &n.stderr,
+        );
+        Some(PreparedNodeDetails::Inline(body))
     });
-    response
-        .map(Json)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))
+    let Some(prepared) = prepared else {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")));
+    };
+    let body = match prepared {
+        PreparedNodeDetails::Inline(body) => body,
+        PreparedNodeDetails::Offloaded {
+            shell,
+            run_dir,
+            rev,
+            versions,
+            messages,
+        } => {
+            let detail = if let Some(run_dir) = run_dir {
+                crate::state::read_detail_journal_channels(
+                    &run_dir,
+                    &shell,
+                    crate::state::DetailChannels::UI_DETAIL,
+                )
+                .map_err(|e| {
+                    ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("loading detail journal for '{node}': {e}"),
+                    )
+                })?
+            } else {
+                crate::state::NodeDetailSnapshot::default()
+            };
+            build_node_details_response(
+                &node,
+                NodeDetailHead {
+                    harness: &shell.harness,
+                    model: &shell.model,
+                    status: shell.status,
+                    session: &shell.session,
+                    proposal: &shell.proposal,
+                    detail_epoch: shell.detail_epoch,
+                },
+                rev,
+                instance,
+                versions,
+                messages,
+                &query,
+                &detail.turns,
+                &detail.output,
+                &detail.stderr,
+            )
+        }
+    };
+    Ok(Json(body))
 }
 
 pub(super) async fn transcript(
@@ -429,7 +573,10 @@ pub(super) async fn transcript(
     AxPath((id, node)): AxPath<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let m = lookup(&state, &id)?;
-    let snap = m.emitter.snapshot();
+    let snap = m
+        .emitter
+        .try_snapshot_hydrating([node.as_str()])
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let n = snap
         .nodes
         .get(&node)
@@ -446,22 +593,17 @@ pub(super) async fn transcript(
 /// Only the console that owns this run may recover or persist its snapshots.
 /// The kernel releases the lock even if that console is killed mid-attempt.
 pub(super) fn lock_run_directory(dir: &Path) -> anyhow::Result<std::fs::File> {
-    #[cfg(unix)]
-    let lock = std::fs::File::open(dir)?;
-    #[cfg(not(unix))]
-    let lock = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(".console.lock"))?;
-    lock.try_lock()
-        .with_context(|| format!("cannot take ownership of {}", dir.display()))?;
-    Ok(lock)
+    crate::artifacts::lock_run_directory(dir)
 }
 
 pub(super) async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::io::Result<()> {
-    let json = serde_json::to_vec_pretty(snap)?;
+    // `snap` is the authoritative in-memory representation. The on-disk
+    // representation deliberately projects journaled detail down to metadata;
+    // rewriting state.json then stays proportional to graph/control size even
+    // while ACP text streams. Unsynced legacy detail remains inline in this
+    // projection as the compatibility/correctness fallback.
+    let persisted = crate::state::projected_for_persist(snap);
+    let json = serde_json::to_vec_pretty(&persisted)?;
     // write-then-rename so a crash mid-write never truncates a
     // previously-good state.json.
     let tmp = path.with_extension("json.tmp");
@@ -495,7 +637,10 @@ pub(super) fn spawn_persister(
     drop(emitter);
     tokio::spawn(async move {
         let path = dir.join("state.json");
-        let snapshot = || state.lock().unwrap().clone();
+        let snapshot = || {
+            let mut state = state.lock().unwrap();
+            crate::state::clone_projected_for_persist(&mut state)
+        };
         let mut dirty = false;
         let mut flush_tick = tokio::time::interval(std::time::Duration::from_secs(1));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -623,6 +768,19 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
         snap.run_id,
         dir.display()
     );
+    // `out_dir` inside state.json is provenance, not authority: the console
+    // locked THIS directory and all journal IO for the loaded copy must stay
+    // underneath it. This is what makes a copied run dir independent from the
+    // original absolute path embedded in the old snapshot.
+    let opened_dir = crate::artifacts::absolute(dir);
+    snap.out_dir = Some(opened_dir.clone());
+    for local in ["flow.yml", "chat.yml"] {
+        let candidate = opened_dir.join(local);
+        if candidate.is_file() {
+            snap.flow_path = candidate;
+            break;
+        }
+    }
     let flow_text = tokio::fs::read_to_string(&snap.flow_path)
         .await
         .with_context(|| format!("flow file missing: {}", snap.flow_path.display()))?;
@@ -644,14 +802,31 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     for n in snap.nodes.values_mut() {
         if !n.status.is_terminal() {
             interrupted = true;
+            let hydration_failed = match crate::state::hydrate_node_detail(&opened_dir, n) {
+                Ok(_) => false,
+                Err(e) => {
+                    eprintln!(
+                        "warning: hydrating interrupted node '{}' during recovery: {e}",
+                        n.id
+                    );
+                    true
+                }
+            };
             n.status = TaskStatus::Stale;
             n.ask = None;
-            let reason = "interrupted by zori shutdown or restart; marked stale on reload";
-            n.replace_stderr(if n.stderr.is_empty() {
-                reason.to_owned()
-            } else {
-                format!("{reason}\n{}", n.stderr)
-            });
+            if !hydration_failed {
+                let reason = "interrupted by zori shutdown or restart; marked stale on reload";
+                n.replace_stderr(if n.stderr.is_empty() {
+                    reason.to_owned()
+                } else {
+                    format!("{reason}\n{}", n.stderr)
+                });
+                crate::state::mark_detail_unsynced(n);
+            }
+            // On a read error the compact metadata remains the last trustworthy
+            // link to the journal. Do not replace that link with an inline stub
+            // containing only this recovery sentence; a later retry can hydrate
+            // the original bytes once the journal is readable again.
             n.recovered_at = Some(recovered_at);
             n.finished_at = Some(recovered_at);
             for a in n.attempts.iter_mut().filter(|a| a.ended_at.is_none()) {
@@ -720,7 +895,13 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
 
     tracked.restore_transcript_chats(&mut snap);
     let emitter = Emitter::new(snap);
-    let id = emitter.snapshot().run_id.clone();
+    let id = emitter.read(|snap| snap.run_id.clone());
+    if emitter.detail_migration_dirty() {
+        let projected = emitter.persistence_snapshot();
+        if let Err(e) = write_state_snapshot(&dir.join("state.json"), &projected).await {
+            eprintln!("warning: persisting migrated run '{}': {e}", id);
+        }
+    }
     let persister = spawn_persister(emitter.clone(), dir.to_owned(), ownership);
     runs_guard(&state.runs).insert(
         id.clone(),

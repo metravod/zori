@@ -78,6 +78,7 @@ def main():
             "set_mode_echo",
             "eof_on_prompt",
             "fs_disabled",
+            "env_echo",
             "opencode",
             "opencode_reject_model",
             "opencode_reject_mode",
@@ -287,7 +288,19 @@ def main():
             })
 
         elif method == "session/prompt":
-            if args.mode == "full":
+            if args.mode == "env_echo":
+                reply_text = "tmp={} cargo={} owned={}".format(
+                    os.environ.get("TMPDIR", ""),
+                    os.environ.get("CARGO_TARGET_DIR", ""),
+                    os.environ.get("ZORI_OWNED_DIR", ""),
+                )
+                session_update(sid, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply_text},
+                })
+                reply_result(req_id, ev["prompt.result end_turn usage (P1 ok)"])
+
+            elif args.mode == "full":
                 send(ev["agent_thought_chunk"])
                 session_update(sid, {
                     "sessionUpdate": "plan",

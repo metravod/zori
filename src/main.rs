@@ -312,6 +312,33 @@ enum Command {
         #[arg(long = "run")]
         run_id: Option<String>,
     },
+    /// Inventory zori run retention and safely reclaim old run dirs, worktrees,
+    /// zori branches and zori-owned caches. Dry-run is the default.
+    Gc {
+        /// Runs directory to inspect (defaults to ZORI_RUNS_ROOT or `zori-runs`).
+        #[arg(long)]
+        runs_root: Option<PathBuf>,
+        /// Emit machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Actually delete the candidates shown by the dry-run inventory.
+        #[arg(long)]
+        apply: bool,
+        /// Confirm deletion non-interactively. Without this flag --apply asks
+        /// for interactive confirmation when candidates exist and refuses to
+        /// delete on a pipe.
+        #[arg(long)]
+        yes: bool,
+        /// Minimum age in seconds since the newest observed run/object activity.
+        #[arg(long, default_value_t = zori::gc::DEFAULT_MIN_AGE_SECS)]
+        min_age_secs: u64,
+        /// Resource family to evaluate (repeatable). Default: all families.
+        #[arg(long = "kind", value_enum)]
+        kinds: Vec<zori::gc::GcKind>,
+        /// Restrict inventory/deletion to these run IDs (repeatable).
+        #[arg(long = "run")]
+        run_ids: Vec<String>,
+    },
     /// List inter-agent messages in the current run (uses ZORI_RUN_ID / ZORI_NODE_ID).
     Messages {
         #[command(flatten)]
@@ -1078,6 +1105,60 @@ async fn real() -> Result<()> {
             let opts: RuntimeOpts = conn.into();
             cli_runtime::cmd_message(&opts, &to, &text, run_id.as_deref())
         }
+        Command::Gc {
+            runs_root,
+            json,
+            apply,
+            yes,
+            min_age_secs,
+            kinds,
+            run_ids,
+        } => {
+            let runs_root = runs_root.unwrap_or_else(zori::artifacts::runs_root);
+            let kinds = if kinds.is_empty() {
+                zori::gc::GcKind::all()
+            } else {
+                kinds.into_iter().collect()
+            };
+            let options = zori::gc::GcOptions {
+                runs_root,
+                min_age_secs,
+                kinds,
+                run_ids,
+                now: None,
+            };
+            let mut report = zori::gc::collect(&options)?;
+            if apply && !yes && report.totals.candidates > 0 {
+                if !io::stdin().is_terminal() {
+                    anyhow::bail!(
+                        "--apply requires --yes when stdin is not interactive; re-run the dry-run, inspect it, then pass --yes"
+                    );
+                }
+                eprint!(
+                    "About to permanently delete {} object(s), estimated {}. Type 'delete' to continue: ",
+                    report.totals.candidates,
+                    zori::gc::format_bytes(report.totals.candidate_bytes)
+                );
+                io::stderr().flush().ok();
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if answer.trim() != "delete" {
+                    anyhow::bail!("apply confirmation refused; nothing was deleted");
+                }
+            }
+            if apply {
+                zori::gc::apply(&mut report);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                zori::gc::print_human(&report);
+            }
+            if apply && report.totals.failed > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Command::Messages {
             conn,
             unread,
@@ -1110,6 +1191,11 @@ async fn run_in_terminal(
     let (out_dir, run_id) =
         zori::artifacts::reserve_run_dir(&zori::artifacts::runs_root(), &wanted)
             .with_context(|| format!("reserving run dir for '{wanted}'"))?;
+    // Hold the same cross-process ownership lock used by the console. GC uses
+    // it as authoritative active-run evidence; without it a long-running
+    // terminal `zori run` would be indistinguishable from an old crashed one.
+    let _run_ownership = zori::artifacts::lock_run_directory(&out_dir)
+        .with_context(|| format!("taking ownership of run dir {}", out_dir.display()))?;
     let tasks = flow
         .tasks
         .iter()
@@ -1188,7 +1274,7 @@ async fn run_in_terminal(
         }
     }
 
-    let state = emitter.snapshot();
+    let state = emitter.persistence_snapshot();
     let (mut done, mut failed, mut skipped, mut degraded) = (0, 0, 0, 0);
     for node in state.nodes.values() {
         match node.status {
@@ -1220,7 +1306,7 @@ async fn answer_questions(tracked: &runner::TrackedRun, emitter: &Emitter) -> Re
     let mut updates = emitter.subscribe();
     let requests = start_terminal_reader()?;
     loop {
-        let snapshot = emitter.snapshot();
+        let snapshot = emitter.persistence_snapshot();
         let Some((id, question)) = snapshot.nodes.iter().find_map(|(id, node)| {
             node.status
                 .accepts_answers()
@@ -1266,7 +1352,7 @@ async fn answer_questions(tracked: &runner::TrackedRun, emitter: &Emitter) -> Re
                     break;
                 }
                 _ = updates.recv() => {
-                    let current = emitter.snapshot();
+                    let current = emitter.persistence_snapshot();
                     let node = &current.nodes[id];
                     let still_open = node.status.accepts_answers()
                         && node.questions.iter().any(|q| q.id == question.id && !q.closed && q.answer.is_none());

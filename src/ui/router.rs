@@ -380,11 +380,17 @@ pub(super) async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
     let now = epoch_secs();
     for (emitter, _) in &runs {
         super::control::cancel_pending_actions(emitter, "run interrupted by shutdown");
-        emitter.mutate_if_changed(|st| {
-            let mut changed = false;
-            for n in st.nodes.values_mut() {
+        let interrupted: Vec<String> = emitter.read(|st| {
+            st.nodes
+                .values()
+                .filter(|n| !n.status.is_terminal())
+                .map(|n| n.id.clone())
+                .collect()
+        });
+        for id in interrupted {
+            let changed = emitter.mutate_node_detail_if_changed(&id, |n| {
                 if n.status.is_terminal() {
-                    continue;
+                    return false;
                 }
                 n.status = TaskStatus::Stopped;
                 n.ask = None;
@@ -393,10 +399,12 @@ pub(super) async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
                 }
                 n.replace_stderr(format!("interrupted by zori shutdown\n{}", n.stderr));
                 n.finished_at = Some(now);
-                changed = true;
+                true
+            });
+            if let Err(e) = changed {
+                eprintln!("warning: settling node '{id}' during shutdown: {e}");
             }
-            changed
-        });
+        }
     }
     futures_util::future::join_all(runs.into_iter().map(|(emitter, persister)| async move {
         if !tokio::time::timeout(std::time::Duration::from_secs(3), persister.flush())

@@ -43,7 +43,7 @@ pub(super) async fn run_proposal(
     // Read the proposal the operator is acting on and verify it is still the
     // one they saw. A newer block would carry a different hash and be refused,
     // so what runs is exactly what was approved.
-    let snap = emitter.snapshot();
+    let snap = emitter.persistence_snapshot();
     if !snap.is_chat {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -206,7 +206,7 @@ pub(super) fn place_proposal_transition(
     hash: &str,
 ) -> PlaceProposalOutcome {
     emitter
-        .mutate_if_changed_result(|st| {
+        .mutate_control_if_changed_result(|st| {
             let Some(n) = st.nodes.get_mut(node) else {
                 return (PlaceProposalOutcome::Missing, false);
             };
@@ -261,7 +261,7 @@ pub(super) async fn reject_proposal(
     let node = req.node;
     let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let changed2 = changed.clone();
-    emitter.mutate(move |st| {
+    emitter.mutate_control(move |st| {
         if let Some(n) = st.nodes.get_mut(&node) {
             if let Some(p) = n.proposal.as_mut() {
                 if p.status == crate::state::ProposalStatus::Proposed {
@@ -315,7 +315,7 @@ fn claim_proposal(emitter: &Emitter, node: &str, hash: &str) -> bool {
     let won2 = won.clone();
     let node = node.to_string();
     let hash = hash.to_string();
-    emitter.mutate(move |st| {
+    emitter.mutate_control(move |st| {
         if let Some(n) = st.nodes.get_mut(&node) {
             if let Some(p) = n.proposal.as_mut() {
                 if p.status == crate::state::ProposalStatus::Proposed && p.hash == hash {
@@ -334,7 +334,7 @@ fn claim_proposal(emitter: &Emitter, node: &str, hash: &str) -> bool {
 fn record_launch(emitter: &Emitter, node: &str, run_id: &str) {
     let node = node.to_string();
     let run_id = run_id.to_string();
-    emitter.mutate(move |st| {
+    emitter.mutate_control(move |st| {
         if let Some(n) = st.nodes.get_mut(&node) {
             if let Some(p) = n.proposal.as_mut() {
                 p.run_id = Some(run_id.clone());
@@ -351,7 +351,7 @@ fn record_launch(emitter: &Emitter, node: &str, run_id: &str) {
 fn revert_proposal(emitter: &Emitter, node: &str, hash: &str, _reason: &str) {
     let node = node.to_string();
     let hash = hash.to_string();
-    emitter.mutate(move |st| {
+    emitter.mutate_control(move |st| {
         if let Some(n) = st.nodes.get_mut(&node) {
             if let Some(p) = n.proposal.as_mut() {
                 if p.status == crate::state::ProposalStatus::Launched

@@ -101,10 +101,12 @@ pub(crate) struct NodeHandoff {
 }
 
 impl NodeHandoff {
-    pub(crate) fn capture(emitter: &Emitter, id: &str) -> Option<Self> {
-        let snap = emitter.snapshot();
-        let node = snap.nodes.get(id)?;
-        Some(Self {
+    pub(crate) fn capture(emitter: &Emitter, id: &str) -> Result<Option<Self>> {
+        let snap = emitter.try_snapshot_hydrating([id])?;
+        let Some(node) = snap.nodes.get(id) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             status: node.status,
             harness: node.harness.clone(),
             model: node.model.clone(),
@@ -112,7 +114,7 @@ impl NodeHandoff {
             stderr: node.stderr.clone(),
             session: node.session.clone(),
             turns: node.turns.clone(),
-        })
+        }))
     }
 }
 
@@ -252,7 +254,7 @@ fn stale_descendants(state: &mut crate::state::RunState, id: &str, include_skipp
 }
 
 pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Result<(), String> {
-    emitter.mutate(|st| {
+    emitter.mutate_control(|st| {
         let n = st.nodes.get(id).ok_or_else(|| format!("no node '{id}'"))?;
         let eligible = match action {
             NodeAction::Steer => matches!(
@@ -302,6 +304,25 @@ pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Res
                 "the run is still working downstream of '{id}': {} — wait for the flow to settle",
                 busy.join(", ")
             ));
+        }
+        // Only once admission has passed every cheap control check, materialize
+        // the terminal payload this rerun/steer is about to continue. If the
+        // journal is unreadable the claim fails before Queued is published:
+        // steering must never proceed while its human turn would have nowhere
+        // truthful to be journaled.
+        if st
+            .nodes
+            .get(id)
+            .is_some_and(crate::state::detail_is_offloaded)
+        {
+            let run_dir = st
+                .out_dir
+                .clone()
+                .ok_or_else(|| format!("run directory for '{id}' is not recorded"))?;
+            let node = st.nodes.get_mut(id).expect("existence checked");
+            crate::state::hydrate_node_detail(&run_dir, node).map_err(|e| {
+                format!("cannot safely resume '{id}' before reading its detail journal: {e}")
+            })?;
         }
         let node = st.nodes.get_mut(id).expect("claimed node");
         if action == NodeAction::Rerun {
@@ -467,7 +488,7 @@ impl TrackedRun {
     /// Check and deliver an operator stop in the same transaction as claims.
     pub(crate) fn request_node_stop(&self, emitter: &Emitter, id: &str) -> Result<()> {
         let _admission = self.admission.lock().expect("admission lock");
-        let state = emitter.snapshot();
+        let state = emitter.persistence_snapshot();
         let node = state
             .nodes
             .get(id)
@@ -590,7 +611,9 @@ impl TrackedRun {
         } else {
             "isolated task directory"
         };
-        let snap = emitter.snapshot();
+        // Team context is graph/status/message metadata plus task specs; it
+        // never renders node payloads, so it must not hydrate neighbour journals.
+        let snap = emitter.persistence_snapshot();
         let effective_flow = crate::team::with_runtime_inputs(&self.effective_flow(), &self.inputs);
         let team_md = crate::team::build_team_context_with_control(
             &snap,
@@ -607,6 +630,14 @@ impl TrackedRun {
         }
     }
 
+    fn detail_scan_ids(task: &Task) -> Vec<String> {
+        let mut ids = task.depends_on.clone();
+        ids.push(task.id.clone());
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     /// The outputs map used to render a node's `in`/`out`: completed nodes give
     /// their stdout; a missing best-effort output resolves to a placeholder.
     /// Other unmet references are render errors.
@@ -616,9 +647,14 @@ impl TrackedRun {
         outputs_for(&snap, snap.nodes.keys().map(String::as_str))
     }
 
-    fn dependency_outputs(&self, emitter: &Emitter, id: &str) -> HashMap<String, String> {
-        let snap = emitter.snapshot();
-        outputs_for(&snap, upstream_ids(&snap, id))
+    fn dependency_outputs(&self, emitter: &Emitter, id: &str) -> Result<HashMap<String, String>> {
+        let graph = emitter.persistence_snapshot();
+        let upstream: Vec<String> = upstream_ids(&graph, id)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let snap = emitter.try_snapshot_hydrating(upstream.iter().map(String::as_str))?;
+        Ok(outputs_for(&snap, upstream.iter().map(String::as_str)))
     }
 
     #[cfg(test)]
@@ -666,7 +702,7 @@ impl TrackedRun {
             stop.as_mut().enable();
             let ready = {
                 let _admission = self.admission.lock().expect("admission lock");
-                let snap = emitter.snapshot();
+                let snap = emitter.persistence_snapshot();
                 let Some(n) = snap.nodes.get(id) else { return };
                 if n.status != TaskStatus::Pending {
                     return;
@@ -709,7 +745,15 @@ impl TrackedRun {
                     );
                     self.finish_node(emitter, &claim, TaskStatus::Skipped, None, false);
                 } else {
-                    let mode = self.initial_mode_for_task(emitter, &task);
+                    let mode = match self.initial_mode_for_task(emitter, &task) {
+                        Ok(mode) => mode,
+                        Err(e) => {
+                            let reason = format!("loading upstream detail: {e:#}");
+                            self.record_no_execution(emitter, &task, TaskStatus::Failed, &reason);
+                            self.finish_node(emitter, &claim, TaskStatus::Failed, Some(&e), false);
+                            return;
+                        }
+                    };
                     let _ = self.drive(emitter, claim, task, mode, false).await;
                 }
                 return;
@@ -741,7 +785,17 @@ impl TrackedRun {
             let Some(entry) = manifest.tasks.get(&node.id) else {
                 continue;
             };
-            let digest = artifacts::sha256_hex(node.output.as_bytes());
+            let digest =
+                match crate::state::detail_output_sha256_for_recovery(self.art.dirs.root(), node) {
+                    Ok(digest) => digest,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: reading transcript-chat output for '{}': {e}",
+                            node.id
+                        );
+                        continue;
+                    }
+                };
             let mut matches = entry.attempts.iter().filter(|(_, a)| {
                 a.status == "done" && a.out.as_ref().is_some_and(|o| o.sha256 == digest)
             });
@@ -826,7 +880,7 @@ impl TrackedRun {
         emitter: &Emitter,
         id: &str,
     ) -> Result<(NodeClaim, NodeHandoff)> {
-        let prior = NodeHandoff::capture(emitter, id).ok_or_else(|| anyhow!("no node '{id}'"))?;
+        let prior = NodeHandoff::capture(emitter, id)?.ok_or_else(|| anyhow!("no node '{id}'"))?;
         let claim = self.claim_manual_locked(emitter, id, NodeAction::Rerun)?;
         Ok((claim, prior))
     }
@@ -856,7 +910,7 @@ impl TrackedRun {
         context: &str,
     ) -> Result<()> {
         let task = self.task(&claim.id).expect("claimed task");
-        let session = emitter.snapshot().nodes[&claim.id]
+        let session = emitter.persistence_snapshot().nodes[&claim.id]
             .session
             .clone()
             .expect("steer admitted with a session");
@@ -880,7 +934,13 @@ impl TrackedRun {
 
     pub(crate) async fn rerun_claimed(&self, emitter: &Emitter, claim: NodeClaim) -> Result<()> {
         let task = self.task(&claim.id).expect("claimed task");
-        let mode = self.initial_mode_for_task(emitter, &task);
+        let mode = match self.initial_mode_for_task(emitter, &task) {
+            Ok(mode) => mode,
+            Err(e) => {
+                self.finish_node(emitter, &claim, TaskStatus::Failed, Some(&e), false);
+                return Err(e);
+            }
+        };
         self.drive(emitter, claim, task, mode, true).await
     }
 
@@ -898,7 +958,7 @@ impl TrackedRun {
         let task = self.task(&claim.id).expect("claimed task");
         let context = self.handoff_context(&task, &prior);
         let mode = ExecMode::Handoff {
-            outputs: self.dependency_outputs(emitter, &task.id),
+            outputs: self.dependency_outputs(emitter, &task.id)?,
             operator_context: Some(context),
         };
         self.drive(emitter, claim, task, mode, true).await
@@ -1000,29 +1060,34 @@ impl TrackedRun {
 
     /// A from-scratch brief: only the task's own upstream outputs, plus any
     /// operator context a watchdog fresh retry carries (manual runs send none).
-    fn first_run(&self, emitter: &Emitter, id: &str, operator_context: Option<String>) -> ExecMode {
-        ExecMode::FirstRun {
-            outputs: self.dependency_outputs(emitter, id),
+    fn first_run(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        operator_context: Option<String>,
+    ) -> Result<ExecMode> {
+        Ok(ExecMode::FirstRun {
+            outputs: self.dependency_outputs(emitter, id)?,
             operator_context,
-        }
+        })
     }
 
     /// Choose the first execution mode for a fresh node. A `continues` edge
     /// resumes the previous iteration's session when the harness is unchanged
     /// and the handle is resumable; otherwise zori starts a self-contained
     /// fresh session with the continuation brief.
-    pub(super) fn initial_mode_for_task(&self, emitter: &Emitter, task: &Task) -> ExecMode {
+    pub(super) fn initial_mode_for_task(&self, emitter: &Emitter, task: &Task) -> Result<ExecMode> {
         if let Some(previous) = task.continues.as_deref() {
-            let snap = emitter.snapshot();
+            let snap = emitter.persistence_snapshot();
             if let Some(prev_node) = snap.nodes.get(previous) {
                 if prev_node.harness == task.harness && resumable(&prev_node.session) {
                     if let Some(session) = prev_node.session.clone() {
-                        return ExecMode::Continue {
+                        return Ok(ExecMode::Continue {
                             source_node: previous.to_string(),
                             session,
-                            outputs: self.dependency_outputs(emitter, &task.id),
+                            outputs: self.dependency_outputs(emitter, &task.id)?,
                             operator_context: None,
-                        };
+                        });
                     }
                 }
             }
@@ -1035,7 +1100,7 @@ impl TrackedRun {
                 session: SessionRef::Opaque {
                     detail: "continuation source is not resumable".into(),
                 },
-                outputs: self.dependency_outputs(emitter, &task.id),
+                outputs: self.dependency_outputs(emitter, &task.id)?,
                 operator_context: None,
             };
             return self.continue_fallback_mode(emitter, task, &placeholder);
@@ -1073,7 +1138,7 @@ impl TrackedRun {
         emitter: &Emitter,
         task: &Task,
         mode: &ExecMode,
-    ) -> ExecMode {
+    ) -> Result<ExecMode> {
         let ExecMode::Continue {
             source_node,
             operator_context,
@@ -1082,7 +1147,7 @@ impl TrackedRun {
         else {
             return self.first_run(emitter, &task.id, None);
         };
-        let snap = emitter.snapshot();
+        let snap = emitter.try_snapshot_hydrating([source_node.as_str()])?;
         let mut context = String::new();
         if let Some(source_task) = self.task(source_node) {
             context.push_str("# Original task from the first iteration\n");
@@ -1098,10 +1163,10 @@ impl TrackedRun {
             context.push_str(extra);
             context.push('\n');
         }
-        ExecMode::FirstRun {
-            outputs: self.dependency_outputs(emitter, &task.id),
+        Ok(ExecMode::FirstRun {
+            outputs: self.dependency_outputs(emitter, &task.id)?,
             operator_context: Some(context),
-        }
+        })
     }
 
     /// Drop the previous session and results for a from-scratch attempt.
@@ -1118,19 +1183,11 @@ impl TrackedRun {
     fn reset_node(&self, emitter: &Emitter, id: &str) {
         let view = self.task(id).and_then(|t| t.view);
         let transcript_reset = matches!(view.as_deref(), Some("compare") | Some("derby"));
-        emitter.mutate(|st| {
-            let n = st.nodes.get_mut(id).expect("claimed node");
+        let _ = emitter.mutate_node_detail(id, |n| {
             n.session = None;
             n.compare = None;
             n.derby = None;
-            n.detail_epoch = n.detail_epoch.saturating_add(1);
-            if transcript_reset {
-                n.turns.clear();
-            }
-            n.output.clear();
-            n.stderr.clear();
-            n.thoughts.clear();
-            n.tool_calls.clear();
+            n.clear_details(transcript_reset);
             n.exit_code = None;
             n.progress = Default::default();
         });
@@ -1143,7 +1200,7 @@ impl TrackedRun {
     }
 
     pub(crate) async fn rerun_stale_at_epoch(&self, emitter: &Emitter, epoch: u64) {
-        let initial = emitter.snapshot();
+        let initial = emitter.persistence_snapshot();
         let mut pending = std::collections::BTreeSet::new();
         for (id, n) in &initial.nodes {
             if n.status == TaskStatus::Stale {
@@ -1164,7 +1221,7 @@ impl TrackedRun {
                         pending.clear();
                         break;
                     }
-                    let snap = emitter.snapshot();
+                    let snap = emitter.persistence_snapshot();
                     if snap.nodes.get(&id).is_some_and(|n| {
                         n.depends_on.iter().any(|dep| {
                             pending.contains(dep)
@@ -1184,11 +1241,9 @@ impl TrackedRun {
                         continue;
                     }
                     if let Err(e) = claim_node(emitter, &id, NodeAction::Rerun) {
-                        emitter.mutate(|st| {
-                            st.nodes
-                                .get_mut(&id)
-                                .expect("stale node")
-                                .replace_stderr(format!("rerun-stale held back: {e}"));
+                        let message = format!("rerun-stale held back: {e}");
+                        let _ = emitter.mutate_node_detail(&id, |node| {
+                            node.replace_stderr(message);
                         });
                         continue;
                     }
@@ -1211,7 +1266,7 @@ impl TrackedRun {
     }
 
     pub(super) fn mark_downstream_stale(&self, emitter: &Emitter, id: &str) {
-        emitter.mutate(|st| stale_descendants(st, id, true));
+        emitter.mutate_control(|st| stale_descendants(st, id, true));
     }
 
     /// Own the claim through error recovery and publish the terminal state
@@ -1251,7 +1306,7 @@ impl TrackedRun {
         .context("task driver died")?
     }
 
-    fn finish_node(
+    pub(super) fn finish_node(
         &self,
         emitter: &Emitter,
         claim: &NodeClaim,
@@ -1262,65 +1317,98 @@ impl TrackedRun {
         let detail = {
             let _admission = self.admission.lock().expect("admission lock");
             self.disarm(&claim.id);
-            emitter.mutate(|st| {
-                let n = st.nodes.get_mut(&claim.id).expect("claimed node");
-                n.status = status;
-                n.ask = None;
-                for q in &mut n.questions {
-                    q.closed = true;
-                }
-                if let Some(error) = error {
-                    let workspace_fallback = n
-                        .metrics
-                        .as_ref()
-                        .and_then(|metrics| metrics.workspace_fallback.clone());
-                    crate::state::TaskNode::replace_detail_text(
-                        &mut n.stderr,
-                        paths::workspace_stderr(
+            let mutation = emitter.mutate_node_detail_with_state(
+                &claim.id,
+                |n| {
+                    n.status = status;
+                    n.ask = None;
+                    for q in &mut n.questions {
+                        q.closed = true;
+                    }
+                    if let Some(error) = error {
+                        let workspace_fallback = n
+                            .metrics
+                            .as_ref()
+                            .and_then(|metrics| metrics.workspace_fallback.clone());
+                        n.replace_stderr(paths::workspace_stderr(
                             format!("driver error: {error:#}"),
                             workspace_fallback.as_deref(),
-                        ),
-                        &mut n.detail_epoch,
-                    );
-                    let metrics = n.metrics_mut();
-                    metrics.verdict = Some(workspace_error_verdict(error).into());
-                } else if status == TaskStatus::Stopped {
-                    // Name the real cause — an operator stop or a supervisor
-                    // shutdown — and keep whatever the child already printed.
-                    let reason = self.stop_reason();
-                    if n.stderr.is_empty() {
-                        n.replace_stderr(reason.into());
-                    } else if !n.stderr.starts_with(reason) {
-                        n.replace_stderr(format!("{reason}\n{}", n.stderr));
+                        ));
+                        let metrics = n.metrics_mut();
+                        metrics.verdict = Some(workspace_error_verdict(error).into());
+                    } else if status == TaskStatus::Stopped {
+                        // Name the real cause — an operator stop or a supervisor
+                        // shutdown — and keep whatever the child already printed.
+                        let reason = self.stop_reason();
+                        if n.stderr.is_empty() {
+                            n.replace_stderr(reason);
+                        } else if !n.stderr.starts_with(reason) {
+                            n.replace_stderr(format!("{reason}\n{}", n.stderr));
+                        }
                     }
+                    match status {
+                        TaskStatus::Skipped => "(a dependency did not complete)".into(),
+                        TaskStatus::Failed | TaskStatus::Stopped => first_line(&n.stderr),
+                        _ => first_line(&n.output),
+                    }
+                },
+                |st| {
+                    if refresh {
+                        stale_descendants(st, &claim.id, status == TaskStatus::Done);
+                    }
+                },
+            );
+            match mutation {
+                Ok(Some(detail)) => detail,
+                Ok(None) => panic!("claimed node missing during finish"),
+                Err(e) => {
+                    // Control recovery must not remain active merely because a
+                    // terminal detail journal is temporarily unreadable. Settle
+                    // scheduling metadata without inventing replacement detail;
+                    // the original journal reference stays intact for retry.
+                    eprintln!(
+                        "warning: finishing '{}' without detail mutation: {e}",
+                        claim.id
+                    );
+                    emitter.mutate_control(|st| {
+                        if let Some(n) = st.nodes.get_mut(&claim.id) {
+                            n.status = status;
+                            n.ask = None;
+                            for q in &mut n.questions {
+                                q.closed = true;
+                            }
+                        }
+                        if refresh {
+                            stale_descendants(st, &claim.id, status == TaskStatus::Done);
+                        }
+                    });
+                    format!("detail journal unavailable: {e}")
                 }
-                let detail = match status {
-                    TaskStatus::Skipped => "(a dependency did not complete)".into(),
-                    TaskStatus::Failed | TaskStatus::Stopped => first_line(&n.stderr),
-                    _ => first_line(&n.output),
-                };
-                if refresh {
-                    stale_descendants(st, &claim.id, status == TaskStatus::Done);
-                }
-                detail
-            })
+            }
         };
         if status == TaskStatus::Done {
             if let Some(task) = self
                 .task(&claim.id)
                 .filter(|t| t.view.as_deref() == Some("derby"))
             {
-                let snap = emitter.snapshot();
-                crate::derby::build_report(
-                    &snap.run_id,
-                    &task.id,
-                    &task,
-                    &self.flow,
-                    &snap,
-                    self.art.dirs.root(),
-                    &self.derby_arm_tasks(&task),
-                    now_secs(),
-                );
+                let scan_ids = Self::detail_scan_ids(&task);
+                match emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str)) {
+                    Ok(snap) => {
+                        crate::derby::build_report(
+                            &snap.run_id,
+                            &task.id,
+                            &task,
+                            &self.flow,
+                            &snap,
+                            self.art.dirs.root(),
+                            &self.derby_arm_tasks(&task),
+                            now_secs(),
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("warning: skipping derby report for '{}': {e:#}", task.id);
+                    }
+                }
             }
         }
         emitter.emit(RunEvent::Finished(&claim.id, status, &detail));
@@ -1350,7 +1438,7 @@ impl TrackedRun {
                 session: None,
                 out: None,
                 details: artifacts::AttemptDetails {
-                    queued_at: emitter.snapshot().nodes[&task.id].queued_at,
+                    queued_at: emitter.persistence_snapshot().nodes[&task.id].queued_at,
                     ..Default::default()
                 },
             },
@@ -1428,11 +1516,11 @@ impl TrackedRun {
                 ExecMode::FirstRun { .. } | ExecMode::Continue { .. } | ExecMode::Handoff { .. }
             );
         let (first_question, mut first_turn) = {
-            let snap = emitter.snapshot();
+            let snap = emitter.persistence_snapshot();
             let n = &snap.nodes[&task.id];
             (
                 n.questions.len(),
-                if transcript_reset { 0 } else { n.turns.len() },
+                if transcript_reset { 0 } else { n.turns_count() },
             )
         };
         let mut attempt_no: u32 = 0;
@@ -1470,13 +1558,14 @@ impl TrackedRun {
                             "[zori] session resume from '{source_node}' failed — continuing in a fresh session with full review context"
                         ),
                     );
-                    mode = self.continue_fallback_mode(emitter, task, &mode);
+                    mode = self.continue_fallback_mode(emitter, task, &mode)?;
                     attempt_no += 1;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            let n = &emitter.snapshot().nodes[&task.id];
+            let snap = emitter.snapshot_hydrating([task.id.as_str()]);
+            let n = &snap.nodes[&task.id];
 
             // A stop that landed during or just after this attempt (for
             // instance while output was draining) ends the drive without
@@ -1518,7 +1607,7 @@ impl TrackedRun {
                         "[zori] session resume from '{source_node}' failed — continuing in a fresh session with full review context"
                     ),
                 );
-                mode = self.continue_fallback_mode(emitter, task, &mode);
+                mode = self.continue_fallback_mode(emitter, task, &mode)?;
                 attempt_no += 1;
                 continue;
             }
@@ -1626,7 +1715,7 @@ impl TrackedRun {
                                 operator_context: (!merged.is_empty()).then_some(merged),
                             }
                         }
-                        _ => self.first_run(emitter, &task.id, operator_context),
+                        _ => self.first_run(emitter, &task.id, operator_context)?,
                     };
                     continue;
                 }
@@ -1695,12 +1784,12 @@ impl TrackedRun {
                         mode = fix;
                         continue;
                     }
-                    if let Some(fix) = self.compare_gate(emitter, task).await {
+                    if let Some(fix) = self.compare_gate(emitter, task).await? {
                         Self::count_nudge(emitter, &task.id);
                         mode = fix;
                         continue;
                     }
-                    if let Some(fix) = self.derby_gate(emitter, task).await {
+                    if let Some(fix) = self.derby_gate(emitter, task).await? {
                         Self::count_nudge(emitter, &task.id);
                         mode = fix;
                         continue;
@@ -1735,7 +1824,7 @@ impl TrackedRun {
     }
 
     fn count_nudge(emitter: &Emitter, id: &str) {
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             let metrics = st.nodes.get_mut(id).expect("executing node").metrics_mut();
             metrics.nudges = metrics.nudges.saturating_add(1);
         });
@@ -1803,7 +1892,7 @@ impl TrackedRun {
     fn watchdog_note(emitter: &Emitter, id: &str, text: String) {
         emitter.emit(RunEvent::Watchdog(id, &text));
         emitter.append_turn(id, Role::System, text);
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             if let Some(n) = st.nodes.get_mut(id) {
                 n.nudges.push(now_secs())
             }
@@ -1824,7 +1913,7 @@ impl TrackedRun {
     pub(super) async fn proposal_gate(&self, emitter: &Emitter, task: &Task) -> Option<ExecMode> {
         // Only a supermodel dialogue proposes graphs; a normal flow has nothing
         // to gate here, and a node that never ran (no snapshot) has no reply.
-        let snap = emitter.snapshot();
+        let snap = emitter.snapshot_hydrating([task.id.as_str()]);
         if !snap.is_chat {
             return None;
         }
@@ -1858,7 +1947,7 @@ impl TrackedRun {
             .or_else(|| self.canvas.lock().expect("canvas lock").clone());
 
         if proposal.valid {
-            emitter.mutate(move |st| {
+            emitter.mutate_control(move |st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
                     n.proposal = Some(FlowProposal {
                         raw: proposal.raw,
@@ -1921,7 +2010,7 @@ impl TrackedRun {
                 });
             }
         };
-        emitter.mutate(store);
+        emitter.mutate_control(store);
         if let Some(text) = fix_text {
             return Some(ExecMode::Resume(session.expect("resumable checked"), text));
         }
@@ -1935,18 +2024,28 @@ impl TrackedRun {
     /// same-session repair turn. The node never fails because of its block —
     /// when the budget or session is gone, the report simply remains partial
     /// or invalid.
-    pub(super) async fn compare_gate(&self, emitter: &Emitter, task: &Task) -> Option<ExecMode> {
+    pub(super) async fn compare_gate(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+    ) -> Result<Option<ExecMode>> {
         if task.view.as_deref() != Some("compare") {
-            return None;
+            return Ok(None);
         }
-        let snap = emitter.snapshot();
-        let node = snap.nodes.get(&task.id)?;
-        let (turn_index, turn) = node
+        let scan_ids = Self::detail_scan_ids(task);
+        let snap = emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str))?;
+        let Some(node) = snap.nodes.get(&task.id) else {
+            return Ok(None);
+        };
+        let Some((turn_index, turn)) = node
             .turns
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, turn)| turn.role == Role::Agent)?;
+            .find(|(_, turn)| turn.role == Role::Agent)
+        else {
+            return Ok(None);
+        };
 
         let extraction = crate::compare::extract(&turn.text);
         if extraction.is_none()
@@ -1959,7 +2058,7 @@ impl TrackedRun {
             // A conversational answer after a block-bearing turn is normal:
             // the report stays anchored to the newest block, and the operator's
             // question does not count as a regression.
-            return None;
+            return Ok(None);
         }
 
         let expected = crate::compare::source_ids(&task.depends_on, &snap);
@@ -2040,7 +2139,7 @@ impl TrackedRun {
             crate::compare::FixRequest::Quotes(quotes) => quotes.len(),
         };
         if issue_count == 0 {
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
                     n.compare = Some(crate::state::CompareMark {
                         fix_rounds: prior_fix,
@@ -2050,7 +2149,7 @@ impl TrackedRun {
                     });
                 }
             });
-            return None;
+            return Ok(None);
         }
 
         let repair = prior_fix < crate::compare::MAX_COMPARE_FIXES && resumable_here;
@@ -2068,7 +2167,7 @@ impl TrackedRun {
                 ),
             );
         }
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             if let Some(n) = st.nodes.get_mut(&task.id) {
                 n.compare = Some(crate::state::CompareMark {
                     fix_rounds,
@@ -2079,27 +2178,40 @@ impl TrackedRun {
             }
         });
         if let Some(text) = fix_text {
-            return Some(ExecMode::Resume(session.expect("resumable checked"), text));
+            return Ok(Some(ExecMode::Resume(
+                session.expect("resumable checked"),
+                text,
+            )));
         }
-        None
+        Ok(None)
     }
 
     /// Validate and anchor the newest `zori-derby` block, then spend at most
     /// two same-session repair turns on missing, invalid or unanchored evidence.
     /// The node's success/failure remains the agent harness's result; a bad
     /// machine-readable block never fails the node.
-    pub(super) async fn derby_gate(&self, emitter: &Emitter, task: &Task) -> Option<ExecMode> {
+    pub(super) async fn derby_gate(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+    ) -> Result<Option<ExecMode>> {
         if task.view.as_deref() != Some("derby") {
-            return None;
+            return Ok(None);
         }
-        let snap = emitter.snapshot();
-        let node = snap.nodes.get(&task.id)?;
-        let (turn_index, turn) = node
+        let scan_ids = Self::detail_scan_ids(task);
+        let snap = emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str))?;
+        let Some(node) = snap.nodes.get(&task.id) else {
+            return Ok(None);
+        };
+        let Some((turn_index, turn)) = node
             .turns
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, turn)| turn.role == Role::Agent)?;
+            .find(|(_, turn)| turn.role == Role::Agent)
+        else {
+            return Ok(None);
+        };
 
         let extraction = crate::derby::extract(&turn.text);
         if extraction.is_none()
@@ -2109,7 +2221,7 @@ impl TrackedRun {
                 .take(turn_index)
                 .any(|t| t.role == Role::Agent && crate::derby::extract(&t.text).is_some())
         {
-            return None;
+            return Ok(None);
         }
 
         let run_root = self.art.dirs.root().to_path_buf();
@@ -2190,7 +2302,7 @@ impl TrackedRun {
             crate::derby::FixRequest::Anchors(items) => items.len(),
         };
         if issue_count == 0 {
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
                     n.derby = Some(crate::state::DerbyMark {
                         fix_rounds: prior_fix,
@@ -2201,7 +2313,7 @@ impl TrackedRun {
                     });
                 }
             });
-            return None;
+            return Ok(None);
         }
 
         let repair = prior_fix < crate::derby::MAX_DERBY_FIXES && resumable_here;
@@ -2219,7 +2331,7 @@ impl TrackedRun {
                 ),
             );
         }
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             if let Some(n) = st.nodes.get_mut(&task.id) {
                 n.derby = Some(crate::state::DerbyMark {
                     fix_rounds,
@@ -2231,9 +2343,12 @@ impl TrackedRun {
             }
         });
         if let Some(text) = fix_text {
-            return Some(ExecMode::Resume(session.expect("resumable checked"), text));
+            return Ok(Some(ExecMode::Resume(
+                session.expect("resumable checked"),
+                text,
+            )));
         }
-        None
+        Ok(None)
     }
 
     /// Render a derby first-run prompt: interpolate the operator text as usual,
@@ -2310,12 +2425,20 @@ impl TrackedRun {
             notified.as_mut().enable();
             let mut response = None;
             let mut failed = false;
-            emitter.mutate(|st| {
-                let n = st.nodes.get_mut(id).expect("executing node");
+            let _ = emitter.mutate_node_detail(id, |n| {
                 let mut timed_out = false;
-                let mut open: Vec<_> = n.questions.iter_mut().filter(|q| !q.closed).collect();
-                if let Some(q) = open.iter().find(|q| q.answer.is_none()) {
-                    n.ask = Some(format!("ASK: {}", q.text));
+                let open: Vec<usize> = n
+                    .questions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, q)| (!q.closed).then_some(index))
+                    .collect();
+                if let Some(&question_index) = open
+                    .iter()
+                    .find(|&&index| n.questions[index].answer.is_none())
+                {
+                    let question = n.questions[question_index].text.clone();
+                    n.ask = Some(format!("ASK: {question}"));
                     let expired = timeout_secs > 0
                         && deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
                     let stderr = if self.operator_input_closed.load(Ordering::Relaxed) {
@@ -2326,25 +2449,24 @@ impl TrackedRun {
                     } else {
                         return;
                     };
-                    crate::state::TaskNode::replace_detail_text(
-                        &mut n.stderr,
-                        stderr,
-                        &mut n.detail_epoch,
-                    );
+                    n.replace_stderr(stderr);
                     failed = true;
                 } else {
-                    response = Some(if open.len() == 1 && !open[0].inline {
-                        open[0].answer.clone().expect("answered")
+                    response = Some(if open.len() == 1 && !n.questions[open[0]].inline {
+                        n.questions[open[0]].answer.clone().expect("answered")
                     } else {
                         open.iter()
-                            .map(|q| format!("{} — {}", q.text, q.answer.as_deref().unwrap()))
+                            .map(|&index| {
+                                let q = &n.questions[index];
+                                format!("{} — {}", q.text, q.answer.as_deref().unwrap())
+                            })
                             .collect::<Vec<_>>()
                             .join("\n")
                     });
                     n.status = TaskStatus::Queued;
                 }
-                for q in &mut open {
-                    q.closed = true;
+                for index in open {
+                    n.questions[index].closed = true;
                 }
                 n.ask = None;
                 if timed_out {
@@ -2393,28 +2515,22 @@ impl TrackedRun {
         // graph keeps the last known board rather than clearing it.
         self.set_canvas(graph);
         let mut accepted = false;
-        emitter.mutate(|st| {
-            let Some(n) = st.nodes.get_mut(id) else {
-                return;
-            };
+        let _ = emitter.mutate_node_detail(id, |n| {
             if !n.status.accepts_answers() {
                 return;
             }
+            let status = n.status;
             let mut matching = n.questions.iter_mut().filter(|q| {
                 !q.closed
                     && q.answer.is_none()
-                    && question_id.map_or(n.status == TaskStatus::Waiting, |qid| q.id == qid)
+                    && question_id.map_or(status == TaskStatus::Waiting, |qid| q.id == qid)
             });
             let Some(q) = matching.next() else { return };
             if matching.next().is_some() {
                 return;
             }
             q.answer = Some(text.to_owned());
-            n.turns.push(crate::state::Turn {
-                role: Role::Human,
-                text: text.to_owned(),
-                ts: now_secs(),
-            });
+            n.push_turn(Role::Human, text.to_owned());
             accepted = true;
         });
         anyhow::ensure!(
@@ -2451,7 +2567,7 @@ impl TrackedRun {
         };
         let conn = connector_for(&self.flow, task)?;
         let timeout = timeout_for(task, self.default_timeout);
-        let queued_at = emitter.snapshot().nodes[&task.id].queued_at;
+        let queued_at = emitter.persistence_snapshot().nodes[&task.id].queued_at;
 
         // The task's subtree + isolated work dir + attempt dir (r0/r1/… for
         // fresh attempts, t<secs> per steer/watchdog resume — the old flat
@@ -2483,7 +2599,7 @@ impl TrackedRun {
         // first initialization and needs the same dependency patch list as a
         // fresh run; when a saved workspace exists the list is ignored.
         let deps = if fresh_execution && paths::inherits_patches(task) {
-            let snap = emitter.snapshot();
+            let snap = emitter.persistence_snapshot();
             collect_patch_deps(&snap, task)
         } else {
             Vec::new()
@@ -2505,11 +2621,12 @@ impl TrackedRun {
             checkout,
             fallback,
             skipped_patches,
+            execution_env,
         } = match workspace {
             Ok(workspace) => workspace,
             Err(error) => {
                 if fresh_workspace {
-                    emitter.mutate(|st| {
+                    emitter.mutate_control(|st| {
                         st.nodes
                             .get_mut(&task.id)
                             .expect("claimed node")
@@ -2545,7 +2662,7 @@ impl TrackedRun {
                 return Err(error);
             }
         };
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             let node = st.nodes.get_mut(&task.id).expect("claimed node");
             node.metrics_mut().workspace_fallback = fallback.clone();
         });
@@ -2612,6 +2729,8 @@ impl TrackedRun {
             && matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Handoff { .. })
         {
             let dossier_path = task_dir.join("derby-dossier.json");
+            let scan_ids = Self::detail_scan_ids(task);
+            let snap = emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str))?;
             let cached = if matches!(mode, ExecMode::Handoff { .. }) {
                 std::fs::read_to_string(&dossier_path)
                     .ok()
@@ -2624,7 +2743,7 @@ impl TrackedRun {
                         crate::derby::frozen_dossier_current(
                             dossier,
                             self.art.dirs.root(),
-                            &emitter.snapshot(),
+                            &snap,
                             task,
                         )
                     })
@@ -2634,7 +2753,6 @@ impl TrackedRun {
             match cached {
                 Some(dossier) => Some(dossier),
                 None => {
-                    let snap = emitter.snapshot();
                     let arm_tasks = self.derby_arm_tasks(task);
                     Some(
                         crate::derby::prepare_dossier(
@@ -2790,21 +2908,15 @@ impl TrackedRun {
                 Some(&reply),
                 session.clone(),
             );
-            emitter.mutate(|st| {
-                if let Some(n) = st.nodes.get_mut(&task.id) {
-                    n.session = session;
-                    n.turns.push(crate::state::Turn {
-                        role: Role::Agent,
-                        text: reply.clone(),
-                        ts: now_secs(),
-                    });
-                    n.replace_output(reply.clone());
-                    n.replace_stderr(stderr);
-                    let metrics = n.metrics_mut();
-                    metrics.retries += u32::from(is_retry);
-                    metrics.asks = metrics.asks.saturating_add(unattended_asks);
-                    commit_attempt(n, status, &verdict, ended_at);
-                }
+            let _ = emitter.mutate_node_detail(&task.id, |n| {
+                n.session = session;
+                n.push_turn(Role::Agent, reply.clone());
+                n.replace_output(reply.clone());
+                n.replace_stderr(stderr);
+                let metrics = n.metrics_mut();
+                metrics.retries += u32::from(is_retry);
+                metrics.asks = metrics.asks.saturating_add(unattended_asks);
+                commit_attempt(n, status, &verdict, ended_at);
             });
             return Ok((verdict, status, captured?));
         }
@@ -2879,7 +2991,8 @@ impl TrackedRun {
                 // text (JSON-streaming harnesses would never emit their session
                 // key, silently killing tracked capture).
                 let session = if conn.id == "coddy" {
-                    let sid = new_coddy_session_id(&emitter.snapshot().run_id, &task.id);
+                    let sid =
+                        new_coddy_session_id(&emitter.persistence_snapshot().run_id, &task.id);
                     connectors::insert_track_args(
                         &mut sp.argv,
                         connectors::track_args(&conn, &sid, &self.sessions_dir),
@@ -3147,7 +3260,7 @@ Continue the task from this exchange and the work already in this directory.",
         // Record the session handle before spawning, so even a crash keeps the
         // id (the transcript still shows captured stdout; the id survives).
         if let Some(sess) = &harness_session {
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 if let Some(n) = st.nodes.get_mut(&task.id) {
                     n.session = Some(sess.clone());
                 }
@@ -3157,14 +3270,15 @@ Continue the task from this exchange and the work already in this directory.",
         // ZORI_* context first, connector/task env can override, then runtime
         // identity/control vars (which belong to zori and cannot be spoofed by
         // task env).
-        let run_id = emitter.snapshot().run_id.clone();
+        let run_id = emitter.persistence_snapshot().run_id.clone();
         let mut env = artifacts::task_env(
             self.art.dirs.root(),
             &task_dir,
             &work_dir,
             self.art.project_dir.as_deref(),
         );
-        env.extend(env_pairs(&conn, task));
+        crate::runner::env::extend_env_pairs(&mut env, execution_env.pairs());
+        crate::runner::env::extend_env_pairs(&mut env, env_pairs(&conn, task));
         env.retain(|(k, _)| {
             !matches!(
                 k.as_str(),
@@ -3177,7 +3291,7 @@ Continue the task from this exchange and the work already in this directory.",
         env.push((crate::control::ENV_RUN_ID.into(), run_id.clone()));
         env.push((crate::control::ENV_NODE_ID.into(), task.id.clone()));
         let agent_token = if let Some(ctrl) = &self.control {
-            let snap = emitter.snapshot();
+            let snap = emitter.persistence_snapshot();
             let depth = snap.nodes.get(&task.id).map(|n| n.depth).unwrap_or(0);
             let orch = crate::config::ResolvedOrchestration::from_flow(&self.flow);
             let mut scopes = ctrl.scopes.clone();
@@ -3225,7 +3339,7 @@ Continue the task from this exchange and the work already in this directory.",
             };
             let cost_baseline = match &harness_session {
                 Some(SessionRef::Acp { harness, id }) if harness == &conn.id => emitter
-                    .snapshot()
+                    .persistence_snapshot()
                     .acp_session_costs
                     .get(&conn.id)
                     .and_then(|by_session| by_session.get(id))
@@ -3307,7 +3421,7 @@ Continue the task from this exchange and the work already in this directory.",
                         env_keys,
                         status: "failed".into(),
                         exit_code: None,
-                        started_at: emitter.snapshot().nodes[&task.id].started_at,
+                        started_at: emitter.persistence_snapshot().nodes[&task.id].started_at,
                         ended_at: Some(now_secs()),
                         cwd: Some(cwd),
                         prompt_sha256: artifacts::sha256_hex(prompt.as_bytes()),
@@ -3605,7 +3719,7 @@ Continue the task from this exchange and the work already in this directory.",
         let captured = paths::capture(checkout, &attempt_dir).await;
         let session = resolved_session.clone().or_else(|| {
             emitter
-                .snapshot()
+                .persistence_snapshot()
                 .nodes
                 .get(&task.id)
                 .and_then(|n| n.session.clone())
@@ -3638,58 +3752,42 @@ Continue the task from this exchange and the work already in this directory.",
             Some(&agent_reply),
             session,
         );
-        emitter.mutate(|st| {
-            if let Some(n) = st.nodes.get_mut(&task.id) {
-                if resolved_session.is_some() {
-                    n.session = resolved_session.clone();
-                }
-                if streamed_turn {
-                    if let Some(last) = n.turns.iter_mut().rev().find(|t| t.role == Role::Agent) {
-                        if !agent_reply.starts_with(last.text.as_str()) {
-                            n.detail_epoch = n.detail_epoch.saturating_add(1);
-                        }
-                        last.text = agent_reply.clone();
-                    } else {
-                        n.turns.push(crate::state::Turn {
-                            role: Role::Agent,
-                            text: agent_reply.clone(),
-                            ts: now_secs(),
-                        });
-                    }
-                } else {
-                    n.turns.push(crate::state::Turn {
-                        role: Role::Agent,
-                        text: agent_reply.clone(),
-                        ts: now_secs(),
-                    });
-                }
-                if let Some(warning) = &accepted_warning {
-                    n.turns.push(crate::state::Turn { role: Role::System,
-                        text: format!("[watchdog] Final answer accepted. OpenCode reported after the step finished: {warning}"),
-                        ts: now_secs() });
-                }
-                n.replace_output(agent_reply.clone());
-                n.replace_stderr(stderr_final.clone());
-                n.exit_code = out.exit_code;
-                let metrics = n.metrics_mut();
-                metrics.retries += u32::from(is_retry);
-                metrics.asks = metrics.asks.saturating_add(unattended_asks);
-                metrics.timeouts += u32::from(out.timed_out);
-                metrics.record_usage(
-                    if conn.acp {
-                        "acp"
-                    } else if conn.id == "codex" {
-                        "codex"
-                    } else {
-                        "best-effort"
-                    },
-                    usage.tokens,
-                    usage.cost_usd,
-                );
-                commit_attempt(n, status, &verdict, ended_at);
-                n.progress.bytes = out.stdout.len();
-                n.progress.activity_events = None;
+        let _ = emitter.mutate_node_detail(&task.id, |n| {
+            if resolved_session.is_some() {
+                n.session = resolved_session.clone();
             }
+            if streamed_turn {
+                n.replace_last_agent_turn(agent_reply.clone());
+            } else {
+                n.push_turn(Role::Agent, agent_reply.clone());
+            }
+            if let Some(warning) = &accepted_warning {
+                n.push_turn(
+                    Role::System,
+                    format!("[watchdog] Final answer accepted. OpenCode reported after the step finished: {warning}"),
+                );
+            }
+            n.replace_output(agent_reply.clone());
+            n.replace_stderr(stderr_final.clone());
+            n.exit_code = out.exit_code;
+            let metrics = n.metrics_mut();
+            metrics.retries += u32::from(is_retry);
+            metrics.asks = metrics.asks.saturating_add(unattended_asks);
+            metrics.timeouts += u32::from(out.timed_out);
+            metrics.record_usage(
+                if conn.acp {
+                    "acp"
+                } else if conn.id == "codex" {
+                    "codex"
+                } else {
+                    "best-effort"
+                },
+                usage.tokens,
+                usage.cost_usd,
+            );
+            commit_attempt(n, status, &verdict, ended_at);
+            n.progress.bytes = out.stdout.len();
+            n.progress.activity_events = None;
         });
         Ok((verdict, status, captured?))
     }

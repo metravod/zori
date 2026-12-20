@@ -143,7 +143,7 @@ impl TrackedRun {
         task: Task,
         flow_default_permission: Option<crate::config::PermissionMode>,
     ) -> std::result::Result<(), String> {
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         let Some(node) = snap.nodes.get(&task.id) else {
             return Err(format!("no node '{}'", task.id));
         };
@@ -155,7 +155,7 @@ impl TrackedRun {
             ));
         }
         self.override_task(task.clone());
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             if let Some(node) = st.nodes.get_mut(&task.id) {
                 node.harness = task.harness.clone();
                 node.model = task.model.clone();
@@ -216,7 +216,7 @@ impl TrackedRun {
         patch: &GraphPatch,
     ) -> std::result::Result<Vec<String>, String> {
         let _admission = self.lock_graph();
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         let status = |id: &str| snap.nodes.get(id).map(|n| n.status);
         let mut graph: BTreeMap<String, Task> = self
             .tasks()
@@ -375,7 +375,7 @@ impl TrackedRun {
                 }
             }
         }
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             for id in removed {
                 st.nodes.remove(id);
             }

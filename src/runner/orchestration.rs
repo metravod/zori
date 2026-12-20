@@ -394,7 +394,7 @@ impl TrackedRun {
     where
         F: FnOnce(&mut BTreeMap<String, Task>),
     {
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         let mut graph: BTreeMap<String, Task> = self
             .tasks()
             .into_iter()
@@ -571,7 +571,7 @@ impl TrackedRun {
             None
         };
         let _admission = self.lock_graph();
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         let orch = self.resolved_orchestration();
         if caller.is_agent() && orch.mode == crate::config::OrchestrationMode::Manual {
             return Err(OrchestrationError::Forbidden(
@@ -639,7 +639,7 @@ impl TrackedRun {
                 resolution: None,
                 payload,
             };
-            emitter.mutate(|st| st.pending_actions.push(pending.clone()));
+            emitter.mutate_control(|st| st.pending_actions.push(pending.clone()));
             action = Some(pending);
         } else {
             added = self.commit_spawn(emitter, plan, None)?;
@@ -1005,7 +1005,7 @@ impl TrackedRun {
         caller: OrchestrationCaller<'_>,
     ) -> std::result::Result<VerdictOutcome, OrchestrationError> {
         let _admission = self.lock_graph();
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         let orch = self.resolved_orchestration();
         let reviewer_node = snap
             .nodes
@@ -1069,7 +1069,7 @@ impl TrackedRun {
         };
 
         if kind == VerdictKind::Approved {
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 if let Some(n) = st.nodes.get_mut(reviewer_id) {
                     n.review_verdict = Some(verdict.clone());
                 }
@@ -1238,7 +1238,7 @@ impl TrackedRun {
                 },
             };
             verdict.pending_action_id = Some(action.id.clone());
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 if let Some(n) = st.nodes.get_mut(reviewer_id) {
                     n.review_verdict = Some(verdict.clone());
                 }
@@ -1274,7 +1274,7 @@ impl TrackedRun {
                 },
             };
             verdict.pending_action_id = Some(action.id.clone());
-            emitter.mutate(|st| {
+            emitter.mutate_control(|st| {
                 if let Some(n) = st.nodes.get_mut(reviewer_id) {
                     n.review_verdict = Some(verdict.clone());
                 }
@@ -1315,7 +1315,7 @@ impl TrackedRun {
             },
         )?;
         verdict.spawned_nodes = added.clone();
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             if let Some(n) = st.nodes.get_mut(reviewer_id) {
                 n.review_verdict = Some(verdict.clone());
             }
@@ -1341,7 +1341,7 @@ impl TrackedRun {
         _note: Option<&str>,
     ) -> std::result::Result<ActionOutcome, OrchestrationError> {
         let _admission = self.lock_graph();
-        let mut snap = emitter.snapshot();
+        let mut snap = emitter.persistence_snapshot();
         let index = snap
             .pending_actions
             .iter()
@@ -1417,7 +1417,7 @@ impl TrackedRun {
                 }
             }
         }
-        emitter.mutate(|st| {
+        emitter.mutate_control(|st| {
             if let Some(a) = st.pending_actions.iter_mut().find(|a| a.id == action_id) {
                 a.status = PendingActionStatus::Approved;
                 a.resolved_at = Some(now_secs());
@@ -1553,7 +1553,7 @@ impl TrackedRun {
         reason: Option<&str>,
     ) -> std::result::Result<ActionOutcome, OrchestrationError> {
         let _admission = self.lock_graph();
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         let action = snap
             .pending_actions
             .iter()
@@ -1565,26 +1565,41 @@ impl TrackedRun {
                 "action '{action_id}' is already resolved"
             )));
         }
-        emitter.mutate(|st| {
-            if let Some(a) = st.pending_actions.iter_mut().find(|a| a.id == action_id) {
-                a.status = PendingActionStatus::Rejected;
-                a.resolved_at = Some(now_secs());
-                a.resolution = Some(reason.unwrap_or("rejected").to_string());
-            }
-            if let PendingActionKind::ReviewEscalation {
-                held_downstream, ..
-            } = &action.payload
-            {
-                for id in held_downstream {
-                    if let Some(n) = st.nodes.get_mut(id) {
-                        if n.status == TaskStatus::Pending {
-                            n.status = TaskStatus::Skipped;
-                            n.replace_stderr("review gate rejected by operator".to_string());
+        if let PendingActionKind::ReviewEscalation {
+            held_downstream, ..
+        } = &action.payload
+        {
+            emitter
+                .mutate_nodes_detail_with_state(
+                    held_downstream,
+                    |_id, node| {
+                        if node.status == TaskStatus::Pending {
+                            node.status = TaskStatus::Skipped;
+                            node.replace_stderr("review gate rejected by operator".to_string());
                         }
-                    }
+                    },
+                    |st| {
+                        if let Some(a) = st.pending_actions.iter_mut().find(|a| a.id == action_id) {
+                            a.status = PendingActionStatus::Rejected;
+                            a.resolved_at = Some(now_secs());
+                            a.resolution = Some(reason.unwrap_or("rejected").to_string());
+                        }
+                    },
+                )
+                .map_err(|e| {
+                    OrchestrationError::from(format!(
+                        "loading detail journals for rejected escalation: {e}"
+                    ))
+                })?;
+        } else {
+            emitter.mutate_control(|st| {
+                if let Some(a) = st.pending_actions.iter_mut().find(|a| a.id == action_id) {
+                    a.status = PendingActionStatus::Rejected;
+                    a.resolved_at = Some(now_secs());
+                    a.resolution = Some(reason.unwrap_or("rejected").to_string());
                 }
-            }
-        });
+            });
+        }
         Ok(ActionOutcome {
             action,
             added: Vec::new(),
@@ -1656,7 +1671,7 @@ impl TrackedRun {
             return ReviewGate::None;
         }
         let _admission = self.lock_graph();
-        let snap = emitter.snapshot();
+        let snap = emitter.persistence_snapshot();
         let Some(node) = snap.nodes.get(&task.id) else {
             return ReviewGate::None;
         };
@@ -1707,7 +1722,7 @@ impl TrackedRun {
                 held_downstream: held,
             },
         };
-        emitter.mutate(|st| st.pending_actions.push(action));
+        emitter.mutate_control(|st| st.pending_actions.push(action));
         ReviewGate::Escalated
     }
 }

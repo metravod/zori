@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
@@ -242,10 +242,8 @@ tasks:
         "the child process group must not be orphaned"
     );
 
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(run_dir.join("state.json")).expect("terminal state is persisted"),
-    )
-    .unwrap();
+    let state: serde_json::Value =
+        semantic_run_state(&run_dir).expect("terminal state is persisted and hydrates");
     assert_eq!(state["status"], "stopped", "{state}");
     assert_eq!(state["nodes"]["work"]["status"], "stopped", "{state}");
     assert!(
@@ -1010,6 +1008,16 @@ fn assert_cli_ok(output: &Output, label: &str) {
     );
 }
 
+fn semantic_run_state(dir: &std::path::Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(dir.join("state.json")).ok()?;
+    let mut state: zori::state::RunState = serde_json::from_str(&text).ok()?;
+    // Integration assertions historically read the full state shape. Since
+    // v1 detail offload, state.json is the bounded projection; hydrate the
+    // per-node journal here when the test is asserting user-visible content.
+    zori::state::hydrate_run_details(&mut state);
+    serde_json::to_value(state).ok()
+}
+
 fn ui_run_state(runs_root: &std::path::Path) -> Option<(PathBuf, serde_json::Value)> {
     let mut dirs: Vec<_> = std::fs::read_dir(runs_root)
         .ok()?
@@ -1019,8 +1027,7 @@ fn ui_run_state(runs_root: &std::path::Path) -> Option<(PathBuf, serde_json::Val
         .collect();
     dirs.sort();
     let dir = dirs.into_iter().next()?;
-    let text = std::fs::read_to_string(dir.join("state.json")).ok()?;
-    let state = serde_json::from_str(&text).ok()?;
+    let state = semantic_run_state(&dir)?;
     Some((dir, state))
 }
 
@@ -2018,5 +2025,506 @@ fn cli_message_and_messages_live_and_offline_fallback() {
     assert!(
         !out.status.success(),
         "expected offline --mark-read to fail"
+    );
+}
+
+fn write_gc_fixture_state(run_dir: &Path, run_id: &str, status: &str, node_status: Option<&str>) {
+    std::fs::create_dir_all(run_dir).unwrap();
+    let nodes = match node_status {
+        Some(status) => serde_json::json!({
+            "work": {
+                "status": status,
+                "started_at": 100,
+                "finished_at": serde_json::Value::Null
+            }
+        }),
+        None => serde_json::json!({}),
+    };
+    let state = serde_json::json!({
+        "run_id": run_id,
+        "flow_name": "gc-fixture",
+        "is_chat": false,
+        "flow_path": run_dir.join("flow.yml"),
+        "out_dir": run_dir,
+        "status": status,
+        "levels": [],
+        "nodes": nodes,
+        "created_at": 100,
+        "updated_at": 100,
+        "activity_at": 100
+    });
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+fn make_gc_fixture_old(path: &Path, ts: u64) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            make_gc_fixture_old(&entry.unwrap().path(), ts);
+        }
+    }
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(ts);
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn zori_gc_command(runs_root: &Path, extra: &[&str]) -> Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
+    command.arg("gc");
+    command
+        .arg("--runs-root")
+        .arg(runs_root)
+        .arg("--min-age-secs")
+        .arg("60")
+        .args(extra)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.output().unwrap()
+}
+
+fn cli_git(repo: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn init_gc_branch_repo(repo: &Path, branch: &str) {
+    std::fs::create_dir_all(repo).unwrap();
+    cli_git(repo, &["init", "-q"]);
+    cli_git(repo, &["config", "user.email", "zori@example.test"]);
+    cli_git(repo, &["config", "user.name", "Zori Test"]);
+    std::fs::write(repo.join("file.txt"), "base").unwrap();
+    cli_git(repo, &["add", "file.txt"]);
+    cli_git(repo, &["commit", "-qm", "base"]);
+    cli_git(repo, &["branch", branch]);
+    make_gc_fixture_old(&repo.join(".git"), 100);
+}
+
+fn gc_branch_exists(repo: &Path, branch: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn gc_branch_apply_ignores_inherited_git_dir() {
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("runs");
+    let run_id = "git-env-run-1";
+    let branch = format!("zori/{run_id}/task");
+    let run = runs_root.join(run_id);
+    write_gc_fixture_state(&run, run_id, "completed", None);
+    let repo_a = fixture.root.join("repo-a");
+    let repo_b = fixture.root.join("repo-b");
+    init_gc_branch_repo(&repo_a, &branch);
+    init_gc_branch_repo(&repo_b, &branch);
+    let task_dir = run.join("tasks/task");
+    std::fs::create_dir_all(&task_dir).unwrap();
+    std::fs::write(
+        task_dir.join("worktree.json"),
+        format!(
+            r#"{{"mode":"worktree","repo_root":"{}","base_commit":"x","branch":"{}","path":"{}","fallback":null}}"#,
+            repo_a.display(),
+            branch,
+            run.join("worktrees/task").display()
+        ),
+    )
+    .unwrap();
+    make_gc_fixture_old(&run, 100);
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(command);
+    command
+        .arg("gc")
+        .arg("--runs-root")
+        .arg(&runs_root)
+        .arg("--min-age-secs")
+        .arg("60")
+        .args(["--kind", "branch", "--apply", "--yes", "--json"])
+        .env("GIT_DIR", repo_b.join(".git"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = command.output().unwrap();
+    assert_cli_ok(&out, "gc branch apply with inherited GIT_DIR");
+    assert!(
+        !gc_branch_exists(&repo_a, &branch),
+        "zori branch in the provenance repository was not deleted"
+    );
+    assert!(
+        gc_branch_exists(&repo_b, &branch),
+        "inherited GIT_DIR redirected deletion into an unrelated repository"
+    );
+}
+
+#[test]
+fn gc_dry_run_apply_confirmation_and_json_are_safe_by_default() {
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("runs");
+    let old_run = runs_root.join("old-run-1");
+    let active_run = runs_root.join("active-run-1");
+    let user_dir = runs_root.join("user-notes");
+    write_gc_fixture_state(&old_run, "old-run-1", "completed", None);
+    std::fs::write(old_run.join("artifact.bin"), vec![0; 128]).unwrap();
+    write_gc_fixture_state(&active_run, "active-run-1", "running", Some("running"));
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("notes.txt"), "not zori").unwrap();
+    make_gc_fixture_old(&old_run, 100);
+    make_gc_fixture_old(&active_run, 100);
+
+    let out = zori_gc_command(&runs_root, &["--json"]);
+    assert_cli_ok(&out, "gc dry-run --json");
+    let dry: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dry["mode"], "dry-run");
+    assert!(dry["totals"]["candidates"].as_u64().unwrap() >= 1);
+    assert!(old_run.exists());
+    assert!(active_run.exists());
+    assert!(user_dir.exists());
+    let actions = dry["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|action| {
+        action["kind"] == "run-dir"
+            && action["run_id"] == "old-run-1"
+            && action["status"] == "candidate"
+    }));
+    assert!(actions.iter().any(|action| {
+        action["kind"] == "run-dir"
+            && action["run_id"] == "active-run-1"
+            && action["status"] == "protected"
+    }));
+
+    let out = zori_gc_command(&runs_root, &["--json", "--run", "active-run-1"]);
+    assert_cli_ok(&out, "gc dry-run --run filter");
+    let filtered: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!filtered["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|action| { action["run_id"] == "old-run-1" }));
+
+    // Piped stdin is not a confirmation: --apply must fail closed here.
+    let out = zori_gc_command(&runs_root, &["--apply", "--json"]);
+    assert!(
+        !out.status.success(),
+        "unconfirmed apply unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(old_run.exists());
+
+    let out = zori_gc_command(&runs_root, &["--apply", "--yes", "--json"]);
+    assert_cli_ok(&out, "gc apply --yes --json");
+    let applied: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(applied["mode"], "apply");
+    assert!(applied["totals"]["deleted"].as_u64().unwrap() >= 1);
+    assert!(!old_run.exists());
+    assert!(active_run.exists());
+    assert!(user_dir.join("notes.txt").exists());
+}
+
+#[tokio::test]
+async fn missing_detail_journal_fails_closed_live_and_offline() {
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("ui-runs");
+    let flows_root = fixture.root.join("ui-flows");
+    let home = fixture.root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let port = free_port();
+    let zori_bin = env!("CARGO_BIN_EXE_zori");
+
+    let flow = fixture.root.join("journal-e2e.yml");
+    std::fs::write(
+        &flow,
+        r#"
+name: journal-e2e
+tasks:
+  - {id: a, harness: echo, in: journal strictness probe output}
+"#,
+    )
+    .unwrap();
+
+    let mut ui_cmd = tokio::process::Command::new(zori_bin);
+    scrub_agent_runtime_env!(ui_cmd);
+    let mut ui = ui_cmd
+        .current_dir(&fixture.root)
+        .env("HOME", &home)
+        .args([
+            "ui",
+            flow.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--runs-root",
+            runs_root.to_str().unwrap(),
+            "--flows-root",
+            flows_root.to_str().unwrap(),
+            "--no-auth",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let control_file = runs_root.join(".zori-control.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if control_file.is_file() && http_get(port, "/api/runs").is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(control_file.is_file(), "control file was not written");
+
+    let run_cli = |args: &[&str]| -> Output {
+        let mut cmd = std::process::Command::new(zori_bin);
+        scrub_agent_runtime_env!(cmd);
+        cmd.current_dir(&fixture.root)
+            .env("HOME", &home)
+            .env(artifacts::RUNS_ROOT_ENV, &runs_root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let runs_out = run_cli(&["runs", "--json"]);
+    assert!(
+        runs_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&runs_out.stderr)
+    );
+    let runs: serde_json::Value = serde_json::from_slice(&runs_out.stdout).unwrap();
+    let run_id = runs[0]["run_id"].as_str().unwrap().to_string();
+
+    let wait_out = run_cli(&["wait", &run_id, "--timeout", "15", "--json"]);
+    assert!(
+        wait_out.status.success(),
+        "wait failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&wait_out.stdout),
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+
+    // Wait until the terminal snapshot is persisted with the detail payload
+    // offloaded into the journal (compact state.json keeps metadata only).
+    let run_dir = runs_root.join(&run_id);
+    let state_path = run_dir.join("state.json");
+    let journal = run_dir.join("tasks/a/activity.jsonl");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let offloaded = loop {
+        let shape = (|| {
+            let raw = std::fs::read_to_string(&state_path).ok()?;
+            let state: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let node = &state["nodes"]["a"];
+            let detail = node["detail"].as_object()?;
+            if detail["output_bytes"].as_u64().unwrap_or(0) > 0
+                && node["output"].as_str().unwrap_or("x").is_empty()
+                && journal.is_file()
+            {
+                return Some(());
+            }
+            None
+        })();
+        if shape.is_some() {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        offloaded,
+        "terminal echo detail must be journal-offloaded in state.json"
+    );
+
+    // Baseline: both reads succeed through the live server while the journal
+    // is intact.
+    for args in [
+        vec!["runs", "show", &run_id, "--json"],
+        vec!["output", "a", "--run", &run_id, "--json"],
+    ] {
+        let out = run_cli(&args);
+        assert!(
+            out.status.success(),
+            "baseline {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    std::fs::remove_file(&journal).unwrap();
+
+    // 1. Live path: the auto-discovered server answers HTTP 500 for strict
+    // hydration. The CLI must surface that storage failure instead of falling
+    // back to a best-effort disk reread that fabricates empty payloads.
+    for args in [
+        vec!["runs", "show", &run_id, "--json"],
+        vec!["output", "a", "--run", &run_id, "--json"],
+    ] {
+        let out = run_cli(&args);
+        assert!(
+            !out.status.success(),
+            "live {args:?} unexpectedly succeeded with fabricated detail: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("HTTP 500"),
+            "live {args:?} must surface the server storage error, not a disk fallback: {stderr}"
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).is_err(),
+            "live {args:?} must not emit a payload-looking JSON document on failure"
+        );
+    }
+
+    // 2. Offline path: with the server stopped the same strict contract
+    // applies to the disk fallback itself.
+    ui.kill().await.unwrap();
+    std::fs::remove_file(&control_file).unwrap();
+    for args in [
+        vec!["runs", "show", &run_id, "--json"],
+        vec!["output", "a", "--run", &run_id, "--json"],
+    ] {
+        let out = run_cli(&args);
+        assert!(
+            !out.status.success(),
+            "offline {args:?} unexpectedly succeeded with fabricated detail: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("activity.jsonl"),
+            "offline {args:?} error must name the missing journal: {stderr}"
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).is_err(),
+            "offline {args:?} must not emit a payload-looking JSON document on failure"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gc_after_real_worktree_run_has_no_phantom_readme_worktree() {
+    let fixture = RunFixture::new();
+    // `zori run` uses the process cwd as the workspace root; a real git
+    // repository exercises the default worktree layout end to end, including
+    // the `worktrees/README.md` cleanup note zori itself writes.
+    cli_git(&fixture.root, &["init", "-q"]);
+    cli_git(
+        &fixture.root,
+        &["config", "user.email", "zori@example.test"],
+    );
+    cli_git(&fixture.root, &["config", "user.name", "Zori Test"]);
+    std::fs::write(fixture.root.join("seed.txt"), "seed\n").unwrap();
+    cli_git(&fixture.root, &["add", "seed.txt"]);
+    cli_git(&fixture.root, &["commit", "-qm", "seed"]);
+
+    let yaml = r#"
+name: gc-worktree-e2e
+tasks:
+  - {id: a, harness: echo, in: gc worktree probe}
+"#;
+    let run = fixture.run(yaml, &[]).await;
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_dir = fixture.run_dir();
+    let run_id = run_dir.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(
+        run_dir.join("worktrees/README.md").is_file(),
+        "a real worktree run must write the cleanup note"
+    );
+
+    let mut gc_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(gc_cmd);
+    let out = gc_cmd
+        .arg("gc")
+        .arg("--runs-root")
+        .arg(fixture.root.join("runs"))
+        .args(["--min-age-secs", "0", "--run", &run_id, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_cli_ok(&out, "gc dry-run after worktree run");
+    let dry: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actions = dry["actions"].as_array().unwrap();
+    assert!(
+        !actions.iter().any(|action| action["id"]
+            .as_str()
+            .is_some_and(|id| id.contains("README"))),
+        "README.md must never be inventoried as a worktree or branch: {actions:?}"
+    );
+    let run_dir_action = actions
+        .iter()
+        .find(|action| action["kind"] == "run-dir")
+        .expect("a run-dir action must exist");
+    assert_eq!(
+        run_dir_action["status"],
+        "candidate",
+        "the terminal run-dir must be a deletion candidate, not permanently protected: {}",
+        serde_json::to_string_pretty(run_dir_action).unwrap()
+    );
+
+    // The candidate must actually apply cleanly end to end.
+    let mut apply_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zori"));
+    scrub_agent_runtime_env!(apply_cmd);
+    let out = apply_cmd
+        .arg("gc")
+        .arg("--runs-root")
+        .arg(fixture.root.join("runs"))
+        .args([
+            "--min-age-secs",
+            "0",
+            "--run",
+            &run_id,
+            "--apply",
+            "--yes",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_cli_ok(&out, "gc apply after worktree run");
+    assert!(
+        !run_dir.exists(),
+        "apply must remove the terminal worktree run dir"
+    );
+}
+
+#[test]
+fn gc_missing_runs_root_is_a_clean_error() {
+    let fixture = RunFixture::new();
+    let missing = fixture.root.join("missing-runs");
+    let out = zori_gc_command(&missing, &["--json"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not exist") || stderr.contains("not readable"),
+        "{stderr}"
     );
 }

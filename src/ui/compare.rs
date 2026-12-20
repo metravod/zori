@@ -41,7 +41,18 @@ pub(super) async fn get_compare(
     AxPath((id, node)): AxPath<(String, String)>,
 ) -> Result<Json<crate::compare::Report>, ApiError> {
     let m = lookup(&state, &id)?;
-    let snap = m.emitter.snapshot();
+    let mut scan_ids = m
+        .tracked
+        .task(&node)
+        .map(|task| task.depends_on.clone())
+        .unwrap_or_default();
+    scan_ids.push(node.clone());
+    scan_ids.sort();
+    scan_ids.dedup();
+    let snap = m
+        .emitter
+        .try_snapshot_hydrating(scan_ids.iter().map(String::as_str))
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let Some(task_node) = snap.nodes.get(&node) else {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")));
     };
