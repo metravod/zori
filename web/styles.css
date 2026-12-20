@@ -1081,3 +1081,15 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .ver-pill.on { border-color: color-mix(in srgb, var(--c, var(--blue)) 65%, transparent); background: color-mix(in srgb, var(--c, var(--blue)) 14%, var(--bg-3)); color: var(--text); font-weight: 600; }
 .ver-toggle { margin-left: auto; flex: none; height: 18px; padding: 0 5px; border: 1px solid var(--line-2); border-radius: 4px; font-size: 10px; line-height: 1; color: var(--faint); background: var(--bg-1); white-space: nowrap; transition: border-color .12s, color .12s, background .12s; }
 .ver-toggle:hover { border-color: var(--blue); color: var(--text); background: var(--bg-3); }
+
+@media (pointer: coarse), (max-width: 768px) {
+  input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="file"], [type="image"], [type="range"], [type="color"], [type="hidden"]),
+  textarea,
+  select {
+    font-size: 16px;
+  }
+  .orch-field .inp,
+  .orch-huskies .inp {
+    font-size: 16px;
+  }
+}
