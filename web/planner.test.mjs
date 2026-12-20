@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { plannerTranscript, proposalSummary } from './panels.js';
-import { S, set, applyProposal, repairProposal, runProposal } from './store.js';
+import { plannerTranscript, plannerTurnRow, proposalDetailSyncing, proposalSummary } from './panels.js';
+import { S, set, applyProposal, repairProposal, runProposal, proposalStatus } from './store.js';
 
 const agent = (text) => ({ role: 'agent', text });
 const flowBlock = (body) => ['```zori-flow', body, '```'].join('\n');
@@ -86,6 +86,32 @@ test('placing preserves manual edits and launching sends the reviewed hash and p
   assert.equal(request.flow.tasks[1].cwd, '/project');
   assert.equal(opened, 'new-run');
   assert.deepEqual(S.flow.tasks[0], original);
+});
+
+
+test('planner turns map onto the unified rail dialogue model without bubbles', () => {
+  const human = plannerTurnRow({ i: 0, role: 'human', text: '```zori-flow\nliteral\n```', ts: 7 });
+  assert.equal(human.role, 'human');
+  assert.equal(human.md, false);
+  assert.equal(human.num, '01');
+  const agent = plannerTurnRow({ i: 1, role: 'agent', text: 'x'.repeat(901), ts: 8 }, 'opus-test');
+  assert.equal(agent.role, 'planner');
+  assert.equal(agent.md, true);
+  assert.equal(agent.fold, true);
+  assert.equal(agent.meta, 'opus-test');
+  const pureProposal = plannerTurnRow({ i: 2, role: 'agent', text: '', hasFlow: true, ts: 9 }, 'opus-test');
+  assert.equal(pureProposal.omitEmpty, true);
+  assert.equal(plannerTurnRow({ i: 3, role: 'agent', text: '', ts: 10 }, 'opus-test').omitEmpty, false);
+});
+
+test('proposal hash-sync gap is explicit until matching lazy detail arrives', () => {
+  assert.equal(proposalDetailSyncing({ hash: 'h', status: 'proposed', valid: true }), true);
+  assert.equal(proposalDetailSyncing({ hash: 'h', status: 'proposed', valid: true, spec: { tasks: [] } }), false);
+  assert.equal(proposalDetailSyncing({ hash: 'h', status: 'proposed', valid: false, errors: ['bad edge'] }), false);
+  assert.equal(proposalDetailSyncing({ hash: 'h', status: 'proposed', valid: false }), false);
+  assert.equal(proposalDetailSyncing({ hash: 'h', status: 'launched', valid: true }), false);
+  assert.equal(proposalSummary({ hash: 'h', status: 'proposed', valid: true }), 'proposal spec is syncing');
+  assert.equal(proposalStatus({ hash: 'h', status: 'proposed', valid: true }), 'syncing');
 });
 
 test('attention summaries count invalid drafts from the preview and say they failed', () => {

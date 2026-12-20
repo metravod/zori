@@ -90,7 +90,7 @@ has('list stops at prose', '- one\n\ntail text', '</ul><p>tail text</p>');
 has('paragraph before list without blank line', 'Intro:\n1. first\n2. second',
   '<p>Intro:</p><ol><li>first</li><li>second</li></ol>');
 has('paragraph before table without blank line', 'Summary:\n| a |\n|---|\n| 1 |',
-  '<p>Summary:</p><table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>');
+  '<p>Summary:</p><div class="md-table-wrap"><table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table></div>');
 // a fence is not a heading/table even when its body looks like one
 has('fence shields content', '```\n# not a heading\n```', '<code># not a heading</code>');
 // ---- what must never appear in the output ------------------------------

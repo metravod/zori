@@ -93,7 +93,7 @@ const MD = (() => {
       head.forEach((_, k) => { html += '<td' + al(align[k]) + '>' + inline(r[k] == null ? '' : r[k]) + '</td>'; });
       html += '</tr>';
     }
-    return [html + '</tbody></table>', j];
+    return ['<div class="md-table-wrap">' + html + '</tbody></table></div>', j];
   }
 
   function listBlock(lines, start) {

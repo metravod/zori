@@ -1,4 +1,4 @@
-import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat, updatePendingNode, retryOn, runNode } from './store.js';
+import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat, updatePendingNode, retryOn, runNode, retryNodeDetail } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll, canSteerNode } from './panels.js';
 
@@ -471,6 +471,103 @@ eq('pending orchestration actions are urgent', urgent(), 1);
 }
 
 
+{
+  reset();
+  set({
+    runId: 'run-detail-error',
+    flow: { name: 'detail-error', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: { rev: 1, nodes: { a: { id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd1', turns_count: 1, output_len: 1, stderr_len: 0 } }, pending_actions: [] },
+  });
+  const originalFetch = globalThis.fetch, originalWarn = console.warn;
+  console.warn = () => {};
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    if (calls === 1) throw new Error('detail boom');
+    return new Response(JSON.stringify({ node: 'a', rev: 1, instance: 1, detail_epoch: 0, detail_version: 'd1', reset: true, turn_count: 1, output_len: 1, stderr_len: 0,
+      turns: [{ role: 'agent', text: 'x', ts: 1 }], output: 'o', stderr: '', messages: [] }));
+  };
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    eq('a failed lazy detail read is exposed as a retryable error state', Object.values(S.details)[0]?._detail_error, 'detail boom');
+    retryNodeDetail('run-detail-error', 'a');
+    eq('manual retry immediately clears the visible error while loading', [Object.keys(S.details).length, Object.values(S.details)[0]?._detail_error], [0, undefined]);
+    await flush();
+    eq('manual retry clears the error and hydrates the detail', [Object.values(S.details)[0]?._detail_error, Object.values(S.details)[0]?._detail_loaded, Object.values(S.details)[0]?.turns?.length], [undefined, true, 1]);
+    eq('the retry used the detail endpoint once more', calls, 2);
+  } finally {
+    console.warn = originalWarn;
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
+  set({
+    runId: 'run-old-error',
+    snap: { rev: 1, nodes: { a: { id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'old-d1' } }, pending_actions: [] },
+  });
+  const originalFetch = globalThis.fetch;
+  let rejectDetail;
+  globalThis.fetch = () => new Promise((resolve, reject) => { rejectDetail = reject; });
+  const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    set({ runId: 'run-new-error', snap: null, details: {} });
+    rejectDetail(new Error('stale failure'));
+    await flush();
+    eq('a detail failure from a run switched away is discarded', [Object.keys(S.details).length, S.runId], [0, 'run-new-error']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
+  set({
+    chat: 'chat-old-error', right: 'planner',
+    chatSnap: { rev: 1, nodes: { chat: { id: 'chat', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'cd1', turns_count: 1, output_len: 1, stderr_len: 0 } } },
+  });
+  const originalFetch = globalThis.fetch, originalWarn = console.warn;
+  console.warn = () => {};
+  let rejectDetail;
+  globalThis.fetch = () => new Promise((resolve, reject) => { rejectDetail = reject; });
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    await flush();
+    set({ chat: 'chat-new-error', chatSnap: null, details: {} });
+    rejectDetail(new Error('stale chat failure'));
+    await flush();
+    eq('a detail failure from a planner chat switched away is discarded', [Object.keys(S.details).length, S.chat], [0, 'chat-new-error']);
+  } finally {
+    console.warn = originalWarn;
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  reset();
+  const key = 'run-instance-error\0a';
+  set({
+    runId: 'run-instance-error',
+    flow: { name: 'instance-error', tasks: [{ id: 'a', harness: 'echo', in: 'x' }] },
+    snap: { rev: 2, instance: 2, nodes: { a: { id: 'a', status: 'running', questions: [], depends_on: [], detail_epoch: 0, detail_version: 'd2', turns_count: 1, output_len: 1, stderr_len: 0 } }, pending_actions: [] },
+    details: { [key]: { _instance: 1, _detail_loaded: true, detail_epoch: 0, detail_version: 'd1', turns: [{ role: 'agent', text: 'old', ts: 1 }], output: 'old', stderr: '' } },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('reload boom'); };
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  try {
+    select('a');
+    await flush();
+    const overlay = S.details[key];
+    eq('a post-reload detail failure does not preserve stale loaded instance state', [overlay?._detail_error, overlay?._detail_loaded, overlay?._instance], ['reload boom', undefined, undefined]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
 
 {
   reset();

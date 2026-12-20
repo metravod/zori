@@ -3,7 +3,7 @@
 import {
   PHONE_TABS, initialPhoneNav, normalizePhoneNav, phonePushNav, phoneTabNav, phonePopNav, phoneTop,
   inboxSummary, orderedAttention, phoneHostStatus,
-  flowRows, busGeometry, crumbLabel, runMeta, runStatus,
+  flowRows, busGeometry, crumbLabel, runMeta, runStatus, keyboardCompressed,
 } from './phone.js';
 import { S } from './store.js';
 
@@ -122,6 +122,11 @@ eq('run crumb names the tab', crumbLabel([{ v: 'run' }], 'launch', 'x'), 'Launch
   eq('a draft canvas has draft status', runStatus({ runId: null }), 'draft');
   eq('run meta without a snapshot is zero', runMeta({ runId: null, pos: {}, drafts: {}, flow: { tasks: [] }, snap: null }).elapsed, 0);
 }
+
+eq('keyboard compression opens only past the 120px viewport delta', [keyboardCompressed(844, 724), keyboardCompressed(844, 723), keyboardCompressed(844, 844)], [false, true, false]);
+eq('keyboard compression ignores pinch-zoomed viewport shrinkage', [keyboardCompressed(844, 700, 1.2), keyboardCompressed(844, 700, 1.05), keyboardCompressed(844, 700, 1)], [false, true, true]);
+ok('keyboard compression rejects non-finite measurements', !keyboardCompressed(NaN, 500) && !keyboardCompressed(800, undefined));
+
 eq('before boot loads, the host dot is neutral', phoneHostStatus({ runId: null, harnesses: [], hostLoaded: false }), 'pending');
 
 if (failed) { console.error(`phone: ${failed} failed, ${passed} passed`); process.exit(1); }

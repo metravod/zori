@@ -235,6 +235,54 @@ export function initPhoneMode() {
   wirePhoneHistory();
 }
 
+// Soft-keyboard mode: visualViewport is the reliable signal on iOS Safari and
+// Android Chrome; focus is only a fallback for engines without it. The mode is
+// scoped to dialogue composers/replies so opening a select or renaming a title
+// does not collapse the whole shell.
+export function keyboardCompressed(innerHeight, viewportHeight, scale = 1) {
+  const pinchScale = Number.isFinite(scale) ? scale : 1;
+  return Number.isFinite(innerHeight) && Number.isFinite(viewportHeight) && pinchScale <= 1.05 && innerHeight - viewportHeight > 120;
+}
+function usePhoneKeyboard() {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return undefined;
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+    const update = () => {
+      const el = document.activeElement;
+      const composer = el?.closest?.('.np-steer, .planner-compose, .pib-reply, .analysis-chat');
+      const compressed = !!vv && keyboardCompressed(window.innerHeight, vv.height, vv.scale);
+      const open = !!composer && (vv ? compressed : true);
+      if (open && vv) {
+        root.style.setProperty('--vv-h', `${vv.height}px`);
+        root.style.setProperty('--vv-top', `${vv.offsetTop || 0}px`);
+      } else {
+        root.style.removeProperty('--vv-h');
+        root.style.removeProperty('--vv-top');
+      }
+      setOpen(open);
+    };
+    let blurTimer;
+    const later = () => { clearTimeout(blurTimer); blurTimer = setTimeout(update, 60); };
+    document.addEventListener('focusin', update);
+    document.addEventListener('focusout', later);
+    vv?.addEventListener?.('resize', update);
+    vv?.addEventListener?.('scroll', update);
+    update();
+    return () => {
+      clearTimeout(blurTimer);
+      document.removeEventListener('focusin', update);
+      document.removeEventListener('focusout', later);
+      root.style.removeProperty('--vv-h');
+      root.style.removeProperty('--vv-top');
+      vv?.removeEventListener?.('resize', update);
+      vv?.removeEventListener?.('scroll', update);
+    };
+  }, []);
+  return open;
+}
+
 // ── shell ──────────────────────────────────────────────────────────────────
 function PhoneTop({ s, count }) {
   const host = typeof location === 'undefined' ? 'local' : location.hostname || 'local';
@@ -440,6 +488,7 @@ function PhoneScreen({ s, nav, parts }) {
 export function Phone({ s, parts }) {
   useNow(s.snap?.status === 'running');
   useEffect(() => { wirePhoneHistory(); }, []);
+  const kbOpen = usePhoneKeyboard();
   const nav = normalizePhoneNav(s.m), top = phoneTop(nav), count = attention().length;
   // Discard entries whose node no longer belongs to this run.
   useEffect(() => {
@@ -453,7 +502,7 @@ export function Phone({ s, parts }) {
       replaceHist(next);
     }
   });
-  return html`<div class="phone">
+  return html`<div class=${'phone' + (kbOpen ? ' kb-open' : '')}>
     <${PhoneTop} s=${s} count=${count} />
     <div class="phone-body">
       ${top && html`<${BackCrumb} s=${s} nav=${nav} />`}

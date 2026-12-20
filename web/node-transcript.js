@@ -2,7 +2,7 @@
 // role gutter, compact expandable watchdog lines, the promoted final report
 // and the failure card. Derivations stay pure and exported for the unit
 // suite; only the clipboard and the scroll follow need a DOM.
-import { html, useState, useRef, useLayoutEffect } from './vendor/preact-htm.js';
+import { html, useState, useRef, useEffect, useLayoutEffect } from './vendor/preact-htm.js';
 import MD from './md.js';
 import { Icon, dur, size, runSecs, firstLine } from './icons.js';
 import { activityOf } from './canvas.js';
@@ -20,7 +20,7 @@ const RETRY_DEFAULT = 1;
 
 const GLYPH = { human: '›', agent: '◆', planner: '◆', system: '·' };
 const NAME = { human: 'you', planner: 'planner' };
-const pad = (k) => String(k).padStart(2, '0');
+export const pad = (k) => String(k).padStart(2, '0');
 
 // Wall-clock time of a transcript entry, in the operator's zone. `compact`
 // (the phone screen) drops the seconds.
@@ -134,7 +134,8 @@ export function useFollowTail(ref, [id, tab, sig]) {
     if (tab === 'Transcript' && ref.current && atBottom(ref.current)) setAway(false);
   };
   const jump = () => {
-    ref.current?.scrollTo({ top: ref.current.scrollHeight, behavior: 'smooth' });
+    const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    ref.current?.scrollTo({ top: ref.current.scrollHeight, behavior: reduce ? 'auto' : 'smooth' });
     setAway(false);
   };
   return [away && tab === 'Transcript', { onScroll, jump }];
@@ -159,12 +160,65 @@ const copy = async (text, done = 'Copied') => {
 };
 const fmt = (k) => k.toLocaleString('en-US');
 
+// Bottom-sheet keyboard behavior: Escape closes, initial focus lands on the
+// first action and Tab cycles inside the dialog instead of falling behind the
+// scrim. Returned as the ref for the dialog element.
+export function useSheetFocus(first, onClose, returnFocus = null) {
+  const root = useRef();
+  useEffect(() => {
+    const restore = returnFocus?.current || document.activeElement;
+    const key = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.key !== 'Tab' || !root.current) return;
+      const items = [...root.current.querySelectorAll('button:not([disabled])')];
+      if (!items.length) return;
+      const firstItem = items[0], lastItem = items[items.length - 1];
+      const outside = !root.current.contains(document.activeElement);
+      if (e.shiftKey && (document.activeElement === firstItem || outside)) {
+        e.preventDefault();
+        lastItem.focus();
+      } else if (!e.shiftKey && (document.activeElement === lastItem || outside)) {
+        e.preventDefault();
+        firstItem.focus();
+      }
+    };
+    document.addEventListener('keydown', key, true);
+    const t = setTimeout(() => first.current?.focus(), 0);
+    return () => {
+      document.removeEventListener('keydown', key, true);
+      clearTimeout(t);
+      const el = restore;
+      if (typeof el?.focus === 'function') setTimeout(() => { if (el.isConnected) el.focus({ preventScroll: true }); }, 0);
+    };
+  }, []);
+  return root;
+}
+
 // One turn: role gutter, number and time, hover actions (copy as shown, copy
-// the markdown, copy the turn reference, fold). A long turn folds to a
+// the markdown, copy the turn reference, fold). Fine-pointer surfaces keep the
+// compact hover toolbar; coarse pointers get a persistent 44px overflow trigger
+// and a bottom sheet instead of a sticky-hover toolbar. A long turn folds to a
 // preview until it is opened.
-function TurnBlock({ row, n, compact = false }) {
+function TurnActionSheet({ actions, onClose, returnFocus }) {
+  const first = useRef(), root = useSheetFocus(first, onClose, returnFocus);
+  return html`<div class="sheet-scrim turn-sheet-scrim" onClick=${(e) => { e.stopPropagation(); onClose(); }}>
+    <div class="sheet turn-sheet" ref=${root} role="dialog" aria-modal="true" aria-label="Turn actions" onClick=${(e) => e.stopPropagation()}>
+      ${actions.map((a, i) => html`<button type="button" class="sheet-action" ref=${i === 0 ? first : null}
+        onClick=${() => { a.run(); onClose(); }}>${a.label}</button>`)}
+      <button type="button" class="sheet-action sheet-cancel" onClick=${onClose}>Cancel</button>
+    </div>
+  </div>`;
+}
+
+export function TurnBlock({ row, n, compact = false }) {
   const [open, setOpen] = useState(!row.fold);
+  const [sheet, setSheet] = useState(false);
   const body = useRef();
+  const more = useRef();
   const folded = row.fold && !open, ref = `${n.id}#${row.num}`;
   const plain = !row.md, empty = !row.text.trim();
   const toggle = (e) => { e.stopPropagation(); setOpen(!open); };
@@ -174,15 +228,27 @@ function TurnBlock({ row, n, compact = false }) {
     if (plain) return row.text;
     if (!folded && body.current) return body.current.innerText;
     const div = document.createElement('div');
+    div.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none';
     div.innerHTML = md(row.text);
-    return div.innerText;
+    document.body.append(div);
+    const text = div.innerText;
+    div.remove();
+    return text;
   };
+  const closeSheet = () => { setSheet(false); };
+  const actions = [
+    { label: 'Copy text as shown', run: () => copy(shownText()) },
+    row.md ? { label: 'Copy markdown source', run: () => copy(row.text, 'Markdown copied') } : null,
+    row.num ? { label: `Copy reference ${ref}`, run: () => copy(ref, `${ref} copied`) } : null,
+    row.fold ? { label: open ? 'Fold to a preview' : 'Show the whole turn', run: () => setOpen(!open) } : null,
+  ].filter(Boolean);
   return html`<div class=${'turn role-' + row.role + (folded ? ' folded' : '')} id=${row.k == null ? undefined : `turn-${n.id}-${row.k}`}
       onClick=${folded ? () => setOpen(true) : undefined}>
     <div class="turn-head">
       <div class="turn-role"><span class="role-glyph" aria-hidden="true">${GLYPH[row.role]}</span>
         <span class=${'role-name' + (row.role === 'agent' && n.harness ? ' hz-' + n.harness : '')}>${NAME[row.role] || n.harness || 'agent'}</span>
-        ${row.tag && html`<span class="turn-tag">${row.tag}</span>`}</div>
+        ${row.tag && html`<span class="turn-tag">${row.tag}</span>`}
+        ${row.meta && html`<span class="turn-tag model-tag">${row.meta}</span>`}</div>
       <div class="turn-right">
         <span class="turn-ts">${[row.num && `#${row.num}`, stamp(row.ts, compact)].filter(Boolean).join(' · ')}</span>
         <span class="turn-actions">
@@ -191,6 +257,8 @@ function TurnBlock({ row, n, compact = false }) {
           ${row.num && html`<button type="button" class="turn-act" title=${`Copy the turn reference ${ref}`} onClick=${(e) => { e.stopPropagation(); copy(ref, `${ref} copied`); }}>#${row.num}</button>`}
           ${row.fold && html`<button type="button" class="turn-act" title=${open ? 'Fold to a preview' : 'Show the whole turn'} onClick=${toggle}>${open ? 'fold' : 'expand'}</button>`}
         </span>
+        <button type="button" class="turn-more" ref=${more} aria-label="Turn actions" title="Turn actions" aria-haspopup="dialog" aria-expanded=${sheet}
+          onClick=${(e) => { e.stopPropagation(); setSheet(true); }}>⋯</button>
       </div>
     </div>
     ${folded
@@ -199,7 +267,27 @@ function TurnBlock({ row, n, compact = false }) {
           <span class="fold-chip">${size(row.text.length)} · ${lineCount(row.text)} lines</span></button>`
       : plain
         ? html`<div class="turn-body" ref=${body}>${row.text || html`<span class="dim">no text</span>`}</div>`
-        : html`<div class="turn-body md" ref=${body} dangerouslySetInnerHTML=${{ __html: empty ? '<span class="dim">no reply</span>' : md(row.text) }} />`}
+        : (empty && row.omitEmpty ? null : html`<div class="turn-body md" ref=${body} dangerouslySetInnerHTML=${{ __html: empty ? '<span class="dim">no reply</span>' : md(row.text) }} />`)}
+    ${sheet && html`<${TurnActionSheet} actions=${actions} onClose=${closeSheet} returnFocus=${more} />`}
+  </div>`;
+}
+
+// Geometry-stable placeholder while lazy detail hydration is in flight. The
+// skeleton rows mirror the rail/body rhythm so the transcript does not jump
+// when `/details` resolves.
+export function TranscriptSkeleton({ label = 'Syncing transcript stream…' }) {
+  return html`<div class="lazy-skel" role="status" aria-label=${label}>
+    <div class="lazy-skel-line"><i class="spin" aria-hidden="true" /> ${label}</div>
+    ${[0, 1, 2].map((i) => html`<div class="lazy-skel-row" key=${i}><span class="skel-rail" /><span class="skel-head" /><span class="skel-body" /></div>`)}
+  </div>`;
+}
+
+export function DetailLoadError({ error, onRetry, label = 'detail' }) {
+  return html`<div class="lazy-error" role="alert">
+    <strong>Could not sync ${label}.</strong>
+    <span>${error || 'The detail channel is unavailable.'}</span>
+    <span class="dim">Zori keeps retrying in the background.</span>
+    <button type="button" class="btn" onClick=${onRetry}>Retry now</button>
   </div>`;
 }
 
@@ -250,7 +338,7 @@ export function AskCard({ n, q }) {
   return html`<div class="ask-pin" role="region" aria-label=${`${n.id} asks`}>
     <div class="ask-h"><span class="ask-label"><${Icon} n="user" s=${13} /> ASK</span><span class="dim">${n.id} is waiting for your answer</span></div>
     <div class="ask-q">${q.text}</div>
-    ${q.options?.length > 0 && html`<div class="opts">${q.options.map((o) => html`<button type="button" class="chip btn-chip" onClick=${() => answer(n.id, o, q.id)}>${o}</button>`)}</div>`}
+    ${q.options?.length > 0 && html`<div class="opts">${q.options.map((o) => html`<button type="button" class="chip btn-chip ask-chip" onClick=${() => answer(n.id, o, q.id)}>${o}</button>`)}</div>`}
   </div>`;
 }
 

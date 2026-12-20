@@ -320,9 +320,25 @@ async function loadNodeDetail(runId, nodeId) {
     }
   } catch (e) {
     if (detailInflight.get(key) === version) detailInflight.delete(key);
+    // Mirror the success path's ownership guard: a failure finishing after the
+    // operator switched runs/chats must not write a stale overlay back into the
+    // cache. If the same owner is current again, retrigger the load because this
+    // failed response cannot satisfy it.
+    const ownerCurrent = (mainOrigin && mainGeneration === openGeneration && S.runId === runId)
+      || (chatOrigin && chatGen === chatGeneration && S.chat === runId);
+    if (!ownerCurrent) {
+      ensureNodeDetail(runId, nodeId);
+      return;
+    }
     const failureKey = `${key}\0${version}`;
     detailFailed.set(failureKey, Date.now());
     if (!S.details?.[key]) console.warn(`node detail load failed for ${nodeId}:`, e);
+    // A lazy-detail failure must be a visible retryable state, not an endless
+    // skeleton. Keep only partial detail valid for this stream instance; carrying
+    // a stale `_detail_loaded` across an instance reload would hide the error.
+    // The next successful merge replaces this marker wholesale.
+    const heldDetail = detailValidFor(S.details?.[key], instance) || {};
+    set({ details: { ...S.details, [key]: { ...heldDetail, _detail_error: e?.message || String(e) } } });
     setTimeout(() => {
       detailFailed.delete(failureKey);
       if (S.chat === runId && nodeId === 'chat' && S.runId !== runId && !plannerVisible()) return;
@@ -336,6 +352,27 @@ function ensureNodeDetail(runId, nodeId) {
   if (!compact?.detail_version) return;
   const existing = detailValidFor(S.details?.[detailKey(runId, nodeId)], instance);
   if (existing?.detail_version !== compact.detail_version) loadNodeDetail(runId, nodeId);
+}
+export function retryNodeDetail(runId, nodeId) {
+  if (!runId || !nodeId) return;
+  const key = detailKey(runId, nodeId);
+  const prefix = `${key}\0`;
+  for (const failureKey of detailFailed.keys()) if (failureKey.startsWith(prefix)) detailFailed.delete(failureKey);
+  // Clear the visible error while the manual retry is in flight. The overlay
+  // returns to its geometry-stable skeleton immediately instead of looking as
+  // though Retry now did nothing; a repeated failure writes a fresh error.
+  const { instance } = compactFor(runId, nodeId);
+  const raw = S.details?.[key];
+  if (raw?._detail_error) {
+    const held = detailValidFor(raw, instance);
+    const clean = held ? { ...held } : {};
+    delete clean._detail_error;
+    const details = { ...S.details };
+    if (Object.keys(clean).length) details[key] = clean;
+    else delete details[key];
+    set({ details });
+  }
+  loadNodeDetail(runId, nodeId);
 }
 // Merge a compact node with its lazy detail overlay. The compact frame is
 // authoritative for mutable metadata, with one revision-aware exception: a
@@ -472,7 +509,7 @@ export function activePlannerProposal(s = S) {
   const p = plannerNode(s)?.proposal;
   return p?.status === 'proposed' && p.placed_at == null ? p : null;
 }
-export const proposalStatus = (p) => (p.valid ? 'ready' : 'needs a fix');
+export const proposalStatus = (p) => (p.valid ? (p.status === 'proposed' && !p.spec?.tasks && !p.preview ? 'syncing' : 'ready') : 'needs a fix');
 export const urgent = () => attention().filter((a) => a.kind === 'question' || a.kind === 'action' || (a.kind === 'failed' && !a.node.optional)).length;
 
 // ── bootstrapping ──────────────────────────────────────────────────────────
