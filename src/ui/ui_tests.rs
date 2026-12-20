@@ -4073,12 +4073,7 @@ tasks:
 async fn persister_flush_drains_nonurgent_revision_notices() {
     let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("persister-flush"));
     std::fs::create_dir_all(&dir).unwrap();
-    let ownership = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("ownership"))
-        .unwrap();
+    let ownership = super::runs::lock_run_directory(&dir).unwrap();
     let st = RunState::new(
         "persister-flush".into(),
         "flush".into(),

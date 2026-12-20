@@ -592,7 +592,7 @@ pub(super) async fn transcript(
 
 /// Only the console that owns this run may recover or persist its snapshots.
 /// The kernel releases the lock even if that console is killed mid-attempt.
-pub(super) fn lock_run_directory(dir: &Path) -> anyhow::Result<std::fs::File> {
+pub(super) fn lock_run_directory(dir: &Path) -> anyhow::Result<crate::artifacts::RunDirLock> {
     crate::artifacts::lock_run_directory(dir)
 }
 
@@ -620,7 +620,7 @@ pub(super) async fn write_state_snapshot(path: &Path, snap: &RunState) -> std::i
 pub(super) fn spawn_persister(
     emitter: Emitter,
     dir: PathBuf,
-    ownership: std::fs::File,
+    ownership: crate::artifacts::RunDirLock,
 ) -> PersisterHandle {
     let (flush_tx, mut flush_rx) =
         tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::io::Result<()>>>();
@@ -710,10 +710,8 @@ pub(super) fn spawn_persister(
                 eprintln!("warning: writing {}: {e}", path.display());
             }
         }
-        // Unlock explicitly before closing the fd: under heavy parallel fork/exec
-        // activity a child briefly inherits O_CLOEXEC fds before execve, so a
-        // bare close() alone would leave flock held until exec completes.
-        let _ = ownership.unlock();
+        // `RunDirLock::drop` explicitly unlocks before closing the fd so a
+        // concurrent fork/exec child cannot keep BSD `flock` held past drop.
         drop(ownership);
         task_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         task_done.notify_waiters();

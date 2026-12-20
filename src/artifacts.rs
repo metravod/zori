@@ -185,13 +185,29 @@ pub fn reserve_run_dir(runs_root: &Path, base_id: &str) -> Result<(PathBuf, Stri
     }
 }
 
+/// RAII guard for a per-run directory ownership lock.
+///
+/// Unlocks explicitly before closing the file descriptor: under parallel
+/// `fork`/`exec` activity (such as child spawns with `process_group(0)` or
+/// parallel test threads), a child briefly inherits `O_CLOEXEC` fds before
+/// `execve`, so a bare `close()` alone leaves BSD `flock` held until `exec`
+/// completes.
+#[derive(Debug)]
+pub struct RunDirLock(std::fs::File);
+
+impl Drop for RunDirLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Take the cross-process ownership lock for a run directory. The console and
 /// terminal runner hold this for their whole lifetime; GC probes the same
 /// kernel lock and treats contention as active/unknown, never as permission
 /// to delete. On Unix the directory itself is locked; elsewhere a small
 /// `.console.lock` file inside the run is used because directories cannot be
 /// opened as lockable files portably.
-pub fn lock_run_directory(dir: &Path) -> Result<std::fs::File> {
+pub fn lock_run_directory(dir: &Path) -> Result<RunDirLock> {
     #[cfg(unix)]
     let lock = std::fs::File::open(dir)?;
     #[cfg(not(unix))]
@@ -203,7 +219,7 @@ pub fn lock_run_directory(dir: &Path) -> Result<std::fs::File> {
         .open(dir.join(".console.lock"))?;
     lock.try_lock()
         .with_context(|| format!("cannot take ownership of {}", dir.display()))?;
-    Ok(lock)
+    Ok(RunDirLock(lock))
 }
 
 /// Paths for one run. Cheap to construct; creation is explicit so `--dry-run`

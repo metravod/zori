@@ -2614,7 +2614,7 @@ fn object_recent(newest_at: Option<u64>, min_age_secs: u64, now: u64) -> bool {
 /// the dry-run but before apply. Non-Unix ownership uses a lock file inside
 /// the run, which cannot always be held while that file/tree is removed; the
 /// pre-delete probe remains the best-effort protection there.
-fn hold_run_lock_for_delete(run_path: &Path) -> Result<Option<std::fs::File>> {
+fn hold_run_lock_for_delete(run_path: &Path) -> Result<Option<artifacts::RunDirLock>> {
     #[cfg(unix)]
     {
         artifacts::lock_run_directory(run_path)
