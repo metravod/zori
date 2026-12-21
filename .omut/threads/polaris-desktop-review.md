@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 updated: 2026-12-21
 by: devin/swe-2-1-high
 ---
@@ -13,6 +13,6 @@ by: devin/swe-2-1-high
 
 **Not verified:** physical iPhone installed-PWA/home-screen behavior, real-provider planner behavior, Firefox and Safari.
 
-**Open:** the operator explicitly accepted the physical iPhone/home-screen PWA waiver for v0.7.11; that device pass remains tracked in [mobile-console.md](mobile-console.md). Release publication and verification are underway.
+**Released in v0.7.11 (2026-12-21):** integrated on `main` (`7e07b31` + `04ad7d1`, tag `v0.7.11`). Main CI (`50835874073`), Release (`50835873992`, four native targets + publish + `SHA256SUMS`) and Homebrew tap update (`50839892695`, commit `e328d94`) are green; linux x86_64 archive checksum matches, extracted binary reports `zori 0.7.11`, and `examples/smoke-echo.yml` passed 5/5.
 
-**Next step:** finish the v0.7.11 release workflows and archive/tap verification, then record the result here and in the brief/log.
+**Next step:** done (shipped in `v0.7.11`); physical iOS/Android/PWA verification stays tracked in [mobile-console.md](mobile-console.md).
