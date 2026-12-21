@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 updated: 2026-12-21
 by: agy/gemini-neon-high
 ---
@@ -29,4 +29,6 @@ Ship the Zori Desktop workspace redesign on top of the merged mobile console (`9
   - Closed `verify-ui` canvas UX findings: added `adjustViewForResize` (`web/graph.js`) + `ResizeObserver` (`web/canvas.js`) so opening/closing the right inspector re-frames auto-fitted graphs cleanly without cutting off right-hand cards while preserving manual zoom/pan; wrapped `.desktop .cv-head` cleanly inside `calc(100% - 32px)` (`web/styles.css`); added regression tests in `web/neon-canvas.test.mjs`.
   - Verified full gates: `node --test web/*.test.mjs` (64/64), `dialogue-phone.e2e.mjs`, `node-transcript.e2e.mjs`, `dialogue-desktop.e2e.mjs`, `settings.e2e.mjs`, full A1–A10 Chromium matrix (16/16 PASS with refreshed screenshots in task `evidence/`), embedded `WEB_FILES` HTTP smoke without `ZORI_WEB_DIR`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --lib` (590 passed + 1 ignored), and `git diff --check`.
 
-**Next step:** owner review and merge of the integrated desktop+mobile branch; physical iOS/Android/PWA device pass and live-agent soak test remain open follow-ups.
+- **Released in v0.7.10 (2026-12-21):** integrated on `main` (`56b911f` + `841e7c7`, tag `v0.7.10`). Main CI (`50769113572`), Release (`50769114409`, four native targets + publish + `SHA256SUMS`) and Homebrew tap update (`50771788045`, commit `7eda10c`) are green; linux x86_64 archive checksum matches, extracted binary reports `zori 0.7.10`, and `examples/smoke-echo.yml` passed 5/5.
+
+**Next step:** done (shipped in `v0.7.10`); physical iOS/Android/PWA verification stays tracked in [mobile-console.md](mobile-console.md).
