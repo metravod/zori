@@ -84,6 +84,10 @@ const WEB_ASSETS: &[(&str, &[u8])] = &[
         "brand/zymi.webp",
         include_bytes!("../../web/brand/zymi.webp"),
     ),
+    (
+        "brand/zori-word.woff2",
+        include_bytes!("../../web/brand/zori-word.woff2"),
+    ),
 ];
 
 /// Options for [`start`], parsed from `zori ui` flags and environment.
@@ -402,6 +406,8 @@ fn web_content_type(name: &str) -> &'static str {
         "image/png"
     } else if name.ends_with(".ico") {
         "image/x-icon"
+    } else if name.ends_with(".woff2") {
+        "font/woff2"
     } else {
         "text/javascript; charset=utf-8"
     }

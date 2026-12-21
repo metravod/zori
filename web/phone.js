@@ -287,7 +287,7 @@ function usePhoneKeyboard() {
 function PhoneTop({ s, count }) {
   const host = typeof location === 'undefined' ? 'local' : location.hostname || 'local';
   return html`<header class="phone-top">
-    <div class="logo"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Zori</div>
+    <div class="logo"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button><span class="z-word">zori</span></div>
     <div class="phone-host" title=${host}><i class=${'dot st-' + phoneHostStatus(s)} /> <span>${host}</span></div>
     <${Version} s=${s} />
     ${s.auth?.enabled && s.auth.authenticated && html`<button class="phone-bell" aria-label="Sign out" title="Sign out" onClick=${logout}>

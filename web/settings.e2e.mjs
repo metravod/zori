@@ -1,7 +1,7 @@
 // Opt-in browser + real server regression. Build first: cargo build
 // Install Playwright outside the repo, then:
 // ZORI_PLAYWRIGHT_MODULE=/tmp/tools/node_modules/playwright/index.mjs node web/settings.e2e.mjs
-// ZORI_CHROME may override the locally installed Chrome executable.
+// ZORI_CHROME may override the locally installed Chrome executable; unset uses the Playwright-managed Chromium.
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, chmod, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -32,7 +32,7 @@ async function stop() { const done = once(server, 'exit'); server.kill('SIGINT')
 const evidence = [];
 try {
   await start();
-  browser = await chromium.launch({ executablePath: process.env.ZORI_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+  browser = await chromium.launch({ executablePath: process.env.ZORI_CHROME, headless: true });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   await page.goto(url);

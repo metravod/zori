@@ -13,7 +13,7 @@ test('polaris • index.html and manifest.webmanifest wire icons, theme-color an
   for (const sz of [16, 32, 48]) {
     assert.ok(html.includes(`sizes="${sz}x${sz}" href="/web/brand/favicon-${sz}.png?v=7"`), `favicon-${sz}`);
   }
-  assert.ok(html.includes('rel="apple-touch-icon" sizes="180x180" href="/web/brand/apple-touch-icon.png?v=7"'));
+  assert.ok(html.includes('rel="apple-touch-icon" sizes="180x180" href="/web/brand/apple-touch-icon.png?v=8"'));
   assert.ok(html.includes('<meta name="apple-mobile-web-app-title" content="Zori"'));
   assert.ok(html.includes('<link rel="manifest" href="/manifest.webmanifest"'));
 
@@ -29,9 +29,9 @@ test('polaris • index.html and manifest.webmanifest wire icons, theme-color an
   assert.deepEqual(
     manifest.icons.map((i) => [i.src, i.sizes, i.purpose]),
     [
-      ['/web/brand/icon-192.png?v=7', '192x192', 'any'],
-      ['/web/brand/icon-512.png?v=7', '512x512', 'any'],
-      ['/web/brand/maskable-512.png?v=7', '512x512', 'maskable'],
+      ['/web/brand/icon-192.png?v=8', '192x192', 'any'],
+      ['/web/brand/icon-512.png?v=8', '512x512', 'any'],
+      ['/web/brand/maskable-512.png?v=8', '512x512', 'maskable'],
     ],
   );
   for (const icon of manifest.icons) {
@@ -61,15 +61,20 @@ test('polaris • emblems, Polaris header/glyph, aurora banner and CSS cover bot
     assert.ok(!/\bz-dawn\b/.test(src), `legacy z-dawn removed from ${name}`);
   }
 
-  assert.ok(app.includes('<span class="d-brand-mark"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button><span>Zori</span></span>'));
+  assert.ok(app.includes('<span class="d-brand-mark"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button><span class="z-word">zori</span></span>'));
   assert.ok(app.includes('z-brand-lockup checking') && app.includes('z-emblem'), 'checking screen uses the Polaris emblem');
   assert.ok(read('./auth.js').includes('z-brand-lockup') && read('./auth.js').includes('z-emblem'), 'auth screen uses the Polaris emblem');
-  assert.ok(phone.includes('<div class="logo"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Zori</div>'));
+  assert.ok(phone.includes('<div class="logo"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button><span class="z-word">zori</span></div>'));
   assert.ok(phone.includes('<div class="zr-title"><h1><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Runs</h1>'));
   assert.ok(panels.includes('<div class="z-aurora" aria-hidden="true"></div>'));
   assert.ok(panels.includes('<strong><button type="button" class="z-lead z-polaris" aria-label="About Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Planner</strong>'));
 
   assert.ok(css.includes('.desktop .d-brand-mark .z-lead { width: 44px; height: 44px; }'));
+  // Wordmark is lowercase in a bundled geometric face; the credits sit above the patch without a background.
+  assert.ok(css.includes('@font-face { font-family: "Zori Word"; src: url("./brand/zori-word.woff2?v=8") format("woff2"); font-weight: 600; font-display: swap; }'));
+  assert.ok(css.includes('.z-word { font: 600 21px/1 "Zori Word", var(--font-sans); letter-spacing: -.3px; text-transform: lowercase; }'));
+  assert.ok(css.includes('dialog.zymi .zymi-credit { margin: 0 0 18px; text-align: center; background: none;'));
+  assert.ok(!css.includes('dialog.zymi .zymi-credit { margin: 0 0 18px; text-align: center; background: #'), 'credit has no background');
   assert.ok(css.includes('.phone .zr-title .z-lead { width: 40px; height: 40px;'));
   assert.ok(css.includes('.phone .z-lead, .phone .phone-top .logo .z-lead'));
   assert.ok(css.includes('.phone .z-aurora, .desktop .z-aurora'));
@@ -135,10 +140,17 @@ test('polaris • showZymi opens modal dialog once, closes on click/Escape and r
     assert.equal(dialog.className, 'zymi');
     assert.equal(dialog.getAttribute('aria-label'), 'Zori · zymi-core');
     assert.equal(dialog.modalOpened, true);
-    assert.equal(dialog.children.length, 2);
-    assert.match(dialog.children[0].src, /\/brand\/zymi\.webp$/);
-    assert.equal(dialog.children[1].getAttribute('aria-label'), 'Close');
-    assert.equal(dialog.children[1].textContent, '×');
+    assert.equal(dialog.children.length, 3);
+    const credit = dialog.children[0];
+    assert.equal(credit.className, 'zymi-credit');
+    assert.equal(credit.children.length, 2);
+    assert.deepEqual(credit.children[0].children.filter((n) => typeof n === 'object').map((a) => a.getAttribute('href')), ['https://github.com/metravod/zymi-core']);
+    assert.deepEqual(credit.children[0].children.filter((n) => typeof n === 'object').map((a) => a.textContent), ['zymi-core']);
+    assert.deepEqual(credit.children[1].children.filter((n) => typeof n === 'object').map((a) => [a.textContent, a.getAttribute('href')]), [['metravod', 'https://t.me/metravods']]);
+    assert.ok(credit.children[1].children[1].getAttribute('target') === '_blank');
+    assert.match(dialog.children[1].src, /\/brand\/zymi\.webp$/);
+    assert.equal(dialog.children[2].getAttribute('aria-label'), 'Close');
+    assert.equal(dialog.children[2].textContent, '×');
 
     // Second call while open does not spawn a duplicate dialog.
     showZymi({ currentTarget: trigger });

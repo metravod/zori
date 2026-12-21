@@ -306,7 +306,7 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
   return html`<aside class=${'d-rail' + (folded ? ' is-folded' : '')} aria-label="Workspace sidebar" inert=${inert}>
     ${!folded && html`<${Resizer} side="rail" />`}
     <div class="d-brand">
-      <span class="d-brand-mark"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button><span>Zori</span></span>
+      <span class="d-brand-mark"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button><span class="z-word">zori</span></span>
       <button type="button" class="d-icon" title=${folded ? 'Show sidebar' : 'Collapse sidebar'}
         aria-label=${folded ? 'Show sidebar' : 'Collapse sidebar'} aria-expanded=${!folded}
         onClick=${() => toggleRail(!folded)}><${Icon} n="pane" s=${18} /></button>
@@ -340,16 +340,6 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
       </button>
     </nav>
 
-    <div class="d-subnav" role="group" aria-label="Workspace tools">
-      <button type="button" title="Live Logs  ⌥6" class=${s.bottom === 'logs' ? 'active' : ''}
-        aria-pressed=${s.bottom === 'logs'} onClick=${() => toggle('bottom', 'logs')}>
-        <${Icon} n="logs" s=${14} /><span>Logs</span>
-      </button>
-      <button type="button" title="Command palette  ⌘K" onClick=${() => set({ palette: '' })}>
-        <${Icon} n="search" s=${14} /><span>⌘K</span>
-      </button>
-    </div>
-
     ${!folded && (leftTool === 'runs' ? html`<div class="d-recent">
       <div class="d-recent-head">
         <span>Recent runs</span>
@@ -380,6 +370,16 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
     </div>`)}
 
     ${folded && html`<div class="d-folded-grow" />`}
+
+    <div class="d-subnav" role="group" aria-label="Workspace tools">
+      <button type="button" title="Live Logs  ⌥6" class=${s.bottom === 'logs' ? 'active' : ''}
+        aria-pressed=${s.bottom === 'logs'} onClick=${() => toggle('bottom', 'logs')}>
+        <${Icon} n="logs" s=${14} /><span>Logs</span>
+      </button>
+      <button type="button" title="Command palette  ⌘K" onClick=${() => set({ palette: '' })}>
+        <${Icon} n="search" s=${14} /><span>⌘K</span>
+      </button>
+    </div>
 
     <div class="d-foot">
       <button type="button" class="d-ws-folder" title="Project folder" onClick=${onOpenFolder}>
@@ -718,7 +718,7 @@ function App() {
   }, [s.auth, s.narrow, s.focusCanvas, s.right, viewportWidth, s.railCollapsed, s.size.rail, s.size.right]);
 
   const gate = authGateState(s.auth);
-  if (gate === 'checking') return html`<div class="auth-screen"><div class="z-brand-lockup checking"><span class="z-emblem" aria-hidden="true" /><strong>Zori</strong></div></div>`;
+  if (gate === 'checking') return html`<div class="auth-screen"><div class="z-brand-lockup checking"><span class="z-emblem" aria-hidden="true" /><strong class="z-word">zori</strong></div></div>`;
   if (gate === 'login') return html`<${Login} s=${s} />`;
   if (s.narrow) return html`<${Phone} s=${s} parts=${PHONE_PARTS} />`;
 

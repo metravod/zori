@@ -6003,6 +6003,7 @@ async fn router_serves_polaris_brand_assets_manifest_and_public_routes() {
             ),
             ("/web/brand/favicon.ico", "image/x-icon", &[0, 0, 1, 0]),
             ("/web/brand/planner.svg", "image/svg+xml", b"<svg"),
+            ("/web/brand/zori-word.woff2", "font/woff2", b"wOF2"),
         ];
         for (path, mime, magic) in expected_assets {
             let mut resp = agent.get(&format!("{base}{path}")).call().unwrap();

@@ -20,6 +20,8 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 ## Now
 **Latest release: v0.7.11** on `main` (`7e07b31` + `04ad7d1`, tag `v0.7.11`): Polaris branding/PWA, zymi dialogs, unified dialogue/proposal editing and compact desktop UX hardening. CI (`50835874073`), Release (`50835873992`, four native targets + publish + `SHA256SUMS`) and tap update (`50839892695`, `e328d94`) are green; linux x86_64 checksum, extracted `zori 0.7.11` and echo smoke 5/5 verified. The operator waived the remaining physical iPhone/home-screen PWA check for this release; physical iOS/Android/PWA verification remains open. [Polaris thread](threads/polaris-desktop-review.md)
 
+**Unreleased on `main`:** Polaris minor UI fixes — new PWA/home-screen icon, lowercase `zori` wordmark (bundled Unbounded subset), Logs/⌘K at the rail bottom, zymi dialog credits, `Edit fleet` sizing, clipped-select fix. See top of [log](log.md).
+
 **Previous releases: v0.7.10** shipped the Zori Desktop workspace redesign; **v0.7.9** shipped the mobile console integration (measured per-edge phone graph, Chat/Settings/Artifacts drawers, per-chat Planner drafts); **v0.7.8** shipped shared node/Planner dialogue, phone composers and retryable lazy detail loading; **v0.7.7** shipped activity journals, run-owned execution dirs, retention GC and mobile focus-zoom fix. Details are in [log](log.md), [desktop](threads/desktop-redesign.md), [mobile](threads/mobile-console.md), [dialogue](threads/mobile-dialogue-redesign.md), [artifact](threads/artifact-offload.md), [execution](threads/execution-env-capture.md) and [retention](threads/retention-gc.md).
 
 **Recent releases** (details in [log.md](log.md)):
