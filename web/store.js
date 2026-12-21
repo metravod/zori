@@ -4,7 +4,8 @@
 // run open (compose mode) via POST /api/flows/boot.
 import { useEffect, useReducer, useState } from './vendor/preact-htm.js';
 import { applyHusky } from './husky.js';
-import { layout, wouldCycle, uniqueId, serverTask, freeSpot, proposedTask } from './graph.js';
+import { layout, wouldCycle, uniqueId, serverTask, freeSpot, proposedTask, STEP_Y } from './graph.js';
+import { CENTER_VIEWS } from './desktop.js';
 
 const subs = new Set();
 const blankFlow = () => ({ name: 'new-flow', tasks: [] });
@@ -17,8 +18,9 @@ export let S = {
   auth: { checked: false, enabled: false, authenticated: true, has_password: true, reason: null },
   version: null, updating: false,
   chat: null, chatSnap: null, plannerPick: null,
-  sel: [], selEdge: null, view: { x: 80, y: 80, k: 1 }, glide: false,
-  left: 'runs', bottom: null, right: null, size: { left: 268, bottom: 232, right: 420 },
+  sel: [], selEdge: null, nodeTabRequest: null, view: { x: 80, y: 80, k: 1 }, glide: false,
+  left: 'runs', bottom: null, right: null, size: { rail: 0, left: 268, bottom: 232, right: 0 },
+  centerView: 'graph', focusCanvas: false, railCollapsed: null,
   inbox: false, palette: null, analysis: null, analysisData: null, analysisError: null, quick: null, drag: null, toast: null,
   derby: null, derbyData: null, derbyError: null, derbyPatches: {},
   narrow: false, m: { tab: 'inbox', stacks: { inbox: [], runs: [], launch: [], planner: [], fleet: [] } },
@@ -144,7 +146,8 @@ export async function logout() {
     hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, pipelines: [],
     huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null,
     settings: null, settingsLoading: false, settingsError: null,
-    chat: null, chatSnap: null, sel: [], selEdge: null,
+    chat: null, chatSnap: null, sel: [], selEdge: null, nodeTabRequest: null,
+    focusCanvas: false, centerView: 'graph',
     analysis: null, analysisData: null, analysisError: null,
     derby: null, derbyData: null, derbyError: null, derbyPatches: {},
     palette: null, quick: null, inbox: false,
@@ -639,7 +642,7 @@ export async function saveHuskies() {
 }
 
 export async function editFleet() {
-  set({ left: 'fleet', fleetTab: 'models' });
+  set({ left: 'fleet', fleetTab: 'models', railCollapsed: false, focusCanvas: false });
   if (S.fleetDraft || S.fleetBusy || !S.harnesses.length) return;
   set({ fleetBusy: true });
   try {
@@ -705,7 +708,7 @@ export async function openRun(id) {
     runId: id, snap: same ? S.snap : null,
     ...(compose ? {} : { flow: blankFlow(), pos: {} }),
     drafts: {}, details: same ? S.details : {},
-    sel: same ? S.sel : [], selEdge: null,
+    sel: same ? S.sel : [], selEdge: null, nodeTabRequest: same ? S.nodeTabRequest : null,
     analysis: null, analysisData: null, analysisError: null,
     derby: null, derbyData: null, derbyError: null, derbyPatches: {},
     logs: [], spark: {}, conn: 'connecting',
@@ -823,14 +826,14 @@ export async function applySnapshot(id, snap) {
 export function newCanvas() {
   closeStream();
   writeHash('');
-  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, details: {}, pos: {}, sel: [], analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], conn: 'idle' });
+  set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, details: {}, pos: {}, sel: [], selEdge: null, nodeTabRequest: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], conn: 'idle' });
 }
 export async function openPipeline(path) {
   try {
     const { flow } = await api(`/api/flows/open?path=${enc(path)}`);
     closeStream();
     writeHash('');
-    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, details: {}, pos: layout(flow.tasks), sel: [], logs: [], conn: 'idle', pipelinePath: path });
+    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, details: {}, pos: layout(flow.tasks), sel: [], selEdge: null, nodeTabRequest: null, logs: [], conn: 'idle', pipelinePath: path });
     requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
   } catch (e) { fail(e); }
 }
@@ -927,14 +930,33 @@ export async function sendAnalysisMessage(node, text, question) {
 }
 
 // ── panels & selection ─────────────────────────────────────────────────────
-export function toggle(side, id) { set({ [side]: S[side] === id ? null : id }); }
+export function toggle(side, id) {
+  const next = S[side] === id ? null : id;
+  const patch = { [side]: next };
+  if (next) patch.focusCanvas = false;
+  if (side === 'left' && next) patch.railCollapsed = false;
+  set(patch);
+}
+export function setCenterView(view) {
+  if (!CENTER_VIEWS.includes(view)) return;
+  set({ centerView: view });
+}
+export function setFocusCanvas(on) {
+  set({ focusCanvas: !!on });
+}
+export function toggleRail(next) {
+  set({ railCollapsed: typeof next === 'boolean' ? next : !S.railCollapsed });
+}
 export function select(id, additive = false) {
-  if (!id) return set({ sel: [] });
+  if (!id) return set({ sel: [], nodeTabRequest: null });
   const sel = additive ? (S.sel.includes(id) ? S.sel.filter((s) => s !== id) : [...S.sel, id]) : [id];
-  set({ sel, selEdge: null });
+  set({ sel, selEdge: null, nodeTabRequest: null });
   if (sel.length === 1) ensureNodeDetail(S.runId, sel[0]);
 }
-export function focusNode(id) { select(id); set({ right: 'node' }); }
+export function focusNode(id, tab = 'Transcript') {
+  select(id);
+  set({ right: 'node', focusCanvas: false, nodeTabRequest: { runId: S.runId, id, tab } });
+}
 
 // ── graph edits ────────────────────────────────────────────────────────────
 // Local state (drafts, compose-mode tasks, positions) is undoable; edits
@@ -1062,7 +1084,7 @@ export async function removeSelected() {
 }
 export function duplicate(id) {
   const n = byId(id);
-  return addNode({ harness: n.harness, model: n.model, x: n.x + 30, y: n.y + 150 });
+  return addNode({ harness: n.harness, model: n.model, x: n.x + 30, y: n.y + STEP_Y });
 }
 
 // ── run control ────────────────────────────────────────────────────────────
@@ -1252,7 +1274,7 @@ function syncChatDetailVisibility() {
   if (S.chat && plannerVisible()) ensureNodeDetail(S.chat, 'chat');
 }
 export function showPlanner() {
-  set({ right: 'planner' });
+  set({ right: 'planner', focusCanvas: false });
 }
 function patchLocalProposal(p, patch) {
   const chat = S.chatSnap?.nodes?.chat;

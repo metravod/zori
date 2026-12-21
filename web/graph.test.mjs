@@ -1,5 +1,10 @@
 // Run: node web/graph.test.mjs
-import { levels, layout, wouldCycle, uniqueId, serverTask, nearestOut, freeSpot, relationEdges, iterationChains, foldedGraph, W, H, STEP_X, STEP_Y } from './graph.js';
+import {
+  levels, layout, wouldCycle, uniqueId, serverTask, nearestOut, freeSpot,
+  relationEdges, iterationChains, foldedGraph, graphOrientation, portOut, portIn,
+  edgePath, liveEdgePath, hitNode, computeFitView, compactModelName, sparkBars,
+  W, H, STEP_X, STEP_Y,
+} from './graph.js';
 
 let failed = 0, passed = 0;
 const ok = (name, cond, detail = '') => { if (cond) passed++; else { failed++; console.error(`FAIL ${name} ${detail}`); } };
@@ -14,9 +19,22 @@ eq('levels are longest paths', Object.fromEntries(levels(fan)), { a: 0, b: 0, jo
 eq('cycles do not hang', Object.fromEntries(levels([{ id: 'x', depends_on: ['y'] }, { id: 'y', depends_on: ['x'] }])), { x: 1, y: 0 });
 eq('unknown deps are ignored', Object.fromEntries(levels([{ id: 'x', depends_on: ['ghost'] }])), { x: 0 });
 
-const pos = layout([...fan, { id: 'pinned', pos: { x: 5, y: 7 } }]);
-eq('layout columns by level, rows by order', [pos.a, pos.b, pos.join, pos.final], [{ x: 0, y: 0 }, { x: 0, y: STEP_Y }, { x: STEP_X, y: 0 }, { x: 2 * STEP_X, y: 0 }]);
-eq('saved positions win', pos.pinned, { x: 5, y: 7 });
+eq('card geometry matches 300x146 neon spec', { W, H, STEP_X, STEP_Y }, { W: 300, H: 146, STEP_X: 340, STEP_Y: 200 });
+
+const pos = layout(fan);
+eq('layout places levels top-down with parallel branches side-by-side',
+  [pos.a, pos.b, pos.join, pos.final],
+  [{ x: 0, y: 0 }, { x: STEP_X, y: 0 }, { x: STEP_X / 2, y: STEP_Y }, { x: STEP_X / 2, y: 2 * STEP_Y }]);
+
+const withPinned = layout([...fan, { id: 'pinned', pos: { x: 920, y: 510 } }]);
+eq('saved positions win verbatim', withPinned.pinned, { x: 920, y: 510 });
+eq('non-colliding saved pos leaves auto-layout symmetric',
+  [withPinned.a, withPinned.b, withPinned.join, withPinned.final],
+  [{ x: 0, y: 0 }, { x: STEP_X, y: 0 }, { x: STEP_X / 2, y: STEP_Y }, { x: STEP_X / 2, y: 2 * STEP_Y }]);
+
+const collidingPinned = layout([{ id: 'pinned', pos: { x: 5, y: 7 } }, { id: 'fresh' }]);
+eq('colliding saved pos is preserved and unpositioned card avoids overlap', collidingPinned.pinned, { x: 5, y: 7 });
+ok('unpositioned card shifts clear of pinned card', Math.abs(collidingPinned.fresh.x - 5) >= W + 20);
 
 const edges = [['a', 'join'], ['b', 'join'], ['join', 'final']];
 ok('self edge is a cycle', wouldCycle(edges, 'a', 'a'));
@@ -37,9 +55,72 @@ eq('serverTask omits empty permission_mode',
   'permission_mode' in serverTask({ id: 'n', harness: 'agy', in: 'hi', permission_mode: '' }), false);
 
 const cards = [{ id: 'a', x: 0, y: 0 }, { id: 'b', x: 0, y: 400 }];
-eq('drop right of a card wires to it', nearestOut(cards, W + 80, H / 2 + 30)?.id, 'a');
+eq('drop below a card wires to it in vertical mode', nearestOut(cards, W / 2, H + 50, 'vertical')?.id, 'a');
+eq('drop right of a card wires to it in horizontal/auto mode', nearestOut(cards, W + 80, H / 2 + 30)?.id, 'a');
 eq('drop far away wires to nothing', nearestOut(cards, W + 900, 0), null);
 eq('free spot skips an occupied slot', freeSpot(cards, 0, 0), STEP_Y);
+eq('hitNode catches card interior and port margin', hitNode(cards, W / 2, -12, 'b')?.id, 'a');
+eq('hitNode excludes source node', hitNode(cards, W / 2, H / 2, 'a'), undefined);
+
+// Orientation detection, ports, edge paths, fitView, model naming, sparkBars
+{
+  const diamondTasks = [
+    { id: 'A' },
+    { id: 'B', depends_on: ['A'] },
+    { id: 'C', depends_on: ['A'] },
+    { id: 'D', depends_on: ['B', 'C'] },
+  ];
+  const dp = layout(diamondTasks);
+  eq('diamond top-down layout puts B and C side-by-side between A and D',
+    [dp.A, dp.B, dp.C, dp.D],
+    [{ x: STEP_X / 2, y: 0 }, { x: 0, y: STEP_Y }, { x: STEP_X, y: STEP_Y }, { x: STEP_X / 2, y: 2 * STEP_Y }]);
+  const dNodes = diamondTasks.map((t) => ({ ...t, ...dp[t.id] }));
+  const dEdges = [['A', 'B'], ['A', 'C'], ['B', 'D'], ['C', 'D']];
+  eq('diamond graph detects vertical orientation', graphOrientation(dNodes, dEdges), 'vertical');
+  eq('vertical ports sit at bottom-center and top-center',
+    [portOut(dNodes[0], 'vertical'), portIn(dNodes[1], 'vertical')],
+    [[dp.A.x + W / 2, dp.A.y + H], [dp.B.x + W / 2, dp.B.y]]);
+
+  const legacyH = [
+    { id: 'a', x: 0, y: 0 },
+    { id: 'b', x: 300, y: 0 },
+    { id: 'c', x: 600, y: 0 },
+  ];
+  eq('legacy left-to-right saved positions detect horizontal orientation',
+    graphOrientation(legacyH, [['a', 'b'], ['b', 'c']]), 'horizontal');
+  eq('horizontal ports sit at right-center and left-center',
+    [portOut(legacyH[0], 'horizontal'), portIn(legacyH[1], 'horizontal')],
+    [[W, H / 2], [300, H / 2]]);
+
+  const skipPath = edgePath(dNodes[0], dNodes[3], 'vertical', [
+    dNodes[0],
+    { id: 'mid', x: dp.A.x, y: STEP_Y },
+    dNodes[3],
+  ]);
+  ok('skip-level vertical edge routes around blocking middle node via gutter', skipPath.includes('V'));
+  ok('liveEdgePath builds cubic curve in both orientations',
+    liveEdgePath([150, 146], [150, 200], 'vertical').startsWith('M150,146 C')
+    && liveEdgePath([300, 73], [340, 73], 'horizontal').startsWith('M300,73 C'));
+
+  const fit = computeFitView(dNodes, { width: 720, height: 820 });
+  ok('computeFitView fits diamond graph cleanly inside stage below toolbar',
+    fit.k >= 0.35 && fit.k <= 1.08 && dp.A.y * fit.k + fit.y >= 90);
+
+  eq('compactModelName keeps variant and strips provider prefix',
+    compactModelName('anthropic/claude-sonnet-4-5-20250929'), 'claude-sonnet-4-5-20250929');
+  eq('compactModelName strips nested provider prefix',
+    compactModelName('openrouter/deepseek/deepseek-r1-0528'), 'deepseek-r1-0528');
+  eq('compactModelName falls back cleanly', compactModelName(''), 'default model');
+
+  eq('sparkBars returns quiet empty state on missing or zero samples',
+    { hasData: sparkBars([]).hasData, len: sparkBars([]).bars.length, sum: sparkBars([0, 0]).bars.reduce((a, b) => a + b, 0) },
+    { hasData: false, len: 44, sum: 0 });
+  const sp = sparkBars([2, 4, 8], 44);
+  eq('sparkBars right-aligns up to 44 normalized real samples',
+    { hasData: sp.hasData, len: sp.bars.length, tail: sp.bars.slice(-3) },
+    { hasData: true, len: 44, tail: [0.25, 0.5, 1] });
+  eq('sparkBars keeps only the newest 44 samples', sparkBars(Array.from({ length: 60 }, (_, i) => i + 1), 44).bars.length, 44);
+}
 
 
 eq('serverTask preserves orchestration provenance fields',

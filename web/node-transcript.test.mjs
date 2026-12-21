@@ -115,7 +115,13 @@ eq('single attempt hides the note', attemptNote({ attempts: [{}] }, {}), null);
     phone.rows.map(r => [r.text, r.num]), [['Progress', '02'], ['Final result', undefined]]);
   eq('matching final turn appears once', transcriptView({ ...completed, output: 'Progress\n' },
     { compact: true }).rows.map(r => r.text), ['Progress']);
-  eq('desktop keeps the recorded turns', transcriptView(completed).rows.map(r => r.text), ['Brief', 'Progress']);
+  const desktop = transcriptView(completed);
+  eq('desktop removes only the exact initial assignment duplicate', desktop.rows.map(r => r.text), ['Progress']);
+  eq('the assignment still leads exactly once', desktop.brief.text, 'Brief');
+  eq('later repetitions of the assignment stay in the transcript',
+    transcriptView({ ...completed, turns: [...completed.turns, { role: 'human', text: 'Brief' }] }).rows.map(r => r.text), ['Progress', 'Brief']);
+  eq('whitespace-different text is not an exact duplicate',
+    transcriptView({ ...completed, turns: [{ role: 'human', text: 'Brief ' }, completed.turns[1]] }).rows.map(r => r.text), ['Brief ', 'Progress']);
   eq('streaming does not append an earlier output', transcriptView({ ...completed, status: 'running' },
     { compact: true }).rows.map(r => r.text), ['Progress']);
 

@@ -45,6 +45,12 @@ const P = {
   shield: '<path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/>',
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/>',
+  pane: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
+  expand: '<path d="M9 4H4v5M15 4h5v5M4 15v5h5m6 0h5v-5"/>',
+  steps: '<rect x="9" y="2.5" width="6" height="5.5" rx="1.6"/><rect x="2.5" y="16" width="6" height="5.5" rx="1.6"/><rect x="15.5" y="16" width="6" height="5.5" rx="1.6"/><path d="M12 8v4M5.5 16v-3a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v3"/>',
+  space: '<rect x="3" y="3" width="18" height="18" rx="5"/><path d="m7.5 9 3 3-3 3m5 0h4"/>',
+  tray: '<path d="M2.5 13 6 5h12l3.5 8v5a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2zM3 13h5l2 3h4l2-3h5"/>',
+  timebar: '<path d="M3 5h7M7 10h8m-4 5h7m-2 5h5"/>',
 };
 export const Icon = ({ n, s = 14, w = 1.8, cls = '' }) => html`<svg class=${'ic ' + cls} width=${s} height=${s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=${w} stroke-linecap="round" stroke-linejoin="round" dangerouslySetInnerHTML=${{ __html: P[n] || '' }} />`;
 

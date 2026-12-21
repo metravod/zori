@@ -152,22 +152,28 @@ try {
   await page.getByRole('button', { name: 'Place on canvas', exact: true }).click();
   const drafts = await store('return m.S.drafts;'); assert.equal(drafts.own.cwd, A); assert.equal(drafts.fallback.cwd, B);
   await store("m.focusNode('own');");
-  await page.getByRole('button', { name: 'Brief', exact: true }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await cwdInput().fill(B);
   await page.getByRole('button', { name: /Run 2 new/ }).click();
   await until(async () => { const m = await import('/web/store.js'); return m.S.snap?.nodes.own?.status === 'done' && m.S.snap?.nodes.fallback?.status === 'done'; });
   await check(run, { own: B, fallback: B });
   // Edit an already executed node; then save and reopen it.
-  await store("m.focusNode('own');"); await page.getByRole('button', { name: 'Brief', exact: true }).click();
+  await store("m.focusNode('own');"); await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Edit settings', exact: true }).click();
   await cwdInput().fill(A);
   await page.route('**/rerun', r => r.fulfill({ status: 400, body: 'rejected edit' }));
-  await page.getByRole('button', { name: 'Rerun with changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Run options', exact: true }).click();
+  await page.getByRole('button', { name: /Rerun with changes/ }).first().click();
   await page.getByText('rejected edit', { exact: true }).waitFor();
   assert.equal(await cwdInput().inputValue(), A);
-  assert.equal(await page.getByRole('button', { name: 'Rerun with changes', exact: true }).isEnabled(), true);
+  if (await page.getByRole('button', { name: /Rerun with changes/ }).count() === 0) {
+    await page.getByRole('button', { name: 'Run options', exact: true }).click();
+  }
+  assert.equal(await page.getByRole('button', { name: /Rerun with changes/ }).first().isEnabled(), true);
   await page.unroute('**/rerun');
-  await page.getByRole('button', { name: 'Rerun with changes', exact: true }).click();
+  await page.getByRole('button', { name: /Rerun with changes/ }).first().click();
   await until(async a => { const m = await import('/web/store.js'); return m.S.flow.tasks.find(t=>t.id==='own')?.cwd === a && m.S.snap.nodes.own.status === 'done'; }, A);
+  await page.getByRole('button', { name: 'Edit settings', exact: true }).click();
   assert.equal(await cwdInput().inputValue(), A); await check(run, { own: A });
   await store('await m.savePipeline(); await m.refreshPipelines();');
   const savedPath = await store('return m.S.pipelines[0].path;');

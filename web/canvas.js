@@ -4,10 +4,13 @@
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
 import { S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun, showPlanner } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
-import { W, H, relationEdges, foldedGraph } from './graph.js';
+import {
+  W, H, relationEdges, foldedGraph, graphOrientation, portOut, portIn,
+  edgePath, liveEdgePath, hitNode, computeFitView, adjustViewForResize, compactModelName, sparkBars,
+} from './graph.js';
 
-export { W, H };
-export const canvasApi = { el: null, nodes: null };
+export { W, H, hitNode };
+export const canvasApi = { el: null, nodes: null, orient: 'vertical', autoFitted: false };
 export function toWorld(cx, cy) {
   const r = canvasApi.el.getBoundingClientRect(), v = S.view;
   return { x: (cx - r.left - v.x) / v.k, y: (cy - r.top - v.y) / v.k };
@@ -16,29 +19,38 @@ export function overCanvas(cx, cy) {
   const r = canvasApi.el?.getBoundingClientRect();
   return !!r && cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
 }
-const outP = (n) => [n.x + W, n.y + H / 2];
-const inP = (n) => [n.x, n.y + H / 2];
-const bez = ([x1, y1], [x2, y2]) => { const dx = Math.max(50, Math.abs(x2 - x1) * 0.5); return [x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2]; };
-const d = (b) => `M${b[0]},${b[1]} C${b[2]},${b[3]} ${b[4]},${b[5]} ${b[6]},${b[7]}`;
 
-function hitNode(ns, wx, wy, except) {
-  return ns.find((n) => n.id !== except && wx >= n.x - 28 && wx <= n.x + W && wy >= n.y - 10 && wy <= n.y + H + 10);
-}
+const utf8Len = (() => {
+  const enc = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  return (text) => (text ? (enc ? enc.encode(text).length : text.length) : 0);
+})();
+
 export function fitView() {
   const ns = canvasApi.nodes ?? nodes(), r = canvasApi.el?.getBoundingClientRect();
-  if (!r) return;
-  if (!ns.length) return set({ view: { x: r.width / 2 - W / 2, y: r.height / 2 - H / 2, k: 1 } });
-  const x0 = Math.min(...ns.map((n) => n.x)), y0 = Math.min(...ns.map((n) => n.y));
-  const x1 = Math.max(...ns.map((n) => n.x + W)), y1 = Math.max(...ns.map((n) => n.y + H));
-  const k = Math.max(0.4, Math.min(1.1, (r.width - 120) / (x1 - x0), (r.height - 140) / (y1 - y0)));
-  set({ glide: true, view: { k, x: (r.width - (x1 - x0) * k) / 2 - x0 * k, y: (r.height - (y1 - y0) * k) / 2 - y0 * k } });
+  const next = computeFitView(ns, r);
+  if (!next) return;
+  canvasApi.autoFitted = true;
+  if (!ns.length) return set({ view: next });
+  set({ glide: true, view: next });
   setTimeout(() => set({ glide: false }), 380);
 }
 export function zoomBy(f, cx, cy) {
+  if (!canvasApi.el) return;
+  canvasApi.autoFitted = false;
   const r = canvasApi.el.getBoundingClientRect(), v = S.view;
   const mx = cx == null ? r.width / 2 : cx - r.left, my = cy == null ? r.height / 2 : cy - r.top;
   const k = Math.min(2, Math.max(0.3, v.k * f));
   set({ view: { k, x: mx - (mx - v.x) * (k / v.k), y: my - (my - v.y) * (k / v.k) } });
+}
+export function resetZoom() {
+  if (!canvasApi.el) return;
+  canvasApi.autoFitted = false;
+  const ns = canvasApi.nodes ?? nodes(), r = canvasApi.el.getBoundingClientRect();
+  if (!ns.length) return set({ view: { x: r.width / 2 - W / 2, y: r.height / 2 - H / 2, k: 1 } });
+  const x0 = Math.min(...ns.map((n) => n.x)), y0 = Math.min(...ns.map((n) => n.y));
+  const x1 = Math.max(...ns.map((n) => n.x + W)), y1 = Math.max(...ns.map((n) => n.y + H));
+  set({ glide: true, view: { k: 1, x: (r.width - (x1 - x0)) / 2 - x0, y: Math.max(94, (r.height - (y1 - y0)) / 2) - y0 } });
+  setTimeout(() => set({ glide: false }), 320);
 }
 export function track(onMove, onUp) {
   const mv = (e) => onMove(e), up = (e) => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); onUp(e); };
@@ -46,10 +58,46 @@ export function track(onMove, onUp) {
 }
 
 function Spark({ v, st }) {
-  const max = Math.max(1, ...v);
-  const bars = v.length ? [...Array(Math.max(0, 44 - v.length)).fill(0), ...v] : Array(44).fill(0);
-  return html`<div class=${'spark st-' + st}>${bars.map((h) => html`<i style=${{ height: `${Math.max(4, Math.round((h / max) * 100))}%` }} />`)}</div>`;
+  const { hasData, bars } = sparkBars(v, 44);
+  return html`<div class=${'spark st-' + st + (hasData ? '' : ' is-empty')} role="img"
+    aria-label=${hasData ? 'Activity history' : 'No activity samples'}
+    title=${hasData ? 'Session activity (real samples)' : 'Awaiting activity'}>
+    ${bars.map((ratio, idx) => html`<i key=${idx} style=${hasData
+      ? { height: `${Math.max(2, Math.round(ratio * 18))}px`, opacity: ratio > 0 ? (0.46 + ratio * 0.54).toFixed(2) : '0.18' }
+      : { height: '2px', opacity: '0.16' }} />`)}
+  </div>`;
 }
+
+function Minimap({ ns, es, byId, sel, orient }) {
+  if (!ns.length) return null;
+  const x0 = Math.min(...ns.map((n) => n.x)) - 40;
+  const y0 = Math.min(...ns.map((n) => n.y)) - 40;
+  const x1 = Math.max(...ns.map((n) => n.x + W)) + 40;
+  const y1 = Math.max(...ns.map((n) => n.y + H)) + 40;
+  const jump = (n) => {
+    canvasApi.autoFitted = false;
+    focusNode(n.id);
+    const r = canvasApi.el?.getBoundingClientRect();
+    if (!r) return;
+    const k = S.view.k;
+    set({ glide: true, view: { k, x: r.width / 2 - (n.x + W / 2) * k, y: r.height / 2 - (n.y + H / 2) * k } });
+    setTimeout(() => set({ glide: false }), 320);
+  };
+  return html`<div class="cv-mini cv-ui" title="Graph minimap">
+    <svg viewBox=${`${x0} ${y0} ${Math.max(1, x1 - x0)} ${Math.max(1, y1 - y0)}`} width="100%" height="100%" aria-label="Graph minimap">
+      ${es.map(([a, b]) => {
+        const A = byId[a], B = byId[b];
+        if (!A || !B) return null;
+        return html`<path key=${a + '>' + b} d=${edgePath(A, B, orient, ns)} stroke="#716b90" stroke-width="8" fill="none" />`;
+      })}
+      ${ns.map((n) => html`<rect key=${n.id} x=${n.x} y=${n.y} width=${W} height=${H} rx="18"
+        class=${'mini-n st-' + n.status + (sel.includes(n.id) ? ' sel' : '')}
+        onClick=${(e) => { e.stopPropagation(); jump(n); }}><title>${n.id} (${n.status})</title></rect>`)}
+    </svg>
+  </div>`;
+}
+
+const VERDICT_LABEL = { approved: 'Approved', changes_requested: 'Changes requested', blocked: 'Blocked' };
 
 export function activityOf(n) {
   if (n.status === 'draft') return n.in?.trim() ? firstLine(n.in) : 'draft — write the brief, then ▶ Run';
@@ -57,10 +105,20 @@ export function activityOf(n) {
   if (q) return `asks: ${q.text}`;
   if (n.status === 'failed') return firstLine(n.stderr || n.stderr_preview) || `exit ${n.exit_code ?? '?'}`;
   if (n.status === 'running') return n.progress?.activity || 'starting…';
+  if (n.status === 'supervising') return n.progress?.activity || 'supervising…';
+  if (n.status === 'waiting') return n.progress?.activity || 'waiting for response';
   if (n.status === 'pending') return (n.depends_on || []).length ? `waits for ${n.depends_on.join(', ')}` : 'queued';
+  if (n.status === 'queued') return 'queued';
   if (n.status === 'stale') return 'upstream changed — rerun stale';
   if (n.status === 'skipped') return 'skipped: an input did not complete';
-  return firstLine(n.output || n.output_preview) || n.status;
+  if (n.status === 'stopped') return firstLine(n.output || n.output_preview) || 'stopped by user';
+  const summary = firstLine(n.output || n.output_preview);
+  if (summary) return summary;
+  if (n.review_verdict?.verdict) {
+    const lbl = VERDICT_LABEL[n.review_verdict.verdict] || n.review_verdict.verdict;
+    return n.review_verdict.target ? `${lbl} · ${n.review_verdict.target}` : lbl;
+  }
+  return n.status;
 }
 
 // `flow` renders the card statically in a phone level row: no position, drag,
@@ -69,61 +127,101 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
   const st = STATUS[n.status] || STATUS.pending;
   const view = n.task?.view, viewIcon = view === 'compare' || view === 'derby' ? view : 'fleet';
   const huskyTag = n.task?.husky
-    ? html`<span class="chip card-husky" title=${n.task.husky}><${Icon} n=${viewIcon} s=${10} /><span>${n.task.husky}</span></span>`
-    : viewIcon !== 'fleet' && html`<${Icon} n=${viewIcon} s=${12} />`;
-  const mode = nonBypassMode(n.permission_mode ?? n.task?.permission_mode);
+    ? html`<span class="chip card-husky" title=${`Husky: ${n.task.husky}`}><${Icon} n=${viewIcon} s=${10} /><span>${n.task.husky}</span></span>`
+    : viewIcon !== 'fleet' && html`<span class="card-view-ic" title=${view}><${Icon} n=${viewIcon} s=${11} /></span>`;
+  const rawMode = n.permission_mode ?? n.task?.permission_mode ?? 'bypass';
+  const mode = nonBypassMode(rawMode);
   const modeTag = mode && html`<span class="card-mode" title=${`Mode: ${mode} (bypass off)`}><${Icon} n="shield" s=${9} />${MODE_BADGE[mode] || mode}</span>`;
-  const iterationTag = n.iteration != null && html`<span class="card-ver" title=${`iteration v${n.iteration}`}>v${n.iteration}</span>`;
+  const compactMode = rawMode === 'accept-edits' ? 'edits' : rawMode || 'bypass';
+  const modeTitle = `Settings · ${rawMode || 'bypass'}${n.task?.workspace ? ` · ${n.task.workspace}` : ''}`;
+  const openSettings = (e) => { e.stopPropagation(); focusNode(n.id, 'Brief'); };
+  const stopEv = (e) => e.stopPropagation();
+  const desktopMode = !flow && html`<button type="button" class="card-mode"
+    title=${modeTitle} aria-label=${`Settings for ${n.id} · ${rawMode || 'bypass'}`}
+    onPointerDown=${stopEv} onDblClick=${stopEv}
+    onClick=${openSettings}><${Icon} n=${rawMode === 'plan' ? 'shield' : 'sliders'} s=${11} /><span>${compactMode}</span></button>`;
+  const iterationTag = n.iteration != null && html`<span class="card-ver" title=${`Iteration v${n.iteration}`}>v${n.iteration}</span>`;
   const verdictTag = n.review_verdict && html`<span class=${'card-verdict v-' + n.review_verdict.verdict} title=${n.review_verdict.summary || n.review_verdict.verdict}>${{ approved: '✓ approved', changes_requested: '↻ changes', blocked: '⊘ blocked' }[n.review_verdict.verdict] || n.review_verdict.verdict}</span>`;
+  const optionalTag = n.optional && html`<span class="card-opt" title="Optional branch">opt</span>`;
   const now = useNow((liveNode(n.status) && S.snap?.status === 'running') || (n.born && Date.now() - n.born < 1200));
+  const nowSec = now ? Math.floor(now / 1000) : undefined;
   const fresh = n.born && now - n.born < 1200;
   const failed = n.status === 'failed';
-  const ask = (n.questions || []).some((q) => !q.closed && q.answer == null);
-  const liveDevin = n.harness === 'devin' && n.status === 'running';
+  const openQ = (n.questions || []).find((q) => !q.closed && q.answer == null);
+  const ask = !!openQ;
+  const live = n.status === 'running';
+  const liveDevin = n.harness === 'devin' && live;
   const events = n.progress?.activity_events;
-  const bytes = n.progress?.bytes || (!liveDevin && (n.output_len ?? n.output?.length)) || 0;
+  const showEvents = live && events != null;
+  const bytes = live
+    ? (n.progress?.bytes ?? 0)
+    : (n.output_len ?? (n.output ? utf8Len(n.output) : 0) ?? n.progress?.bytes ?? 0);
+  const turns = n.turns?.length ?? n.turns_count ?? 0;
+  const act = activityOf(n);
+  const displayAct = act.replace(/^#+\s*/, '');
+  const actIcon = ask ? 'bell' : failed ? 'warn' : live ? 'play' : n.status === 'pending' ? 'branch' : n.review_verdict ? 'shield' : 'chevR';
+  const hasFlags = !!(huskyTag || verdictTag || iterationTag || optionalTag);
+  const modelLabel = compactModelName(n.model);
+  const fullModel = n.model || 'default model';
   const evs = flow
     ? { role: 'button', tabIndex: 0, onClick: () => onTap?.(n), onKeyDown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onTap?.(n)) }
-    : { style: { left: n.x, top: n.y }, onPointerDown: (e) => onDown(e, n), onDblClick: (e) => { e.stopPropagation(); focusNode(n.id); } };
-  return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}${flow ? ' flow' : ''}`} ...${evs}>
-    ${single && !flow && html`<div class="card-tools" onPointerDown=${(e) => e.stopPropagation()}>
-      ${!n.draft && liveNode(n.status) && html`<button class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
+    : { style: { left: n.x, top: n.y, width: W, height: H }, onPointerDown: (e) => onDown(e, n), onDblClick: (e) => { e.stopPropagation(); focusNode(n.id); } };
+  return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}${ask ? ' has-ask' : ''}${flow ? ' flow' : ''}`} ...${evs}>
+    ${single && !flow && html`<div class="card-tools" onPointerDown=${stopEv}>
+      ${!n.draft && liveNode(n.status) && html`<button type="button" class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
       ${n.draft
-        ? html`<button title="Run this node" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /></button>`
-        : html`<button title="Rerun from scratch" onClick=${() => rerun(n.id)}><${Icon} n="refresh" s=${12} /></button>`}
-      <button title="Chat with this agent" onClick=${() => focusNode(n.id)}><${Icon} n="steer" s=${12} /></button>
-      <button title="Duplicate (try another model)" onClick=${() => duplicate(n.id)}><${Icon} n="dup" s=${12} /></button>
-      ${n.task?.view === 'compare' && html`<button disabled=${n.draft} title="Open analysis" aria-label="Open analysis" onClick=${() => openAnalysis(n.id)}><${Icon} n="compare" s=${12} /></button>`}
-      ${view === 'derby' && html`<button disabled=${n.draft} title="Open derby" aria-label="Open derby" onClick=${() => openDerby(n.id)}><${Icon} n="derby" s=${12} /></button>`}
-      <button title="Delete (⌫)" onClick=${removeSelected}><${Icon} n="trash" s=${12} /></button>
+        ? html`<button type="button" title="Run this node" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /></button>`
+        : html`<button type="button" title="Rerun from scratch" onClick=${() => rerun(n.id)}><${Icon} n="refresh" s=${12} /></button>`}
+      <button type="button" title="Chat with this agent" onClick=${() => focusNode(n.id)}><${Icon} n="steer" s=${12} /></button>
+      <button type="button" title="Duplicate (try another model)" onClick=${() => duplicate(n.id)}><${Icon} n="dup" s=${12} /></button>
+      ${n.task?.view === 'compare' && html`<button type="button" disabled=${n.draft} title="Open analysis" aria-label="Open analysis" onClick=${() => openAnalysis(n.id)}><${Icon} n="compare" s=${12} /></button>`}
+      ${view === 'derby' && html`<button type="button" disabled=${n.draft} title="Open derby" aria-label="Open derby" onClick=${() => openDerby(n.id)}><${Icon} n="derby" s=${12} /></button>`}
+      <button type="button" title="Delete (⌫)" onClick=${removeSelected}><${Icon} n="trash" s=${12} /></button>
     </div>`}
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
-      <span class="badge"><${Icon} n=${st.icon} s=${11} w=${2.4} /> ${st.label}</span></div>
+      <span class="badge"><${Icon} n=${st.icon} s=${12} w=${2.3} /><span>${st.label}</span></span></div>
     ${flow
-      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model">${n.model || 'default model'}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
-      : html`<div class="card-sub"><span class="card-pair">${n.harness || 'no harness'} · ${n.model || 'default model'}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html` · <em>optional</em>` : ''}</div>`}
+      ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model" title=${fullModel}>${fullModel}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
+      : html`<div class="card-sub">
+          <span class="card-pair" title=${`${n.harness || 'no harness'} / ${fullModel}`}>
+            <b class=${'hz-name hz-' + (n.harness || 'none')}>${n.harness || 'no harness'}</b>
+            <span class="card-div">/</span>
+            <span class="card-model cut" title=${fullModel}>${modelLabel}</span>
+          </span>
+          ${desktopMode}
+        </div>`}
     <div class="card-metrics">
-      <span><${Icon} n="clock" s=${12} /> ${dur(runSecs(n, Math.floor(now / 1000)))}</span><i />
-      <span title="transcript turns"><${Icon} n="logs" s=${12} /> ${n.turns?.length ?? n.turns_count ?? 0} turns</span>
-      ${liveDevin && events != null
-        ? html`<i /><span title="session activity">${events} ${events === 1 ? 'event' : 'events'}</span>`
-        : (!liveDevin || bytes > 0) && html`<i /><span title="output">${size(bytes)}</span>`}
-      ${(n.nudges || []).length > 0 && html`<i /><span title="watchdog interventions" class="nud">⚑ ${n.nudges.length}</span>`}
+      <span title="Elapsed time"><${Icon} n="clock" s=${12} /> ${dur(runSecs(n, nowSec))}</span>
+      <span title="Transcript turns"><${Icon} n="logs" s=${12} /> ${turns} ${turns === 1 ? 'turn' : 'turns'}</span>
+      ${showEvents
+        ? html`<span title="Session activity"><${Icon} n="timebar" s=${12} /> ${events} ${events === 1 ? 'event' : 'events'}</span>`
+        : (!liveDevin || bytes > 0) && html`<span title="Output size"><${Icon} n="artifacts" s=${12} /> ${size(bytes)}</span>`}
+      ${(n.nudges || []).length > 0 && html`<span title="Watchdog interventions" class="nud"><${Icon} n="bell" s=${12} /> ${n.nudges.length}</span>`}
     </div>
-    <div class="card-act" title=${activityOf(n)}>${failed ? '>' : '▸'} ${activityOf(n)}</div>
-    ${failed && html`<button class="card-retry" onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Retry</button>`}
-    ${ask && html`<span class="card-ask" title="asks you">?</span>`}
+    ${flow
+      ? html`<div class="card-act" title=${act}>${failed ? '>' : '▸'} ${act}</div>
+        ${failed && html`<button type="button" class="card-retry" onPointerDown=${stopEv} onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Retry</button>`}`
+      : html`<div class="card-act-row">
+          <div class="card-act" title=${act}><${Icon} n=${actIcon} s=${12} /><span class="cut">${displayAct}</span></div>
+          ${(hasFlags || failed) && html`<div class="card-act-meta">
+            ${hasFlags && html`<span class="card-flags">${huskyTag}${verdictTag}${iterationTag}${optionalTag}</span>`}
+            ${failed && html`<button type="button" class="card-retry" title="Retry this node" onPointerDown=${stopEv} onDblClick=${stopEv} onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${11} /> Retry</button>`}
+          </div>`}
+        </div>`}
+    ${ask && html`<span class="card-ask" title=${openQ.text} aria-label="Open question">?</span>`}
     <${Spark} v=${spark || []} st=${n.status} />
     ${!flow && html`<div class="port in" />
     <div class="port out" title="Drag to connect" onPointerDown=${(e) => onPort(e, n)} />`}
-    ${n.chain && !flow && html`<div class="card-versions" onPointerDown=${(e) => e.stopPropagation()}>
+    ${n.chain && !flow && html`<div class="card-versions" onPointerDown=${stopEv}>
       ${n.chain.versions.map((ver) => html`<button
+        type="button"
         key=${ver.id}
         class=${`ver-pill st-${ver.status}${ver.id === n.chain.currentId ? ' on' : ''}`}
         title=${`${ver.id} (${STATUS[ver.status]?.label || ver.status}${ver.verdict ? ` · ${ver.verdict}` : ''})`}
         onClick=${(e) => { e.stopPropagation(); onPickVersion?.(n.chain.rootId, ver.id); }}
       ><i />v${ver.iteration}</button>`)}
       <button
+        type="button"
         class="ver-toggle"
         title=${n.chain.expanded ? 'Fold iterations into one card' : 'Expand all iterations on canvas'}
         onClick=${(e) => { e.stopPropagation(); onToggleChain?.(n.chain.rootId); }}
@@ -140,22 +238,39 @@ export function Canvas({ s }) {
   const [picked, setPicked] = useState({});
   useEffect(() => { setExpanded(new Set()); setPicked({}); }, [s.runId]);
   useEffect(() => {
-    canvasApi.el = ref.current;
+    const el = ref.current;
+    canvasApi.el = el;
     const wheel = (e) => {
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) return zoomBy(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
+      canvasApi.autoFitted = false;
       set({ view: { ...S.view, x: S.view.x - e.deltaX, y: S.view.y - e.deltaY } });
     };
-    ref.current.addEventListener('wheel', wheel, { passive: false });
+    el.addEventListener('wheel', wheel, { passive: false });
+    let lastRect = null;
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      const rect = { width: r.width, height: r.height };
+      if (!lastRect) { lastRect = rect; return; }
+      const next = adjustViewForResize(S.view, canvasApi.nodes ?? nodes(), lastRect, rect, canvasApi.autoFitted);
+      if (!next) return;
+      lastRect = rect;
+      set({ view: next });
+    }) : null;
+    ro?.observe(el);
     return () => {
-      ref.current?.removeEventListener('wheel', wheel);
-      if (canvasApi.el === ref.current) { canvasApi.el = null; canvasApi.nodes = null; }
+      ro?.disconnect();
+      el?.removeEventListener('wheel', wheel);
+      if (canvasApi.el === el) { canvasApi.el = null; canvasApi.nodes = null; }
     };
   }, []);
 
   const rawNs = nodes(s), rawEs = edges(rawNs), rawRels = relationEdges(rawNs);
   const { nodes: ns, edges: es, rels } = foldedGraph(rawNs, rawEs, rawRels, { expanded, picked });
+  const orient = graphOrientation(ns, es);
   canvasApi.nodes = ns;
+  canvasApi.orient = orient;
   const byId = Object.fromEntries(ns.map((n) => [n.id, n])), v = s.view;
 
   const pickVersion = (rootId, verId) => {
@@ -179,7 +294,10 @@ export function Canvas({ s }) {
     track((ev) => {
       const dx = ev.clientX - sx, dy = ev.clientY - sy;
       moved = moved || Math.abs(dx) + Math.abs(dy) > 3;
-      if (moved) set({ view: { ...v0, x: v0.x + dx, y: v0.y + dy } });
+      if (moved) {
+        canvasApi.autoFitted = false;
+        set({ view: { ...v0, x: v0.x + dx, y: v0.y + dy } });
+      }
     }, () => { ref.current.classList.remove('panning'); if (!moved) set({ sel: [], selEdge: null, quick: null }); });
   };
   const bgDbl = (e) => {
@@ -203,7 +321,12 @@ export function Canvas({ s }) {
       if (!moved) { moved = true; setMoving(true); if (!S.sel.includes(n.id)) select(n.id); }
       moveNodes(ids, dx, dy, first);
       first = false; last = [ev.clientX, ev.clientY];
-    }, () => { setMoving(false); moved ? settleMove(ids) : select(n.id, add); });
+    }, () => {
+      setMoving(false);
+      if (moved) settleMove(ids);
+      else if (add) select(n.id, true);
+      else focusNode(n.id);
+    });
   };
   const portDown = (e, n) => {
     e.stopPropagation(); e.preventDefault();
@@ -221,7 +344,7 @@ export function Canvas({ s }) {
         err ? toast(err, 'warn') : toast(`${n.id} → ${tgt.id}: its result now feeds ${tgt.id}`);
       } else if (overCanvas(ev.clientX, ev.clientY)) {
         const w = toWorld(ev.clientX, ev.clientY);
-        set({ quick: { x: w.x, y: w.y - H / 2, cx: ev.clientX, cy: ev.clientY, from: n.id } });
+        set({ quick: { x: orient === 'horizontal' ? w.x : w.x - W / 2, y: orient === 'horizontal' ? w.y - H / 2 : w.y, cx: ev.clientX, cy: ev.clientY, from: n.id } });
       }
     });
   };
@@ -231,32 +354,39 @@ export function Canvas({ s }) {
   const snap = s.drag?.over && s.drag.snap && byId[s.drag.snap];
   const counts = ns.reduce((m, n) => ((m[n.status] = (m[n.status] || 0) + 1), m), {});
   const empty = !ns.length;
-  return html`<div class=${'canvas' + (link ? ' linking' : '') + (s.drag?.over ? ' dropping' : '')} ref=${ref} onPointerDown=${bgDown} onDblClick=${bgDbl}
-      style=${{ backgroundPosition: `${v.x}px ${v.y}px`, backgroundSize: `${22 * v.k}px ${22 * v.k}px` }}>
+  const snapTargetPt = snap ? (orient === 'horizontal' ? [s.drag.wx, s.drag.wy + H / 2] : [s.drag.wx + W / 2, s.drag.wy]) : null;
+  return html`<div class=${`canvas orient-${orient === 'horizontal' ? 'h' : 'v'}` + (link ? ' linking' : '') + (s.drag?.over ? ' dropping' : '')} ref=${ref} onPointerDown=${bgDown} onDblClick=${bgDbl}
+      style=${{ backgroundPosition: `${v.x}px ${v.y}px`, backgroundSize: `${20 * v.k}px ${20 * v.k}px` }}>
     <div class=${'world' + (s.glide ? ' glide' : '')} style=${{ transform: `translate(${v.x}px,${v.y}px) scale(${v.k})` }}>
       <svg class="edges" width="1" height="1">
-        <defs>${['done', 'running', 'failed', 'stale', 'waiting', 'queued', 'supervising', 'pending', 'draft', 'skipped', 'stopped', 'sel'].map((k) => html`
+        <defs>${['done', 'running', 'failed', 'stale', 'waiting', 'queued', 'supervising', 'pending', 'draft', 'skipped', 'stopped', 'review', 'sel'].map((k) => html`
           <marker id=${'ar-' + k} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0,1 L9,5 L0,9 z" class=${'ah st-' + k} /></marker>`)}</defs>
         ${es.map(([a, b]) => {
           const A = byId[a], B = byId[b];
           if (!A || !B) return null;
-          const bz = bez(outP(A), inP(B));
-          const isSel = s.selEdge && s.selEdge[0] === a && s.selEdge[1] === b;
+          const pathD = edgePath(A, B, orient, ns);
+          const isSel = !!(s.selEdge && s.selEdge[0] === a && s.selEdge[1] === b);
+          const isChosen = !isSel && (s.sel.includes(a) || s.sel.includes(b));
+          const isReview = B.reviews === a;
           const fresh = (B.newEdge?.from === a && now - B.newEdge.at < 900) || (B.born && now - B.born < 900) || (A.born && now - A.born < 900);
-          const flow = B.status === 'running' && A.status === 'done';
+          const flow = B.status === 'running' && (A.status === 'done' || A.status === 'running');
+          const pend = !flow && (A.draft || B.draft || ['pending', 'draft', 'skipped', 'queued'].includes(B.status));
+          const edgeSt = flow ? 'running' : B.status === 'failed' ? 'failed' : pend ? 'pending' : (A.status === 'done' && B.status === 'done') ? 'done' : A.status;
+          const markerKey = isSel ? 'sel' : isReview ? 'review' : edgeSt;
           return html`<g key=${a + '>' + b}>
-            <path class="edge-hit" d=${d(bz)} onPointerDown=${(e) => { e.stopPropagation(); set({ selEdge: [a, b], sel: [] }); }} />
-            <path class=${`edge st-${A.status}${isSel ? ' sel' : ''}${fresh ? ' fresh' : ''}${flow ? ' flow' : ''}${A.draft || B.draft ? ' pend' : ''}${B.reviews === a ? ' is-review' : ''}`} d=${d(bz)}
-              marker-end=${`url(#ar-${isSel ? 'sel' : A.status})`} pathLength=${fresh ? 1 : undefined} /></g>`;
+            <path class="edge-hit" d=${pathD} onPointerDown=${(e) => { e.stopPropagation(); set({ selEdge: [a, b], sel: [] }); }} />
+            ${!pend && html`<path class=${`edge-halo st-${edgeSt}${isSel ? ' sel' : ''}${isChosen ? ' chosen' : ''}${flow ? ' flow' : ''}${isReview ? ' is-review' : ''}`} d=${pathD} />`}
+            <path class=${`edge st-${edgeSt}${isSel ? ' sel' : ''}${isChosen ? ' chosen' : ''}${fresh ? ' fresh' : ''}${flow ? ' flow' : ''}${pend ? ' pend' : ''}${isReview ? ' is-review' : ''}`} d=${pathD}
+              marker-end=${`url(#ar-${markerKey})`} pathLength=${fresh ? 1 : undefined} /></g>`;
         })}
         ${rels.map((r) => {
           const A = byId[r.from], B = byId[r.to];
           if (!A || !B) return null;
-          return html`<path key=${r.kind + r.from + '>' + r.to} class=${'edge rel-' + (r.kind === 'continues' ? 'continues' : 'spawned')} d=${d(bez(outP(A), inP(B)))} />`;
+          return html`<path key=${r.kind + r.from + '>' + r.to} class=${'edge rel-' + (r.kind === 'continues' ? 'continues' : 'spawned')} d=${edgePath(A, B, orient, ns)} />`;
         })}
-        ${link && byId[link.from] && html`<path class=${'edge live' + (link.target ? ' ok' : '')} d=${d(bez(outP(byId[link.from]), link.target && byId[link.target] ? inP(byId[link.target]) : [link.x, link.y]))} />`}
-        ${snap && html`<path class="edge live ok" d=${d(bez(outP(snap), [s.drag.wx, s.drag.wy + H / 2]))} />`}
+        ${link && byId[link.from] && html`<path class=${'edge live' + (link.target ? ' ok' : '')} d=${liveEdgePath(portOut(byId[link.from], orient), link.target && byId[link.target] ? portIn(byId[link.target], orient) : [link.x, link.y], orient)} />`}
+        ${snap && html`<path class="edge live ok" d=${liveEdgePath(portOut(snap, orient), snapTargetPt, orient)} />`}
       </svg>
       ${ns.map((n) => html`<${Card} key=${n.id} n=${n} sel=${s.sel.includes(n.id)} single=${single === n.id} spark=${s.spark[n.id]}
           target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${portDown}
@@ -266,18 +396,19 @@ export function Canvas({ s }) {
       <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span>
       ${s.snap?.orchestration?.mode && s.snap.orchestration.mode !== 'manual' && html`<span class=${'orch-badge m-' + s.snap.orchestration.mode}>${s.snap.orchestration.mode === 'assisted' ? 'ASSISTED' : 'AUTO'}</span>`}<span>·</span>
       ${Object.entries(counts).map(([k, c]) => html`<span class=${'cnt st-' + k}><i />${c} ${STATUS[k]?.label || k}</span>`)}
-      ${s.runId && rawNs.some((n) => liveNode(n.status)) && html`<button class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
+      ${s.runId && rawNs.some((n) => liveNode(n.status)) && html`<button type="button" class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
     </div>`}
     ${empty && html`<div class="cv-empty cv-ui"><div class="ce-t">An empty canvas</div>
       <div>Drag a model from <b>Fleet</b> (⌥3) and write its brief — or describe the job to the <b>Planner</b> (⌥8).</div>
-      <div class="ce-b"><button class="btn" onClick=${() => set({ left: 'fleet' })}><${Icon} n="fleet" s=${13} /> Open Fleet</button>
-        <button class="btn" onClick=${showPlanner}><${Icon} n="planner" s=${13} /> Ask the Planner</button></div></div>`}
+      <div class="ce-b"><button type="button" class="btn" onClick=${() => set({ left: 'fleet', railCollapsed: false })}><${Icon} n="fleet" s=${13} /> Open Fleet</button>
+        <button type="button" class="btn" onClick=${showPlanner}><${Icon} n="planner" s=${13} /> Ask the Planner</button></div></div>`}
     <div class="cv-zoom cv-ui">
-      <button title="Zoom out" onClick=${() => zoomBy(1 / 1.2)}><${Icon} n="minus" s=${12} /></button>
-      <span>${Math.round(v.k * 100)}%</span>
-      <button title="Zoom in" onClick=${() => zoomBy(1.2)}><${Icon} n="plus" s=${12} /></button>
-      <button title="Fit (F)" onClick=${fitView}><${Icon} n="fit" s=${12} /></button>
+      <button type="button" title="Zoom out" aria-label="Zoom out" onClick=${() => zoomBy(1 / 1.2)}><${Icon} n="minus" s=${12} /></button>
+      <button type="button" class="cv-zoom-pct" title="Actual size (100%)" onClick=${resetZoom}>${Math.round(v.k * 100)}%</button>
+      <button type="button" title="Zoom in" aria-label="Zoom in" onClick=${() => zoomBy(1.2)}><${Icon} n="plus" s=${12} /></button>
+      <button type="button" title="Fit (F)" aria-label="Fit graph" onClick=${fitView}><${Icon} n="fit" s=${12} /></button>
     </div>
+    <${Minimap} ns=${ns} es=${es} byId=${byId} sel=${s.sel} orient=${orient} />
     <div class="cv-hint cv-ui">${s.drag?.over
       ? (snap ? html`release → new node fed by <b>${snap.id}</b>` : 'release to drop · near a card’s output to auto-wire')
       : link ? (link.target ? html`release → <b>${link.from}</b> feeds <b>${link.target}</b>` : 'drop on a card to connect · on empty space to add a node')

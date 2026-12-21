@@ -51,16 +51,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::Context as _;
+use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::header::{HOST, ORIGIN};
-use axum::http::{Method, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 
 use crate::config::{Flow, Task};
@@ -113,8 +115,8 @@ use guard::{boundary_guard, AllowedHosts};
 use proposal::{place_proposal, reject_proposal, run_proposal};
 pub use router::{start, UiOptions};
 use runs::{
-    boot, events, get_run, list_runs, load_existing_runs, node_details, spawn_persister,
-    transcript, ui_events, ui_state,
+    boot, events, get_run, list_runs, load_existing_runs, node_artifact_file, node_artifacts,
+    node_details, spawn_persister, transcript, ui_events, ui_state,
 };
 #[cfg(test)]
 use runs::{load_run, manifest_run_inputs};

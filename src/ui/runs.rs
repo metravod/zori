@@ -459,6 +459,318 @@ enum PreparedNodeDetails {
     },
 }
 
+fn artifact_file_kind(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "out.txt" => Some(("stdout", "stdout")),
+        "err.txt" => Some(("stderr", "stderr")),
+        "changes.patch" | "delta.patch" | "result.patch" => Some(("patch", "patch")),
+        "diffstat.json" => Some(("diffstat", "diffstat")),
+        "meta.json" | "result.json" | "worktree.json" => Some(("metadata", "metadata")),
+        _ => None,
+    }
+}
+
+fn artifact_json(
+    run_dir: &Path,
+    task_dir: &Path,
+    path: &Path,
+    bytes: u64,
+) -> Option<serde_json::Value> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let (kind, label) = artifact_file_kind(&name)?;
+    let rel = path.strip_prefix(run_dir).ok()?;
+    let rel_text = rel
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let attempt = path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(task_dir).ok())
+        .and_then(|rel| rel.components().next())
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .filter(|part| !part.is_empty());
+    Some(json!({
+        "path": rel_text,
+        "name": name,
+        "label": attempt.as_deref().map(|a| format!("{label} · {a}")).unwrap_or_else(|| label.to_string()),
+        "kind": kind,
+        "attempt": attempt,
+        "bytes": bytes,
+    }))
+}
+
+fn is_attempt_dir_name(name: &str) -> bool {
+    let base = name.split_once('-').map_or(name, |(base, suffix)| {
+        if suffix.chars().all(|c| c.is_ascii_digit()) && !suffix.is_empty() {
+            base
+        } else {
+            name
+        }
+    });
+    let Some(number) = base.strip_prefix('r').or_else(|| base.strip_prefix('t')) else {
+        return false;
+    };
+    !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+}
+
+fn scan_node_artifact_files(run_dir: &Path, node: &str) -> std::io::Result<Vec<serde_json::Value>> {
+    let dirs = crate::artifacts::RunDirs::open(run_dir.to_path_buf());
+    let task_dir = dirs.task_dir(node);
+    if !task_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut scan_dir = |dir: &Path| -> std::io::Result<()> {
+        let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let file_type = entry.file_type()?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let bytes = entry.metadata()?.len();
+            if bytes == 0 {
+                continue;
+            }
+            if let Some(file) = artifact_json(run_dir, &task_dir, &entry.path(), bytes) {
+                out.push(file);
+            }
+        }
+        Ok(())
+    };
+    scan_dir(&task_dir)?;
+    let mut children = std::fs::read_dir(&task_dir)?.collect::<Result<Vec<_>, _>>()?;
+    children.sort_by_key(|entry| entry.file_name());
+    for child in children {
+        if child.file_type()?.is_dir() && is_attempt_dir_name(&child.file_name().to_string_lossy())
+        {
+            scan_dir(&child.path())?;
+        }
+    }
+    out.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(out)
+}
+
+pub(super) async fn node_artifacts(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath((id, node)): AxPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = lookup(&state, &id)?;
+    let (exists, run_dir) = m
+        .emitter
+        .read(|st| (st.nodes.contains_key(&node), st.out_dir.clone()));
+    if !exists {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")));
+    }
+    let files = match run_dir {
+        Some(dir) => match scan_node_artifact_files(&dir, &node) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("scanning artifacts for '{node}': {e}"),
+                ))
+            }
+        },
+        None => Vec::new(),
+    };
+    Ok(Json(json!({ "files": files })))
+}
+
+fn safe_node_artifact_path(
+    run_dir: &Path,
+    node: &str,
+    requested: &str,
+) -> Result<(PathBuf, String), ApiError> {
+    let bad = || ApiError(StatusCode::BAD_REQUEST, "invalid artifact path".to_string());
+    if requested.is_empty() || requested.contains('\\') || requested.contains('\0') {
+        return Err(bad());
+    }
+    let rel = Path::new(requested);
+    if rel.is_absolute() {
+        return Err(bad());
+    }
+    let parts = rel
+        .components()
+        .map(|part| match part {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)?;
+    if parts.len() != 3 && parts.len() != 4 {
+        return Err(bad());
+    }
+    if parts[0] != "tasks" || parts[1] != crate::artifacts::sanitize_component(node) {
+        return Err(bad());
+    }
+    if parts.len() == 4 && !is_attempt_dir_name(&parts[2]) {
+        return Err(bad());
+    }
+    let name = parts.last().cloned().ok_or_else(bad)?;
+    if artifact_file_kind(&name).is_none() {
+        return Err(bad());
+    }
+    let dirs = crate::artifacts::RunDirs::open(run_dir.to_path_buf());
+    let task_dir = dirs.task_dir(node);
+    let canonical_task = std::fs::canonicalize(&task_dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError(StatusCode::NOT_FOUND, "artifact file not found".to_string())
+        } else {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("opening artifact directory: {e}"),
+            )
+        }
+    })?;
+    let candidate = std::fs::canonicalize(run_dir.join(rel)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError(StatusCode::NOT_FOUND, "artifact file not found".to_string())
+        } else {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("opening artifact file: {e}"),
+            )
+        }
+    })?;
+    let meta = std::fs::metadata(&candidate).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError(StatusCode::NOT_FOUND, "artifact file not found".to_string())
+        } else {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("reading artifact metadata: {e}"),
+            )
+        }
+    })?;
+    if !candidate.starts_with(&canonical_task) || !meta.is_file() {
+        return Err(bad());
+    }
+    if meta.len() == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "artifact file not found".to_string(),
+        ));
+    }
+    Ok((candidate, name))
+}
+
+#[derive(Deserialize)]
+pub(super) struct NodeArtifactFileQuery {
+    path: String,
+}
+
+fn artifact_content_type(name: &str, prefix: &[u8]) -> &'static str {
+    let valid_utf8 = match std::str::from_utf8(prefix) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    };
+    if !valid_utf8 {
+        "application/octet-stream"
+    } else if name.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
+pub(super) async fn node_artifact_file(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath((id, node)): AxPath<(String, String)>,
+    Query(query): Query<NodeArtifactFileQuery>,
+) -> Result<Response, ApiError> {
+    let m = lookup(&state, &id)?;
+    let (exists, run_dir) = m
+        .emitter
+        .read(|st| (st.nodes.contains_key(&node), st.out_dir.clone()));
+    if !exists {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")));
+    }
+    let Some(run_dir) = run_dir else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "artifact file not found".to_string(),
+        ));
+    };
+    let (path, name) = safe_node_artifact_path(&run_dir, &node, &query.path)?;
+    let mut open = tokio::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    open.custom_flags(libc::O_NOFOLLOW);
+    let mut file = open.open(&path).await.map_err(|e| {
+        ApiError(
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            format!("opening artifact file: {e}"),
+        )
+    })?;
+    let meta = file.metadata().await.map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("reading artifact metadata: {e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid artifact path".to_string(),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "artifact file not found".to_string(),
+        ));
+    }
+    let mut first = vec![0u8; 64 * 1024];
+    let first_n = file.read(&mut first).await.map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("reading artifact file: {e}"),
+        )
+    })?;
+    if first_n == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "artifact file not found".to_string(),
+        ));
+    }
+    first.truncate(first_n);
+    let mime = artifact_content_type(&name, &first);
+    let stream = async_stream::stream! {
+        yield Ok::<Vec<u8>, std::io::Error>(first);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => yield Ok::<Vec<u8>, std::io::Error>(buf[..n].to_vec()),
+                Err(e) => {
+                    yield Err(e);
+                    break;
+                }
+            }
+        }
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .body(Body::from_stream(stream))
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("building artifact response: {e}"),
+            )
+        })
+}
+
 /// Lazy detail for one selected node. The first response (zero cursors) is the
 /// full transcript/output for that node only; later responses carry suffixes
 /// after the client's byte cursors. A reset epoch or impossible cursor returns
@@ -941,3 +1253,175 @@ pub async fn load_existing_runs(
 // --------------------------------------------------------------------------
 // Error / util plumbing
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::{
+        artifact_content_type, is_attempt_dir_name, safe_node_artifact_path,
+        scan_node_artifact_files, StatusCode,
+    };
+    use std::path::PathBuf;
+
+    fn temp_run(tag: &str) -> PathBuf {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zori-ui-artifacts-{}-{}-{}",
+            std::process::id(),
+            tag,
+            uniq
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: PathBuf, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn artifact_scan_lists_real_nonempty_task_and_attempt_files_only() {
+        let run = temp_run("scan");
+        write(run.join("tasks/a/result.patch"), "patch текст");
+        write(run.join("tasks/a/result.json"), "{}");
+        write(run.join("tasks/a/r0/out.txt"), "stdout");
+        write(run.join("tasks/a/r0/err.txt"), "stderr текст");
+        write(run.join("tasks/a/r0/meta.json"), "{}");
+        write(
+            run.join("tasks/a/r0/prompt.txt"),
+            "prompt is operator input, not an artifact",
+        );
+        write(run.join("tasks/a/r0-2/err.txt"), "collision retry stderr");
+        write(run.join("tasks/a/random/err.txt"), "not an attempt");
+        write(run.join("tasks/a/nested/err.txt"), "not an attempt either");
+        write(run.join("tasks/b/r0/err.txt"), "foreign node");
+        write(run.join("tasks/a/empty.patch"), "");
+        std::fs::create_dir_all(run.join("tasks/a/r0/subdir")).unwrap();
+
+        let files = scan_node_artifact_files(&run, "a").unwrap();
+        let rows = files
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_string(),
+                    f["kind"].as_str().unwrap().to_string(),
+                    f["bytes"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![
+                ("tasks/a/r0-2/err.txt".into(), "stderr".into(), 22),
+                ("tasks/a/r0/err.txt".into(), "stderr".into(), 17),
+                ("tasks/a/r0/meta.json".into(), "metadata".into(), 2),
+                ("tasks/a/r0/out.txt".into(), "stdout".into(), 6),
+                ("tasks/a/result.json".into(), "metadata".into(), 2),
+                ("tasks/a/result.patch".into(), "patch".into(), 16),
+            ]
+        );
+        assert!(files
+            .iter()
+            .all(|f| !f["path"].as_str().unwrap().contains('b')));
+        assert!(scan_node_artifact_files(&run, "missing")
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(run);
+    }
+
+    #[test]
+    fn attempt_names_cover_retry_and_timestamp_collision_forms() {
+        for name in ["r0", "r12", "t1700000000", "r0-2", "t1700000000-3"] {
+            assert!(is_attempt_dir_name(name), "{name}");
+        }
+        for name in ["r", "t", "rx", "random", "r0-x", "r0-", "nested"] {
+            assert!(!is_attempt_dir_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn artifact_paths_are_scoped_to_the_node_and_real_attempt_dirs() {
+        let run = temp_run("paths");
+        write(run.join("tasks/a/result.patch"), "patch");
+        write(run.join("tasks/a/r0/err.txt"), "stderr");
+        write(run.join("tasks/a/random/err.txt"), "not an attempt");
+        write(run.join("tasks/b/r0/err.txt"), "foreign");
+
+        assert!(safe_node_artifact_path(&run, "a", "tasks/a/result.patch").is_ok());
+        assert!(safe_node_artifact_path(&run, "a", "tasks/a/r0/err.txt").is_ok());
+        for bad in [
+            "",
+            "/tmp/passwd",
+            "tasks/a/../b/r0/err.txt",
+            "tasks/b/r0/err.txt",
+            "tasks/a/random/err.txt",
+            "tasks/a/r0/prompt.txt",
+            "tasks/a/r0/err.txt/extra",
+            "tasks\\a\\r0\\err.txt",
+        ] {
+            assert!(
+                safe_node_artifact_path(&run, "a", bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(run);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_symlinks_cannot_escape_the_node_directory() {
+        let run = temp_run("symlink");
+        let outside = temp_run("outside");
+        write(outside.join("err.txt"), "secret");
+        write(run.join("tasks/a/r0/err.txt"), "real");
+        // Valid attempt dir name (`r1`) and valid whitelisted file (`r0/out.txt`)
+        // so both reach canonicalize + starts_with containment checks.
+        std::os::unix::fs::symlink(&outside, run.join("tasks/a/r1")).unwrap();
+        std::os::unix::fs::symlink(outside.join("err.txt"), run.join("tasks/a/r0/out.txt"))
+            .unwrap();
+
+        assert!(safe_node_artifact_path(&run, "a", "tasks/a/r1/err.txt").is_err());
+        assert!(safe_node_artifact_path(&run, "a", "tasks/a/r0/out.txt").is_err());
+        let listed = scan_node_artifact_files(&run, "a").unwrap();
+        let paths: Vec<&str> = listed.iter().filter_map(|v| v["path"].as_str()).collect();
+        assert_eq!(paths, vec!["tasks/a/r0/err.txt"]);
+        let _ = std::fs::remove_dir_all(run);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn empty_whitelisted_artifact_is_not_found() {
+        let run = temp_run("empty-artifact");
+        write(run.join("tasks/a/r0/out.txt"), "");
+        let err = safe_node_artifact_path(&run, "a", "tasks/a/r0/out.txt").unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert!(scan_node_artifact_files(&run, "a").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(run);
+    }
+
+    #[test]
+    fn artifact_content_type_handles_utf8_json_and_binary_bytes() {
+        assert_eq!(
+            artifact_content_type("out.txt", "Привет, Zori\n".as_bytes()),
+            "text/plain; charset=utf-8"
+        );
+        // Trailing split multi-byte UTF-8 sequence at a chunk boundary stays UTF-8.
+        let mut split_utf8 = b"ok ".to_vec();
+        split_utf8.push(0xD0); // first byte of a 2-byte Cyrillic char
+        assert_eq!(
+            artifact_content_type("out.txt", &split_utf8),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            artifact_content_type("meta.json", br#"{"ok":true}"#),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            artifact_content_type("out.txt", &[0xFF, 0xFE, 0x00, 0x01]),
+            "application/octet-stream"
+        );
+    }
+}

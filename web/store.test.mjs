@@ -1,6 +1,7 @@
 import { S, set, nodes, attention, urgent, isBatchAction, batchActionView, openQuestionCount, activePlannerProposal, proposalStatus, applyProposal, steer, approveAction, rejectAction, applySnapshot, setOrchestration, hasPlannerNode, openRun, select, plannerNode, toggle, openChat, updatePendingNode, retryOn, runNode, retryNodeDetail } from './store.js';
 import { nonBypassMode, MODE_BADGE } from './icons.js';
 import { syncTimelineScroll, canSteerNode } from './panels.js';
+import { STEP_Y } from './graph.js';
 
 let failed = 0, passed = 0;
 const ok = (name, cond, detail = '') => { if (cond) passed++; else { failed++; console.error(`FAIL ${name} ${detail}`); } };
@@ -1013,7 +1014,7 @@ eq('pending orchestration actions are urgent', urgent(), 1);
     await tick();
     flowReads[0](new Response(flowBody()));
     await Promise.all([reopen, edit]);
-    ok('the winning control refresh still lays out the graph', S.pos.b && S.pos.b.x === 300, JSON.stringify(S.pos));
+    ok('the winning control refresh still lays out the graph', S.pos.b && S.pos.b.y === STEP_Y, JSON.stringify(S.pos));
     ok('the dropped reopen read does not strip the layout again', S.pos.a != null, JSON.stringify(S.pos));
   } finally {
     globalThis.fetch = originalFetch;

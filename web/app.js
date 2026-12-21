@@ -2,13 +2,24 @@ import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.j
 import { Login, authGateState } from './auth.js';
 import { Analysis } from './compare.js';
 import { Derby } from './derby.js';
-import { S, set, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, attention, urgent, openQuestionCount, activePlannerProposal, proposalStatus, draftCount, hasPlannerNode, setOrchestration, runDrafts, rerunStale, undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, savePipeline, saveSettings } from './store.js';
+import {
+  S, set, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, select,
+  setCenterView, setFocusCanvas, toggleRail, attention, urgent, openQuestionCount,
+  activePlannerProposal, proposalStatus, draftCount, hasPlannerNode, setOrchestration,
+  runDrafts, rerunStale, rerun, stopRun, openAnalysis, openDerby, showPlanner,
+  undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, openRun, savePipeline, saveSettings,
+} from './store.js';
 import { effectiveHuskies } from './husky.js';
-import { Canvas, fitView, zoomBy, W, H } from './canvas.js';
-import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, InboxList, addCentered } from './panels.js';
-import { Icon, clock } from './icons.js';
-import { Phone, initPhoneMode, phoneBack, phoneTop, runMeta } from './phone.js';
+import { Canvas, activityOf, canvasApi, fitView, toWorld, zoomBy, W, H } from './canvas.js';
+import { compactModelName } from './graph.js';
+import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, addCentered, usePlannerComposer } from './panels.js';
+import { Icon, STATUS, clock, dur, size, liveNode, nonBypassMode, nowSecs, runSecs, MODE_BADGE } from './icons.js';
+import { Phone, initPhoneMode, phoneBack, phoneTop, runMeta, runStatus } from './phone.js';
 import { Version } from './version.js';
+import {
+  DESKTOP_RAIL_RANGE, DESKTOP_INSPECTOR_RANGE,
+  clampPaneWidth, desktopLayoutMode, runConfigSummary, filterRuns, specialViewNodes,
+} from './desktop.js';
 
 const TOOLS = {
   left: [['runs', 'Runs', 1], ['pipelines', 'Pipelines', 2], ['fleet', 'Fleet · harness × model', 3], ['artifacts', 'Artifacts', 4]],
@@ -16,44 +27,85 @@ const TOOLS = {
   right: [['node', 'Node', 7], ['planner', 'Planner (supermodel)', 8], ['inbox', 'Attention inbox', 9]],
 };
 const ALL = Object.entries(TOOLS).flatMap(([side, t]) => t.map(([id, title, k]) => ({ side, id, title, k })));
-
-function StripBtn({ side, id, title, k, s, badge, dot }) {
-  return html`<button class=${'sb' + (s[side] === id ? ' on' : '')} title=${`${title}  ⌥${k}${dot ? ` · proposal ${proposalStatus(dot)}` : ''}`} onClick=${() => toggle(side, id)}>
-    <${Icon} n=${id} s=${17} w=${1.7} />${badge ? html`<b class="badge-n">${badge}</b>` : ''}${dot && html`<b class="badge-dot" />`}</button>`;
-}
-function Strip({ s, side }) {
-  if (side === 'left') return html`<nav class="strip">${TOOLS.left.map((t) => html`<${StripBtn} side="left" id=${t[0]} title=${t[1]} k=${t[2]} s=${s} />`)}
-    <span class="grow" />${TOOLS.bottom.map((t) => html`<${StripBtn} side="bottom" id=${t[0]} title=${t[1]} k=${t[2]} s=${s} />`)}</nav>`;
-  return html`<nav class="strip r">${TOOLS.right.map((t) => html`<${StripBtn} side="right" id=${t[0]} title=${t[1]} k=${t[2]} s=${s}
-    badge=${t[0] === 'inbox' ? attention().length : 0} dot=${t[0] === 'planner' ? activePlannerProposal() : null} />`)}</nav>`;
-}
-function Resizer({ side }) {
-  const down = (e) => {
-    e.preventDefault();
-    const start = side === 'bottom' ? e.clientY : e.clientX, s0 = S.size[side];
-    const mv = (ev) => {
-      const d = side === 'bottom' ? start - ev.clientY : side === 'left' ? ev.clientX - start : start - ev.clientX;
-      set({ size: { ...S.size, [side]: Math.max(180, Math.min(side === 'bottom' ? 560 : 720, s0 + d)) } });
-    };
-    const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); localStorage.setItem('zori-size', JSON.stringify(S.size)); };
-    addEventListener('pointermove', mv); addEventListener('pointerup', up);
-  };
-  return html`<div class=${'rz rz-' + side} onPointerDown=${down} />`;
-}
 const PANELS = { runs: Runs, pipelines: Pipelines, fleet: Fleet, artifacts: Artifacts, timeline: Timeline, logs: Logs, node: NodePanel, planner: Planner, inbox: Inbox };
-function Panel({ s, side }) {
-  const P = PANELS[s[side]];
-  const style = side === 'bottom' ? { height: s.size.bottom } : { width: s.size[side] };
-  return html`<section class=${'panel p-' + side} style=${style} key=${s[side]}><${Resizer} side=${side} /><${P} s=${s} /></section>`;
+
+const SIZE_STORAGE_KEY = 'zori-desktop-size';
+function persistSizes() {
+  try {
+    localStorage.setItem(SIZE_STORAGE_KEY, JSON.stringify({
+      rail: S.size.rail,
+      bottom: S.size.bottom,
+      right: S.size.right,
+    }));
+  } catch { /* ignore storage errors */ }
+}
+
+function useViewportWidth() {
+  const [w, setW] = useState(() => (typeof innerWidth === 'number' ? innerWidth : 1364));
+  useEffect(() => {
+    const onResize = () => setW(innerWidth);
+    addEventListener('resize', onResize);
+    return () => removeEventListener('resize', onResize);
+  }, []);
+  return w;
+}
+
+function Resizer({ side }) {
+  const onDown = (e) => {
+    e.preventDefault();
+    const target = e.currentTarget;
+    target.setPointerCapture?.(e.pointerId);
+    const parent = target.parentElement;
+    const rect = parent?.getBoundingClientRect();
+    const start = side === 'bottom' ? e.clientY : e.clientX;
+    const s0 = side === 'bottom'
+      ? (S.size.bottom || rect?.height || 232)
+      : side === 'rail'
+        ? (S.size.rail || rect?.width || 241)
+        : (S.size.right || rect?.width || 439);
+    const mv = (ev) => {
+      const d = side === 'bottom' ? start - ev.clientY : side === 'rail' ? ev.clientX - start : start - ev.clientX;
+      const next = side === 'bottom'
+        ? Math.max(160, Math.min(560, Math.round(s0 + d)))
+        : side === 'rail'
+          ? clampPaneWidth(s0 + d, DESKTOP_RAIL_RANGE, innerWidth)
+          : clampPaneWidth(s0 + d, DESKTOP_INSPECTOR_RANGE, innerWidth);
+      set({ size: { ...S.size, [side]: next } });
+    };
+    const up = () => {
+      removeEventListener('pointermove', mv);
+      removeEventListener('pointerup', up);
+      persistSizes();
+    };
+    addEventListener('pointermove', mv);
+    addEventListener('pointerup', up);
+  };
+  const onReset = () => {
+    if (side === 'bottom') return;
+    set({ size: { ...S.size, [side]: 0 } });
+    persistSizes();
+  };
+  return html`<div class=${'rz rz-' + side} title=${side === 'bottom' ? 'Drag to resize' : 'Drag to resize · double-click to reset'}
+    onPointerDown=${onDown} onDblClick=${onReset} />`;
+}
+
+function BottomPanel({ s }) {
+  const P = PANELS[s.bottom];
+  if (!P) return null;
+  return html`<section class="panel p-bottom" style=${{ height: s.size.bottom }} key=${s.bottom}>
+    <${Resizer} side="bottom" />
+    <${P} s=${s} onSelectNode=${(id) => focusNode(id)} />
+  </section>`;
 }
 
 function Title({ s }) {
   const [edit, setEdit] = useState(false);
-  if (s.runId) return html`<h1 title=${s.runId}>${s.snap?.flow_name || s.runId}</h1>`;
+  if (s.runId) return html`<h1 class="cut" title=${s.runId}>${s.snap?.flow_name || s.runId}</h1>`;
   return edit
     ? html`<input class="inp title-in" autoFocus value=${s.flow.name} onInput=${(e) => set({ flow: { ...S.flow, name: e.target.value } })} onBlur=${() => setEdit(false)} onKeyDown=${(e) => e.key === 'Enter' && setEdit(false)} />`
-    : html`<h1 class="editable" title="Rename" onClick=${() => setEdit(true)}>${s.flow.name} <span class="dim">✎</span></h1>`;
+    : html`<h1 class="editable cut" title="Rename" onClick=${() => setEdit(true)}>${s.flow.name} <span class="dim">✎</span></h1>`;
 }
+
 function FolderPicker({ cwd, onSave, onClose }) {
   const [value, setValue] = useState(cwd || '');
   const [error, setError] = useState('');
@@ -76,29 +128,33 @@ function FolderPicker({ cwd, onSave, onClose }) {
         ${onClose && html`<button class="btn" disabled=${saving} onClick=${close}>Cancel</button>`}</div>
     </div></div>`;
 }
+
 const ORCH_MODES = [
   ['manual', 'Manual', 'Static graph only. Agents cannot spawn sub-tasks.'],
   ['assisted', 'Assisted', 'Agents propose sub-tasks; you approve them in Inbox.'],
   ['autonomous', 'Autonomous', 'Agents spawn and review automatically within guardrails.'],
 ];
 const ORCH_LIMITS = [
-  ['max_nodes', 'Max nodes', '12'],
-  ['max_depth', 'Max depth', '3'],
-  ['max_review_rounds', 'Review rounds', '2'],
+  ['max_nodes', 'Max nodes', 'default'],
+  ['max_depth', 'Max depth', 'default'],
+  ['max_review_rounds', 'Review rounds', 'default'],
   ['max_parallel', 'Max parallel', 'flow'],
   ['timeout_minutes', 'Timeout (min)', 'none'],
 ];
-function OrchestrationMenu({ s }) {
+
+function RunConfigMenu({ s, onOpenFolder }) {
   const [open, setOpen] = useState(false);
   const [showGuard, setShowGuard] = useState(false);
   const [huskyInput, setHuskyInput] = useState('');
+  const cfg = runConfigSummary(s);
   const orch = s.flow?.orchestration || {};
-  const mode = orch.mode || 'manual';
-  const allowed = orch.allowed_huskies || [];
+  const mode = cfg.orchestration.mode;
+  const allowed = cfg.orchestration.allowedHuskies;
   const hasGuardrails = ORCH_LIMITS.some(([k]) => orch[k] != null) || allowed.length > 0;
-  const needsOrch = hasPlannerNode(s) && mode === 'manual';
+  const needsOrch = cfg.isDraft && hasPlannerNode(s) && mode === 'manual';
   const modeInfo = ORCH_MODES.find(([m]) => m === mode) || ORCH_MODES[0];
   const knownHuskies = effectiveHuskies(s.huskies || [], s.builtinHuskies || []);
+
   const toggleOpen = () => {
     if (!open) {
       setHuskyInput(allowed.join(', '));
@@ -107,112 +163,417 @@ function OrchestrationMenu({ s }) {
     setOpen(!open);
   };
   const pickMode = (m) => {
+    if (!cfg.isDraft) return;
     setOrchestration({ mode: m });
     if (m !== 'manual') setShowGuard(true);
   };
   const toggleHusky = (name) => {
+    if (!cfg.isDraft) return;
     const next = allowed.includes(name) ? allowed.filter((x) => x !== name) : [...allowed, name];
     setOrchestration({ allowed_huskies: next });
     setHuskyInput(next.join(', '));
   };
   const clearGuardrails = () => {
+    if (!cfg.isDraft) return;
     setOrchestration({ max_nodes: '', max_depth: '', max_review_rounds: '', max_parallel: '', timeout_minutes: '', allowed_huskies: [] });
     setHuskyInput('');
   };
+
+  const parallelLabel = cfg.effectiveParallel != null ? ` · ${cfg.effectiveParallel} parallel` : '';
+  const wd = cfg.watchdog;
+  const val = (x, fallback = 'Default') => (x == null ? fallback : String(x));
+  const boolVal = (x) => (x == null ? 'Default' : x ? 'On' : 'Off');
+
   return html`<span class="menu-wrap">
-    <button class=${'btn orch-btn m-' + mode + (needsOrch ? ' needs-orch' : '')}
-      title=${needsOrch ? 'Planner node detected — enable Assisted or Autonomous mode so zori spawn is allowed' : 'Orchestration mode & guardrails'}
+    <button type="button" class=${'run-config m-' + mode + (needsOrch ? ' needs-orch' : '')}
+      title=${needsOrch ? 'Planner node detected — enable Assisted or Autonomous mode so zori spawn is allowed' : 'Run configuration, orchestration & limits'}
       aria-expanded=${open}
       onClick=${toggleOpen}>
-      <${Icon} n="branch" s=${12} /> ${modeInfo[1]}${needsOrch && html`<i class="orch-dot" aria-hidden="true" />`} <${Icon} n="chevD" s=${11} />
+      <${Icon} n="branch" s=${13} />
+      <span>${mode}</span>
+      ${parallelLabel && html`<span class="parallel">${parallelLabel}</span>`}
+      ${needsOrch && html`<i class="orch-dot" aria-hidden="true" />`}
+      <${Icon} n="chevD" s=${12} />
     </button>
     ${open && html`<div class="menu-scrim" onPointerDown=${() => setOpen(false)} />
-      <div class="dropdown orch-pop" role="dialog" aria-label="Orchestration settings" onKeyDown=${(e) => e.key === 'Escape' && setOpen(false)}>
-        <div class="dd-h"><${Icon} n="branch" s=${13} /> Orchestration<span class="grow" />
-          ${hasGuardrails && html`<button class="orch-reset" onClick=${clearGuardrails}>Reset limits</button>`}</div>
-        <div class="orch-modes" role="group" aria-label="Orchestration mode">
-          ${ORCH_MODES.map(([m, label, desc]) => html`<button class=${'orch-pill m-' + m + (mode === m ? ' on' : '')}
-            title=${desc} aria-pressed=${mode === m} onClick=${() => pickMode(m)}>${label}</button>`)}
+      <div class="dropdown orch-pop d-run-cfg" role="dialog" aria-label="Run configuration" onKeyDown=${(e) => e.key === 'Escape' && setOpen(false)}>
+        <div class="dd-h">
+          <${Icon} n="branch" s=${13} />
+          <span>Run configuration</span>
+          <span class="grow" />
+          <span class=${'d-cfg-badge' + (cfg.locked ? ' locked' : '')}>${cfg.locked ? 'Locked at start' : 'Draft'}</span>
         </div>
-        <div class="orch-desc">${modeInfo[2]}</div>
-        ${needsOrch && html`<div class="orch-hint">
-          <span>Planner node needs Assisted or Autonomous mode for <code>zori spawn</code>.</span>
-          <button class="btn pri" onClick=${() => pickMode('assisted')}>Enable Assisted</button>
-        </div>`}
-        <button class="orch-toggle" aria-expanded=${showGuard} onClick=${() => setShowGuard(!showGuard)}>
-          <${Icon} n=${showGuard ? 'chevD' : 'chevR'} s=${11} /> Guardrails${hasGuardrails ? ' · active' : ''}
-        </button>
-        ${showGuard && html`<div class="orch-guard">
-          <div class="orch-grid">
-            ${ORCH_LIMITS.map(([key, label, ph]) => html`<label class="orch-field">
-              <span>${label}</span>
-              <input class="inp" type="number" min="1" step="1" placeholder=${ph}
-                value=${orch[key] ?? ''}
-                onInput=${(e) => setOrchestration({ [key]: e.target.value })} />
-            </label>`)}
+
+        <div class="d-cfg-list">
+          <div class="d-cfg-row">
+            <span>Project folder${cfg.projectFolderSource ? ` (${cfg.projectFolderSource})` : ''}</span>
+            <b class="cut" title=${cfg.projectFolder || 'Not set'}>${cfg.projectFolder || 'Not set'}</b>
+            ${cfg.isDraft && html`<button type="button" class="d-cfg-link" onClick=${() => { setOpen(false); onOpenFolder(); }}>Change</button>`}
           </div>
-          <div class="orch-huskies">
-            <div class="orch-h-lbl"><span>Allowed huskies</span><span class="dim">empty = any</span></div>
-            ${knownHuskies.length > 0 && html`<div class="orch-chips">
-              ${knownHuskies.map((h) => html`<button type="button" class=${'orch-chip' + (allowed.includes(h.name) ? ' on' : '')}
-                aria-pressed=${allowed.includes(h.name)} onClick=${() => toggleHusky(h.name)}>${h.name}</button>`)}
-            </div>`}
-            <input class="inp" type="text" placeholder="comma-separated husky names…"
-              value=${huskyInput}
-              onInput=${(e) => { setHuskyInput(e.target.value); setOrchestration({ allowed_huskies: e.target.value }); }}
-              onBlur=${() => setHuskyInput((S.flow?.orchestration?.allowed_huskies || []).join(', '))} />
+          <div class="d-cfg-row"><span>Permission mode</span><b>${cfg.permissionMode || 'Default (bypass)'}</b></div>
+          <div class="d-cfg-row"><span>Parallelism</span><b>${cfg.effectiveParallel != null ? cfg.effectiveParallel : 'Default (level width)'}</b></div>
+          <div class="d-cfg-row"><span>Task timeout</span><b>${cfg.defaultTimeoutSecs != null ? `${cfg.defaultTimeoutSecs}s` : 'Default'}</b></div>
+          <div class="d-cfg-row"><span>Watchdog nudges</span><b>${val(wd?.nudges)}</b></div>
+          <div class="d-cfg-row"><span>Retries</span><b>${val(wd?.retry)}</b></div>
+          ${wd?.ask != null && html`<div class="d-cfg-row"><span>Ask protocol</span><b>${boolVal(wd.ask)}</b></div>`}
+          ${wd?.unattended != null && html`<div class="d-cfg-row"><span>Unattended</span><b>${boolVal(wd.unattended)}</b></div>`}
+          ${wd?.extendOnProgress != null && html`<div class="d-cfg-row"><span>Extend on progress</span><b>${boolVal(wd.extendOnProgress)}</b></div>`}
+          ${wd?.askTimeoutSecs != null && html`<div class="d-cfg-row"><span>Ask timeout</span><b>${wd.askTimeoutSecs}s</b></div>`}
+        </div>
+
+        ${cfg.isDraft ? html`<div class="d-cfg-sec">
+          <div class="d-cfg-sec-h">
+            <span>Orchestration</span>
+            ${hasGuardrails && html`<button type="button" class="orch-reset" onClick=${clearGuardrails}>Reset limits</button>`}
           </div>
+          <div class="orch-modes" role="group" aria-label="Orchestration mode">
+            ${ORCH_MODES.map(([m, label, desc]) => html`<button type="button" class=${'orch-pill m-' + m + (mode === m ? ' on' : '')}
+              title=${desc} aria-pressed=${mode === m} onClick=${() => pickMode(m)}>${label}</button>`)}
+          </div>
+          <div class="orch-desc">${modeInfo[2]}</div>
+          ${needsOrch && html`<div class="orch-hint">
+            <span>Planner node needs Assisted or Autonomous mode for <code>zori spawn</code>.</span>
+            <button type="button" class="btn pri" onClick=${() => pickMode('assisted')}>Enable Assisted</button>
+          </div>`}
+          <button type="button" class="orch-toggle" aria-expanded=${showGuard} onClick=${() => setShowGuard(!showGuard)}>
+            <${Icon} n=${showGuard ? 'chevD' : 'chevR'} s=${11} /> Guardrails${hasGuardrails ? ' · active' : ''}
+          </button>
+          ${showGuard && html`<div class="orch-guard">
+            <div class="orch-grid">
+              ${ORCH_LIMITS.map(([key, label, ph]) => html`<label class="orch-field">
+                <span>${label}</span>
+                <input class="inp" type="number" min="1" step="1" placeholder=${ph}
+                  value=${orch[key] ?? ''}
+                  onInput=${(e) => setOrchestration({ [key]: e.target.value })} />
+              </label>`)}
+            </div>
+            <div class="orch-huskies">
+              <div class="orch-h-lbl"><span>Allowed huskies</span><span class="dim">empty = any</span></div>
+              ${knownHuskies.length > 0 && html`<div class="orch-chips">
+                ${knownHuskies.map((h) => html`<button type="button" class=${'orch-chip' + (allowed.includes(h.name) ? ' on' : '')}
+                  aria-pressed=${allowed.includes(h.name)} onClick=${() => toggleHusky(h.name)}>${h.name}</button>`)}
+              </div>`}
+              <input class="inp" type="text" placeholder="comma-separated husky names…"
+                value=${huskyInput}
+                onInput=${(e) => { setHuskyInput(e.target.value); setOrchestration({ allowed_huskies: e.target.value }); }}
+                onBlur=${() => setHuskyInput((S.flow?.orchestration?.allowed_huskies || []).join(', '))} />
+            </div>
+          </div>`}
+        </div>` : html`<div class="d-cfg-sec">
+          <div class="d-cfg-sec-h"><span>Orchestration</span><span class="dim">${mode}</span></div>
+          <div class="d-cfg-list">
+            <div class="d-cfg-row"><span>Max nodes</span><b>${val(cfg.orchestration.maxNodes)}</b></div>
+            <div class="d-cfg-row"><span>Max depth</span><b>${val(cfg.orchestration.maxDepth)}</b></div>
+            <div class="d-cfg-row"><span>Review rounds</span><b>${val(cfg.orchestration.maxReviewRounds)}</b></div>
+            ${cfg.orchestration.timeoutMinutes != null && html`<div class="d-cfg-row"><span>Timeout</span><b>${cfg.orchestration.timeoutMinutes} min</b></div>`}
+            <div class="d-cfg-row"><span>Allowed huskies</span><b>${allowed.length ? allowed.join(', ') : 'Any'}</b></div>
+          </div>
+          <div class="d-cfg-note">Run-level settings were fixed when the run started.</div>
         </div>`}
       </div>`}
   </span>`;
 }
-function Top({ s }) {
-  const now = useNow(s.snap?.status === 'running');
-  const { ns, done, elapsed } = runMeta(s, now);
-  const u = attention().length, q = openQuestionCount(), dr = draftCount(), stale = ns.filter((n) => n.status === 'stale').length;
+
+const runSt = (s) => ({ completed: 'done', failed: 'failed', running: 'running', created: 'pending' }[s] || s);
+const shortAgo = (t) => {
+  if (!t) return '';
+  const s = Math.max(0, nowSecs() - t);
+  return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
+};
+
+function DesktopRail({ s, folded, onOpenFolder }) {
+  const [query, setQuery] = useState('');
+  const searchRef = useRef();
+  const u = attention().length;
+  const q = openQuestionCount();
+  const proposal = activePlannerProposal();
+  const runs = filterRuns(s.runs, query);
   const cwd = s.settings?.default_cwd;
-  const [showPicker, setShowPicker] = useState(false);
-  return html`<header class="top">
-    <div class="logo">ZORI<i /></div>
-    <${Version} s=${s} />
-    <div class="run-t"><div class="crumb">${s.runId ? (s.snap?.status || 'loading') + ' run' : 'draft canvas'} ›</div><${Title} s=${s} /></div>
-    ${s.runId && html`<div class="run-m"><div class="prog"><i style=${{ width: `${ns.length ? (done / ns.length) * 100 : 0}%` }} /></div><span>${done}/${ns.length} done</span>
-      <span class="sep" /><span><${Icon} n="clock" s=${13} /> ${clock(Math.max(0, elapsed))}</span>
-      <span class="sep" /><span class=${'conn c-' + s.conn}>● ${s.conn}</span></div>`}
-    <span class="grow" />
-    ${!s.runId && html`<${OrchestrationMenu} s=${s} />`}
-    <button class="btn" title="Project folder" onClick=${() => setShowPicker(true)}><${Icon} n="folder" s=${12} /> ${cwd || 'Choose project folder'}</button>
-    ${dr > 0 && html`<button class="btn go" onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
-    ${!s.runId && dr > 0 && html`<button class="btn" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /> Save</button>`}
-    ${stale > 0 && html`<button class="btn" onClick=${rerunStale}><${Icon} n="refresh" s=${13} /> Rerun stale (${stale})</button>`}
-    <span class="menu-wrap"><button class=${'btn need' + (q ? ' hot' : '')} onClick=${() => set({ inbox: !s.inbox })}><${Icon} n="user" s=${13} /> ${u} need you <${Icon} n="chevD" s=${11} /></button>
-      ${s.inbox && html`<div class="dropdown" onPointerLeave=${() => set({ inbox: false })}><div class="dd-h"><${Icon} n="inbox" s=${13} /> Attention inbox (${u})</div><${InboxList} s=${s} /></div>`}</span>
-    <button class="btn kbd-btn" onClick=${() => set({ palette: '' })}><kbd>⌘K</kbd> Commands</button>
-    ${s.auth?.enabled && s.auth.authenticated && html`<button class="btn" title="Sign out" onClick=${logout}><${Icon} n="logout" s=${12} /> Sign out</button>`}
-    ${showPicker && html`<${FolderPicker} cwd=${cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setShowPicker(false)} />`}
+  const leftTool = ['fleet', 'pipelines', 'artifacts'].includes(s.left) ? s.left : 'runs';
+
+  const openLeft = (id) => {
+    if (id === 'runs') {
+      set({ left: 'runs', railCollapsed: false, focusCanvas: false });
+      return;
+    }
+    const next = s.left === id ? 'runs' : id;
+    set({ left: next, railCollapsed: false, focusCanvas: false });
+  };
+  const focusSearch = () => {
+    set({ left: 'runs', railCollapsed: false, focusCanvas: false });
+    requestAnimationFrame(() => searchRef.current?.focus());
+  };
+
+  return html`<aside class=${'d-rail' + (folded ? ' is-folded' : '')} aria-label="Workspace sidebar">
+    ${!folded && html`<${Resizer} side="rail" />`}
+    <div class="d-brand">
+      <span class="d-brand-mark"><i class="z-sun" aria-hidden="true" /><span>Zori</span></span>
+      <button type="button" class="d-icon" title=${folded ? 'Show sidebar' : 'Collapse sidebar'}
+        aria-label=${folded ? 'Show sidebar' : 'Collapse sidebar'} aria-expanded=${!folded}
+        onClick=${() => toggleRail(!folded)}><${Icon} n="pane" s=${18} /></button>
+    </div>
+
+    <button type="button" class="d-primary d-create" title="New run (draft canvas)"
+      onClick=${() => { newCanvas(); setCenterView('graph'); }}>
+      <${Icon} n="plus" s=${17} w=${2.2} /><span>New run</span>
+    </button>
+
+    <nav class="d-nav" aria-label="Primary navigation">
+      <button type="button" title="Runs  ⌥1" class=${leftTool === 'runs' && s.right !== 'planner' && s.right !== 'inbox' ? 'active' : ''}
+        onClick=${() => openLeft('runs')}>
+        <${Icon} n="workflow" s=${18} /><span>Runs</span>
+      </button>
+      <button type="button" title="Planner (supermodel)" class=${s.right === 'planner' ? 'active' : ''}
+        onClick=${() => toggle('right', 'planner')}>
+        <${Icon} n="planner" s=${18} /><span>Planner</span>
+        ${proposal && html`<i class="d-nav-dot" title=${`Proposal ${proposalStatus(proposal)}`} />`}
+      </button>
+      <button type="button" title="Attention inbox  ⌥9" class=${(s.right === 'inbox' ? 'active' : '') + (q ? ' hot' : '')}
+        onClick=${() => toggle('right', 'inbox')}>
+        <${Icon} n="tray" s=${18} /><span>Inbox</span>
+        ${u > 0 && html`<b class=${'d-nav-badge' + (q ? ' hot' : '')}>${u}</b>`}
+      </button>
+      <button type="button" title="Fleet · harness × model  ⌥3" class=${leftTool === 'fleet' ? 'active' : ''}
+        onClick=${() => openLeft('fleet')}>
+        <${Icon} n="fleet" s=${18} /><span>Fleet</span>
+      </button>
+    </nav>
+
+    <div class="d-subnav" role="group" aria-label="Workspace tools">
+      <button type="button" title="Saved Pipelines  ⌥2" class=${leftTool === 'pipelines' ? 'active' : ''} onClick=${() => openLeft('pipelines')}>
+        <${Icon} n="pipelines" s=${14} /><span>Pipelines</span>
+      </button>
+      <button type="button" title="Run Artifacts  ⌥4" class=${leftTool === 'artifacts' ? 'active' : ''} onClick=${() => openLeft('artifacts')}>
+        <${Icon} n="artifacts" s=${14} /><span>Artifacts</span>
+      </button>
+      <button type="button" title="Live Logs  ⌥6" class=${s.bottom === 'logs' ? 'active' : ''} onClick=${() => toggle('bottom', 'logs')}>
+        <${Icon} n="logs" s=${14} /><span>Logs</span>
+      </button>
+      <button type="button" title="Command palette  ⌘K" onClick=${() => set({ palette: '' })}>
+        <${Icon} n="search" s=${14} /><span>⌘K</span>
+      </button>
+    </div>
+
+    ${!folded && (leftTool === 'runs' ? html`<div class="d-recent">
+      <div class="d-recent-head">
+        <span>Recent runs</span>
+        <button type="button" class="d-icon sm" title="Search runs" aria-label="Search runs" onClick=${focusSearch}>
+          <${Icon} n="search" s=${14} />
+        </button>
+      </div>
+      <div class="d-search-wrap">
+        <${Icon} n="search" s=${13} />
+        <input ref=${searchRef} type="search" class="d-search" placeholder="Search runs…" aria-label="Search runs"
+          value=${query} onInput=${(e) => setQuery(e.target.value)} />
+      </div>
+      <div class="d-recent-list">
+        ${runs.map((r) => html`<button type="button" key=${r.run_id}
+          class=${'d-run-row' + (r.run_id === s.runId ? ' current' : '')}
+          title=${`${r.flow_name} · ${r.status} · ${r.nodes} nodes`}
+          onClick=${() => openRun(r.run_id)}>
+          <i class=${'dot st-' + runSt(r.status)} />
+          <span class="cut">${r.flow_name}</span>
+          <small>${shortAgo(r.activity_at ?? r.updated_at)}</small>
+        </button>`)}
+        ${!runs.length && html`<div class="empty sm">${query ? 'No matching runs' : 'No runs yet'}</div>`}
+      </div>
+    </div>` : html`<div class="d-rail-tool">
+      ${leftTool === 'fleet' && html`<${Fleet} s=${s} />`}
+      ${leftTool === 'pipelines' && html`<${Pipelines} s=${s} />`}
+      ${leftTool === 'artifacts' && html`<${Artifacts} s=${s} />`}
+    </div>`)}
+
+    ${folded && html`<div class="d-folded-grow" />`}
+
+    <div class="d-foot">
+      <button type="button" class="d-ws-folder" title="Project folder" onClick=${onOpenFolder}>
+        <${Icon} n="folder" s=${15} />
+        <span class="cut">${cwd || 'Choose project folder'}</span>
+      </button>
+      ${!folded && html`<div class="d-foot-meta">
+        <${Version} s=${s} />
+        <span class="grow" />
+        ${s.auth?.enabled && s.auth.authenticated && html`<button type="button" class="d-foot-btn" title="Sign out" onClick=${logout}>
+          <${Icon} n="logout" s=${13} /><span>Sign out</span>
+        </button>`}
+      </div>`}
+      ${folded && s.auth?.enabled && s.auth.authenticated && html`<button type="button" class="d-icon d-foot-out" title="Sign out" aria-label="Sign out" onClick=${logout}>
+        <${Icon} n="logout" s=${15} />
+      </button>`}
+    </div>
+  </aside>`;
+}
+
+function RunHeader({ s, onOpenFolder }) {
+  const nowMs = useNow(s.snap?.status === 'running');
+  const nowSec = nowMs ? Math.floor(nowMs / 1000) : nowSecs();
+  const { ns, done, elapsed, live } = runMeta(s, nowSec);
+  const allNs = nodes(s);
+  const dr = draftCount();
+  const stale = ns.filter((n) => n.status === 'stale').length;
+  const rst = runStatus(s);
+  const st = STATUS[rst] || STATUS.pending;
+  const statusText = s.runId ? (s.snap?.status || 'loading') : 'draft';
+  const special = specialViewNodes(allNs);
+
+  return html`<header class="d-head">
+    <div class="d-head-info">
+      <div class="d-title">
+        <${Title} s=${s} />
+        <span class=${'d-label st-' + rst}><${Icon} n=${st.icon} s=${12} w=${2.2} />${statusText}</span>
+      </div>
+      <div class="d-meta">
+        <span class="d-meta-item"><${Icon} n="steps" s=${14} />${s.runId ? `${done}/${ns.length} done` : `${allNs.length} ${allNs.length === 1 ? 'node' : 'nodes'}`}</span>
+        ${s.runId && html`<b class="d-dot" /><span class="d-meta-item"><${Icon} n="clock" s=${13} />${clock(elapsed)}</span>`}
+        ${s.runId && html`<b class="d-dot" /><span class=${'d-conn c-' + s.conn}>● ${s.conn}</span>`}
+        <b class="d-dot" />
+        <${RunConfigMenu} s=${s} onOpenFolder=${onOpenFolder} />
+      </div>
+    </div>
+    <div class="d-head-actions">
+      ${dr > 0 && html`<button type="button" class="btn go" onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
+      ${!s.runId && dr > 0 && html`<button type="button" class="btn" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /> Save</button>`}
+      ${stale > 0 && html`<button type="button" class="btn" onClick=${rerunStale}><${Icon} n="refresh" s=${13} /> Rerun stale (${stale})</button>`}
+      ${special.compare.length > 0 && html`<button type="button" class="btn" title=${`Open Compare (${special.compare[0].id})`} onClick=${() => openAnalysis(special.compare[0].id)}><${Icon} n="compare" s=${13} /> Compare</button>`}
+      ${special.derby.length > 0 && html`<button type="button" class="btn" title=${`Open Derby (${special.derby[0].id})`} onClick=${() => openDerby(special.derby[0].id)}><${Icon} n="derby" s=${13} /> Derby</button>`}
+      ${s.runId && live && html`<button type="button" class="btn stop" title="Stop the entire run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${12} /> Stop run</button>`}
+    </div>
   </header>`;
 }
 
-function StatusBar({ s }) {
-  return html`<footer class="status"><span><i class=${'dot ' + (s.harnesses.length ? 'st-done' : 'st-failed')} /> zori ui · ${location.host}</span>
-    ${s.snap?.out_dir && html`<span title="run directory">${s.snap.out_dir}</span>`}
-    <span class="grow" />
-    <span>${Math.round(s.view.k * 100)}%</span><span>⌘Z undo · ⌫ delete · F fit · ⌥1–9 panels</span></footer>`;
+function NodeListView({ s }) {
+  const ns = nodes(s);
+  const nowMs = useNow(s.snap?.status === 'running');
+  const nowSec = nowMs ? Math.floor(nowMs / 1000) : nowSecs();
+  if (!ns.length) {
+    return html`<div class="d-list-empty">
+      <div class="ce-t">No nodes in this ${s.runId ? 'run' : 'draft'}</div>
+      <div>Add a model from <b>Fleet</b> or ask the <b>Planner</b> to draft a flow.</div>
+      <div class="ce-b">
+        <button type="button" class="btn" onClick=${() => set({ left: 'fleet', railCollapsed: false })}><${Icon} n="fleet" s=${13} /> Open Fleet</button>
+        <button type="button" class="btn" onClick=${showPlanner}><${Icon} n="planner" s=${13} /> Ask the Planner</button>
+      </div>
+    </div>`;
+  }
+  return html`<div class="d-list" role="list" aria-label="Run nodes">
+    ${ns.map((n) => {
+      const st = STATUS[n.status] || STATUS.pending;
+      const rawMode = n.permission_mode ?? n.task?.permission_mode ?? 'bypass';
+      const compactMode = rawMode === 'accept-edits' ? 'edits' : rawMode || 'bypass';
+      const selected = s.sel.includes(n.id);
+      const turns = n.turns?.length ?? n.turns_count ?? 0;
+      const live = n.status === 'running';
+      const events = n.progress?.activity_events;
+      const bytes = live ? (n.progress?.bytes ?? 0) : (n.output_len ?? n.output?.length ?? n.progress?.bytes ?? 0);
+      const openQ = (n.questions || []).find((q) => !q.closed && q.answer == null);
+      const act = activityOf(n);
+      const view = n.task?.view;
+      const fullModel = n.model || 'default model';
+      const onRowClick = (e) => {
+        if (e.shiftKey || e.metaKey) select(n.id, true);
+        else focusNode(n.id);
+      };
+      return html`<div key=${n.id} role="listitem" class=${'d-list-item st-' + n.status + (selected ? ' current' : '')}>
+        <button type="button" class="d-list-main" aria-pressed=${selected} onClick=${onRowClick}>
+          <div class="d-list-top">
+            <i class=${'dot st-' + n.status} />
+            <b class="cut" title=${n.id}>${n.id}</b>
+            <span class="badge"><${Icon} n=${st.icon} s=${11} w=${2.2} /><span>${st.label}</span></span>
+            ${openQ && html`<span class="d-list-ask" title=${openQ.text} aria-label="Open question">?</span>`}
+            <span class="d-list-agent cut" title=${`${n.harness || 'no harness'} / ${fullModel}`}>
+              <span class=${'hz hz-' + (n.harness || '')}>${n.harness || 'no harness'}</span>
+              <span class="cut" title=${fullModel}>${compactModelName(n.model)}</span>
+            </span>
+            ${n.task?.husky && html`<span class="chip card-husky" title=${`Husky: ${n.task.husky}`}><span>${n.task.husky}</span></span>`}
+            ${n.iteration != null && html`<span class="card-ver" title=${`Iteration v${n.iteration}`}>v${n.iteration}</span>`}
+            ${n.review_verdict && html`<span class=${'card-verdict v-' + n.review_verdict.verdict} title=${n.review_verdict.summary || n.review_verdict.verdict}>${{ approved: '✓ approved', changes_requested: '↻ changes', blocked: '⊘ blocked' }[n.review_verdict.verdict] || n.review_verdict.verdict}</span>`}
+            ${n.optional && html`<span class="card-opt" title="Optional branch">opt</span>`}
+            <span class="d-list-metrics">
+              <span title="Elapsed time"><${Icon} n="clock" s=${12} /> ${dur(runSecs(n, nowSec))}</span>
+              <span title="Transcript turns"><${Icon} n="logs" s=${12} /> ${turns}</span>
+              ${live && events != null
+                ? html`<span title="Session activity"><${Icon} n="timebar" s=${12} /> ${events}</span>`
+                : html`<span title="Output size"><${Icon} n="artifacts" s=${12} /> ${size(bytes)}</span>`}
+              ${(n.nudges || []).length > 0 && html`<span class="nud" title="Watchdog interventions"><${Icon} n="bell" s=${12} /> ${n.nudges.length}</span>`}
+            </span>
+          </div>
+          <div class="d-list-sub">
+            <span class="cut" title=${act}>${act}</span>
+            ${(n.depends_on || []).length > 0 && html`<small class="cut">depends on: ${n.depends_on.join(', ')}</small>`}
+          </div>
+        </button>
+        <div class="d-list-acts">
+          <button type="button" class="card-mode" title=${`Settings · ${rawMode || 'bypass'}`} aria-label=${`Settings for ${n.id} · ${rawMode || 'bypass'}`} onClick=${() => focusNode(n.id, 'Brief')}>
+            <${Icon} n=${rawMode === 'plan' ? 'shield' : 'sliders'} s=${11} /><span>${compactMode}</span>
+          </button>
+          ${view === 'compare' && !n.draft && html`<button type="button" class="d-icon sm" title="Open analysis" onClick=${() => openAnalysis(n.id)}><${Icon} n="compare" s=${13} /></button>`}
+          ${view === 'derby' && !n.draft && html`<button type="button" class="d-icon sm" title="Open derby" onClick=${() => openDerby(n.id)}><${Icon} n="derby" s=${13} /></button>`}
+          ${!n.draft && liveNode(n.status) && html`<button type="button" class="d-icon sm stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${13} /></button>`}
+          ${n.status === 'failed' && html`<button type="button" class="btn" onClick=${() => rerun(n.id)}><${Icon} n="refresh" s=${12} /> Retry</button>`}
+        </div>
+      </div>`;
+    })}
+  </div>`;
+}
+
+function CenterStage({ s }) {
+  const stageRef = useRef();
+  const openQuickAdd = () => {
+    const r = stageRef.current?.getBoundingClientRect();
+    const cx = r ? Math.round(r.left + r.width / 2) : 480;
+    const cy = r ? Math.round(r.top + Math.min(180, r.height / 3)) : 220;
+    let x = 80, y = 80;
+    if (canvasApi.el && canvasApi.el.isConnected) {
+      const cr = canvasApi.el.getBoundingClientRect();
+      const w = toWorld(cr.left + cr.width / 2, cr.top + cr.height / 2);
+      x = Math.round(w.x - W / 2);
+      y = Math.round(w.y - H / 2);
+    }
+    set({ quick: { x, y, cx, cy, from: s.sel.length === 1 ? s.sel[0] : null } });
+  };
+  return html`<div class="stage" ref=${stageRef}>
+    <div class="d-tools">
+      <div class="d-switcher" role="group" aria-label="Workspace view">
+        ${[['graph', 'Graph', 'steps'], ['list', 'List', 'list'], ['timeline', 'Timeline', 'timebar']].map(([id, label, ic]) => html`
+          <button type="button" aria-pressed=${s.centerView === id} onClick=${() => setCenterView(id)}>
+            <${Icon} n=${ic} s=${15} /><span>${label}</span>
+          </button>`)}
+      </div>
+      <div class="d-tool-actions">
+        <button type="button" class="d-icon" title="Add node" aria-label="Add node" onClick=${openQuickAdd}>
+          <${Icon} n="plus" s=${16} />
+        </button>
+        ${s.centerView === 'graph' && html`<button type="button" class="d-icon" title="Fit graph (F)" aria-label="Fit graph" onClick=${fitView}>
+          <${Icon} n="fit" s=${15} />
+        </button>`}
+        <button type="button" class=${'d-icon' + (s.focusCanvas ? ' on' : '')}
+          title=${s.focusCanvas ? 'Restore panels (Esc)' : 'Focus canvas'}
+          aria-label=${s.focusCanvas ? 'Restore panels' : 'Focus canvas'}
+          aria-pressed=${s.focusCanvas}
+          onClick=${() => setFocusCanvas(!s.focusCanvas)}>
+          <${Icon} n=${s.focusCanvas ? 'pane' : 'expand'} s=${16} />
+        </button>
+      </div>
+    </div>
+    ${s.centerView === 'graph' && html`<${Canvas} s=${s} />`}
+    ${s.centerView === 'list' && html`<${NodeListView} s=${s} />`}
+    ${s.centerView === 'timeline' && html`<div class="d-timeline-stage"><${Timeline} s=${s} onSelectNode=${(id) => focusNode(id)} /></div>`}
+  </div>`;
 }
 
 function DragGhost({ d, k }) {
   if (!d) return null;
-  const style = d.over ? { left: d.cx - 28 * k, top: d.cy - (H / 2) * k, width: W * k, height: H * k } : { left: d.cx + 10, top: d.cy - 14 };
+  const style = d.over ? { left: d.cx - (W / 2) * k, top: d.cy - (H / 2) * k, width: W * k, height: H * k } : { left: d.cx + 10, top: d.cy - 14 };
   return html`<div class=${'ghost' + (d.over ? ' card-like' : '')} style=${style}>
     <div class="g-in" style=${d.over ? { transform: `scale(${k})`, width: W, height: H } : null}>
-      <b>${d.harness}</b><span>${d.model || 'default model'}</span>${d.over && html`<div class="g-lines"><i /><i /><i /></div>`}</div></div>`;
+      <b>${d.harness}</b><span class="cut">${compactModelName(d.model)}</span>${d.over && html`<div class="g-lines"><i /><i /><i /></div>`}</div></div>`;
 }
 
 function Picker({ title, items, onPick, onClose, style, cls = '' }) {
   const [q, setQ] = useState(''), [i, setI] = useState(0);
   const inp = useRef();
   useEffect(() => inp.current?.focus(), []);
-  const list = items.filter((it) => it.label.toLowerCase().includes(q.toLowerCase())).slice(0, 14);
+  const list = items.filter((it) => it.label.toLowerCase().includes(q.toLowerCase())).slice(0, 16);
   const key = (e) => {
     if (e.key === 'ArrowDown') setI((i + 1) % Math.max(1, list.length)), e.preventDefault();
     else if (e.key === 'ArrowUp') setI((i - 1 + list.length) % Math.max(1, list.length)), e.preventDefault();
@@ -225,6 +586,7 @@ function Picker({ title, items, onPick, onClose, style, cls = '' }) {
       ${it.icon && html`<${Icon} n=${it.icon} s=${13} />`}<span>${it.label}</span>${it.hint && html`<kbd>${it.hint}</kbd>`}</button>`)}
       ${!list.length && html`<div class="empty">no match</div>`}</div></div>`;
 }
+
 const fleetItems = () => {
   const seen = new Set(), out = [];
   for (const f of S.fleet) out.push({ label: `${f.harness} · ${f.model}`, h: f.harness, m: f.model, icon: 'star' }), seen.add(`${f.harness}/${f.model}`);
@@ -235,26 +597,42 @@ const fleetItems = () => {
   }
   return out;
 };
-function Palette({ s }) {
+
+function Palette({ s, folded }) {
+  const ns = nodes();
+  const special = specialViewNodes(ns);
   const items = [
     { label: `Run new nodes (${draftCount()})`, icon: 'play', run: () => runDrafts() },
-    { label: 'New canvas', icon: 'plus', run: newCanvas },
+    { label: 'New run (draft canvas)', icon: 'plus', run: () => { newCanvas(); setCenterView('graph'); } },
     { label: 'Save canvas as pipeline', icon: 'artifacts', run: savePipeline },
     { label: 'Rerun stale', icon: 'refresh', run: rerunStale },
+    { label: 'View: Graph', icon: 'steps', run: () => setCenterView('graph') },
+    { label: 'View: List', icon: 'list', run: () => setCenterView('list') },
+    { label: 'View: Timeline', icon: 'timebar', hint: '⌥5', run: () => setCenterView('timeline') },
+    { label: s.focusCanvas ? 'Restore workspace panels' : 'Focus canvas', icon: 'expand', run: () => setFocusCanvas(!S.focusCanvas) },
+    { label: folded ? 'Show sidebar' : 'Collapse sidebar', icon: 'pane', run: () => toggleRail(!folded) },
     { label: 'Fit graph to view', icon: 'fit', hint: 'F', run: fitView },
     { label: 'Undo', icon: 'undo', hint: '⌘Z', run: undoLast },
+    ...special.compare.map((n) => ({ label: `Open Compare: ${n.id}`, icon: 'compare', run: () => openAnalysis(n.id) })),
+    ...special.derby.map((n) => ({ label: `Open Derby: ${n.id}`, icon: 'derby', run: () => openDerby(n.id) })),
     ...(s.auth?.enabled && s.auth.authenticated ? [{ label: 'Sign out', icon: 'logout', run: logout }] : []),
-    ...ALL.map((t) => ({ label: `Toggle ${t.title}`, icon: t.id, hint: `⌥${t.k}`, run: () => toggle(t.side, t.id) })),
-    ...nodes().map((n) => ({ label: `Go to node: ${n.id}`, icon: 'node', run: () => focusNode(n.id) })),
-    ...s.runs.filter((r) => !r.chat_title).slice(0, 20).map((r) => ({ label: `Open run: ${r.flow_name} (${r.status})`, icon: 'runs', run: () => import('./store.js').then((m) => m.openRun(r.run_id)) })),
+    ...ALL.map((t) => ({
+      label: `Toggle ${t.title}`,
+      icon: t.id,
+      hint: `⌥${t.k}`,
+      run: () => (t.id === 'timeline' ? setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline') : toggle(t.side, t.id)),
+    })),
+    ...ns.map((n) => ({ label: `Go to node: ${n.id}`, icon: 'node', run: () => focusNode(n.id) })),
+    ...filterRuns(s.runs).slice(0, 20).map((r) => ({ label: `Open run: ${r.flow_name} (${r.status})`, icon: 'runs', run: () => openRun(r.run_id) })),
     ...fleetItems().map((f) => ({ ...f, label: `Add node: ${f.label}`, run: () => addCentered(f.h, f.m) })),
   ];
   return html`<div class="scrim" onPointerDown=${() => set({ palette: null })}><${Picker} cls="palette" title="Type a command, node, run or model…" items=${items}
     onPick=${(it) => { set({ palette: null }); it.run(); }} onClose=${() => set({ palette: null })} /></div>`;
 }
+
 function QuickAdd({ q }) {
   return html`<div class="scrim clear" onPointerDown=${() => set({ quick: null })}><${Picker} cls="quick" title=${q.from ? `new node fed by ${q.from}…` : 'add node: harness or model…'}
-    items=${fleetItems()} style=${{ left: Math.min(q.cx, innerWidth - 300), top: Math.min(q.cy, innerHeight - 360) }}
+    items=${fleetItems()} style=${{ left: Math.max(16, Math.min(q.cx, innerWidth - 300)), top: Math.max(16, Math.min(q.cy, innerHeight - 360)) }}
     onPick=${(f) => { set({ quick: null }); addNode({ harness: f.h, model: f.m, x: Math.round(q.x / 10) * 10, y: Math.round(q.y / 10) * 10, from: q.from }); }}
     onClose=${() => set({ quick: null })} /></div>`;
 }
@@ -262,32 +640,60 @@ function QuickAdd({ q }) {
 const PHONE_PARTS = { Title, FolderPicker, Analysis, Derby };
 function App() {
   const s = useStore();
+  const viewportWidth = useViewportWidth();
+  const plannerComposer = usePlannerComposer();
   const [bootPickerOpen, setBootPickerOpen] = useState(false);
-  useEffect(() => { const u = urgent(); const name = s.snap?.flow_name || s.flow.name; document.title = u ? `(${u}) zori · ${name}` : `zori · ${name}`; });
-  useEffect(() => { if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true); }, [s.settings?.default_cwd]);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+
+  useEffect(() => {
+    const u = urgent();
+    const name = s.snap?.flow_name || s.flow.name;
+    document.title = u ? `(${u}) zori · ${name}` : `zori · ${name}`;
+  });
+  useEffect(() => {
+    if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true);
+  }, [s.settings?.default_cwd]);
+
   const gate = authGateState(s.auth);
   if (gate === 'checking') return html`<div class="auth-screen"><div class="logo">ZORI<i /></div></div>`;
   if (gate === 'login') return html`<${Login} s=${s} />`;
   if (s.narrow) return html`<${Phone} s=${s} parts=${PHONE_PARTS} />`;
-  return html`<div class=${'app' + (s.drag ? ' dragging' : '')}>
-    <${Top} s=${s} />
-    <div class="main">
-      <${Strip} s=${s} side="left" />
-      ${s.left && html`<${Panel} s=${s} side="left" />`}
+
+  const layout = desktopLayoutMode({
+    width: viewportWidth,
+    railCollapsed: s.railCollapsed,
+    hasInspector: !!s.right,
+    focusCanvas: s.focusCanvas,
+    railWidth: s.size.rail,
+    inspectorWidth: s.size.right,
+  });
+  const desktopStyle = {};
+  if (s.size.rail > 0) desktopStyle['--rail'] = `${s.size.rail}px`;
+  if (s.size.right > 0) desktopStyle['--inspector'] = `${s.size.right}px`;
+  const RightPanel = s.right ? PANELS[s.right] : null;
+
+  return html`<div class=${'app desktop' + (s.drag ? ' dragging' : '') + (layout.folded ? ' folded' : '') + (s.focusCanvas ? ' d-focus' : '')} style=${desktopStyle}>
+    ${!s.focusCanvas && html`<${DesktopRail} s=${s} folded=${layout.folded} onOpenFolder=${() => setFolderPickerOpen(true)} />`}
+    <main class="d-main">
+      <${RunHeader} s=${s} onOpenFolder=${() => setFolderPickerOpen(true)} />
       <div class="center">
-        <div class="stage"><${Canvas} s=${s} /></div>
-        ${s.bottom && html`<${Panel} s=${s} side="bottom" />`}
+        <${CenterStage} s=${s} />
+        ${!s.focusCanvas && s.bottom && html`<${BottomPanel} s=${s} />`}
       </div>
-      ${s.right && html`<${Panel} s=${s} side="right" />`}
-      <${Strip} s=${s} side="right" />
-    </div>
+    </main>
+    ${!s.focusCanvas && RightPanel && html`
+      ${layout.inspectorOverlay && html`<div class="d-inspector-scrim" onPointerDown=${() => set({ right: null })} />`}
+      <aside class=${'panel p-right d-inspector' + (layout.inspectorOverlay ? ' is-overlay' : '')} key=${s.right}>
+        <${Resizer} side="right" />
+        <${RightPanel} s=${s} composer=${plannerComposer} />
+      </aside>`}
     ${s.derby && html`<${Derby} key=${s.derby.node} s=${s} />`}
     ${s.analysis && html`<${Analysis} key=${s.analysis.node} s=${s} />`}
-    <${StatusBar} s=${s} />
     <${DragGhost} d=${s.drag} k=${s.view.k} />
-    ${s.palette != null && html`<${Palette} s=${s} />`}
+    ${s.palette != null && html`<${Palette} s=${s} folded=${layout.folded} />`}
     ${s.quick && html`<${QuickAdd} q=${s.quick} />`}
     ${s.toast && html`<div class=${'toast t-' + s.toast.kind} key=${s.toast.at}>${s.toast.text}</div>`}
+    ${folderPickerOpen && html`<${FolderPicker} cwd=${s.settings?.default_cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setFolderPickerOpen(false)} />`}
     ${bootPickerOpen && html`<${FolderPicker} cwd=${''} onSave=${(v) => saveSettings(v).then(() => setBootPickerOpen(false))} onClose=${null} />`}
   </div>`;
 }
@@ -303,18 +709,41 @@ addEventListener('keydown', (e) => {
     return;
   }
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); return set({ palette: S.palette == null ? '' : null }); }
-  if (e.key === 'Escape') return set({ palette: null, quick: null, inbox: false, ...(typing ? {} : { sel: [], selEdge: null }) });
-  if (e.altKey && /^Digit[1-9]$/.test(e.code)) { const t = ALL.find((x) => x.k === +e.code.slice(5)); e.preventDefault(); return toggle(t.side, t.id); }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    return set({ palette: S.palette == null ? '' : null });
+  }
+  if (e.key === 'Escape') {
+    if (S.palette != null || S.quick || S.inbox) return set({ palette: null, quick: null, inbox: false });
+    if (!typing && S.focusCanvas) return setFocusCanvas(false);
+    return set({ palette: null, quick: null, inbox: false, ...(typing ? {} : { sel: [], selEdge: null, nodeTabRequest: null }) });
+  }
+  if (e.altKey && /^Digit[1-9]$/.test(e.code)) {
+    const t = ALL.find((x) => x.k === +e.code.slice(5));
+    e.preventDefault();
+    if (t.id === 'timeline') return setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline');
+    if (t.id === 'runs') return set({ left: 'runs', railCollapsed: false, focusCanvas: false });
+    return toggle(t.side, t.id);
+  }
   if (typing) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return undoLast(); }
   if (e.key === 'Backspace' || e.key === 'Delete') return removeSelected();
-  if (e.key === 'f' || e.key === 'F') return fitView();
-  if (e.key === '+' || e.key === '=') return zoomBy(1.2);
-  if (e.key === '-') return zoomBy(1 / 1.2);
+  if (S.centerView === 'graph' && (e.key === 'f' || e.key === 'F')) return fitView();
+  if (S.centerView === 'graph' && (e.key === '+' || e.key === '=')) return zoomBy(1.2);
+  if (S.centerView === 'graph' && e.key === '-') return zoomBy(1 / 1.2);
 });
 
-try { const sz = JSON.parse(localStorage.getItem('zori-size') || 'null'); if (sz) S.size = { ...S.size, ...sz }; } catch { /* default sizes */ }
+try {
+  const sz = JSON.parse(localStorage.getItem(SIZE_STORAGE_KEY) || 'null');
+  if (sz && typeof sz === 'object') {
+    S.size = {
+      ...S.size,
+      rail: typeof sz.rail === 'number' && sz.rail >= 0 ? sz.rail : 0,
+      bottom: typeof sz.bottom === 'number' && sz.bottom >= 160 ? sz.bottom : S.size.bottom,
+      right: typeof sz.right === 'number' && sz.right >= 0 ? sz.right : 0,
+    };
+  }
+} catch { /* default sizes */ }
 initPhoneMode();
 render(html`<${App} />`, document.getElementById('app'));
 boot();

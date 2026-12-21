@@ -1,12 +1,13 @@
 import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
-import { S, set, select, focusNode, addNode, attention, answer, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
+import { S, set, select, focusNode, addNode, attention, answer, api, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
   useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, updatePendingNode, nodes, openChat, plannerNode, stopRun, approveAction, rejectAction, retryNodeDetail } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { isBatchAction, batchActionView } from './store.js';
-import { nearestOut, freeSpot } from './graph.js';
+import { nearestOut, freeSpot, STEP_X, STEP_Y } from './graph.js';
 import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
 import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, runSecs, firstLine } from './icons.js';
 import { Transcript, Report, AskCard, TurnBlock, TranscriptSkeleton, DetailLoadError, useFollowTail, useSheetFocus, nodeMetrics, attemptNote, composerState, FOLD_CHARS, pad } from './node-transcript.js';
+import { resolveNodeTab } from './desktop.js';
 
 export { Transcript };
 
@@ -60,8 +61,9 @@ function trackFleet(e, label, onTap, onDrop) {
     let wx = 0, wy = 0, snap = null;
     if (over) {
       const w = toWorld(ev.clientX, ev.clientY);
-      wx = Math.round((w.x - 28) / 10) * 10; wy = Math.round((w.y - H / 2) / 10) * 10;
-      snap = nearestOut(nodes(), wx, wy + H / 2)?.id || null;
+      wx = Math.round((w.x - W / 2) / 10) * 10; wy = Math.round((w.y - H / 2) / 10) * 10;
+      const orient = canvasApi.orient || 'vertical';
+      snap = nearestOut(nodes(), orient === 'horizontal' ? wx : wx + W / 2, orient === 'horizontal' ? wy + H / 2 : wy, orient)?.id || null;
     }
     set({ drag: { ...label, cx: ev.clientX, cy: ev.clientY, over, wx, wy, snap } });
   }, () => {
@@ -82,7 +84,9 @@ function centeredDrop() {
   }
   const r = canvasApi.el.getBoundingClientRect();
   const c = toWorld(r.left + r.width / 2, r.top + r.height / 2);
-  return from ? { x: from.x + 300, y: from.y, from: from.id }
+  const orient = canvasApi.orient || 'vertical';
+  return from
+    ? (orient === 'horizontal' ? { x: from.x + STEP_X, y: from.y, from: from.id } : { x: from.x, y: from.y + STEP_Y, from: from.id })
     : { x: Math.round(c.x - W / 2), y: Math.round(c.y - H / 2) };
 }
 function FleetItem({ h, m, star, editing, busy, unavailable }) {
@@ -190,10 +194,19 @@ function chosenDrop(husky, drop) {
   if (!['compare', 'derby'].includes(husky.view) || S.sel.length < 2) return drop;
   const selected = nodes().filter((node) => S.sel.includes(node.id));
   if (selected.length < 2) return drop;
-  const ys = selected.map((node) => node.y);
+  const orient = canvasApi.orient || 'vertical';
+  if (orient === 'horizontal') {
+    const ys = selected.map((node) => node.y);
+    return {
+      x: Math.max(...selected.map((node) => node.x)) + STEP_X,
+      y: Math.round((Math.min(...ys) + Math.max(...ys)) / 2),
+      depends_on: selected.map((node) => node.id),
+    };
+  }
+  const xs = selected.map((node) => node.x);
   return {
-    x: Math.max(...selected.map((node) => node.x)) + W + 64,
-    y: Math.round((Math.min(...ys) + Math.max(...ys)) / 2),
+    x: Math.round((Math.min(...xs) + Math.max(...xs)) / 2),
+    y: Math.max(...selected.map((node) => node.y)) + STEP_Y,
     depends_on: selected.map((node) => node.id),
   };
 }
@@ -311,10 +324,10 @@ export function syncTimelineScroll(lanes, names) {
   names.style.transform = transform;
   return true;
 }
-export function Timeline({ s }) {
+export function Timeline({ s, onSelectNode = select }) {
   const tick = useNow(s.snap?.status === 'running');
   const at = () => (tick ? Math.floor(tick / 1000) : nowSecs());
-  const t = s.timeline, ns = nodes(s).filter((n) => !n.draft).sort((a, b) => a.x - b.x || a.y - b.y);
+  const t = s.timeline, ns = nodes(s).filter((n) => !n.draft).sort((a, b) => a.y - b.y || a.x - b.x);
   const namesRef = useRef(), lanesRef = useRef();
   const syncNames = () => syncTimelineScroll(lanesRef.current, namesRef.current);
   useEffect(() => { syncNames(); });
@@ -337,11 +350,11 @@ export function Timeline({ s }) {
       <span class="zm"><button class="ib" onClick=${() => set({ timeline: { ...t, zoom: Math.max(1, t.zoom / 1.5) } })}><${Icon} n="minus" s=${12} /></button>${Math.round(t.zoom * 100)}%<button class="ib" onClick=${() => set({ timeline: { ...t, zoom: t.zoom * 1.5 } })}><${Icon} n="plus" s=${12} /></button></span><//>
     <div class="tl">
       <div class="tl-names" onWheel=${wheelNames}><div class="tl-hd">Node (${ns.length})</div><div class="tl-names-inner" ref=${namesRef}>${ns.map((n) => html`
-        <div class=${'tl-n' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => select(n.id)}><${Dot} st=${n.status} />${n.id}</div>`)}</div></div>
+        <div class=${'tl-n' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => onSelectNode(n.id)}><${Dot} st=${n.status} />${n.id}</div>`)}</div></div>
       <div class="tl-scroll" ref=${lanesRef} onScroll=${syncNames}><div class="tl-body" style=${{ width: `${t.zoom * 100}%` }}>
         <div class="tl-hd tl-ticks">${Array.from({ length: Math.floor(win / step) + 1 }, (_, i) => html`<span style=${{ left: pct(i * step) }}>${clock(i * step)}</span>`)}</div>
         ${Array.from({ length: Math.floor(win / step) + 1 }, (_, i) => html`<i class="tl-grid" style=${{ left: pct(i * step) }} />`)}
-        ${ns.map((n) => html`<div class=${'tl-lane' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => select(n.id)}>
+        ${ns.map((n) => html`<div class=${'tl-lane' + (s.sel.includes(n.id) ? ' sel' : '')} onClick=${() => onSelectNode(n.id)}>
           ${t.attempts && (n.attempts || []).map((a, i, attempts) => {
             const end = a.ended_at ?? tnow, executionEnd = a.execution_ended_at ?? end;
             const outcome = a.status || 'running', verdict = a.verdict || outcome;
@@ -392,6 +405,10 @@ function ModelPicker({ harness, model, onPick }) {
     ${h?.supports_model && html`<input class="inp" aria-label="Model" list=${'models-' + harness} value=${model || ''} placeholder="default model" onInput=${(e) => onPick(harness, e.target.value || null)} />
       <datalist id=${'models-' + harness}>${models.map((m) => html`<option value=${m} />`)}</datalist>`}</div>`;
 }
+export function canRerunNode(n) {
+  return ['done', 'failed', 'stale', 'skipped', 'stopped'].includes(n.status);
+}
+
 // Read the assignment first. Keep the editor mounted across tab changes so
 // checking the transcript doesn't discard a work-in-progress revision.
 function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, flowMode, pickHarness, canRerun, keep }) {
@@ -435,6 +452,10 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
   ];
   return html`<div class="zb">
     <div class="zb-scroll" ref=${scroll}>
+      ${n.draft && html`<section class="zb-task">
+        <div class="zb-line"><h3><${Icon} n="task" s=${19} />Task</h3><small>Required before run</small></div>
+        <textarea class="inp" aria-label="Task" rows="5" value=${t.in || ''} placeholder="What should this agent do?" onInput=${e => up({ in: e.target.value })} />
+      </section>`}
       ${(writing || t.out) && html`<section>
         <div class="zb-line"><h3><${Icon} n="target" cls="zb-target" s=${19} />Expected output</h3>${writing && html`<small>Optional</small>`}</div>
         ${writing ? html`<textarea class="inp" aria-label="Expected output" rows="3" value=${t.out || ''} placeholder="Format, files or acceptance criteria" onInput=${e => up({ out: e.target.value || undefined })} />`
@@ -506,7 +527,7 @@ function Brief({ n, phone = false, keep }) {
   const selectedMode = t.permission_mode
     ? (modes.some((m) => m.id === t.permission_mode) ? t.permission_mode : activeMode?.id || '')
     : '';
-  const canRerun = ['done', 'failed', 'stale', 'skipped', 'stopped'].includes(n.status);
+  const canRerun = canRerunNode(n);
   const pickHarness = (h, m) => {
     const patch = { harness: h, model: m };
     if (h !== t.harness && t.permission_mode) {
@@ -515,51 +536,9 @@ function Brief({ n, phone = false, keep }) {
     }
     up(patch);
   };
-  if (phone) return html`<${PhoneBrief} n=${n} t=${t} edit=${edit} setEdit=${setEdit} up=${up}
+  return html`<${PhoneBrief} n=${n} t=${t} edit=${edit} setEdit=${setEdit} up=${up}
     modes=${modes} selectedMode=${selectedMode} activeMode=${activeMode} flowMode=${flowMode}
-    pickHarness=${pickHarness} canRerun=${canRerun} keep=${keep} />`;
-  return html`<div class="brief">
-    ${t.husky && html`<div class="husky-brief"><span class="dim">Husky</span>
-      <span class="chip">${t.husky}</span>
-      <button class="btn" type="button" onClick=${() => up({ husky: null })}>Detach</button>
-    </div>`}
-    <label>Harness · model</label>
-    ${t.husky && !t.harness && html`<div class="husky-error">Put a harness on this husky. Pick a harness and model from your Fleet.</div>`}
-    <${ModelPicker} harness=${t.harness} model=${t.model} onPick=${pickHarness} />
-    ${modes.length > 0 && html`<label>Agent mode</label>
-      <select class="inp" aria-label="Agent mode" value=${selectedMode} onChange=${(e) => up({ permission_mode: e.target.value || undefined })}>
-        <option value="">Flow default (${flowMode || 'bypass'})</option>
-        ${modes.map((m) => html`<option value=${m.id}>${m.label}</option>`)}
-      </select>
-      ${activeMode?.args?.length > 0 && html`<div class="dim hint">CLI: ${activeMode.args.join(' ')}</div>`}`}
-    <label>Inputs (wired on the canvas)</label>
-    <div class="chain">${n.depends_on.length ? n.depends_on.map((d) => html`<span class="chip">${d}<button onClick=${() => disconnect(d, n.id)} title="unwire">×</button></span>`) : html`<span class="dim">none — pull a wire into this card</span>`}</div>
-    <div class="dim hint">Each input’s result is appended to the prompt under “${'# <id>'}”.</div>
-    <label>Brief</label>
-    <textarea class="inp ta" rows="8" value=${t.in || ''} onInput=${(e) => up({ in: e.target.value })} placeholder="What should this agent do?" />
-    <label>Expected output (optional)</label>
-    <textarea class="inp ta" rows="2" value=${t.out || ''} onInput=${(e) => up({ out: e.target.value || undefined })} placeholder="e.g. findings only, file:line + fix" />
-    <label for="brief-cwd">Working directory</label>
-    <input id="brief-cwd" class="inp" value=${t.cwd || ''} placeholder="Folder within the project" onInput=${(e) => up({ cwd: e.target.value || undefined })} />
-    <label>Workspace</label>
-    <select class="inp" aria-label="Workspace" value=${t.workspace || ''} onChange=${(e) => up({ workspace: e.target.value || undefined })}>
-      <option value="">Automatic</option>
-      <option value="flow">In place</option>
-      <option value="task">Scratch</option>
-      <option value="worktree">Require Git worktree</option>
-    </select>
-    ${t.view === 'derby' && html`<label>Objective check (optional)</label>
-      <input class="inp" aria-label="Objective check" value=${t.check || ''} maxlength="2000" placeholder="cargo test" onInput=${(e) => up({ check: e.target.value || undefined })} />`}
-    <label class="ck sw"><input type="checkbox" checked=${!!t.optional} onChange=${() => up({ optional: !t.optional })} /> optional (a failure does not fail the run)</label>
-    <div class="row-in">${n.draft
-      ? html`<button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run this node</button>`
-      : n.status === 'pending'
-        ? html`<button class="btn pri" disabled=${!edit} onClick=${async () => { if (await updatePendingNode(n.id, t)) setEdit(null); }}><${Icon} n="check" s=${12} /> Apply before start</button>
-            ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`
-        : html`<button class="btn pri" disabled=${!edit || !canRerun} title="Restart from scratch with these settings" onClick=${async () => { if (await rerun(n.id, t)) setEdit(null); }}><${Icon} n="refresh" s=${12} /> Rerun with changes</button>
-            <button class="btn" disabled=${!edit || !canRerun} title="Continue in the same workspace with a handoff brief (cwd/workspace edits require restart)" onClick=${async () => { if (await rerun(n.id, t, 'continue')) setEdit(null); }}>Continue with changes</button>
-            ${edit && html`<button class="btn" onClick=${() => setEdit(null)}>Discard</button>`}`}</div>
-  </div>`;
+    pickHarness=${pickHarness} canRerun=${canRerun} keep=${keep || (() => {})} />`;
 }
 // `split`: a plain Rerun button next to a menu of other fleet models — the
 // phone composer and the transcript's failure card. `up` opens that menu above.
@@ -585,17 +564,19 @@ export function RerunMenu({ n, up = true, current = true, label = 'Rerun', split
 function NodeActionsSheet({ n, onClose, includeCurrent = true, returnFocus = null }) {
   const first = useRef(), root = useSheetFocus(first, onClose, returnFocus);
   const alts = S.fleet.filter((f) => !(f.harness === n.harness && f.model === n.model)).slice(0, 8);
+  const rerunnable = canRerunNode(n);
   const act = (fn) => () => { onClose(); fn(); };
   return html`<div class="ph-sheet-scrim node-sheet-scrim" onClick=${onClose}>
     <div class="ph-sheet node-sheet" ref=${root} role="dialog" aria-modal="true" aria-label="Node actions" onClick=${(e) => e.stopPropagation()}>
       <div class="sheet-title">Node actions</div>
-      ${includeCurrent && html`<button type="button" class="btn" ref=${first} onClick=${act(() => rerun(n.id))}><${Icon} n="refresh" s=${14} /> Rerun on ${n.model || n.harness || 'current model'}</button>`}
+      ${!rerunnable && html`<div class="dim sheet-empty">Rerun actions unlock when ${n.id} settles; Stop remains available in the node header while it is live.</div>`}
+      ${includeCurrent && html`<button type="button" class="btn" ref=${rerunnable ? first : null} disabled=${!rerunnable} onClick=${act(() => rerun(n.id))}><${Icon} n="refresh" s=${14} /> Rerun on ${n.model || n.harness || 'current model'}</button>`}
       ${alts.length > 0 && html`<div class="sheet-section">Restart from scratch</div>`}
-      ${alts.map((f, i) => html`<button type="button" class="btn" key=${`r-${f.harness}-${f.model}`} ref=${!includeCurrent && i === 0 ? first : null} onClick=${act(() => retryOn(n.id, f.harness, f.model))}>restart on ${f.harness} · ${f.model}</button>`)}
+      ${alts.map((f, i) => html`<button type="button" class="btn" key=${`r-${f.harness}-${f.model}`} ref=${!includeCurrent && i === 0 ? first : null} disabled=${!rerunnable} onClick=${act(() => retryOn(n.id, f.harness, f.model))}>restart on ${f.harness} · ${f.model}</button>`)}
       ${alts.length > 0 && html`<div class="sheet-section">Continue with handoff</div>`}
-      ${alts.map((f) => html`<button type="button" class="btn" key=${`c-${f.harness}-${f.model}`} onClick=${act(() => retryOn(n.id, f.harness, f.model, 'continue'))}>continue on ${f.harness} · ${f.model}</button>`)}
-      ${!alts.length && html`<div class="dim sheet-empty">Add models to your fleet to retry on them.</div>`}
-      <button type="button" class="btn sheet-cancel" ref=${!includeCurrent && !alts.length ? first : null} onClick=${onClose}>Cancel</button>
+      ${alts.map((f) => html`<button type="button" class="btn" key=${`c-${f.harness}-${f.model}`} disabled=${!rerunnable} onClick=${act(() => retryOn(n.id, f.harness, f.model, 'continue'))}>continue on ${f.harness} · ${f.model}</button>`)}
+      ${!alts.length && rerunnable && html`<div class="dim sheet-empty">Add models to your fleet to retry on them.</div>`}
+      <button type="button" class="btn sheet-cancel" ref=${!rerunnable || (!includeCurrent && !alts.length) ? first : null} onClick=${onClose}>Cancel</button>
     </div>
   </div>`;
 }
@@ -631,24 +612,68 @@ function Provenance({ n }) {
   return html`<div class="prov">${rows.map(([label, id]) => html`<button title=${`open ${id}`} onClick=${() => focusNode(id)}>${label}: ${id}</button>`)}
     ${n.iteration != null && html`<button disabled>iteration v${n.iteration}</button>`}</div>`;
 }
-function VerdictBox({ n }) {
+export function verdictLabel(v) {
+  return ({ approved: '✓ approved', changes_requested: '↻ changes requested', blocked: '⊘ blocked' })[v?.verdict] || v?.verdict || 'review';
+}
+export function findingText(f) {
+  return typeof f === 'string' ? f :
+    [f?.severity, f?.file || f?.path, f?.line, f?.message || f?.body || f?.title].filter((x) => x != null && x !== '').join(' · ') || JSON.stringify(f);
+}
+export function nodeMessagesFor(n, messages) {
+  return (messages || []).filter((m) => m.to === n.id || m.from === n.id);
+}
+function ContextDisclosure({ className = '', label, meta = '', preview = '', children, defaultOpen = false, forceOpen = false, icon = 'message', title = null }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const expanded = forceOpen || open;
+  return html`<section class=${'context-card ' + className + (expanded ? ' expanded' : '')}>
+    <button type="button" class="context-summary" title=${title} aria-expanded=${expanded} onClick=${() => setOpen(!expanded)}>
+      <${Icon} n=${expanded ? 'chevD' : 'chevR'} s=${13} />
+      <${Icon} n=${icon} s=${15} />
+      <b class="context-label">${label}</b>
+      ${meta && html`<span class="context-meta">${meta}</span>`}
+      ${!expanded && preview && html`<span class="context-preview">${preview}</span>`}
+    </button>
+    ${expanded && html`<div class="context-detail">${children}</div>`}
+  </section>`;
+}
+function verdictLong(v) {
+  const findings = v?.findings || [];
+  return (v?.summary || '').length > 180 || findings.length > 1 || findings.some((f) => findingText(f).length > 180);
+}
+function VerdictBox({ n, collapsible = false, forceOpen = false }) {
   const v = n.review_verdict;
   if (!v) return null;
   const cls = v.verdict === 'approved' ? 'approved' : v.verdict === 'blocked' ? 'blocked' : '';
-  return html`<div class=${'verdict-box ' + cls}>
-    <div><b>${{ approved: '✓ approved', changes_requested: '↻ changes requested', blocked: '⊘ blocked' }[v.verdict] || v.verdict}</b> on <button class="chip btn-chip" onClick=${() => focusNode(v.target)}>${v.target}</button> · round ${v.round}</div>
+  const detail = html`<div class="verdict-detail">
+    <div><b>${verdictLabel(v)}</b> on <button class="chip btn-chip" onClick=${() => focusNode(v.target)}>${v.target}</button> · round ${v.round}</div>
     ${v.summary && html`<div class="dim">${v.summary}</div>`}
-    ${v.findings?.length > 0 && html`<ul>${v.findings.map((f) => html`<li><b>${f.severity}</b> ${f.file ? `${f.file}${f.line ? ':' + f.line : ''} — ` : ''}${f.message}</li>`)}</ul>`}
+    ${v.findings?.length > 0 && html`<ul>${v.findings.map((f) => html`<li>${findingText(f)}</li>`)}</ul>`}
   </div>`;
+  if (!collapsible) return html`<div class=${'verdict-box ' + cls}>${detail}</div>`;
+  const preview = firstLine(v.summary || (v.findings || []).map(findingText).find(Boolean) || '');
+  const heading = [verdictLabel(v), v.round && 'round ' + v.round, v.target && 'on ' + v.target].filter(Boolean).join(' · ');
+  return html`<${ContextDisclosure} className=${'verdict-box ' + cls} icon=${v.verdict === 'approved' ? 'check' : 'warn'}
+    label=${verdictLabel(v)} meta=${[v.round && 'round ' + v.round, v.target && 'on ' + v.target].filter(Boolean).join(' · ')} title=${heading}
+    preview=${preview} defaultOpen=${!verdictLong(v)} forceOpen=${forceOpen}>${detail}<//>`;
 }
-function NodeMessages({ n, messages }) {
-  const list = (messages || []).filter((m) => m.to === n.id || m.from === n.id);
+function NodeMessages({ n, messages, collapsible = false, forceOpen = false }) {
+  const list = nodeMessagesFor(n, messages);
   if (!list.length) return null;
-  return html`<div class="verdict-box node-messages" aria-label="Messages">
-    <div><b>Messages</b> <span class="dim">(${list.length})</span></div>
-    <ul>${list.map((m) => html`<li key=${m.id}>
-      <b>${m.from} → ${m.to}</b> <span class="dim">${m.read_at != null ? 'read' : 'unread'}</span> — ${m.body}
-    </li>`)}</ul>
+  const detail = html`<ul>${list.map((m) => html`<li key=${m.id}>
+    <b>${m.from} → ${m.to}</b> <span class="dim">${m.read_at != null ? 'read' : 'unread'}</span> — ${m.body}
+  </li>`)}</ul>`;
+  if (!collapsible) return html`<div class="verdict-box node-messages" aria-label="Messages">
+    <div><b>Messages</b> <span class="dim">(${list.length})</span></div>${detail}</div>`;
+  const first = list[0];
+  return html`<${ContextDisclosure} className="node-messages" icon="message" label=${'Messages · ' + list.length}
+    meta=${`${first.from} → ${first.to}`} preview=${firstLine(first.body || '')} forceOpen=${forceOpen}>${detail}<//>`;
+}
+function NodeContext({ n, messages }) {
+  const mail = nodeMessagesFor(n, messages);
+  if (!n.review_verdict && !mail.length) return null;
+  return html`<div class="node-context">
+    <${VerdictBox} n=${n} collapsible />
+    ${!!mail.length && html`<${NodeMessages} n=${n} messages=${mail} collapsible />`}
   </div>`;
 }
 // A native dialog keeps long handoffs out of the fixed part of the phone
@@ -693,48 +718,135 @@ function PhoneContext({ n, messages }) {
 }
 
 // Build text exports only from data delivered for this node.
+export function artifactDownloadName(name) {
+  const flattened = String(name || '').replace(/\\+/g, '/').split('/')
+    .filter((part) => part && part !== '.' && part !== '..').join('_');
+  const safe = flattened.replace(/[^a-z0-9._-]/gi, '_').replace(/^\.+/, '');
+  return safe || 'artifact.txt';
+}
+export function textBytes(text) {
+  return new TextEncoder().encode(text || '').length;
+}
+export function verdictArtifactText(v) {
+  const findings = (v?.findings || []).map(findingText);
+  return ['## ' + (v?.verdict || 'review'), [v?.target, v?.round && 'Round ' + v.round].filter(Boolean).join(' · '), v?.summary, ...findings]
+    .filter(Boolean).join('\n\n');
+}
+export function chatExportText(n) {
+  const turns = (n.turns || []).filter((t) => (t.text || '').trim());
+  if (!turns.length) return '';
+  const messages = turns.map(t => '## ' + t.role + '\n\n' + (t.text || ''));
+  if (n.task?.in && turns[0]?.text !== n.task.in) messages.unshift('## Task\n\n' + n.task.in);
+  return messages.join('\n\n');
+}
 export function nodeArtifacts(n) {
   const items = [];
   const report = n.output || (n.status === 'done' && n.turns?.findLast(t => t.role === 'agent')?.text);
-  if (report) items.push({ name: n.id + '-output.md', text: report, label: 'Agent output', icon: 'artifacts' });
+  if (typeof report === 'string' && report.trim()) items.push({ name: n.id + '-output.md', text: report, label: 'Agent output', icon: 'artifacts', kind: 'export' });
   if (n.review_verdict) {
-    const v = n.review_verdict;
-    const findings = (v.findings || []).map(f => typeof f === 'string' ? f :
-      [f.severity, f.file || f.path, f.line, f.message || f.body || f.title].filter(Boolean).join(' · ') || JSON.stringify(f));
-    items.push({ name: 'review.md', label: 'Review', icon: 'shield',
-      text: ['## ' + v.verdict, [v.target, v.round && 'Round ' + v.round].filter(Boolean).join(' · '), v.summary, ...findings].filter(Boolean).join('\n\n') });
+    items.push({ name: 'review.md', label: 'Review', icon: 'shield', kind: 'export', text: verdictArtifactText(n.review_verdict) });
   }
-  if (n.turns?.length) {
-    const messages = n.turns.map(t => '## ' + t.role + '\n\n' + t.text);
-    if (n.task?.in && n.turns[0]?.text !== n.task.in) messages.unshift('## Task\n\n' + n.task.in);
-    items.push({ name:'conversation.md', label:'Chat export', icon:'message', text:messages.join('\n\n') });
-  }
-  if (n.stderr) items.push({ name:'stderr.txt', label:'Diagnostics', icon:'logs', text:n.stderr });
+  const conversation = chatExportText(n);
+  if (conversation.trim()) items.push({ name:'conversation.md', label:'Chat export', icon:'message', text:conversation, kind:'export' });
+  if (typeof n.stderr === 'string' && n.stderr.trim()) items.push({ name:'stderr.txt', label:'Diagnostics', icon:'logs', text:n.stderr, kind:'export' });
   return items;
 }
 
-function NodeArtifacts({ n }) {
+export function artifactFileUrl(runId, nodeId, path) {
+  return `/api/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/artifact?path=${encodeURIComponent(path)}`;
+}
+function useRunArtifactFiles(runId, nodeId, enabled, signature) {
+  const key = JSON.stringify([runId || '', nodeId || '']);
+  const [tick, setTick] = useState(0);
+  const [state, setState] = useState({ key, files: [], loading: false, error: null });
+  useEffect(() => {
+    if (!enabled || !runId || !nodeId) {
+      setState({ key, files: [], loading: false, error: null });
+      return undefined;
+    }
+    let stale = false;
+    setState((prev) => ({ key, files: prev.key === key ? prev.files : [], loading: true, error: null }));
+    api(`/api/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/artifacts`)
+      .then((r) => {
+        if (stale) return;
+        setState({
+          key,
+          loading: false,
+          error: null,
+          files: (r?.files || []).map((f) => ({
+            ...f,
+            source: 'server',
+            icon: f.kind === 'stderr' ? 'logs' : f.kind === 'patch' ? 'compare' : 'artifacts',
+            url: artifactFileUrl(runId, nodeId, f.path),
+          })),
+        });
+      })
+      .catch((e) => {
+        if (!stale) setState((prev) => ({ key, files: prev.key === key ? prev.files : [], loading: false, error: e?.message || String(e) }));
+      });
+    return () => { stale = true; };
+  }, [key, enabled, signature, tick]);
+  return { ...state, retry: () => setTick((x) => x + 1) };
+}
+export const ARTIFACT_PREVIEW_LIMIT = 1024 * 1024;
+function ServerArtifactPreview({ file }) {
+  const [tick, setTick] = useState(0);
+  const [state, setState] = useState({ url: file.url, loading: true, error: null, text: '' });
+  useEffect(() => {
+    let stale = false;
+    setState({ url: file.url, loading: true, error: null, text: '' });
+    fetch(file.url, { cache: 'no-store' }).then(async (r) => {
+      const text = await r.text();
+      if (!r.ok) throw new Error(text || `${r.status} ${r.statusText}`);
+      if (!stale) setState({ url: file.url, loading: false, error: null, text });
+    }).catch((e) => {
+      if (!stale) setState({ url: file.url, loading: false, error: e?.message || String(e), text: '' });
+    });
+    return () => { stale = true; };
+  }, [file.url, tick]);
+  if ((file.bytes || 0) > ARTIFACT_PREVIEW_LIMIT) return html`<div class="empty">Large run file (${size(file.bytes)}) — download it to inspect the contents.</div>`;
+  if (state.loading) return html`<${TranscriptSkeleton} label="Loading run file…" />`;
+  if (state.error) return html`<${DetailLoadError} label="run file" error=${state.error} onRetry=${() => setTick((x) => x + 1)} />`;
+  return html`<pre>${state.text}</pre>`;
+}
+function artifactKey(f) {
+  return `${f.source || 'export'}:${f.path || f.name}`;
+}
+function NodeArtifacts({ n, runId = null, desktop = false }) {
   const [selected, selectFile] = useState(null);
-  const items = nodeArtifacts(n);
-  const file = items.find(x => x.name === selected);
-  const download = (f) => {
+  const owner = `${runId || ''}:${n.id}`;
+  const signature = [n.status, n.detail_version, n.output_len, n.stderr_len, n.attempts?.length ?? n.attempts_count ?? 0].join(':');
+  const server = useRunArtifactFiles(runId, n.id, desktop && !!runId && !n.draft, signature);
+  useEffect(() => selectFile(null), [runId, n.id]);
+  const items = nodeArtifacts(n).map((f) => ({ ...f, source: 'export', bytes: textBytes(f.text) }));
+  const files = [...items, ...server.files];
+  const selectedKey = selected?.owner === owner ? selected.key : null;
+  const file = files.find((x) => artifactKey(x) === selectedKey);
+  const downloadText = (f) => {
     const href = URL.createObjectURL(new Blob([f.text], { type:'text/plain;charset=utf-8' }));
     const a = document.createElement('a');
-    a.href = href; a.download = f.name.replace(/[^a-z0-9._-]/gi,'_');
+    a.href = href; a.download = artifactDownloadName(f.name);
     document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(href), 30000);
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
   };
+  const row = (f) => html`<button key=${artifactKey(f)} aria-haspopup="dialog" onClick=${() => selectFile({ owner, key: artifactKey(f) })}>
+    <span class="za-doc"><${Icon} n=${f.icon} s=${21} /></span>
+    <span><b>${f.name}</b><small>${f.label} · ${size(f.bytes ?? textBytes(f.text))}${f.source === 'server' ? ' · run file' : ''}</small></span>
+    <${Icon} n="chevR" s=${17} />
+  </button>`;
   return html`<div class="za-files">
-    ${items.map(f => html`<button key=${f.name} aria-haspopup="dialog" onClick=${() => selectFile(f.name)}>
-      <span class="za-doc"><${Icon} n=${f.icon} s=${21} /></span>
-      <span><b>${f.name}</b><small>${f.label} · ${size(new Blob([f.text]).size)}</small></span>
-      <${Icon} n="chevR" s=${17} />
-    </button>`)}
-    ${!items.length && html`<p class="empty">No artifacts yet</p>`}
+    ${!!items.length && html`<div class="za-section">Text exports</div>`}
+    ${items.map(row)}
+    ${desktop && html`<div class="za-section">Run files</div>`}
+    ${desktop && server.loading && !server.files.length && html`<div class="za-status"><i class="spin" /> Scanning run files…</div>`}
+    ${desktop && server.error && html`<div class="za-error" role="alert"><span>Run files unavailable: ${server.error}</span><button class="btn" onClick=${server.retry}>Retry</button></div>`}
+    ${server.files.map(row)}
+    ${!files.length && !server.loading && html`<p class="empty">No artifacts yet — this node has no report, review, chat export, diagnostics, or run files.</p>`}
     ${file && html`<${PhoneDrawer} title=${file.name} close=${() => selectFile(null)}>
-      <button class="za-download" onClick=${() => download(file)}><${Icon} n="download" s=${18} /> Download</button>
-      ${file.name.endsWith('.md') && file.name !== 'conversation.md' ? html`<${Report} text=${file.text} title=${file.label} />`
-        : html`<pre>${file.text}</pre>`}
+      ${file.source === 'server'
+        ? html`<a class="za-download" href=${file.url} download=${artifactDownloadName(file.name)}><${Icon} n="download" s=${18} /> Download</a><${ServerArtifactPreview} key=${file.url} file=${file} />`
+        : html`<button class="za-download" onClick=${() => downloadText(file)}><${Icon} n="download" s=${18} /> Download</button>
+          ${file.name.endsWith('.md') && file.name !== 'conversation.md' ? html`<${Report} text=${file.text} title=${file.label} />` : html`<pre>${file.text}</pre>`}`}
     <//>`}
   </div>`;
 }
@@ -743,36 +855,49 @@ function TaskEditor({ n, close }) {
   const [text, change] = useState(n.task.in || '');
   const [busy, setBusy] = useState(false);
   const pending = n.status === 'pending';
-  const save = async () => {
+  const terminal = !pending && !n.draft;
+  const unchanged = !text.trim() || text === n.task.in;
+  const save = async (mode = 'restart') => {
     if (busy || !text.trim()) return;
     setBusy(true);
     try {
       const task = { ...n.task, in: text };
       if (n.draft) { updateDraft(n.id, { in: text }); close(); }
-      else if (pending ? await updatePendingNode(n.id, task) : await rerun(n.id, task, 'restart')) close();
+      else if (pending ? await updatePendingNode(n.id, task) : await rerun(n.id, task, mode)) close();
     } finally { setBusy(false); }
   };
   return html`<${PhoneDrawer} title="Edit task" close=${close}>
     <textarea aria-label="Task" class="inp za-task" rows="6" value=${text} onInput=${e => change(e.target.value)} />
-    <button class="za-download" disabled=${busy || !text.trim() || text === n.task.in} onClick=${save}>
-      ${pending || n.draft ? 'Save task' : 'Rerun with new task'}
-    </button>
+    ${!terminal ? html`<button class="za-download" disabled=${busy || unchanged} onClick=${() => save()}>Save task</button>`
+      : html`<div class="task-edit-actions">
+        <button class="za-download" disabled=${busy || unchanged} onClick=${() => save('restart')}>Rerun with new task</button>
+        <button class="btn" disabled=${busy || unchanged} onClick=${() => save('continue')}>Continue with new task</button>
+        <small class="dim">Rerun starts from scratch. Continue keeps the current workspace and hands off the revised task.</small>
+      </div>`}
   <//>`;
 }
 
 export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onOpenDerby = openDerby }) {
   const id = s.sel[0], n = nodes(s).find((x) => x.id === id);
-  const initialTab = () => !phone && n?.draft ? 'Brief' : 'Transcript';
+  const request = phone ? null : s.nodeTabRequest;
+  const initialTab = () => resolveNodeTab({ phone, runId: s.runId, node: n, request });
   const [editingTask, editTask] = useState(null);
   const [tab, setTab] = useState(initialTab);
   const [keptBrief, setKeptBrief] = useState(null);
   const briefKey = JSON.stringify([s.runId, id, n?.draft]);
-  const reading = phone && tab === 'Brief';
+  const reading = tab === 'Brief';
   const [msg, setMsg] = useState('');
+  const [sending, setSending] = useState(false);
+  const sendBusy = useRef(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const draftKey = useRef(null);
   const moreRef = useRef();
-  useEffect(() => { n && setTab(initialTab()); }, [id, !!n?.draft]);
+  // A new request can target the already selected node. Snapshot refreshes
+  // must not reset a tab chosen manually or replace the draft.
+  useEffect(() => {
+    if (!n) return;
+    setTab(resolveNodeTab({ phone, runId: s.runId, node: n, request }));
+  }, [s.runId, id, !!n?.draft, request]);
   const bodyRef = useRef();
   // The transcript follows its end; the other tabs open at their top.
   const progress = n?.status === 'running' ? n.progress : null;
@@ -797,19 +922,27 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onO
   const setDraft = (v) => { nodeDrafts.set(key, v); setMsg(v); };
   const send = async () => {
     const text = msg.trim();
-    if (text && await steer(id, text)) { nodeDrafts.delete(key); setMsg(''); }
+    if (!text || sendBusy.current) return;
+    sendBusy.current = true;
+    setSending(true);
+    try {
+      if (await steer(id, text)) { nodeDrafts.delete(key); setMsg(''); }
+    } finally {
+      sendBusy.current = false;
+      setSending(false);
+    }
   };
   const live = liveNode(n.status);
   const canSteer = canSteerNode(n, q);
   const compose = composerState(n, q, canSteer, phone);
-  const canEditTask = phone && keptBrief !== briefKey &&
+  const canEditTask = keptBrief !== briefKey &&
     (n.draft || ['pending', 'done', 'failed', 'stale', 'skipped', 'stopped'].includes(n.status));
   const m = nodeMetrics(n), note = attemptNote(n, s.flow);
-  return html`<div class=${'np st-' + n.status + (phone ? ' np-phone' : '')}>
+  return html`<div class=${'np st-' + n.status + (phone ? ' np-phone' : ' np-inspector')}>
     <div class="np-h">
       <div class="np-id"><b title=${n.id}>${n.id}</b>${n.harness && html`<span class="np-pair"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="dim">${n.model || 'default model'}</span></span>`}</div>
       <span class=${'pill st-' + n.status}><${Dot} st=${n.status} /> ${st.label}</span>
-      ${phone && !n.draft && html`<button type="button" class="ib np-more" ref=${moreRef} aria-label="Node actions" title="Node actions" aria-haspopup="dialog" aria-expanded=${actionsOpen} onClick=${() => setActionsOpen(true)}>···</button>`}
+      ${!n.draft && html`<button type="button" class="ib np-more" ref=${moreRef} aria-label="Node actions" title="Node actions" aria-haspopup="dialog" aria-expanded=${actionsOpen} onClick=${() => setActionsOpen(true)}>···</button>`}
       ${!phone && html`<span class="ph-a">
         <button class="ib" title="Previous node" onClick=${() => select(ids[(i - 1 + ids.length) % ids.length])}><${Icon} n="chevL" /></button>
         <button class="ib" title="Next node" onClick=${() => select(ids[(i + 1) % ids.length])}><${Icon} n="chevR" /></button>
@@ -820,48 +953,42 @@ export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onO
       <span title="Transcript turns"><${Icon} n="logs" s=${13} /> ${m.turns} ${m.turns === 1 ? 'turn' : 'turns'}</span>
       <span title=${live ? 'Output size · streamed so far' : 'Output size'}><${Icon} n="artifacts" s=${13} /> ${phone && n.output ? size(new Blob([n.output]).size) : m.size}</span>
       ${note && html`<span title=${note.title}>${note.text}</span>`}
-      ${phone && live && html`<button type="button" class="btn stop np-stop-inline" title="Stop this node — kills its agent, keeps the session" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop</button>`}</div>
-    ${!phone && html`<${Provenance} n=${n} /><${VerdictBox} n=${n} /><${NodeMessages} n=${n} messages=${n.messages || s.snap?.messages} />`}
-    <div class="tabs">${['Transcript', 'Brief', 'Output'].map((t) => html`<button aria-pressed=${tab === t} class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${phone ? ({Transcript:'Chat',Brief:'Settings',Output:'Artifacts'})[t] : t}${phone && t === 'Brief' && keptBrief === briefKey && !reading && html`<span class="zb-dot" aria-label="Editing"> •</span>`}</button>`)}</div>
-    ${phone && tab === 'Transcript' && html`<${Provenance} n=${n} />
-      <${PhoneContext} key=${s.runId + ':' + id} n=${n} messages=${n.messages || s.snap?.messages} />`}
+      ${live && html`<button type="button" class="btn stop np-stop-inline" title="Stop this node — kills its agent, keeps the session" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop</button>`}</div>
+    <div class="tabs">${['Transcript', 'Brief', 'Artifacts'].map((t) => html`<button aria-pressed=${tab === t} class=${tab === t ? 'on' : ''} onClick=${() => setTab(t)}>${({Transcript:'Chat',Brief:'Settings',Artifacts:'Artifacts'})[t]}${t === 'Brief' && keptBrief === briefKey && !reading && html`<span class="zb-dot" aria-label="Editing"> •</span>`}</button>`)}</div>
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
     ${tab === 'Transcript' && n.task?.view === 'derby' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenDerby(id)}><${Icon} n="derby" /> Open derby</button></div>`}
-    ${phone && (reading || keptBrief === briefKey) && html`<div class="zb-panel" hidden=${!reading}>
-      <${Brief} key=${briefKey} phone n=${n} keep=${v => setKeptBrief(v ? briefKey : null)} />
+    ${(reading || keptBrief === briefKey) && html`<div class="zb-panel" hidden=${!reading}>
+      <${Brief} key=${briefKey} n=${n} keep=${v => setKeptBrief(v ? briefKey : null)} />
     </div>`}
     <div class="np-scroll" hidden=${reading}>
       <div class=${'np-body' + (tab === 'Transcript' ? ' np-log' : '')} ref=${bodyRef} onScroll=${tail.onScroll}>
+        ${tab === 'Transcript' && html`<${Provenance} n=${n} />
+          ${phone ? html`<${PhoneContext} key=${s.runId + ':' + id} n=${n} messages=${n.messages || s.snap?.messages} />`
+            : html`<${NodeContext} key=${s.runId + ':' + id} n=${n} messages=${n.messages || s.snap?.messages} />`}`}
         ${tab === 'Transcript' && (detailsPending
           ? detailsError
             ? html`<${DetailLoadError} label="transcript detail" error=${detailsError} onRetry=${retryDetails} />`
             : html`<${TranscriptSkeleton} label="Syncing transcript stream…" />`
           : html`<${Transcript} n=${n} compact=${phone} onEditTask=${canEditTask ? () => editTask(briefKey) : null} failActions=${phone ? html`<${PhoneFailureActions} n=${n} />` : html`<${RerunMenu} n=${n} split />`} />`)}
-        ${!phone && tab === 'Brief' && html`<${Brief} key=${n.id + ":" + n.draft} n=${n} />`}
-        ${tab === 'Output' && (detailsPending
+        ${tab === 'Artifacts' && (detailsPending
           ? detailsError
             ? html`<${DetailLoadError} label="output detail" error=${detailsError} onRetry=${retryDetails} />`
             : html`<${TranscriptSkeleton} label="Syncing output…" />`
-          : phone ? html`<${NodeArtifacts} key=${briefKey} n=${n} />`
-          : n.output ? html`<${Report} text=${n.output} title="OUTPUT" />` : html`<div class="empty">no output yet</div>`)}
+          : html`<${NodeArtifacts} key=${briefKey} n=${n} runId=${s.runId} desktop=${!phone} />`)}
       </div>
       ${away && html`<button class="np-jump" onClick=${tail.jump}>↓ new output</button>`}
     </div>
     ${q && html`<${AskCard} n=${n} q=${q} />`}
     ${canEditTask && editingTask === briefKey && html`<${TaskEditor} key=${briefKey} n=${n} close=${() => editTask(null)} />`}
-    ${phone && tab !== 'Transcript' && !q ? null : n.draft ? html`<div class="steer np-steer"><div class="row-in np-bar"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim np-hint">or ▶ Run all new nodes in the top bar</span></div></div>`
+    ${tab !== 'Transcript' && !q ? null : n.draft ? html`<div class="steer np-steer"><div class="row-in np-bar"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim np-hint">or ▶ Run all new nodes in the top bar</span></div></div>`
       : html`<div class=${'steer np-steer ' + compose.mode + (phone ? ' steer-phone' : '')}>
         <div class="row-in np-compose">
-          <textarea class="inp ta" rows=${phone ? '1' : '2'} aria-label=${compose.aria} disabled=${!canSteer} placeholder=${compose.placeholder}
+          <textarea class="inp ta" rows="1" aria-label=${compose.aria} disabled=${!canSteer} placeholder=${compose.placeholder}
             value=${msg} onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
-          ${phone && html`<button class="btn pri send-round" aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim()} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>`}
+          <button class="btn pri send-round" title=${compose.label + ' (⌘↵)'} aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim() || sending} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
         </div>
-        ${phone ? null : html`<div class="row-in np-bar"><span class="dim np-hint">${compose.hint}</span><span class="grow" />
-          ${live && html`<button class="btn stop" title="Stop this node — kills its agent, keeps the session" onClick=${() => stopRun(id)}><${Icon} n="stop" s=${12} /> Stop</button>`}
-          <${RerunMenu} n=${n} />
-          <button class="btn pri" disabled=${!canSteer} onClick=${send}>${compose.label} <kbd>⌘↵</kbd></button></div>`}
       </div>`}
-    ${phone && actionsOpen && !n.draft && html`<${NodeActionsSheet} n=${n} onClose=${closeActions} returnFocus=${moreRef} />`}</div>`;
+    ${actionsOpen && !n.draft && html`<${NodeActionsSheet} n=${n} onClose=${closeActions} returnFocus=${moreRef} />`}</div>`;
 }
 
 // ── right: Planner (chat with the supermodel) ──────────────────────────────
@@ -957,6 +1084,14 @@ function PlannerProposal({ phone, p, onPlace, onRun, onOpenRun, onRepair, canRep
   const labels = { proposed: syncing ? 'Syncing spec…' : placed ? 'Placed' : p.valid ? 'Valid DAG' : invalidLabel, launched: p.run_id ? 'Launched' : 'Launching…', rejected: 'Rejected' };
   const pill = syncing ? 'st-running' : !p.valid ? 'st-failed' : proposed ? 'st-done' : 'st-pending';
   const [expanded, expand] = useState(false);
+  const [pendingAction, setPendingAction] = useState(null);
+  const actionBusy = useRef(false);
+  const invoke = (name, fn) => {
+    if (actionBusy.current) return;
+    actionBusy.current = true;
+    setPendingAction(name);
+    Promise.resolve().then(fn).finally(() => { actionBusy.current = false; setPendingAction(null); });
+  };
   const compact = phone && p.valid && p.status === 'launched' && p.run_id && tasks?.length && !p.warnings?.length;
   if (compact && !expanded) return html`<article class="prop z-run" aria-label="Launched flow">
     <button class="z-run-toggle" aria-expanded="false" onClick=${() => expand(true)}>
@@ -987,10 +1122,10 @@ function PlannerProposal({ phone, p, onPlace, onRun, onOpenRun, onRepair, canRep
     </div>`}
     ${p.warnings?.length > 0 && html`<ul class="prop-warnings" aria-label="Proposal warnings">${p.warnings.map((warning) => html`<li>${warning}</li>`)}</ul>`}
     ${proposed && html`<div class="row-in prop-actions">
-      <button class="btn pri" disabled=${!canApply} onClick=${() => onPlace(p)}>Place on canvas</button>
-      <button class="btn" disabled=${!canApply} onClick=${() => onRun(p)}>Run as new run</button>
-      ${!p.valid && html`<button class="btn stop" disabled=${!canRepair || syncing} onClick=${() => onRepair(p)}>Ask planner to fix</button>`}
-      <button class="btn danger" onClick=${() => onReject(p)}>Reject</button>
+      <button class="btn pri" disabled=${!canApply || placed || !!pendingAction} onClick=${() => invoke('place', () => onPlace(p))}>${placed ? 'Placed' : 'Place on canvas'}</button>
+      <button class="btn" disabled=${!canApply || !!pendingAction} onClick=${() => invoke('run', () => onRun(p))}>${pendingAction === 'run' ? 'Launching…' : 'Run as new run'}</button>
+      ${!p.valid && html`<button class="btn stop" disabled=${!canRepair || syncing || !!pendingAction} onClick=${() => invoke('repair', () => onRepair(p))}>${pendingAction === 'repair' ? 'Asking…' : 'Ask planner to fix'}</button>`}
+      <button class="btn danger" disabled=${!!pendingAction} onClick=${() => invoke('reject', () => onReject(p))}>${pendingAction === 'reject' ? 'Rejecting…' : 'Reject'}</button>
     </div>`}
     ${p.run_id && html`<div class="prop-actions"><button class="btn" onClick=${() => onOpenRun(p.run_id)}>Open run</button></div>`}
   </article>`;
@@ -1020,17 +1155,18 @@ function PlannerWelcome({ choose }) {
 export function usePlannerComposer() {
   const [drafts, setDrafts] = useState(() => new Map());
   const [sending, setSending] = useState(false);
-  return { drafts, setDrafts, sending, setSending };
+  const sendBusy = useRef(false);
+  return { drafts, setDrafts, sending, setSending, sendBusy };
 }
 
 export function Planner(props) {
-  const composer = usePlannerComposer();
-  return html`<${PlannerPanel} ...${props} composer=${composer} />`;
+  const ownComposer = usePlannerComposer();
+  return html`<${PlannerPanel} ...${props} composer=${props.composer || ownComposer} />`;
 }
 
 export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyProposal, onOpenRun = openRun, onEditFleet = editFleet }) {
-  const { drafts, setDrafts, sending, setSending } = composer;
-  const draftKey = s.narrow ? s.chat : undefined;
+  const { drafts, setDrafts, sending, setSending, sendBusy } = composer;
+  const draftKey = s.chat || 'new-chat';
   const v = drafts.get(draftKey) || '';
   const setText = (text) => setDrafts(current => {
     const next = new Map(current);
@@ -1063,26 +1199,32 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
   const [away, tail] = useFollowTail(ref, [s.chat || 'new-chat', 'Transcript', signature]);
 
   const send = async () => {
-    if (!canSend) return;
+    if (!canSend || sendBusy.current) return;
+    sendBusy.current = true;
     setSending(true);
-    if (await plannerSend(v.trim(), pick?.harness, pick?.model)) {
-      const destination = phone ? S.chat : draftKey;
-      setDrafts(current => {
-        const next = new Map(current);
-        const remaining = next.get(draftKey);
-        next.delete(draftKey);
-        // Text typed during a new-chat POST belongs to the conversation it opened.
-        if (remaining && remaining !== v) next.set(destination, remaining);
-        return next;
-      });
+    try {
+      if (await plannerSend(v.trim(), pick?.harness, pick?.model)) {
+        const destination = S.chat || 'new-chat';
+        setDrafts(current => {
+          const next = new Map(current);
+          const remaining = next.get(draftKey);
+          next.delete(draftKey);
+          // Text typed during a new-chat POST belongs to the conversation it opened.
+          if (remaining && remaining !== v) next.set(destination, remaining);
+          return next;
+        });
+      }
+    } finally {
+      sendBusy.current = false;
+      setSending(false);
     }
-    setSending(false);
   };
   const repair = async (proposal) => {
-    if (!canRepair) return;
+    if (!canRepair || sendBusy.current) return;
+    sendBusy.current = true;
     setSending(true);
-    await repairProposal(proposal);
-    setSending(false);
+    try { await repairProposal(proposal); }
+    finally { sendBusy.current = false; setSending(false); }
   };
   const changeChat = (id) => {
     showHistory(false);
@@ -1091,53 +1233,30 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
   };
   const card = p && html`<${PlannerProposal} key=${p.hash || p.run_id || p.turn} phone=${phone} p=${p} onPlace=${onPlaceProposal} onRun=${(proposal) => runProposal(proposal, onOpenRun)}
     onOpenRun=${onOpenRun} onRepair=${repair} canRepair=${canRepair} />`;
-  return html`<div class="np planner-panel">
-    ${phone ? html`<div class="planner-controls">
+  const historyRows = html`${phoneInfo}
+    <button class="z-chat" onClick=${() => changeChat(null)}><${Icon} n="compose" s=${18} />New chat</button>
+    ${s.chat && !chats.some((c) => c.run_id === s.chat) && html`<div class="z-chat current">${chatTitle}</div>`}
+    ${chats.map((c) => html`<button key=${c.run_id} class=${'z-chat' + (s.chat === c.run_id ? ' current' : '')}
+      onClick=${() => changeChat(c.run_id)}><${Icon} n="message" s=${18} /><span>${c.chat_title}</span></button>`)}`;
+  return html`<div class=${'np planner-panel' + (phone ? ' planner-phone' : ' planner-desktop')}>
+    <div class="planner-controls">
       <header class="z-toolbar">
         <button class="ib" aria-label="Chat history" aria-haspopup="dialog" disabled=${sending} onClick=${() => showHistory(true)}><${Icon} n="history" s=${23} /></button>
         <strong><i class="z-sun" />Planner</strong>
+        ${active && html`<span class="prop-live" title=${'Planner ' + proposalSummary(active) + ' — ' + proposalStatus(active)}><${Icon} n="planner" s=${12} /> proposal</span>`}
+        <span class="grow" />
         <button class="ib planner-new" aria-label="New chat" disabled=${sending}
           onClick=${() => { changeChat(null); input.current?.focus(); }}><${Icon} n="compose" s=${22} /></button>
+        ${!phone && html`<button class="ib ph-x" aria-label="Close planner" onClick=${() => set({ right: null })}><${Icon} n="x" /></button>`}
       </header>
-      ${history && html`<${PhoneDrawer} title="Chats" close=${() => showHistory(false)}>
-          ${phoneInfo}
-          <button class="z-chat" onClick=${() => changeChat(null)}><${Icon} n="compose" s=${18} />New chat</button>
-          ${s.chat && !chats.some((c) => c.run_id === s.chat) && html`<div class="z-chat current">${chatTitle}</div>`}
-          ${chats.map((c) => html`<button key=${c.run_id} class=${'z-chat' + (s.chat === c.run_id ? ' current' : '')}
-            onClick=${() => changeChat(c.run_id)}><${Icon} n="message" s=${18} /><span>${c.chat_title}</span></button>`)}
-        <//>`}
-    </div>` : html`
-    <${Head} title="Planner">
-      ${active && html`<span class="prop-live" title=${'Planner ' + proposalSummary(active) + ' — ' + proposalStatus(active)}><${Icon} n="planner" s=${12} /> proposal</span>`}
-      <button class="ib ph-x" aria-label="Close planner" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//>
-    <div class="planner-controls pad col">
-      <div class="row-in planner-chat-row">
-        <select class="inp" aria-label="Planner chat" value=${s.chat ?? ''} disabled=${sending} onChange=${(e) => openChat(e.target.value || null)}>
-          <option value="">New chat</option>
-          ${s.chat && !chats.some((c) => c.run_id === s.chat) && html`<option value=${s.chat}>${chatTitle}</option>`}
-          ${chats.map((c) => html`<option value=${c.run_id}>${c.chat_title}</option>`)}
-        </select>
-        <button class="btn planner-new" disabled=${sending} onClick=${() => openChat(null)}><${Icon} n="plus" s=${13} /> ${phone ? 'New' : 'New chat'}</button>
-      </div>
-      ${s.chat
-        ? node && html`<div class="row-in planner-model planner-model-read"><span class="lbl">Planner model</span><span class="planner-model-name">${node.harness} · ${node.model || 'default model'}</span></div>`
-        : html`<div class="row-in planner-model">
-          <label class="lbl" for="planner-model">Planner model</label>
-          <select id="planner-model" class="inp" value=${pick ? picks.indexOf(pick) : ''} disabled=${sending || !picks.length}
-            onChange=${(e) => set({ plannerPick: picks[Number(e.target.value)] })}>
-            ${picks.map((f, i) => html`<option value=${i}>${f.harness} · ${f.model}</option>`)}
-            ${!picks.length && html`<option value="">No planner models</option>`}
-          </select>
-          <button class="btn planner-fleet" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${onEditFleet}>${phone ? 'Fleet' : 'Configure fleet'}</button>
-        </div>`}
+      ${history && html`<${PhoneDrawer} title="Chats" close=${() => showHistory(false)}>${historyRows}<//>`}
     </div>
-    `}
     <div class="np-scroll planner-scroll">
       <div class="np-body planner-log np-log" ref=${ref} onScroll=${tail.onScroll}>
-        ${!s.chat && (phone ? html`<${PlannerWelcome} choose=${(text) => {
+        ${!s.chat && html`<${PlannerWelcome} choose=${(text) => {
           setText(v ? v + '\n' + text : text);
           input.current?.focus();
-        }} />` : html`<div class="empty">Describe a task or ask about the current run.</div>`)}
+        }} />`}
         ${s.chat && detailsPending && (detailsError
           ? html`<${DetailLoadError} label="planner detail" error=${detailsError} onRetry=${retryDetails} />`
           : html`<${TranscriptSkeleton} label="Syncing planner stream…" />`)}
@@ -1158,7 +1277,7 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
       ${away && html`<button class="np-jump planner-jump" onClick=${tail.jump}>↓ new planner output</button>`}
     </div>
     <div class="steer planner-compose">
-      ${phone ? html`<div class="row-in np-compose planner-compose-row">
+      <div class="row-in np-compose planner-compose-row">
         <textarea class="inp ta" ref=${input} rows="1" aria-label="Message to planner"
           placeholder="Message Planner" value=${v} onInput=${(e) => setText(e.target.value)}
           onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } }} />
@@ -1172,14 +1291,8 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
               ${picks.map((f, i) => html`<option value=${i}>${f.harness} · ${f.model}</option>`)}
             </select></label>`}
         </div>
-        <button class="btn pri send-round planner-send" aria-label="Send planner message" disabled=${!canSend} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
-      </div>` : html`<textarea class="inp ta" rows="2" aria-label="Message to planner"
-          placeholder=${s.chat ? '› reply to the planner…' : 'describe a task or adjust the graph…'} value=${v} onInput=${(e) => setText(e.target.value)}
-          onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } }} />
-        <div class="row-in">
-          <button class="btn pri" disabled=${!canSend} onClick=${send}>Send <kbd>⌘↵</kbd></button>
-          ${node && !progress && html`<span class="dim">${STATUS[node.status]?.label || node.status}</span>`}
-        </div>`}
+        <button class="btn pri send-round planner-send" title="Send planner message (⌘↵)" aria-label="Send planner message" disabled=${!canSend} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
+      </div>
     </div>
   </div>`;
 }

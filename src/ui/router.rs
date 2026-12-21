@@ -11,6 +11,7 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("canvas.js", include_str!("../../web/canvas.js")),
     ("compare.js", include_str!("../../web/compare.js")),
     ("derby.js", include_str!("../../web/derby.js")),
+    ("desktop.js", include_str!("../../web/desktop.js")),
     ("graph.js", include_str!("../../web/graph.js")),
     ("husky.js", include_str!("../../web/husky.js")),
     ("icons.js", include_str!("../../web/icons.js")),
@@ -249,6 +250,11 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs/:id/ui-events", get(ui_events))
         .route("/api/runs/:id/ui-state", get(ui_state))
         .route("/api/runs/:id/nodes/:node/details", get(node_details))
+        .route("/api/runs/:id/nodes/:node/artifacts", get(node_artifacts))
+        .route(
+            "/api/runs/:id/nodes/:node/artifact",
+            get(node_artifact_file),
+        )
         .route("/api/runs/:id/transcript/:node", get(transcript))
         .route("/api/runs/:id/compare/:node", get(get_compare))
         .route("/api/runs/:id/derby/:node", get(get_derby))

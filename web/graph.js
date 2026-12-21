@@ -1,7 +1,8 @@
 // Pure graph helpers for the canvas (no DOM): levels, auto-layout, cycle
-// checks and the server-facing task shape. Covered by graph.test.mjs.
+// checks, orientation-aware edge routing, and the server-facing task shape.
+// Covered by graph.test.mjs.
 
-export const W = 236, H = 134, STEP_X = 300, STEP_Y = 160;
+export const W = 300, H = 146, STEP_X = 340, STEP_Y = 200;
 
 // Longest-path level of every task; ids in a cycle get the level they reached.
 export function levels(tasks) {
@@ -19,16 +20,151 @@ export function levels(tasks) {
   return new Map(tasks.map((t) => [t.id, lvl(t.id)]));
 }
 
-// Positions for every task: its saved `pos`, else a slot in its level column.
+// Positions for every task: preserves saved `pos`, and lays out unpositioned
+// tasks top-down by longest-path level with parallel branches side-by-side.
 export function layout(tasks) {
-  const lv = levels(tasks), rows = new Map(), out = {};
+  const lv = levels(tasks), out = {}, placed = [];
+  const byLevel = new Map();
   for (const t of tasks) {
-    const l = lv.get(t.id);
-    const row = rows.get(l) || 0;
-    rows.set(l, row + 1);
-    out[t.id] = t.pos && Number.isFinite(t.pos.x) ? { x: t.pos.x, y: t.pos.y } : { x: l * STEP_X, y: row * STEP_Y };
+    if (t.pos && Number.isFinite(t.pos.x) && Number.isFinite(t.pos.y)) {
+      const p = { x: t.pos.x, y: t.pos.y };
+      out[t.id] = p;
+      placed.push(p);
+    } else {
+      const l = lv.get(t.id) ?? 0;
+      if (!byLevel.has(l)) byLevel.set(l, []);
+      byLevel.get(l).push(t);
+    }
+  }
+  const maxCols = Math.max(1, ...[...byLevel.values()].map((row) => row.length));
+  const overlaps = (x, y) => placed.some((p) => Math.abs(p.x - x) < W + 20 && Math.abs(p.y - y) < H + 16);
+  const sortedLevels = [...byLevel.keys()].sort((a, b) => a - b);
+  for (const l of sortedLevels) {
+    const row = byLevel.get(l);
+    const rowStart = ((maxCols - row.length) * STEP_X) / 2;
+    const y = l * STEP_Y;
+    for (let col = 0; col < row.length; col++) {
+      let x = Math.round((rowStart + col * STEP_X) / 10) * 10;
+      while (overlaps(x, y)) x += STEP_X;
+      const p = { x, y };
+      out[row[col].id] = p;
+      placed.push(p);
+    }
   }
   return out;
+}
+
+// Infer graph flow direction from positioned edges so newly laid-out top-down
+// graphs use top/bottom ports while legacy saved horizontal graphs keep
+// clean left/right routing without rewriting manual positions.
+export function graphOrientation(ns, es = []) {
+  if (!es || !es.length) return 'vertical';
+  const byId = new Map((ns || []).map((n) => [n.id, n]));
+  let hScore = 0, vScore = 0;
+  for (const [a, b] of es) {
+    const A = byId.get(a), B = byId.get(b);
+    if (!A || !B) continue;
+    const dx = B.x - A.x, dy = B.y - A.y;
+    if (dx > 40 && Math.abs(dx) > Math.abs(dy) * 1.15) hScore++;
+    else if (dy > 40 && Math.abs(dy) >= Math.abs(dx) * 0.6) vScore++;
+  }
+  if (hScore > 0 && (vScore === 0 || hScore > vScore * 1.5)) return 'horizontal';
+  return 'vertical';
+}
+
+export function portOut(n, orient = 'vertical') {
+  return orient === 'horizontal' ? [n.x + W, n.y + H / 2] : [n.x + W / 2, n.y + H];
+}
+
+export function portIn(n, orient = 'vertical') {
+  return orient === 'horizontal' ? [n.x, n.y + H / 2] : [n.x + W / 2, n.y];
+}
+
+export function liveEdgePath([x1, y1], [x2, y2], orient = 'vertical') {
+  if (orient === 'horizontal') {
+    const dx = Math.max(50, Math.abs(x2 - x1) * 0.5);
+    return `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`;
+  }
+  const dy = y2 - y1;
+  const len = dy >= 0 ? Math.max(24, dy * 0.56) : Math.max(54, Math.abs(dy) * 0.45);
+  return `M${x1},${y1} C${x1},${y1 + len} ${x2},${y2 - len} ${x2},${y2}`;
+}
+
+export function edgePath(A, B, orient = 'vertical', ns = []) {
+  const from = portOut(A, orient), to = portIn(B, orient);
+  if (orient !== 'vertical') return liveEdgePath(from, to, 'horizontal');
+  const [x1, y1] = from, [x2, y2] = to;
+  if (y2 - y1 > STEP_Y * 0.9 && ns && ns.length > 2) {
+    const segMinX = Math.min(x1, x2), segMaxX = Math.max(x1, x2);
+    const blocked = ns.some((m) => m.id !== A.id && m.id !== B.id
+      && m.y + H > y1 + 8 && m.y < y2 - 8
+      && m.x - 16 <= segMaxX && m.x + W + 16 >= segMinX);
+    if (blocked) {
+      const minX = Math.min(...ns.map((n) => n.x));
+      const maxX = Math.max(...ns.map((n) => n.x + W));
+      const leftGutter = minX - 28, rightGutter = maxX + 28;
+      const midX = (x1 + x2) / 2;
+      const gutter = Math.abs(midX - leftGutter) <= Math.abs(midX - rightGutter) ? leftGutter : rightGutter;
+      const r = Math.min(55, (y2 - y1) * 0.22);
+      return `M${x1},${y1} C${x1},${y1 + 36} ${gutter},${y1 + 12} ${gutter},${y1 + r} V${y2 - r} C${gutter},${y2 - 12} ${x2},${y2 - 36} ${x2},${y2}`;
+    }
+  }
+  return liveEdgePath(from, to, 'vertical');
+}
+
+export function hitNode(ns, wx, wy, except) {
+  return ns.find((n) => n.id !== except && wx >= n.x - 24 && wx <= n.x + W + 24 && wy >= n.y - 24 && wy <= n.y + H + 24);
+}
+
+export function computeFitView(ns, rect) {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  if (!ns || !ns.length) return { x: rect.width / 2 - W / 2, y: rect.height / 2 - H / 2, k: 1 };
+  const x0 = Math.min(...ns.map((n) => n.x)), y0 = Math.min(...ns.map((n) => n.y));
+  const x1 = Math.max(...ns.map((n) => n.x + W)), y1 = Math.max(...ns.map((n) => n.y + H));
+  const padTop = 94, padBottom = 64, padX = 56;
+  const availW = Math.max(120, rect.width - padX * 2);
+  const availH = Math.max(120, rect.height - padTop - padBottom);
+  const gw = Math.max(W, x1 - x0), gh = Math.max(H, y1 - y0);
+  const k = Math.max(0.35, Math.min(1.08, availW / gw, availH / gh));
+  return {
+    k,
+    x: padX + (availW - gw * k) / 2 - x0 * k,
+    y: padTop + (availH - gh * k) / 2 - y0 * k,
+  };
+}
+
+// Re-frame the viewport when the canvas container resizes (for instance when
+// the right inspector opens/closes or the rail folds) without mutating node
+// positions. Auto-fitted canvases re-fit to the new space; manually panned or
+// zoomed canvases keep their visual center anchored.
+export function adjustViewForResize(view, ns, prevRect, nextRect, autoFitted = false) {
+  if (!view || !prevRect || !nextRect || nextRect.width <= 0 || nextRect.height <= 0) return null;
+  const dw = nextRect.width - prevRect.width;
+  const dh = nextRect.height - prevRect.height;
+  if (Math.abs(dw) < 4 && Math.abs(dh) < 4) return null;
+  if (autoFitted && ns && ns.length) return computeFitView(ns, nextRect);
+  return { ...view, x: view.x + dw / 2, y: view.y + dh / 2 };
+}
+
+// Keep model size/variant legible on 300px cards while preserving the full
+// provider/model string in the element title.
+export function compactModelName(model) {
+  if (!model) return 'default model';
+  const raw = String(model).trim();
+  if (!raw) return 'default model';
+  const parts = raw.split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : raw;
+}
+
+// Real activity sparkline projection (up to 44 columns). Never fabricates
+// synthetic bars when there are no non-zero samples.
+export function sparkBars(samples, count = 44) {
+  const clean = Array.isArray(samples) ? samples.slice(-count).map((n) => (Number.isFinite(n) && n > 0 ? n : 0)) : [];
+  const max = Math.max(0, ...clean);
+  if (max <= 0) return { hasData: false, max: 0, bars: Array(count).fill(0) };
+  const pad = Math.max(0, count - clean.length);
+  const values = pad ? [...Array(pad).fill(0), ...clean] : clean;
+  return { hasData: true, max, bars: values.map((v) => v / max) };
 }
 
 // Would the edge from → to (to reads from) close a cycle in `edges` ([from,to] pairs)?
@@ -83,14 +219,26 @@ export function proposedTask(spec, defaultCwd, existingNode) {
 }
 
 // The upstream that a node dropped at (wx, wy) should auto-wire to: a card whose
-// output port sits just left of the drop point.
-export function nearestOut(nodes, wx, wy) {
+// output port sits just above (vertical) or left (horizontal) of the drop point.
+export function nearestOut(nodes, wx, wy, orient = 'auto') {
   let best = null, bd = Infinity;
+  const checkV = orient === 'vertical' || orient === 'auto';
+  const checkH = orient === 'horizontal' || orient === 'auto';
   for (const n of nodes) {
-    const dx = wx - (n.x + W), dy = wy - (n.y + H / 2);
-    if (dx < 30 || dx > 320 || Math.abs(dy) > 160) continue;
-    const d = Math.hypot(dx, dy * 1.6);
-    if (d < bd) bd = d, best = n;
+    if (checkV) {
+      const dx = wx - (n.x + W / 2), dy = wy - (n.y + H);
+      if (dy >= 16 && dy <= 280 && Math.abs(dx) <= W * 0.9) {
+        const d = Math.hypot(dx * 1.4, dy);
+        if (d < bd) bd = d, best = n;
+      }
+    }
+    if (checkH) {
+      const dx = wx - (n.x + W), dy = wy - (n.y + H / 2);
+      if (dx >= 24 && dx <= 340 && Math.abs(dy) <= H * 1.15) {
+        const d = Math.hypot(dx, dy * 1.6);
+        if (d < bd) bd = d, best = n;
+      }
+    }
   }
   return best;
 }

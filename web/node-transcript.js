@@ -95,11 +95,13 @@ export function transcriptView(n, { planner = false, compact = false } = {}) {
     const report = i === lastAgent && n.status === 'done';
     return { ...base, kind: report ? 'report' : 'turn', tag: null, md: true, fold: !report && base.text.length > FOLD_CHARS };
   });
-  if (compact && !planner) {
+  if (!planner) {
     if (brief && rows[0]?.role === 'human' && rows[0].text === brief.text) rows.shift();
-    const lastReply = turns[lastAgent]?.text;
-    if (n.output && (lastAgent < 0 || (n.status === 'done' && n.output.trim() !== lastReply?.trim()))) {
-      rows.push({ k: 'output', role: 'agent', text: n.output, md: true, fold: false });
+    if (compact) {
+      const lastReply = turns[lastAgent]?.text;
+      if (n.output && (lastAgent < 0 || (n.status === 'done' && n.output.trim() !== lastReply?.trim()))) {
+        rows.push({ k: 'output', role: 'agent', text: n.output, md: true, fold: false });
+      }
     }
   }
   return { brief, rows };
@@ -259,6 +261,7 @@ export function TurnBlock({ row, n, compact = false, onEditTask }) {
       <div class="turn-right">
         <span class="turn-ts">${[row.num && `#${row.num}`, stamp(row.ts, compact)].filter(Boolean).join(' · ')}</span>
         <span class="turn-actions">
+          ${onEditTask && html`<button type="button" class="turn-act" title="Edit task" onClick=${(e) => { e.stopPropagation(); onEditTask(); }}>edit</button>`}
           <button type="button" class="turn-act" title="Copy the text as shown" onClick=${(e) => { e.stopPropagation(); copy(shownText()); }}>copy</button>
           ${row.md && html`<button type="button" class="turn-act" title="Copy the markdown source" onClick=${(e) => { e.stopPropagation(); copy(row.text, 'Markdown copied'); }}>md</button>`}
           ${row.num && html`<button type="button" class="turn-act" title=${`Copy the turn reference ${ref}`} onClick=${(e) => { e.stopPropagation(); copy(ref, `${ref} copied`); }}>#${row.num}</button>`}
@@ -342,21 +345,29 @@ export function FailureCard({ n, children = null }) {
 // The node's open question, pinned above the composer. A chip sends its
 // answer at once; typed text goes through the composer in answer mode.
 export function AskCard({ n, q }) {
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const choose = async (option) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try { await answer(n.id, option, q.id); }
+    finally { busyRef.current = false; setBusy(false); }
+  };
   return html`<div class="ask-pin" role="region" aria-label=${`${n.id} asks`}>
     <div class="ask-h"><span class="ask-label"><${Icon} n="user" s=${13} /> ASK</span><span class="dim">${n.id} is waiting for your answer</span></div>
     <div class="ask-q">${q.text}</div>
-    ${q.options?.length > 0 && html`<div class="opts">${q.options.map((o) => html`<button type="button" class="chip btn-chip ask-chip" onClick=${() => answer(n.id, o, q.id)}>${o}</button>`)}</div>`}
+    ${q.options?.length > 0 && html`<div class="opts">${q.options.map((o) => html`<button type="button" class="chip btn-chip ask-chip" disabled=${busy} onClick=${() => choose(o)}>${o}</button>`)}</div>`}
   </div>`;
 }
 
 // `failActions` are rendered inside the failure card (the rerun menu); the
 // analysis chat passes none. `compact` (the phone screen) shortens the stamps.
 export function Transcript({ n, planner = false, failActions = null, compact = false, onEditTask }) {
-  if (n.draft && !compact) return html`<div class="empty">Not run yet — write the brief, then ▶ Run.</div>`;
   const { brief, rows } = transcriptView(n, { planner, compact });
   const lead = brief ? html`<${TurnBlock} key="brief" row=${brief} n=${n} compact=${compact} onEditTask=${onEditTask} />`
     : onEditTask && html`<button class="btn" onClick=${onEditTask}>Add task</button>`;
-  if (n.draft) return lead;
+  if (n.draft) return lead || html`<div class="empty">Not run yet — write the brief, then ▶ Run.</div>`;
   const live = n.status === 'running'
     && html`<div class="live-line"><span class="live-text"><i class="spin" /> ${n.progress?.activity || 'working…'}</span><span class="live-flag">live</span></div>`;
   if (!rows.length && n.status !== 'failed') return html`${lead}${live || html`<div class="empty">${activityOf(n)}</div>`}`;
