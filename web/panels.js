@@ -1,5 +1,5 @@
-import { html, useState, useEffect, useMemo, useRef } from './vendor/preact-htm.js';
-import { S, set, select, focusNode, addNode, attention, answer, api, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus,
+import { html, useState, useEffect, useLayoutEffect, useMemo, useRef } from './vendor/preact-htm.js';
+import { S, set, select, focusNode, addNode, attention, answer, api, rerun, rerunStale, steer, openAnalysis, openDerby, toast, updateDraft, disconnect, plannerSend, repairProposal, applyProposal, runProposal, rejectProposal, activePlannerProposal, proposalStatus, effectiveProposal, setProposalNodeOverride,
   useNow, openRun, newCanvas, openPipeline, savePipeline, refreshPipelines, loadModels, editFleet, toggleFleetModel, saveFleet, editHuskies, saveHuskies, runDrafts, retryOn, updatePendingNode, nodes, openChat, plannerNode, stopRun, approveAction, rejectAction, retryNodeDetail } from './store.js';
 import { canvasApi, toWorld, overCanvas, track, H, W } from './canvas.js';
 import { isBatchAction, batchActionView } from './store.js';
@@ -8,6 +8,7 @@ import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
 import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, runSecs, firstLine } from './icons.js';
 import { Transcript, Report, AskCard, TurnBlock, TranscriptSkeleton, DetailLoadError, useFollowTail, useSheetFocus, nodeMetrics, attemptNote, composerState, FOLD_CHARS, pad } from './node-transcript.js';
 import { resolveNodeTab } from './desktop.js';
+import { showZymi } from './zymi.js';
 
 export { Transcript };
 
@@ -1073,19 +1074,448 @@ function PlannerTurn({ turn, model, compact = false }) {
   return html`<${TurnBlock} row=${plannerTurnRow(turn, model)} n=${{ id: 'chat', harness: 'planner' }} compact=${compact} />`;
 }
 
-function PlannerProposal({ phone, p, onPlace, onRun, onOpenRun, onRepair, canRepair, onReject = rejectProposal }) {
-  const tasks = p.preview ?? p.spec?.tasks;
+// Move focus in document order after a menu closes. The browser cannot do
+// this itself once the focused listbox is unmounted inside the same keydown.
+function focusAfterControl(anchor, direction) {
+  if (!anchor) return;
+  const items = [...document.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter((el) => el.tabIndex >= 0 && !el.closest('[inert]') && el.getClientRects().length > 0);
+  const at = items.indexOf(anchor);
+  const target = at >= 0 ? items[at + direction] : null;
+  (target || anchor).focus({ preventScroll: true });
+}
+
+// Desktop custom dark dropdown for selecting the planner model (phone keeps
+// the native <select id="planner-model">).
+function PlannerModelSelect({ picks, pick, disabled, onPick }) {
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const [below, setBelow] = useState(false);
+  const wrapRef = useRef();
+  const triggerRef = useRef();
+  const listRef = useRef();
+  const typeaheadRef = useRef({ text: '', at: 0 });
+  const selectedIdx = pick ? picks.indexOf(pick) : -1;
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    listRef.current?.focus({ preventScroll: true });
+    const onPointerDown = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    listRef.current?.children[active]?.scrollIntoView({ block: 'nearest' });
+  }, [open, active, picks.length]);
+
+  const openMenu = () => {
+    if (disabled || !picks.length) return;
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (rect && typeof innerHeight === 'number') {
+      setBelow(rect.top < 220 && (innerHeight - rect.bottom) > rect.top);
+    } else {
+      setBelow(false);
+    }
+    setActive(selectedIdx >= 0 ? selectedIdx : 0);
+    setOpen(true);
+  };
+  const closeMenu = (restoreFocus = false) => {
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
+  };
+  const choose = (item) => {
+    if (!item) return;
+    onPick(item);
+    closeMenu(true);
+  };
+  const onTriggerKeyDown = (e) => {
+    if (disabled || !picks.length) return;
+    if (open) {
+      onListKeyDown(e);
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openMenu();
+    }
+  };
+  const typeaheadIndex = (key) => {
+    const now = Date.now();
+    const prev = typeaheadRef.current;
+    const text = (now - prev.at < 700 ? prev.text : '') + key.toLowerCase();
+    typeaheadRef.current = { text, at: now };
+    const labels = picks.map((f) => `${f.harness} · ${f.model}`.toLowerCase());
+    const start = text.length === 1 ? 1 : 0;
+    for (let offset = start; offset < picks.length + start; offset++) {
+      const idx = (active + offset) % picks.length;
+      if (labels[idx].startsWith(text)) return idx;
+    }
+    return -1;
+  };
+  const onListKeyDown = (e) => {
+    if (!picks.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActive((i) => (i + 1) % picks.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActive((i) => (i - 1 + picks.length) % picks.length);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setActive(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setActive(picks.length - 1);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      choose(picks[active]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      closeMenu(false);
+      focusAfterControl(triggerRef.current, e.shiftKey ? -1 : 1);
+    } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const idx = typeaheadIndex(e.key);
+      if (idx >= 0) {
+        e.preventDefault();
+        setActive(idx);
+      }
+    }
+  };
+
+  const label = pick ? `${pick.harness} · ${pick.model}` : 'No planner models';
+  return html`<div class="z-model-dd" ref=${wrapRef}>
+    <button type="button" id="planner-model" ref=${triggerRef}
+      class=${'z-model-btn' + (open ? ' open' : '')}
+      aria-label="Planner model"
+      aria-haspopup="listbox"
+      aria-expanded=${open}
+      aria-controls=${open ? 'planner-model-listbox' : undefined}
+      disabled=${disabled || !picks.length}
+      title=${label}
+      onClick=${() => (open ? closeMenu(false) : openMenu())}
+      onKeyDown=${onTriggerKeyDown}>
+      <span class="z-model-btn-text">${label}</span>
+      <${Icon} n=${open ? 'chevU' : 'chevD'} s=${14} />
+    </button>
+    ${open && html`<div id="planner-model-listbox" ref=${listRef}
+      class=${'z-model-menu' + (below ? ' below' : ' above')}
+      role="listbox" aria-label="Planner models" tabIndex="-1"
+      aria-activedescendant=${picks[active] ? `planner-model-opt-${active}` : undefined}
+      onKeyDown=${onListKeyDown}>
+      ${picks.map((f, i) => {
+        const selected = i === selectedIdx;
+        return html`<button type="button" key=${`${f.harness}\0${f.model}`}
+          id=${`planner-model-opt-${i}`}
+          role="option" tabIndex="-1"
+          aria-selected=${selected}
+          class=${'z-model-opt' + (selected ? ' selected' : '') + (i === active ? ' active' : '')}
+          onMouseEnter=${() => setActive(i)}
+          onClick=${() => choose(f)}>
+          <span class=${'hz hz-' + f.harness}>${f.harness}</span>
+          <span class="z-model-opt-name">${f.model}</span>
+          <span class="z-model-opt-check" aria-hidden="true">${selected ? html`<${Icon} n="check" s=${13} />` : null}</span>
+        </button>`;
+      })}
+    </div>`}
+  </div>`;
+}
+
+// Inline harness & model picker for a single node inside a proposed DAG.
+// Desktop renders a dark Zori popover; phone renders a bottom drawer with
+// fleet quick-picks and native selects.
+function ProposalAgentPicker({ s, phone, nodeId, harness, model, onSelect, onClose, returnFocus }) {
+  const harnesses = useMemo(() => {
+    const out = [];
+    const seen = new Set();
+    const push = (id, supportsModel) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      out.push({ id, supports_model: supportsModel });
+    };
+    for (const h of s.harnesses || []) {
+      if (h.is_agent === false && h.id !== harness) continue;
+      push(h.id, h.supports_model !== false);
+    }
+    for (const f of s.fleet || []) {
+      if (f.harness) push(f.harness, true);
+    }
+    if (harness) push(harness, true);
+    return out;
+  }, [s.harnesses, s.fleet, harness]);
+
+  const fleetPicks = useMemo(() => {
+    const known = new Set((s.harnesses || []).map((h) => h.id));
+    const hasRegistry = known.size > 0;
+    const seen = new Set();
+    const out = [];
+    for (const f of s.fleet || []) {
+      if (!f.harness) continue;
+      if (hasRegistry && !known.has(f.harness)) continue;
+      const hInfo = (s.harnesses || []).find((h) => h.id === f.harness);
+      const m = hInfo?.supports_model === false ? null : (f.model || null);
+      const key = `${f.harness}\0${m || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ harness: f.harness, model: m });
+    }
+    return out;
+  }, [s.fleet, s.harnesses]);
+
+  const [selHarness, setSelHarness] = useState(harness || harnesses[0]?.id || '');
+  const popRef = useRef();
+  const [popPos, setPopPos] = useState(null);
+
+  useEffect(() => { setSelHarness(harness || harnesses[0]?.id || ''); }, [nodeId, harness]);
+
+  const hInfo = harnesses.find((h) => h.id === selHarness);
+  const regHarness = (s.harnesses || []).find((h) => h.id === selHarness);
+  const supportsModel = hInfo ? hInfo.supports_model !== false : true;
+
+  useEffect(() => {
+    if (selHarness && regHarness?.supports_model) loadModels(selHarness);
+  }, [selHarness, regHarness?.supports_model]);
+
+  useLayoutEffect(() => {
+    if (phone) return;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const trigger = returnFocus?.current;
+      const pop = popRef.current;
+      if (!trigger || !pop || typeof innerWidth !== 'number' || typeof innerHeight !== 'number') return;
+      const tr = trigger.getBoundingClientRect();
+      const rowRect = (trigger.closest('.prop-n') || trigger).getBoundingClientRect();
+      const scrollHost = trigger.closest('.np-body') || trigger.closest('.planner-log');
+      const hostRect = scrollHost?.getBoundingClientRect();
+      const margin = 8;
+      const gap = 5;
+      const boundTop = Math.max(margin, (hostRect?.top ?? margin) + margin);
+      const boundBottom = Math.min(innerHeight - margin, (hostRect?.bottom ?? innerHeight - margin) - margin);
+      const width = Math.min(Math.max(rowRect.width, 280), innerWidth - margin * 2);
+      const left = Math.min(Math.max(margin, rowRect.left), Math.max(margin, innerWidth - width - margin));
+      const natural = Math.max(48, Math.min(pop.scrollHeight || 240, 310));
+      const belowSpace = Math.max(0, boundBottom - tr.bottom - gap);
+      const aboveSpace = Math.max(0, tr.top - boundTop - gap);
+      const below = belowSpace >= Math.min(natural, 220) || belowSpace >= aboveSpace;
+      const available = Math.max(0, Math.floor(below ? belowSpace : aboveSpace));
+      const maxHeight = Math.max(1, Math.min(310, natural, available));
+      const shown = Math.min(natural, maxHeight);
+      const unclampedTop = below ? tr.bottom + gap : tr.top - gap - shown;
+      const top = Math.max(boundTop, Math.min(unclampedTop, boundBottom - shown));
+      const next = {
+        left: Math.round(left), top: Math.round(top), width: Math.round(width),
+        maxHeight: Math.floor(maxHeight), above: !below,
+      };
+      setPopPos((prev) => (
+        prev && prev.left === next.left && prev.top === next.top && prev.width === next.width
+          && prev.maxHeight === next.maxHeight && prev.above === next.above ? prev : next
+      ));
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
+    measure();
+    document.addEventListener('scroll', schedule, true);
+    addEventListener('resize', schedule);
+    let observer = null;
+    if (typeof ResizeObserver === 'function' && popRef.current) {
+      observer = new ResizeObserver(schedule);
+      observer.observe(popRef.current);
+    }
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      document.removeEventListener('scroll', schedule, true);
+      removeEventListener('resize', schedule);
+      observer?.disconnect();
+    };
+  }, [phone, returnFocus]);
+
+  useEffect(() => {
+    if (phone) return;
+    const onPointerDown = (e) => {
+      if (popRef.current && !popRef.current.contains(e.target) && !returnFocus?.current?.contains?.(e.target)) {
+        onClose();
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        returnFocus?.current?.focus?.({ preventScroll: true });
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [phone, onClose, returnFocus]);
+
+  const modelState = s.models?.[selHarness];
+  const models = useMemo(() => {
+    const out = [];
+    const seen = new Set();
+    const push = (m) => { if (m && !seen.has(m)) { seen.add(m); out.push(m); } };
+    if (selHarness === harness && model) push(model);
+    if (modelState?.default) push(modelState.default);
+    for (const f of fleetPicks) if (f.harness === selHarness && f.model) push(f.model);
+    for (const m of modelState?.models || []) push(m);
+    return out;
+  }, [selHarness, harness, model, modelState, fleetPicks]);
+
+  const pickHarness = (nextHarness) => {
+    if (!nextHarness) return;
+    setSelHarness(nextHarness);
+    const nextInfo = harnesses.find((h) => h.id === nextHarness);
+    const nextSupports = nextInfo ? nextInfo.supports_model !== false : true;
+    const nextReg = (s.harnesses || []).find((h) => h.id === nextHarness);
+    if (nextReg?.supports_model) loadModels(nextHarness);
+    if (!nextSupports) {
+      onSelect(nextHarness, null);
+      return;
+    }
+    const nextModel = nextHarness === harness
+      ? (model || null)
+      : (s.models?.[nextHarness]?.default || fleetPicks.find((f) => f.harness === nextHarness)?.model || null);
+    onSelect(nextHarness, nextModel);
+  };
+
+  const currentModel = selHarness === harness ? (model || '') : '';
+
+  if (phone) {
+    return html`<${PhoneDrawer} title=${`${nodeId} · Model`} close=${onClose}>
+      <div class="prop-agent-sheet">
+        ${fleetPicks.length > 0 && html`<div class="prop-agent-sec">
+          <div class="prop-agent-sec-h">Fleet</div>
+          <div class="prop-agent-fleet">${fleetPicks.map((f) => {
+            const active = f.harness === harness && (f.model || null) === (model || null);
+            return html`<button type="button" key=${`${f.harness}\0${f.model || ''}`}
+              class=${'prop-agent-opt' + (active ? ' selected' : '')}
+              aria-pressed=${active}
+              onClick=${() => { onSelect(f.harness, f.model); onClose(); }}>
+              <${Icon} n="star" s=${12} />
+              <span class=${'hz hz-' + f.harness}>${f.harness}</span>
+              <span class="prop-agent-opt-m">${f.model || 'default model'}</span>
+              ${active && html`<${Icon} n="check" s=${14} />`}
+            </button>`;
+          })}</div>
+        </div>`}
+        <div class="prop-agent-sec">
+          <div class="prop-agent-sec-h">Harness & model</div>
+          <label class="prop-agent-field"><span>Harness</span>
+            <select class="inp" aria-label="Node harness" value=${selHarness} onChange=${(e) => pickHarness(e.target.value)}>
+              ${harnesses.map((h) => html`<option key=${h.id} value=${h.id}>${h.id}</option>`)}
+            </select>
+          </label>
+          ${supportsModel ? html`<label class="prop-agent-field"><span>Model</span>
+            <select class="inp" aria-label="Node model" value=${currentModel} onChange=${(e) => onSelect(selHarness, e.target.value || null)}>
+              <option value="">Default model</option>
+              ${models.map((m) => html`<option key=${m} value=${m}>${m}</option>`)}
+            </select>
+          </label>` : html`<div class="prop-agent-note">This harness uses its default model (per-run model not supported).</div>`}
+          ${supportsModel && modelState?.loading && html`<div class="prop-agent-note">Loading models…</div>`}
+          ${supportsModel && modelState?.error && html`<div class="prop-agent-note err">${modelState.error}</div>`}
+        </div>
+        <button type="button" class="btn pri prop-agent-done" onClick=${onClose}>Done</button>
+      </div>
+    <//>`;
+  }
+
+  return html`<div ref=${popRef}
+    class=${'prop-agent-pop' + (popPos?.above ? ' above' : ' below')}
+    style=${popPos ? {
+      left: `${popPos.left}px`, top: `${popPos.top}px`, width: `${popPos.width}px`, maxHeight: `${popPos.maxHeight}px`,
+    } : { visibility: 'hidden' }}
+    role="dialog" aria-label=${`Choose harness and model for ${nodeId}`}>
+    <div class="prop-agent-pop-h">
+      <strong class="cut">${nodeId}</strong>
+      <button type="button" class="ib sm" aria-label="Close model picker" onClick=${() => { onClose(); returnFocus?.current?.focus?.({ preventScroll: true }); }}><${Icon} n="x" s=${12} /></button>
+    </div>
+    ${fleetPicks.length > 0 && html`<div class="prop-agent-sec">
+      <div class="prop-agent-sec-h">Fleet</div>
+      <div class="prop-agent-fleet">${fleetPicks.map((f) => {
+        const active = f.harness === harness && (f.model || null) === (model || null);
+        return html`<button type="button" key=${`${f.harness}\0${f.model || ''}`}
+          class=${'prop-agent-opt' + (active ? ' selected' : '')}
+          aria-pressed=${active}
+          onClick=${() => { onSelect(f.harness, f.model); onClose(); returnFocus?.current?.focus?.({ preventScroll: true }); }}>
+          <${Icon} n="star" s=${11} />
+          <span class=${'hz hz-' + f.harness}>${f.harness}</span>
+          <span class="prop-agent-opt-m">${f.model || 'default model'}</span>
+          <span class="prop-agent-opt-check" aria-hidden="true">${active ? html`<${Icon} n="check" s=${12} />` : null}</span>
+        </button>`;
+      })}</div>
+    </div>`}
+    <div class="prop-agent-sec">
+      <div class="prop-agent-sec-h">Harness</div>
+      <div class="prop-agent-harnesses" role="group" aria-label="Node harness">
+        ${harnesses.map((h) => html`<button type="button" key=${h.id}
+          class=${'prop-agent-pill' + (selHarness === h.id ? ' active' : '')}
+          aria-pressed=${selHarness === h.id}
+          onClick=${() => pickHarness(h.id)}>${h.id}</button>`)}
+      </div>
+    </div>
+    <div class="prop-agent-sec">
+      <div class="prop-agent-sec-h">Model${supportsModel && regHarness?.supports_model ? html`<button type="button" class="ib sm" title="Refresh models" aria-label="Refresh models" onClick=${() => loadModels(selHarness, true)}><${Icon} n="refresh" s=${11} /></button>` : null}</div>
+      ${!supportsModel
+        ? html`<div class="prop-agent-note">Default model only (per-run model not supported)</div>`
+        : html`<div class="prop-agent-models" role="listbox" aria-label="Node models">
+            ${modelState?.loading && html`<div class="prop-agent-note">Loading models…</div>`}
+            ${modelState?.error && html`<div class="prop-agent-note err">${modelState.error}</div>`}
+            <button type="button" role="option" aria-selected=${selHarness === harness && !model}
+              class=${'prop-agent-opt' + (selHarness === harness && !model ? ' selected' : '')}
+              onClick=${() => { onSelect(selHarness, null); onClose(); returnFocus?.current?.focus?.({ preventScroll: true }); }}>
+              <span class="prop-agent-opt-m dim">Default model</span>
+              <span class="prop-agent-opt-check" aria-hidden="true">${selHarness === harness && !model ? html`<${Icon} n="check" s=${12} />` : null}</span>
+            </button>
+            ${models.map((m) => {
+              const active = selHarness === harness && model === m;
+              return html`<button type="button" key=${m} role="option" aria-selected=${active}
+                class=${'prop-agent-opt' + (active ? ' selected' : '')}
+                onClick=${() => { onSelect(selHarness, m); onClose(); returnFocus?.current?.focus?.({ preventScroll: true }); }}>
+                <span class="prop-agent-opt-m">${m}</span>
+                <span class="prop-agent-opt-check" aria-hidden="true">${active ? html`<${Icon} n="check" s=${12} />` : null}</span>
+              </button>`;
+            })}
+          </div>`}
+    </div>
+  </div>`;
+}
+
+function PlannerProposal({ s, phone, p, onPlace, onRun, onOpenRun, onRepair, canRepair, onReject = rejectProposal }) {
+  const effective = effectiveProposal(p, s);
+  const tasks = effective.preview ?? effective.spec?.tasks;
   const proposed = p.status === 'proposed';
   const syncing = proposalDetailSyncing(p);
-  const canApply = !syncing && p.valid && !!p.spec?.tasks;
+  const canApply = !syncing && p.valid && !!effective.spec?.tasks;
   const placed = p.placed_at != null;
+  const canEditNodes = proposed && canApply && !!p.hash && !placed;
+  const overrides = (p.hash && s?.proposalEdits?.hash === p.hash) ? s.proposalEdits.nodes : null;
   const errors = p.errors?.length ? p.errors : ['The graph did not pass validation.'];
   const invalidLabel = p.errors?.length ? `Invalid · ${p.errors.length} error${p.errors.length === 1 ? '' : 's'}` : 'Invalid';
   const labels = { proposed: syncing ? 'Syncing spec…' : placed ? 'Placed' : p.valid ? 'Valid DAG' : invalidLabel, launched: p.run_id ? 'Launched' : 'Launching…', rejected: 'Rejected' };
   const pill = syncing ? 'st-running' : !p.valid ? 'st-failed' : proposed ? 'st-done' : 'st-pending';
   const [expanded, expand] = useState(false);
+  const [editingNode, setEditingNode] = useState(null);
   const [pendingAction, setPendingAction] = useState(null);
   const actionBusy = useRef(false);
+  const editBtnRef = useRef();
+  useEffect(() => { setEditingNode(null); }, [p.hash]);
   const invoke = (name, fn) => {
     if (actionBusy.current) return;
     actionBusy.current = true;
@@ -1096,7 +1526,7 @@ function PlannerProposal({ phone, p, onPlace, onRun, onOpenRun, onRepair, canRep
   if (compact && !expanded) return html`<article class="prop z-run" aria-label="Launched flow">
     <button class="z-run-toggle" aria-expanded="false" onClick=${() => expand(true)}>
       <span class="z-graph"><${Icon} n="pipelines" s=${22} /></span>
-      <span><b>${p.spec?.name || 'Workflow'}</b><small>${tasks.length} ${tasks.length === 1 ? 'node' : 'nodes'} · Launched</small></span>
+      <span><b>${effective.spec?.name || 'Workflow'}</b><small>${tasks.length} ${tasks.length === 1 ? 'node' : 'nodes'} · Launched</small></span>
       <${Icon} n="chevD" s=${16} />
     </button>
     <button class="z-open" onClick=${() => onOpenRun(p.run_id)}>Open run</button>
@@ -1110,20 +1540,45 @@ function PlannerProposal({ phone, p, onPlace, onRun, onOpenRun, onRepair, canRep
     </div>
     ${syncing && html`<div class="prop-sync" role="status"><i class="spin" aria-hidden="true" /> Syncing the validated graph detail… actions unlock when it arrives.</div>`}
     ${tasks?.length > 0 && html`<ul class="prop-nodes" aria-label="Proposed nodes">
-      ${tasks.map((t) => html`<li class="prop-n">
-        <b>${t.id || 'Unnamed node'}</b>
-        <span class="dim">${t.harness || 'No harness'}${t.model ? ' · ' + t.model : ''}</span>
-        <span class="dim prop-deps">${t.depends_on?.length ? '← ' + t.depends_on.join(', ') : 'root'}</span>
-      </li>`)}
+      ${tasks.map((t) => {
+        const isEditing = canEditNodes && !!t.id && editingNode === t.id;
+        const isEdited = !!(t.id && overrides?.[t.id]);
+        const agentText = `${t.harness || 'No harness'}${t.model ? ' · ' + t.model : ''}`;
+        return html`<li key=${t.id || agentText} class=${'prop-n' + (isEditing ? ' editing' : '')}>
+          <b>${t.id || 'Unnamed node'}</b>
+          ${canEditNodes && t.id ? html`<button type="button"
+            ref=${isEditing ? editBtnRef : null}
+            class=${'prop-agent-btn' + (isEdited ? ' edited' : '') + (isEditing ? ' open' : '')}
+            aria-label=${`Change harness and model for ${t.id}`}
+            aria-haspopup="dialog"
+            aria-expanded=${isEditing}
+            title=${`${agentText} — click to change harness or model`}
+            onClick=${(e) => {
+              e.stopPropagation();
+              if (isEditing) setEditingNode(null);
+              else { editBtnRef.current = e.currentTarget; setEditingNode(t.id); }
+            }}>
+            <span class="prop-agent-text">${agentText}</span>
+            <${Icon} n=${isEditing ? 'chevU' : 'chevD'} s=${12} />
+          </button>` : html`<span class="dim">${agentText}</span>`}
+          <span class="dim prop-deps">${t.depends_on?.length ? '← ' + t.depends_on.join(', ') : 'root'}</span>
+          ${isEditing && html`<${ProposalAgentPicker}
+            s=${s} phone=${phone} nodeId=${t.id} harness=${t.harness || ''} model=${t.model || null}
+            returnFocus=${editBtnRef}
+            onSelect=${(nextH, nextM) => setProposalNodeOverride(p.hash, t.id, nextH, nextM)}
+            onClose=${() => setEditingNode(null)} />`}
+        </li>`;
+      })}
     </ul>`}
     ${!p.valid && !syncing && html`<div class="prop-errors">
       <strong>Validation errors</strong>
       <ul>${errors.map((error) => html`<li>${error}</li>`)}</ul>
     </div>`}
     ${p.warnings?.length > 0 && html`<ul class="prop-warnings" aria-label="Proposal warnings">${p.warnings.map((warning) => html`<li>${warning}</li>`)}</ul>`}
+    ${proposed && placed && html`<div class="dim prop-edit-note">Placed on canvas — harness and model editing is locked here; Run as new run uses this reviewed spec.</div>`}
     ${proposed && html`<div class="row-in prop-actions">
-      <button class="btn pri" disabled=${!canApply || placed || !!pendingAction} onClick=${() => invoke('place', () => onPlace(p))}>${placed ? 'Placed' : 'Place on canvas'}</button>
-      <button class="btn" disabled=${!canApply || !!pendingAction} onClick=${() => invoke('run', () => onRun(p))}>${pendingAction === 'run' ? 'Launching…' : 'Run as new run'}</button>
+      <button class="btn pri" disabled=${!canApply || placed || !!pendingAction} onClick=${() => invoke('place', () => onPlace(effective))}>${placed ? 'Placed' : 'Place on canvas'}</button>
+      <button class="btn" disabled=${!canApply || !!pendingAction} onClick=${() => invoke('run', () => onRun(effective))}>${pendingAction === 'run' ? 'Launching…' : 'Run as new run'}</button>
       ${!p.valid && html`<button class="btn stop" disabled=${!canRepair || syncing || !!pendingAction} onClick=${() => invoke('repair', () => onRepair(p))}>${pendingAction === 'repair' ? 'Asking…' : 'Ask planner to fix'}</button>`}
       <button class="btn danger" disabled=${!!pendingAction} onClick=${() => invoke('reject', () => onReject(p))}>${pendingAction === 'reject' ? 'Rejecting…' : 'Reject'}</button>
     </div>`}
@@ -1140,7 +1595,7 @@ const plannerProgress = {
 
 function PlannerWelcome({ choose }) {
   return html`<div class="z-welcome">
-    <div class="z-dawn" aria-hidden="true"><i /><i /><i /></div>
+    <div class="z-aurora" aria-hidden="true"></div>
     <h1>What’s the plan?</h1>
     <div class="z-prompts">
       ${[['pipelines', 'Plan a workflow', 'Plan a workflow for '],
@@ -1164,7 +1619,7 @@ export function Planner(props) {
   return html`<${PlannerPanel} ...${props} composer=${props.composer || ownComposer} />`;
 }
 
-export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyProposal, onOpenRun = openRun, onEditFleet = editFleet }) {
+export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyProposal, onOpenRun = openRun }) {
   const { drafts, setDrafts, sending, setSending, sendBusy } = composer;
   const draftKey = s.chat || 'new-chat';
   const v = drafts.get(draftKey) || '';
@@ -1231,7 +1686,7 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
     if (id === s.chat) return;
     openChat(id);
   };
-  const card = p && html`<${PlannerProposal} key=${p.hash || p.run_id || p.turn} phone=${phone} p=${p} onPlace=${onPlaceProposal} onRun=${(proposal) => runProposal(proposal, onOpenRun)}
+  const card = p && html`<${PlannerProposal} key=${p.hash || p.run_id || p.turn} s=${s} phone=${phone} p=${p} onPlace=${onPlaceProposal} onRun=${(proposal) => runProposal(proposal, onOpenRun)}
     onOpenRun=${onOpenRun} onRepair=${repair} canRepair=${canRepair} />`;
   const historyRows = html`${phoneInfo}
     <button class="z-chat" onClick=${() => changeChat(null)}><${Icon} n="compose" s=${18} />New chat</button>
@@ -1242,7 +1697,7 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
     <div class="planner-controls">
       <header class="z-toolbar">
         <button class="ib" aria-label="Chat history" aria-haspopup="dialog" disabled=${sending} onClick=${() => showHistory(true)}><${Icon} n="history" s=${23} /></button>
-        <strong><i class="z-sun" />Planner</strong>
+        <strong><button type="button" class="z-lead z-polaris" aria-label="About Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Planner</strong>
         ${active && html`<span class="prop-live" title=${'Planner ' + proposalSummary(active) + ' — ' + proposalStatus(active)}><${Icon} n="planner" s=${12} /> proposal</span>`}
         <span class="grow" />
         <button class="ib planner-new" aria-label="New chat" disabled=${sending}
@@ -1282,14 +1737,14 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
           placeholder="Message Planner" value=${v} onInput=${(e) => setText(e.target.value)}
           onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } }} />
         <div class="z-model">
-          ${!s.chat && html`<button class="ib planner-fleet" aria-label="Configure fleet" disabled=${s.fleetBusy || !s.harnesses.length} onClick=${onEditFleet}><${Icon} n="sliders" s=${19} /></button>`}
           ${s.chat ? html`<span class="z-model-label" title=${node?.model}>${node ? node.harness + ' · ' + (node.model || 'default model') : 'Loading…'}</span>`
-          : html`<label class="z-model-pick">
+          : phone ? html`<label class="z-model-pick">
             <span>${pick ? pick.harness + ' · ' + pick.model : 'No planner models'}</span><${Icon} n="chevD" s=${16} />
             <select id="planner-model" aria-label="Planner model" value=${pick ? picks.indexOf(pick) : ''} disabled=${sending || !picks.length}
               onChange=${(e) => set({ plannerPick: picks[Number(e.target.value)] })}>
               ${picks.map((f, i) => html`<option value=${i}>${f.harness} · ${f.model}</option>`)}
-            </select></label>`}
+            </select></label>`
+          : html`<${PlannerModelSelect} picks=${picks} pick=${pick} disabled=${sending} onPick=${(f) => set({ plannerPick: f })} />`}
         </div>
         <button class="btn pri send-round planner-send" title="Send planner message (⌘↵)" aria-label="Send planner message" disabled=${!canSend} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
       </div>

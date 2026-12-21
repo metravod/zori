@@ -17,8 +17,28 @@ async function staticPage(context) {
       return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
         <link rel="stylesheet" href="/styles.css"><div id="app"></div>` });
     }
-    if (path.endsWith('.js') || path === '/styles.css') {
+    if (path.endsWith('.js') || path === '/styles.css' || path.startsWith('/brand/')) {
       return route.fulfill({ path: fileURLToPath(new URL('.' + path, import.meta.url)) });
+    }
+    if (path === '/api/auth/status') return route.fulfill({ contentType: 'application/json', body: '{"enabled":false,"authenticated":true}' });
+    if (path === '/api/harnesses') return route.fulfill({ contentType: 'application/json', body: JSON.stringify([
+      { id: 'probe', is_agent: true, supports_model: true, supports_resume: true },
+      { id: 'alt', is_agent: true, supports_model: true, supports_resume: true },
+      { id: 'plain', is_agent: true, supports_model: false, supports_resume: false },
+    ]) });
+    if (path === '/api/fleet') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({
+      models: [{ harness: 'probe', model: 'planner-one' }, { harness: 'alt', model: 'alt-fast' }],
+      huskies: [], builtin_huskies: [],
+    }) });
+    if (path === '/api/settings') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ default_cwd: '/project' }) });
+    if (path === '/api/runs') return route.fulfill({ contentType: 'application/json', body: '[]' });
+    if (path === '/api/flows') return route.fulfill({ contentType: 'application/json', body: '[]' });
+    if (path === '/api/version') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ version: '0.0.0', phase: 'idle' }) });
+    if (path.endsWith('/harnesses/alt/models')) {
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ default: 'alt-default', models: ['alt-default', 'alt-deep'] }) });
+    }
+    if (path.endsWith('/harnesses/probe/models')) {
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ default: 'planner-one', models: ['planner-one', 'planner-two'] }) });
     }
     if (path.endsWith('/nodes/peer/artifacts')) {
       if (artifactMode === 'error') return route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"scan failed"}' });
@@ -103,6 +123,12 @@ function captureApi(page) {
       }
       if (text === '/api/chats') return new Response(JSON.stringify({ run_id: 'chat-new' }));
       if (text === '/api/runs') return new Response(JSON.stringify([]));
+      if (text.endsWith('/harnesses/alt/models')) {
+        return new Response(JSON.stringify({ default: 'alt-default', models: ['alt-default', 'alt-deep'] }));
+      }
+      if (text.endsWith('/harnesses/probe/models')) {
+        return new Response(JSON.stringify({ default: 'planner-one', models: ['planner-one', 'planner-two'] }));
+      }
       if (text.includes('/run-proposal')) return new Response(JSON.stringify({ run_id: 'new-run' }));
       return new Response('{}');
     };
@@ -160,6 +186,37 @@ try {
       doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     }));
     assert.ok(noHorizontalOverflow.log <= 1 && noHorizontalOverflow.doc <= 1, JSON.stringify(noHorizontalOverflow));
+
+    // Desktop node chat matches mobile visual language: right-aligned soft pill
+    // human bubbles with hidden role/ts, borderless turns, zero turn-body left indent, dark color-scheme.
+    const nodeChatStyle = await page.evaluate(() => {
+      const app = document.querySelector('.app.desktop');
+      const log = document.querySelector('.np-log');
+      const human = document.querySelector('.turn.role-human');
+      const agent = document.querySelector('.turn.role-agent');
+      const lb = log.getBoundingClientRect(), hb = human.getBoundingClientRect();
+      return {
+        colorScheme: getComputedStyle(app).colorScheme,
+        agentBorderBottom: getComputedStyle(agent).borderBottomWidth,
+        agentBodyPadLeft: getComputedStyle(agent.querySelector('.turn-body') || agent.querySelector('.turn-fold')).paddingLeft,
+        humanRadius: getComputedStyle(human).borderRadius,
+        humanBg: getComputedStyle(human).backgroundColor,
+        humanRoleDisplay: getComputedStyle(human.querySelector('.turn-role')).display,
+        humanTsDisplay: getComputedStyle(human.querySelector('.turn-ts')).display,
+        humanRightGap: lb.right - hb.right,
+        humanWidth: hb.width,
+        logWidth: lb.width,
+      };
+    });
+    assert.equal(nodeChatStyle.colorScheme, 'dark');
+    assert.equal(nodeChatStyle.agentBorderBottom, '0px');
+    assert.equal(nodeChatStyle.agentBodyPadLeft, '0px');
+    assert.equal(nodeChatStyle.humanRadius, '18px');
+    assert.equal(nodeChatStyle.humanBg, 'rgb(41, 41, 47)');
+    assert.equal(nodeChatStyle.humanRoleDisplay, 'none');
+    assert.equal(nodeChatStyle.humanTsDisplay, 'none');
+    assert.ok(nodeChatStyle.humanRightGap >= 14 && nodeChatStyle.humanRightGap <= 24, JSON.stringify(nodeChatStyle));
+    assert.ok(nodeChatStyle.humanWidth < nodeChatStyle.logWidth * 0.85, JSON.stringify(nodeChatStyle));
 
     // Manual tab selection survives compact snapshot replacement.
     await page.getByRole('button', { name: 'Settings' }).click();
@@ -326,6 +383,7 @@ try {
 
     // Editing a completed task makes restart and continuation explicit.
     await page.keyboard.press('Escape');
+    await page.locator('.node-sheet').waitFor({ state: 'detached' });
     await page.evaluate(() => {
       const n = { id: 'done-node', status: 'done', harness: 'probe', task: { in: 'Original task' }, depends_on: [], questions: [], turns: [], output: 'done' };
       window.resetStore({
@@ -391,6 +449,7 @@ try {
     assert.equal(await page.locator('.z-drawer').count(), 0);
     await page.getByRole('button', { name: 'Artifacts' }).click();
     await page.waitForSelector('.za-files');
+    await page.waitForFunction(() => document.querySelector('.za-files')?.textContent.includes('No artifacts yet'));
     assert.ok((await page.locator('.za-files').innerText()).includes('No artifacts yet'));
 
     // Server scan failure is retryable; retry then shows the real run file.
@@ -420,15 +479,87 @@ try {
       window.resetStore({
         chat: null,
         runs: [{ run_id: 'chat-1', chat_title: 'Old planning chat' }],
-        fleet: [{ harness: 'probe', model: 'planner-one' }, { harness: 'probe', model: 'planner-two' }],
-        harnesses: [{ id: 'probe', is_agent: true, supports_model: true, supports_resume: true }],
+        fleet: [
+          { harness: 'probe', model: 'planner-one' },
+          { harness: 'probe', model: 'planner-two' },
+          { harness: 'alt', model: 'alpha-deep' },
+          ...Array.from({ length: 21 }, (_, i) => ({ harness: 'probe', model: `planner-${String(i + 3).padStart(2, '0')}` })),
+        ],
+        harnesses: [
+          { id: 'probe', is_agent: true, supports_model: true, supports_resume: true },
+          { id: 'alt', is_agent: true, supports_model: true, supports_resume: true },
+        ],
         plannerPick: { harness: 'probe', model: 'planner-one' },
       });
     });
     assert.ok((await page.locator('.z-welcome').innerText()).includes('What’s the plan?'));
-    assert.equal(await page.locator('#planner-model').inputValue(), '0');
-    await page.locator('#planner-model').selectOption('1');
+    assert.equal(await page.locator('.planner-fleet').count(), 0, 'planner-fleet icon is removed');
+    assert.equal(await page.getByLabel('Configure fleet').count(), 0, 'Configure fleet button is removed');
+
+    // Desktop planner model picker is a custom dark listbox dropdown (not native <select>).
+    const modelBtn = page.locator('#planner-model');
+    assert.equal(await modelBtn.evaluate((el) => el.tagName), 'BUTTON');
+    assert.equal(await modelBtn.getAttribute('aria-haspopup'), 'listbox');
+    assert.equal(await modelBtn.getAttribute('aria-expanded'), 'false');
+    assert.ok((await modelBtn.innerText()).includes('probe · planner-one'));
+    await modelBtn.click();
+    const listbox = page.getByRole('listbox', { name: 'Planner models' });
+    await listbox.waitFor();
+    assert.equal(await modelBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(await listbox.getByRole('option').first().getAttribute('aria-selected'), 'true');
+    // Escape closes the dropdown and returns focus to the trigger.
+    await page.keyboard.press('Escape');
+    await listbox.waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'planner-model');
+    // Click outside also closes it.
+    await modelBtn.click();
+    await listbox.waitFor();
+    await page.locator('.z-welcome h1').click();
+    await listbox.waitFor({ state: 'detached' });
+    // Keyboard navigation scrolls the active option into view across an overflowing fleet,
+    // typeahead jumps by model/harness prefix, and ArrowDown + Enter still picks the second model.
+    await modelBtn.focus();
+    await page.keyboard.press('ArrowDown');
+    await listbox.waitFor();
+    const overflowBefore = await listbox.evaluate((el) => ({ scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, options: el.querySelectorAll('[role="option"]').length }));
+    assert.equal(overflowBefore.options, 24);
+    assert.ok(overflowBefore.scrollHeight > overflowBefore.clientHeight + 80, JSON.stringify(overflowBefore));
+    await page.keyboard.press('End');
+    await page.waitForFunction(() => {
+      const list = document.querySelector('#planner-model-listbox');
+      const active = list?.querySelector('.z-model-opt.active');
+      if (!list || !active || list.scrollTop <= 0) return false;
+      const lr = list.getBoundingClientRect(), ar = active.getBoundingClientRect();
+      return active.id === 'planner-model-opt-23' && ar.top >= lr.top - 1 && ar.bottom <= lr.bottom + 1;
+    });
+    await page.keyboard.press('a');
+    await page.waitForFunction(() => {
+      const list = document.querySelector('#planner-model-listbox');
+      const active = list?.querySelector('.z-model-opt.active');
+      if (!list || !active) return false;
+      const lr = list.getBoundingClientRect(), ar = active.getBoundingClientRect();
+      return active.textContent.includes('alpha-deep') && ar.top >= lr.top - 1 && ar.bottom <= lr.bottom + 1;
+    });
+    await page.keyboard.press('Home');
+    await page.waitForFunction(() => {
+      const list = document.querySelector('#planner-model-listbox');
+      const active = list?.querySelector('.z-model-opt.active');
+      if (!list || !active) return false;
+      const lr = list.getBoundingClientRect(), ar = active.getBoundingClientRect();
+      return active.id === 'planner-model-opt-0' && list.scrollTop < 20 && ar.top >= lr.top - 1 && ar.bottom <= lr.bottom + 1;
+    });
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await listbox.waitFor({ state: 'detached' });
+    assert.ok((await modelBtn.innerText()).includes('probe · planner-two'));
+
+    // Tab closes the menu and lands on the next composer control instead of the document start.
     await page.locator('.planner-compose textarea').fill('new-chat draft');
+    await modelBtn.click();
+    await listbox.waitFor();
+    await page.keyboard.press('Tab');
+    await listbox.waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('planner-send')), true);
     await page.getByLabel('Chat history').click();
     assert.ok((await page.locator('.z-drawer').innerText()).includes('Old planning chat'));
 
@@ -456,8 +587,17 @@ try {
 
     const proposal = {
       hash: 'approved-hash', valid: true, errors: [], warnings: [], status: 'proposed', turn: 1,
-      spec: { name: 'proposed', tasks: [{ id: 'implement', harness: 'probe', model: 'planner-two', in: 'Implement', depends_on: [] }] },
-      preview: [{ id: 'implement', harness: 'probe', model: 'planner-two', depends_on: [] }],
+      spec: {
+        name: 'proposed',
+        tasks: [
+          { id: 'implement', harness: 'probe', model: 'planner-two', in: 'Implement', depends_on: [] },
+          { id: 'check', harness: 'probe', model: 'planner-two', in: 'Verify', depends_on: ['implement'] },
+        ],
+      },
+      preview: [
+        { id: 'implement', harness: 'probe', model: 'planner-two', depends_on: [] },
+        { id: 'check', harness: 'probe', model: 'planner-two', depends_on: ['implement'] },
+      ],
     };
     const installProposal = async (extra = {}) => {
       await page.evaluate(({ proposal, extra }) => {
@@ -471,14 +611,100 @@ try {
             { role: 'human', text: 'Plan it', ts: 1 },
             { role: 'agent', text: 'Here is the graph.', ts: 2 },
           ], output: '', stderr: '', proposal: p } },
-          fleet: [{ harness: 'probe', model: 'planner-two' }],
-          harnesses: [{ id: 'probe', is_agent: true, supports_model: true, supports_resume: true }],
+          fleet: [
+            { harness: 'probe', model: 'planner-two' },
+            { harness: 'alt', model: 'alt-fast' },
+          ],
+          harnesses: [
+            { id: 'probe', is_agent: true, supports_model: true, supports_resume: true },
+            { id: 'alt', is_agent: true, supports_model: true, supports_resume: true },
+            { id: 'plain', is_agent: true, supports_model: false, supports_resume: false },
+          ],
+          models: {},
+          proposalEdits: null,
         });
         window.apiCalls = [];
       }, { proposal, extra });
     };
 
     await installProposal();
+
+    // Verify unified desktop planner chat styling: right human bubble, hidden model-tag, Polaris glyph, rounded proposal card.
+    const plannerStyle = await page.evaluate(() => {
+      const log = document.querySelector('.planner-log');
+      const human = log.querySelector('.turn.role-human');
+      const plannerTurn = log.querySelector('.turn.role-planner');
+      const modelTag = plannerTurn.querySelector('.model-tag');
+      const glyph = plannerTurn.querySelector('.role-glyph');
+      const prop = log.querySelector('.prop');
+      const lb = log.getBoundingClientRect(), hb = human.getBoundingClientRect();
+      return {
+        humanRadius: getComputedStyle(human).borderRadius,
+        humanBg: getComputedStyle(human).backgroundColor,
+        humanRightGap: lb.right - hb.right,
+        humanWidth: hb.width,
+        plannerBorderBottom: getComputedStyle(plannerTurn).borderBottomWidth,
+        plannerBodyPadLeft: getComputedStyle(plannerTurn.querySelector('.turn-body')).paddingLeft,
+        modelTagDisplay: getComputedStyle(modelTag).display,
+        glyphBg: getComputedStyle(glyph).backgroundImage,
+        propRadius: getComputedStyle(prop).borderRadius,
+      };
+    });
+    assert.equal(plannerStyle.humanRadius, '18px');
+    assert.equal(plannerStyle.humanBg, 'rgb(41, 41, 47)');
+    assert.ok(plannerStyle.humanRightGap >= 14 && plannerStyle.humanRightGap <= 24, JSON.stringify(plannerStyle));
+    assert.equal(plannerStyle.plannerBorderBottom, '0px');
+    assert.equal(plannerStyle.plannerBodyPadLeft, '0px');
+    assert.equal(plannerStyle.modelTagDisplay, 'none');
+    assert.ok(plannerStyle.glyphBg.includes('planner.svg'), plannerStyle.glyphBg);
+    assert.equal(plannerStyle.propRadius, '16px');
+
+    // Inline edit harness & model in PlannerProposal: pick 'alt' + loaded model 'alt-deep' for implement,
+    // and pick 'plain' (supports_model: false) for check so model is cleared. In a short scrollable
+    // planner log the fixed popover stays inside the visible log bounds instead of clipping.
+    await page.setViewportSize({ width: 430, height: 470 });
+    await page.locator('.planner-log').evaluate((el) => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event('scroll')); });
+    await page.getByRole('button', { name: 'Change harness and model for implement' }).click();
+    const pop1 = page.getByRole('dialog', { name: 'Choose harness and model for implement' });
+    await pop1.waitFor();
+    await page.waitForFunction(() => {
+      const pop = document.querySelector('.prop-agent-pop');
+      const host = pop?.closest('.np-body');
+      if (!pop || !host || getComputedStyle(pop).visibility === 'hidden') return false;
+      const pr = pop.getBoundingClientRect(), hr = host.getBoundingClientRect();
+      return pr.top >= hr.top - 1 && pr.bottom <= hr.bottom + 1 && pr.left >= 0 && pr.right <= innerWidth + 1;
+    });
+    const popLayout = await pop1.evaluate((pop) => {
+      const host = pop.closest('.np-body');
+      const pr = pop.getBoundingClientRect(), hr = host.getBoundingClientRect();
+      return { position: getComputedStyle(pop).position, top: pr.top, bottom: pr.bottom, hostTop: hr.top, hostBottom: hr.bottom };
+    });
+    assert.equal(popLayout.position, 'fixed');
+    await page.locator('.planner-log').evaluate((el) => { el.scrollTop = Math.max(0, el.scrollTop - 72); el.dispatchEvent(new Event('scroll')); });
+    await page.waitForFunction(() => {
+      const pop = document.querySelector('.prop-agent-pop');
+      const host = pop?.closest('.np-body');
+      if (!pop || !host) return false;
+      const pr = pop.getBoundingClientRect(), hr = host.getBoundingClientRect();
+      return pr.top >= hr.top - 1 && pr.bottom <= hr.bottom + 1;
+    });
+    await pop1.getByRole('button', { name: 'alt', exact: true }).click();
+    await pop1.getByRole('option', { name: 'alt-deep' }).waitFor();
+    await pop1.getByRole('option', { name: 'alt-deep' }).click();
+    await pop1.waitFor({ state: 'detached' });
+    assert.ok((await page.getByRole('button', { name: 'Change harness and model for implement' }).innerText()).includes('alt · alt-deep'));
+
+    await page.getByRole('button', { name: 'Change harness and model for check' }).click();
+    const pop2 = page.getByRole('dialog', { name: 'Choose harness and model for check' });
+    await pop2.waitFor();
+    await pop2.getByRole('button', { name: 'plain', exact: true }).click();
+    assert.ok((await pop2.innerText()).includes('per-run model not supported'));
+    await page.keyboard.press('Escape');
+    await pop2.waitFor({ state: 'detached' });
+    assert.equal((await page.getByRole('button', { name: 'Change harness and model for check' }).innerText()).trim(), 'plain');
+    await page.setViewportSize({ width: 430, height: 850 });
+
+    // Place on canvas receives the inline-edited harness/model values without mutating proposal.spec.
     const specBefore = JSON.stringify(proposal.spec);
     await page.getByRole('button', { name: 'Place on canvas' }).click({ clickCount: 2 });
     await page.waitForTimeout(160);
@@ -486,30 +712,266 @@ try {
     assert.equal(placeCalls.length, 1, JSON.stringify(placeCalls));
     assert.equal(placeCalls[0].body.hash, 'approved-hash');
     assert.equal(await page.getByRole('button', { name: 'Placed' }).isDisabled(), true);
+    assert.equal(await page.locator('.prop-agent-btn').count(), 0, 'inline harness/model editing locks after placement');
+    assert.ok((await page.locator('.prop-edit-note').innerText()).includes('editing is locked'));
     assert.equal(JSON.stringify(proposal.spec), specBefore);
-    assert.equal(await page.evaluate(() => window.store.S.flow.tasks.length), 1);
+    const placedTasks = await page.evaluate(() => window.store.S.flow.tasks.map((t) => ({ id: t.id, harness: t.harness, model: t.model ?? null })));
+    assert.deepEqual(placedTasks, [
+      { id: 'implement', harness: 'alt', model: 'alt-deep' },
+      { id: 'check', harness: 'plain', model: null },
+    ]);
     assert.equal(await page.evaluate(() => window.proposalBefore), JSON.stringify({ ...proposal }));
 
+    // Edit via Fleet quick-pick and verify Run as new run submits the edited flow with original hash.
     await installProposal();
+    await page.getByRole('button', { name: 'Change harness and model for implement' }).click();
+    const popFleet = page.getByRole('dialog', { name: 'Choose harness and model for implement' });
+    await popFleet.waitFor();
+    await popFleet.locator('.prop-agent-fleet .prop-agent-opt', { hasText: 'alt-fast' }).click();
+    await popFleet.waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'Run as new run' }).click({ clickCount: 2 });
     await page.waitForTimeout(180);
     const runCalls = await page.evaluate(() => window.apiCalls.filter((c) => c.url.endsWith('/run-proposal')));
     assert.equal(runCalls.length, 1, JSON.stringify(runCalls));
     assert.equal(runCalls[0].body.hash, 'approved-hash');
+    assert.equal(runCalls[0].body.flow.tasks[0].harness, 'alt');
+    assert.equal(runCalls[0].body.flow.tasks[0].model, 'alt-fast');
     assert.equal(runCalls[0].body.flow.tasks[0].in, 'Implement');
     assert.equal(await page.evaluate(() => window.store.S.runId), 'new-run');
 
+    // Changing to a proposal with a different hash must not leak overrides from the old hash.
+    await installProposal();
+    await page.getByRole('button', { name: 'Change harness and model for implement' }).click();
+    await page.getByRole('dialog', { name: 'Choose harness and model for implement' }).locator('.prop-agent-fleet .prop-agent-opt', { hasText: 'alt-fast' }).click();
+    assert.ok((await page.getByRole('button', { name: 'Change harness and model for implement' }).innerText()).includes('alt · alt-fast'));
+    await page.evaluate(({ proposal }) => {
+      const nextP = { ...proposal, hash: 'second-hash' };
+      const s = window.store.S;
+      window.store.set({ details: { ...s.details, 'chat-1\0chat': { ...s.details['chat-1\0chat'], proposal: nextP } } });
+    }, { proposal });
+    assert.ok((await page.getByRole('button', { name: 'Change harness and model for implement' }).innerText()).includes('probe · planner-two'));
+
+    // Invalid proposals cannot be inline-edited, and Repair still works.
     await installProposal({ valid: false, errors: ['Missing setup.'] });
+    assert.equal(await page.locator('.prop-agent-btn').count(), 0);
     await page.getByRole('button', { name: 'Ask planner to fix' }).click();
     await page.waitForTimeout(120);
     const repairCalls = await page.evaluate(() => window.apiCalls.filter((c) => c.url.endsWith('/answer') || c.url.endsWith('/steer')));
     assert.equal(repairCalls.length, 1, JSON.stringify(repairCalls));
     assert.ok(repairCalls[0].body.text.includes('Missing setup.'));
-    assert.equal(await page.getByLabel('Configure fleet').count(), 0, 'existing chats show their model rather than the new-chat fleet picker');
+    assert.equal(await page.locator('.planner-fleet').count(), 0);
 
-    // New-chat state keeps the fleet entry point visible.
+    // New-chat state still has no .planner-fleet icon.
     await page.evaluate(() => window.store.set({ chat: null, chatSnap: null }));
-    assert.equal(await page.getByLabel('Configure fleet').count(), 1);
+    assert.equal(await page.locator('.planner-fleet').count(), 0);
+    await context.close();
+  }
+
+  // ── A11: Option A desktop shell navigation split (left rail vs RunHeader right drawers)
+  {
+    const context = await browser.newContext({ viewport: { width: 1364, height: 850 } });
+    const page = await staticPage(context);
+    await page.evaluate(async () => {
+      window.EventSource = class {
+        constructor() {}
+        addEventListener() {}
+        close() {}
+        set onerror(_) {}
+      };
+      await import('/app.js');
+    });
+    await page.locator('.d-rail').waitFor();
+    await page.waitForTimeout(80);
+
+    // Left rail contains only Runs, Fleet, Pipelines, Artifacts (+ Logs, ⌘K in subnav); Planner & Inbox live in RunHeader.
+    const railLabels = await page.locator('.d-rail .d-nav button').allInnerTexts();
+    assert.deepEqual(railLabels.map((t) => t.trim()), ['Runs', 'Fleet', 'Pipelines', 'Artifacts']);
+    const subnavLabels = await page.locator('.d-rail .d-subnav button').allInnerTexts();
+    assert.deepEqual(subnavLabels.map((t) => t.trim()), ['Logs', '⌘K']);
+    assert.equal(await page.locator('.d-rail').getByRole('button', { name: /Planner|Inbox/ }).count(), 0);
+
+    const headDrawers = page.locator('.d-head-actions .d-head-drawers');
+    const plannerBtn = headDrawers.getByRole('button', { name: /Planner/ });
+    const inboxBtn = headDrawers.getByRole('button', { name: /Inbox/ });
+    assert.equal(await plannerBtn.count(), 1);
+    assert.equal(await inboxBtn.count(), 1);
+
+    // Seed an active proposal + urgent question to verify header indicators and separator.
+    await page.evaluate(async () => {
+      const store = await import('/store.js');
+      store.set({
+        runId: 'r1',
+        flow: { name: 'demo-run', tasks: [{ id: 'a', harness: 'probe', in: 'do' }] },
+        snap: {
+          status: 'running', created_at: 100, updated_at: 120,
+          nodes: { a: { id: 'a', status: 'waiting', harness: 'probe', questions: [{ id: 'q1', text: 'Proceed?' }] } },
+        },
+        chat: 'chat-1',
+        chatSnap: { nodes: { chat: { id: 'chat', status: 'waiting', proposal_meta: { hash: 'h1', status: 'proposed', valid: true, placed_at: null } } } },
+        details: { 'chat-1\0chat': { proposal: { hash: 'h1', status: 'proposed', valid: true, placed_at: null, spec: { name: 'p', tasks: [{ id: 'x', harness: 'probe', in: 'go' }] } } } },
+      });
+    });
+    assert.equal(await plannerBtn.locator('.d-nav-dot').count(), 1);
+    assert.equal(await inboxBtn.locator('.d-nav-badge.hot').innerText(), '1');
+    assert.equal(await page.locator('.d-head-actions .d-head-sep').count(), 1);
+
+    // Opening Planner or Inbox on the right must NOT drop active state in the left rail.
+    const runsBtn = page.locator('.d-rail .d-nav button', { hasText: 'Runs' });
+    const fleetBtn = page.locator('.d-rail .d-nav button', { hasText: 'Fleet' });
+    assert.equal(await runsBtn.evaluate((el) => el.classList.contains('active')), true);
+    await plannerBtn.click();
+    assert.equal(await plannerBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(await runsBtn.evaluate((el) => el.classList.contains('active')), true, 'Runs stays active when Planner opens');
+    await fleetBtn.click();
+    assert.equal(await fleetBtn.evaluate((el) => el.classList.contains('active')), true);
+    await inboxBtn.click();
+    assert.equal(await inboxBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(await fleetBtn.evaluate((el) => el.classList.contains('active')), true, 'Fleet stays active when Inbox opens');
+
+    // Collapsing the left rail leaves Planner & Inbox accessible in RunHeader.
+    await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+    assert.equal(await page.locator('.d-rail.is-folded').count(), 1);
+    assert.equal(await plannerBtn.isVisible(), true);
+    assert.equal(await inboxBtn.isVisible(), true);
+    await plannerBtn.click();
+    assert.equal(await page.locator('.planner-desktop').count(), 1);
+
+    // Keyboard shortcuts Alt+9 (Inbox), Alt+8 (Planner), Alt+1 (Runs), Ctrl+K (Palette) work.
+    await page.keyboard.press('Alt+Digit9');
+    assert.equal(await inboxBtn.getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('Alt+Digit8');
+    assert.equal(await plannerBtn.getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('Control+k');
+    await page.locator('.picker.palette').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('.picker.palette').waitFor({ state: 'detached' });
+    await context.close();
+  }
+
+  // ── A12: real modal keyboard ownership, overlay-inspector modal behavior,
+  // and compact RunHeader layout with the full worst-case action set.
+  {
+    const context = await browser.newContext({ viewport: { width: 1364, height: 850 } });
+    const page = await staticPage(context);
+    await page.evaluate(async () => {
+      window.EventSource = class {
+        constructor() {}
+        addEventListener() {}
+        close() {}
+        set onerror(_) {}
+      };
+      window.store = await import('/store.js');
+      await import('/app.js');
+    });
+    await page.locator('.d-rail').waitFor();
+    await page.waitForFunction(() => window.store.S.hostLoaded === true);
+
+    // Native zymi owns Escape and shortcuts: they must not leak into canvas selection or palette state.
+    await page.evaluate(() => window.store.set({ sel: ['a'], selEdge: ['a', 'b'], palette: null, right: null, left: 'fleet' }));
+    await page.locator('.d-brand .z-lead').click();
+    await page.locator('dialog.zymi').waitFor();
+    await page.keyboard.press('Control+k');
+    assert.equal(await page.evaluate(() => window.store.S.palette), null);
+    assert.equal(await page.locator('dialog.zymi').count(), 1);
+    await page.keyboard.press('Escape');
+    await page.locator('dialog.zymi').waitFor({ state: 'detached' });
+    assert.deepEqual(await page.evaluate(() => ({ sel: window.store.S.sel, selEdge: window.store.S.selEdge })), { sel: ['a'], selEdge: ['a', 'b'] });
+
+    await page.setViewportSize({ width: 820, height: 850 });
+    await page.waitForTimeout(80);
+    // At overlay width the inspector is dialog-like: focus enters it, the background is inert,
+    // global background shortcuts are suppressed, Escape closes it, and focus returns to Planner.
+    const plannerToggle = page.locator('[data-panel-toggle="planner"]');
+    await plannerToggle.click();
+    await page.locator('.d-inspector.is-overlay').waitFor();
+    assert.equal(await page.locator('.d-inspector.is-overlay').getAttribute('role'), 'dialog');
+    assert.equal(await page.locator('.d-inspector.is-overlay').getAttribute('aria-modal'), 'true');
+    await page.waitForFunction(() => document.querySelector('.d-inspector.is-overlay')?.contains(document.activeElement));
+    assert.equal(await page.evaluate(() => document.querySelector('.d-main').inert), true);
+    assert.equal(await page.evaluate(() => document.querySelector('.d-rail').inert), true);
+    await page.keyboard.press('Control+k');
+    assert.equal(await page.locator('.picker.palette').count(), 0);
+    await page.keyboard.press('Alt+Digit1');
+    assert.equal(await page.evaluate(() => window.store.S.left), 'fleet', 'left-rail shortcut is suppressed behind overlay');
+    await page.keyboard.press('Escape');
+    await page.locator('.d-inspector.is-overlay').waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => window.store.S.right), null);
+    assert.equal(await page.evaluate(() => document.querySelector('.d-main').inert), false);
+    await page.waitForFunction(() => document.activeElement?.dataset?.panelToggle === 'planner');
+
+    // Compact worst case: draft run action + rerun stale + Compare + Derby + Stop + Planner/Inbox.
+    await page.evaluate(() => {
+      const node = (id, status) => ({ id, status, harness: 'probe', questions: [], turns: [], depends_on: [] });
+      window.store.set({
+        runId: 'run-compact', right: 'planner', sel: [], focusCanvas: false, nodeTabRequest: null,
+        flow: {
+          name: 'compact-flow', tasks: [
+            { id: 'stale-node', harness: 'probe', in: 'stale' },
+            { id: 'live-node', harness: 'probe', in: 'live' },
+            { id: 'cmp', harness: 'probe', in: 'compare', view: 'compare' },
+            { id: 'derb', harness: 'probe', in: 'derby', view: 'derby' },
+          ],
+        },
+        drafts: { 'draft-extra': { id: 'draft-extra', harness: 'probe', model: null, in: 'draft', x: 0, y: 0 } },
+        snap: {
+          status: 'running', flow_name: 'compact-flow', created_at: 100, updated_at: 130,
+          nodes: {
+            'stale-node': node('stale-node', 'stale'),
+            'live-node': node('live-node', 'running'),
+            cmp: node('cmp', 'done'),
+            derb: node('derb', 'done'),
+          },
+        },
+      });
+    });
+    const measureHeader = async (width) => {
+      await page.setViewportSize({ width, height: 850 });
+      await page.waitForTimeout(100);
+      return page.evaluate(() => {
+        const head = document.querySelector('.d-head');
+        const info = document.querySelector('.d-head-info');
+        const actions = document.querySelector('.d-head-actions');
+        const buttons = [...actions.querySelectorAll('button')];
+        const rows = new Set(buttons.map((el) => Math.round((el.getBoundingClientRect().top + el.getBoundingClientRect().bottom) / 2))).size;
+        const plannerText = document.querySelector('.d-drawer-planner > span');
+        return {
+          width: innerWidth,
+          headHeight: head.getBoundingClientRect().height,
+          infoHeight: info.getBoundingClientRect().height,
+          rows,
+          headOverflow: head.scrollWidth - head.clientWidth,
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          plannerLabelVisible: getComputedStyle(plannerText).display !== 'none',
+          overlay: !!document.querySelector('.d-inspector.is-overlay'),
+          visibleActions: buttons.length,
+          actionWidth: actions.getBoundingClientRect().width,
+          infoWidth: info.getBoundingClientRect().width,
+          mainWidth: document.querySelector('.d-main').getBoundingClientRect().width,
+          buttons: buttons.map((el) => ({ cls: el.className, text: el.textContent.trim(), width: Math.round(el.getBoundingClientRect().width), top: Math.round(el.getBoundingClientRect().top) })),
+          meta: (() => {
+            const meta = document.querySelector('.d-meta');
+            const title = document.querySelector('.d-title');
+            return {
+              titleHeight: title.getBoundingClientRect().height,
+              metaHeight: meta.getBoundingClientRect().height,
+              metaScrollWidth: meta.scrollWidth,
+              metaClientWidth: meta.clientWidth,
+              children: [...meta.children].map((el) => ({ cls: el.className, text: el.textContent.trim(), width: Math.round(el.getBoundingClientRect().width), top: Math.round(el.getBoundingClientRect().top) })),
+            };
+          })(),
+        };
+      });
+    };
+    for (const width of [1240, 1024]) {
+      const metrics = await measureHeader(width);
+      assert.equal(metrics.visibleActions, 7, JSON.stringify(metrics));
+      assert.equal(metrics.rows, 1, JSON.stringify(metrics));
+      assert.equal(metrics.plannerLabelVisible, false, JSON.stringify(metrics));
+      assert.equal(metrics.overlay, false, JSON.stringify(metrics));
+      assert.ok(metrics.headHeight <= 90, JSON.stringify(metrics));
+      assert.ok(metrics.infoHeight <= 72, JSON.stringify(metrics));
+      assert.ok(metrics.headOverflow <= 1 && metrics.docOverflow <= 1, JSON.stringify(metrics));
+    }
     await context.close();
   }
 

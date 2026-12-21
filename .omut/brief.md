@@ -3,7 +3,7 @@ status: active
 updated: 2026-12-21
 verified: 2026-12-21
 dreamed: 2026-12-08
-by: agy/gemini-neon-high
+by: devin/swe-2-1-high
 ---
 ## Why
 From running agents to engineering workflows: design, execute, observe and compare AI coding workflows across local CLI agents without juggling terminals. The design grows from real tasks.
@@ -18,7 +18,9 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.10 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-21
 
 ## Now
-**Latest release: v0.7.10** on `main` (`56b911f` + `841e7c7`, tag `v0.7.10`): Zori Desktop workspace redesign — resizable left rail, non-overflowing run config header, `300×146 px` neon canvas with orientation-aware edges and inspector-aware re-framing, aligned `Graph / List / Timeline`, Chat/Settings/Artifacts inspector with hardened scoped run-file downloads, and hash-guarded Planner workflow (while keeping the separate `<=768px` phone shell). Main CI (`50769113572`), Release (`50769114409`, four native targets + publish + `SHA256SUMS`) and tap update (`50771788045`, commit `7eda10c`) are green; linux x86_64 checksum matches, extracted binary reports `zori 0.7.10`, and echo smoke passed 5/5. Physical iOS/Android/PWA behavior remains open. [Desktop thread](threads/desktop-redesign.md) · [Mobile thread](threads/mobile-console.md)
+**Polaris v0.7.11 release in progress (2026-12-21):** the polaris branding/dialogue/proposal redesign has all independent-review fixes applied and full local gates green; the operator explicitly waived the remaining physical iPhone/home-screen PWA check for this release. [Polaris thread](threads/polaris-desktop-review.md)
+
+**Latest release: v0.7.10** on `main` (`56b911f` + `841e7c7`, tag `v0.7.10`): Zori Desktop workspace redesign. Main CI, Release (four native targets + publish + `SHA256SUMS`) and tap update are green; archive checksum, binary version and echo smoke were verified. Physical iOS/Android/PWA behavior remains open. [Desktop thread](threads/desktop-redesign.md) · [Mobile thread](threads/mobile-console.md)
 
 **Previous releases: v0.7.9** shipped the mobile console integration (measured per-edge phone graph, Chat/Settings/Artifacts drawers, per-chat Planner drafts); **v0.7.8** shipped shared node/Planner dialogue, phone composers and retryable lazy detail loading; **v0.7.7** shipped activity journals, run-owned execution dirs, retention GC and mobile focus-zoom fix. Details are in [log](log.md), [dialogue](threads/mobile-dialogue-redesign.md), [artifact](threads/artifact-offload.md), [execution](threads/execution-env-capture.md) and [retention](threads/retention-gc.md).
 

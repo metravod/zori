@@ -25,9 +25,64 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("store.js", include_str!("../../web/store.js")),
     ("styles.css", include_str!("../../web/styles.css")),
     ("version.js", include_str!("../../web/version.js")),
+    ("zymi.js", include_str!("../../web/zymi.js")),
     (
         "vendor/preact-htm.js",
         include_str!("../../web/vendor/preact-htm.js"),
+    ),
+];
+const WEB_ASSETS: &[(&str, &[u8])] = &[
+    (
+        "manifest.webmanifest",
+        include_bytes!("../../web/manifest.webmanifest"),
+    ),
+    (
+        "brand/apple-touch-icon.png",
+        include_bytes!("../../web/brand/apple-touch-icon.png"),
+    ),
+    (
+        "brand/favicon-16.png",
+        include_bytes!("../../web/brand/favicon-16.png"),
+    ),
+    (
+        "brand/favicon-32.png",
+        include_bytes!("../../web/brand/favicon-32.png"),
+    ),
+    (
+        "brand/favicon-48.png",
+        include_bytes!("../../web/brand/favicon-48.png"),
+    ),
+    (
+        "brand/favicon.ico",
+        include_bytes!("../../web/brand/favicon.ico"),
+    ),
+    (
+        "brand/icon-192.png",
+        include_bytes!("../../web/brand/icon-192.png"),
+    ),
+    (
+        "brand/icon-512.png",
+        include_bytes!("../../web/brand/icon-512.png"),
+    ),
+    (
+        "brand/maskable-512.png",
+        include_bytes!("../../web/brand/maskable-512.png"),
+    ),
+    (
+        "brand/planner-aurora.webp",
+        include_bytes!("../../web/brand/planner-aurora.webp"),
+    ),
+    (
+        "brand/planner.svg",
+        include_bytes!("../../web/brand/planner.svg"),
+    ),
+    (
+        "brand/zori-emblem.webp",
+        include_bytes!("../../web/brand/zori-emblem.webp"),
+    ),
+    (
+        "brand/zymi.webp",
+        include_bytes!("../../web/brand/zymi.webp"),
     ),
 ];
 
@@ -235,6 +290,8 @@ async fn load_console_runs(
 pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/web/*file", get(web_file))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
@@ -325,26 +382,67 @@ fn dev_file(name: &str) -> Option<String> {
     std::fs::read_to_string(std::path::Path::new(&dir).join(name)).ok()
 }
 
-async fn web_file(AxPath(file): AxPath<String>) -> axum::response::Response {
-    let Some((name, embedded)) = WEB_FILES.iter().find(|(name, _)| *name == file) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let body = dev_file(&file).unwrap_or_else(|| embedded.to_string());
-    let kind = if name.ends_with(".css") {
+fn dev_bytes(name: &str) -> Option<Vec<u8>> {
+    let dir = std::env::var_os("ZORI_WEB_DIR")?;
+    std::fs::read(std::path::Path::new(&dir).join(name)).ok()
+}
+
+fn web_content_type(name: &str) -> &'static str {
+    if name.ends_with(".css") {
         "text/css; charset=utf-8"
     } else if name.ends_with(".json") {
         "application/json; charset=utf-8"
+    } else if name.ends_with(".webmanifest") {
+        "application/manifest+json; charset=utf-8"
+    } else if name.ends_with(".svg") {
+        "image/svg+xml"
+    } else if name.ends_with(".webp") {
+        "image/webp"
+    } else if name.ends_with(".png") {
+        "image/png"
+    } else if name.ends_with(".ico") {
+        "image/x-icon"
     } else {
         "text/javascript; charset=utf-8"
-    };
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, kind),
-            (axum::http::header::CACHE_CONTROL, "no-cache"),
-        ],
-        body,
-    )
-        .into_response()
+    }
+}
+
+fn serve_web_asset(file: &str) -> axum::response::Response {
+    if let Some((name, embedded)) = WEB_FILES.iter().find(|(name, _)| *name == file) {
+        let body = dev_file(name).unwrap_or_else(|| (*embedded).to_string());
+        return (
+            [
+                (axum::http::header::CONTENT_TYPE, web_content_type(name)),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+            ],
+            body,
+        )
+            .into_response();
+    }
+    if let Some((name, embedded)) = WEB_ASSETS.iter().find(|(name, _)| *name == file) {
+        let body = dev_bytes(name).unwrap_or_else(|| embedded.to_vec());
+        return (
+            [
+                (axum::http::header::CONTENT_TYPE, web_content_type(name)),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+            ],
+            body,
+        )
+            .into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn favicon_ico() -> axum::response::Response {
+    serve_web_asset("brand/favicon.ico")
+}
+
+async fn manifest_webmanifest() -> axum::response::Response {
+    serve_web_asset("manifest.webmanifest")
+}
+
+async fn web_file(AxPath(file): AxPath<String>) -> axum::response::Response {
+    serve_web_asset(&file)
 }
 
 fn interrupt_runs(state: &AppState) {

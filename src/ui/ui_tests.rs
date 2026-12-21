@@ -1016,6 +1016,117 @@ async fn no_op_http_requests_preserve_revision_ordering_and_state_file() {
 }
 
 #[tokio::test]
+async fn run_proposal_validates_and_boots_the_edited_flow_end_to_end() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("run-edited-proposal"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let (chat_id, chat_handle) = insert_legacy_run(
+        &state,
+        "edited-proposal-chat",
+        4_200_000_001,
+        epoch_secs() - 1_000,
+        epoch_secs() - 20,
+        "chat",
+        |snapshot| {
+            snapshot.is_chat = true;
+            snapshot.nodes.get_mut("chat").unwrap().proposal = Some(crate::state::FlowProposal {
+                raw: "name: original\ntasks:\n  - {id: original, harness: echo, in: original}\n"
+                    .into(),
+                hash: "edited-hash".into(),
+                valid: true,
+                errors: vec![],
+                warnings: vec![],
+                levels: vec![vec!["original".into()]],
+                spec: None,
+                preview: None,
+                turn: Some(1),
+                base: None,
+                placed_at: None,
+                fix_rounds: 0,
+                status: crate::state::ProposalStatus::Proposed,
+                run_id: None,
+                ts: epoch_secs(),
+            });
+        },
+    );
+    let addr = spawn_test_server(state.clone()).await;
+    let base = format!("http://{addr}");
+
+    // An edited client flow is not trusted: DAG validation rejects it before the
+    // proposal CAS claim, leaving the proposal available for correction.
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{chat_id}/run-proposal"),
+        None,
+        serde_json::json!({
+            "node": "chat",
+            "hash": "edited-hash",
+            "inputs": {},
+            "flow": {
+                "name": "edited-proposal",
+                "tasks": [{"id": "edited", "harness": "echo", "in": "edited", "depends_on": ["missing"]}],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        runs_guard(&state.runs).len(),
+        1,
+        "invalid edited flow must not boot"
+    );
+    assert_eq!(
+        chat_handle.emitter.snapshot().nodes["chat"]
+            .proposal
+            .as_ref()
+            .unwrap()
+            .status,
+        crate::state::ProposalStatus::Proposed,
+        "validation failure happens before the proposal is claimed"
+    );
+
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/runs/{chat_id}/run-proposal"),
+        None,
+        serde_json::json!({
+            "node": "chat",
+            "hash": "edited-hash",
+            "inputs": {},
+            "flow": {
+                "name": "edited-proposal",
+                "tasks": [{"id": "edited", "harness": "echo", "in": "edited brief", "depends_on": []}],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let child_id = body["run_id"].as_str().unwrap().to_string();
+    assert_ne!(child_id, chat_id);
+    let child_handle = lookup(&state, &child_id).expect("edited flow child run is registered");
+    wait_node_status(&child_handle, "edited", TaskStatus::Done).await;
+    let child_snapshot = child_handle.emitter.snapshot();
+    assert_eq!(child_snapshot.flow_name, "edited-proposal");
+    assert!(child_snapshot.nodes.contains_key("edited"));
+    assert!(!child_snapshot.nodes.contains_key("original"));
+    assert_eq!(
+        chat_handle.emitter.snapshot().nodes["chat"]
+            .proposal
+            .as_ref()
+            .unwrap()
+            .status,
+        crate::state::ProposalStatus::Launched
+    );
+
+    teardown_run_fixtures(
+        &state,
+        vec![(chat_id, chat_handle), (child_id, child_handle)],
+        dir,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn corrected_model_rejoins_the_active_level_before_the_join() {
     let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("retry-in-level"));
     let flows = dir.join("flows");
@@ -5782,4 +5893,197 @@ tasks:
     drop(alpha_tok);
     drop(other_run_tok);
     teardown_orchestration_fixture(&state, &run, m, dir).await;
+}
+
+#[tokio::test]
+async fn router_serves_polaris_brand_assets_manifest_and_public_routes() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-ui-polaris"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth_path = dir.join("auth.json");
+    crate::auth::set_password(&auth_path, "polaris-secret-99").unwrap();
+    let runtime_auth =
+        crate::auth::RuntimeAuth::load(&auth_path, &crate::auth::AuthEnv::default(), false, false)
+            .unwrap();
+
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.join("runs"),
+        flows_root: dir.join("flows"),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: runtime_auth,
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+    let addr = spawn_test_server(state).await;
+    let base = format!("http://{addr}");
+
+    tokio::task::spawn_blocking(move || {
+        let agent = test_http_agent();
+
+        // Root /favicon.ico and /manifest.webmanifest allow unauthenticated GET and HEAD.
+        let mut fav = agent.get(&format!("{base}/favicon.ico")).call().unwrap();
+        assert_eq!(fav.status(), 200);
+        assert_eq!(fav.headers().get("content-type").unwrap(), "image/x-icon");
+        let fav_bytes = fav.body_mut().read_to_vec().unwrap();
+        assert!(fav_bytes.starts_with(&[0, 0, 1, 0]), "valid ICO header");
+
+        let fav_head = agent.head(&format!("{base}/favicon.ico")).call().unwrap();
+        assert_eq!(fav_head.status(), 200);
+        assert_eq!(
+            fav_head.headers().get("content-type").unwrap(),
+            "image/x-icon"
+        );
+
+        let mut manifest_resp = agent
+            .get(&format!("{base}/manifest.webmanifest"))
+            .call()
+            .unwrap();
+        assert_eq!(manifest_resp.status(), 200);
+        assert!(manifest_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/manifest+json"));
+        let manifest_json: serde_json::Value =
+            serde_json::from_str(&manifest_resp.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(manifest_json["name"], "Zori");
+        assert_eq!(manifest_json["start_url"], "/");
+        assert_eq!(manifest_json["scope"], "/");
+
+        let manifest_head = agent
+            .head(&format!("{base}/manifest.webmanifest"))
+            .call()
+            .unwrap();
+        assert_eq!(manifest_head.status(), 200);
+        assert!(manifest_head
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/manifest+json"));
+
+        // Embedded binary and vector brand assets under /web/brand/* plus /web/zymi.js.
+        let expected_assets: &[(&str, &str, &[u8])] = &[
+            ("/web/brand/zori-emblem.webp", "image/webp", b"RIFF"),
+            ("/web/brand/planner-aurora.webp", "image/webp", b"RIFF"),
+            ("/web/brand/zymi.webp", "image/webp", b"RIFF"),
+            (
+                "/web/brand/apple-touch-icon.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n",
+            ),
+            (
+                "/web/brand/favicon-16.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n",
+            ),
+            (
+                "/web/brand/favicon-32.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n",
+            ),
+            (
+                "/web/brand/favicon-48.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n",
+            ),
+            ("/web/brand/icon-192.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+            ("/web/brand/icon-512.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+            (
+                "/web/brand/maskable-512.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n",
+            ),
+            ("/web/brand/favicon.ico", "image/x-icon", &[0, 0, 1, 0]),
+            ("/web/brand/planner.svg", "image/svg+xml", b"<svg"),
+        ];
+        for (path, mime, magic) in expected_assets {
+            let mut resp = agent.get(&format!("{base}{path}")).call().unwrap();
+            assert_eq!(resp.status(), 200, "GET {path}");
+            assert_eq!(
+                resp.headers().get("content-type").unwrap(),
+                *mime,
+                "Content-Type for {path}"
+            );
+            let bytes = resp.body_mut().read_to_vec().unwrap();
+            assert!(
+                bytes.starts_with(magic),
+                "{path} body does not start with expected magic bytes"
+            );
+            if *mime == "image/webp" {
+                assert_eq!(&bytes[8..12], b"WEBP", "{path} should have WEBP signature");
+            }
+        }
+
+        let mut zymi_js = agent.get(&format!("{base}/web/zymi.js")).call().unwrap();
+        assert_eq!(zymi_js.status(), 200);
+        assert_eq!(
+            zymi_js.headers().get("content-type").unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert!(zymi_js
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+            .contains("export function showZymi"));
+
+        let missing = agent
+            .get(&format!("{base}/web/brand/does-not-exist.png"))
+            .call()
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+
+        // Auth remains enforced for non-GET/HEAD on root assets, non-exact lookalikes, and APIs.
+        assert_eq!(
+            agent
+                .post(&format!("{base}/favicon.ico"))
+                .send_empty()
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/manifest.webmanifest"))
+                .send_empty()
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/favicon.ico/extra"))
+                .call()
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/manifest.webmanifest.bak"))
+                .call()
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/runs"))
+                .call()
+                .unwrap()
+                .status(),
+            401
+        );
+    })
+    .await
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

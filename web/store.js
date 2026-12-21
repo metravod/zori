@@ -17,7 +17,7 @@ export let S = {
   settings: null, settingsLoading: false, settingsError: null,
   auth: { checked: false, enabled: false, authenticated: true, has_password: true, reason: null },
   version: null, updating: false,
-  chat: null, chatSnap: null, plannerPick: null,
+  chat: null, chatSnap: null, plannerPick: null, proposalEdits: null,
   sel: [], selEdge: null, nodeTabRequest: null, view: { x: 80, y: 80, k: 1 }, glide: false,
   left: 'runs', bottom: null, right: null, size: { rail: 0, left: 268, bottom: 232, right: 0 },
   centerView: 'graph', focusCanvas: false, railCollapsed: null,
@@ -146,7 +146,7 @@ export async function logout() {
     hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, pipelines: [],
     huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null,
     settings: null, settingsLoading: false, settingsError: null,
-    chat: null, chatSnap: null, sel: [], selEdge: null, nodeTabRequest: null,
+    chat: null, chatSnap: null, proposalEdits: null, sel: [], selEdge: null, nodeTabRequest: null,
     focusCanvas: false, centerView: 'graph',
     analysis: null, analysisData: null, analysisError: null,
     derby: null, derbyData: null, derbyError: null, derbyPatches: {},
@@ -1245,7 +1245,7 @@ export function openChat(id) {
   if (chatEs) chatEs.close();
   chatEs = null;
   const generation = ++chatGeneration;
-  set({ chat: id, chatSnap: null, right: 'planner' });
+  set({ chat: id, chatSnap: null, proposalEdits: null, right: 'planner' });
   if (!id) return;
   const stream = new EventSource(`/api/runs/${enc(id)}/ui-events`);
   chatEs = stream;
@@ -1301,10 +1301,59 @@ function markProposalPlaced(p) {
   patchLocalProposal(p, { placed_at: now() });
   api(`/api/runs/${enc(S.chat)}/place-proposal`, { node: 'chat', hash: p.hash }).catch(fail);
 }
+// Local per-node harness/model overrides edited inline in a PlannerProposal
+// card. Keyed by proposal hash so a newer proposal never inherits edits from
+// an earlier one, and never mutates the server-delivered proposal object.
+export function applyProposalOverrides(p, overrides, harnesses = []) {
+  if (!p || !overrides || !Object.keys(overrides).length) return p;
+  const patchTask = (t) => {
+    const ov = t?.id ? overrides[t.id] : null;
+    if (!ov) return t;
+    const harness = ov.harness || t.harness;
+    const hInfo = harnesses.find((x) => x.id === harness);
+    const supportsModel = hInfo ? hInfo.supports_model !== false : true;
+    const next = { ...t, harness };
+    if (!supportsModel || !ov.model) delete next.model;
+    else next.model = ov.model;
+    if (harness !== t.harness && next.permission_mode) {
+      const modes = hInfo?.permission_modes || [];
+      if (!modes.some((m) => m.id === next.permission_mode)) delete next.permission_mode;
+    }
+    return next;
+  };
+  return {
+    ...p,
+    ...(p.spec ? { spec: { ...p.spec, tasks: (p.spec.tasks || []).map(patchTask) } } : {}),
+    ...(Array.isArray(p.preview) ? { preview: p.preview.map(patchTask) } : {}),
+  };
+}
+export function effectiveProposal(p, s = S) {
+  if (!p?.hash || s.proposalEdits?.hash !== p.hash) return p;
+  return applyProposalOverrides(p, s.proposalEdits.nodes, s.harnesses || []);
+}
+export function setProposalNodeOverride(hash, nodeId, harness, model) {
+  if (!hash || !nodeId || !harness) return;
+  const hInfo = (S.harnesses || []).find((x) => x.id === harness);
+  const cleanModel = hInfo?.supports_model === false ? null : (model || null);
+  const prev = S.proposalEdits?.hash === hash ? S.proposalEdits.nodes : {};
+  set({
+    proposalEdits: {
+      hash,
+      nodes: { ...prev, [nodeId]: { harness, model: cleanModel } },
+    },
+  });
+}
+export function clearProposalOverrides(hash = null) {
+  if (!S.proposalEdits) return;
+  if (hash && S.proposalEdits.hash !== hash) return;
+  set({ proposalEdits: null });
+}
+
 // Put a proposal on the canvas as drafts: new nodes only, keeping what is
 // already there (a live run stays as it is, its new nodes wait for Run).
 export function applyProposal(p) {
-  const spec = p.spec;
+  const resolved = effectiveProposal(p);
+  const spec = resolved?.spec;
   if (!spec?.tasks) return;
   remember();
   const existing = Object.fromEntries(nodes().map((n) => [n.id, n]));
@@ -1336,12 +1385,15 @@ export async function rejectProposal(p) {
   try {
     await api(`/api/runs/${enc(S.chat)}/reject-proposal`, { node: 'chat' });
     setLocalProposalStatus(p, 'rejected');
+    clearProposalOverrides(p?.hash);
     toast('Planner proposal rejected');
   } catch (e) { fail(e); }
 }
 export async function runProposal(p, onOpenRun = openRun) {
+  const resolved = effectiveProposal(p);
   try {
-    const r = await api(`/api/runs/${enc(S.chat)}/run-proposal`, { node: 'chat', hash: p.hash, flow: { ...p.spec, tasks: p.spec.tasks.map((t) => serverTask(proposedTask(t, S.settings?.default_cwd, null))) } });
+    const r = await api(`/api/runs/${enc(S.chat)}/run-proposal`, { node: 'chat', hash: resolved.hash, flow: { ...resolved.spec, tasks: resolved.spec.tasks.map((t) => serverTask(proposedTask(t, S.settings?.default_cwd, null))) } });
+    clearProposalOverrides(p?.hash);
     toast(`Started ${r.run_id}`);
     await refreshRuns();
     onOpenRun(r.run_id);

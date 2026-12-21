@@ -42,7 +42,7 @@ export function Login({ s }) {
   return html`<div class="auth-screen">
     <form class="auth-card" autocomplete="on" onSubmit=${submit}>
       <div class="auth-head">
-        <div class="logo">ZORI<i /></div>
+        <div class="z-brand-lockup"><span class="z-emblem" aria-hidden="true" /><strong>Zori</strong></div>
         <span class="auth-host"><${Icon} n="lock" s=${12} /> ${host}</span>
       </div>
       ${s.auth?.reason && html`<div class="auth-note">${s.auth.reason}</div>`}

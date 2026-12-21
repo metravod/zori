@@ -174,8 +174,42 @@ test('desktop shell • packaging, phone boundary, tokens and no demo code', () 
   assert.ok(app.includes('Stop run') && app.includes('stopRun()'), 'header stop targets whole run');
   assert.ok(app.includes('Stop this node') && app.includes('stopRun(n.id)'), 'list view stop targets node');
   assert.ok(canvas.includes('Stop this node') && canvas.includes('stopRun(n.id)'), 'card stop targets node');
+  assert.ok(css.includes('color-scheme: dark;'), 'desktop app sets dark color-scheme');
+  assert.ok(css.includes('--surface-human: #29292f;'), 'desktop app defines --surface-human token');
 
   for (const [name, src] of [['app.js', app], ['desktop.js', desktop], ['canvas.js', canvas], ['styles.css', css]]) {
     assert.ok(!/globalThis\.demo|viewer\.js|whales2human|\bsimulate\s*\(/.test(src), `no demo artifact in ${name}`);
   }
+});
+
+test('desktop shell • Option A navigation splits left rail from RunHeader right drawers', () => {
+  const app = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+
+  const railStart = app.indexOf('function DesktopRail(');
+  const headStart = app.indexOf('function RunHeader(');
+  const listStart = app.indexOf('function NodeListView(');
+  assert.ok(railStart > 0 && headStart > railStart && listStart > headStart);
+  const railSrc = app.slice(railStart, headStart);
+  const headSrc = app.slice(headStart, listStart);
+
+  // Left rail contains only left-panel sections + Logs/⌘K and never drops active state on right drawer toggle.
+  for (const label of ['>Runs<', '>Fleet<', '>Pipelines<', '>Artifacts<', '>Logs<', '>⌘K<']) {
+    assert.ok(railSrc.includes(label), `DesktopRail includes ${label}`);
+  }
+  assert.ok(!railSrc.includes('>Planner<'), 'Planner moved out of DesktopRail');
+  assert.ok(!railSrc.includes('>Inbox<'), 'Inbox moved out of DesktopRail');
+  assert.ok(!railSrc.includes("s.right !== 'planner'"), 'Runs active state no longer resets on right panel');
+  assert.ok(railSrc.includes("class=${leftTool === 'runs' ? 'active' : ''}"), 'Runs active state tracks leftTool only');
+
+  // RunHeader hosts Planner (Polaris icon + proposal dot) and Inbox (badge + urgent state) in .d-head-drawers.
+  assert.ok(headSrc.includes('class="d-head-sep"'), 'RunHeader separates run actions from drawer toggles');
+  assert.ok(headSrc.includes('class="d-head-drawers"'), 'RunHeader groups right drawer toggles');
+  assert.ok(headSrc.includes('<${Icon} n="planner"') && headSrc.includes('>Planner<') && headSrc.includes('d-nav-dot'), 'RunHeader has Planner toggle with Polaris icon and proposal indicator');
+  assert.ok(headSrc.includes('<${Icon} n="tray"') && headSrc.includes('>Inbox<') && headSrc.includes('d-nav-badge'), 'RunHeader has Inbox toggle with attention badge');
+  assert.ok(css.includes('.d-head-drawers') && css.includes('.d-drawer-btn') && css.includes('.d-head-sep'), 'header drawer styles defined');
+
+  // Alt+1..9 and Cmd/Ctrl+K shortcuts remain intact.
+  assert.ok(app.includes("['planner', 'Planner (supermodel)', 8]") && app.includes("['inbox', 'Attention inbox', 9]"));
+  assert.ok(app.includes('/^Digit[1-9]$/') && app.includes("e.key.toLowerCase() === 'k'"));
 });

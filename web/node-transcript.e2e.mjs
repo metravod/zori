@@ -74,6 +74,62 @@ try {
   const composer = await page.locator('.np-compose').boundingBox();
   const tabs = await page.locator('.phone-tabs').boundingBox();
   assert.ok(composer.y + composer.height <= tabs.y);
+
+  // Desktop inspector transcript shares mobile's clean chat design at desktop density
+  // without breaking folding, AskCard, or steer/answer composer modes.
+  const desktopPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await desktopPage.route('http://transcript-desktop.test/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/') {
+      return route.fulfill({ contentType: 'text/html', body: `<!doctype html>
+        <link rel="stylesheet" href="/styles.css">
+        <div class="app desktop" style="--inspector:440px"><aside id="panel" class="panel p-right d-inspector"></aside></div>` });
+    }
+    if (path.endsWith('.js') || path === '/styles.css') {
+      return route.fulfill({ path: fileURLToPath(new URL('.' + path, import.meta.url)) });
+    }
+    return route.abort();
+  });
+  await desktopPage.goto('http://transcript-desktop.test/');
+  await desktopPage.evaluate(async () => {
+    const { html, render } = await import('/vendor/preact-htm.js');
+    const { NodePanel } = await import('/panels.js');
+    const store = await import('/store.js');
+    const longBody = 'Detailed desktop turn line.\n'.repeat(45);
+    const n = {
+      status: 'waiting', harness: 'probe', model: 'test',
+      turns: [
+        { role: 'human', text: 'Check the transcript', ts: 1 },
+        { role: 'agent', text: longBody, ts: 2 },
+      ],
+      questions: [{ id: 1, text: 'Continue with this plan?', options: ['yes', 'no'] }],
+    };
+    store.set({ narrow: false, runId: 'test', sel: ['a'], flow: { tasks: [{ id: 'a', harness: 'probe', in: 'Check the transcript' }] }, snap: { nodes: { a: n } } });
+    render(html`<${NodePanel} s=${store.S} />`, document.querySelector('#panel'));
+  });
+  assert.equal(await desktopPage.locator('.turn.role-agent.folded').count(), 1);
+  assert.equal(await desktopPage.locator('.ask-pin').count(), 1);
+  assert.equal(await desktopPage.locator('.np-steer.answer').count(), 1);
+  const dMetrics = await desktopPage.evaluate(() => {
+    const human = document.querySelector('.turn.role-human');
+    const agent = document.querySelector('.turn.role-agent');
+    return {
+      humanBg: getComputedStyle(human).backgroundColor,
+      humanRadius: getComputedStyle(human).borderRadius,
+      humanRoleHidden: getComputedStyle(human.querySelector('.turn-role')).display === 'none',
+      agentBorderBottom: getComputedStyle(agent).borderBottomWidth,
+      foldPadLeft: getComputedStyle(agent.querySelector('.turn-fold')).paddingLeft,
+    };
+  });
+  assert.equal(dMetrics.humanBg, 'rgb(41, 41, 47)');
+  assert.equal(dMetrics.humanRadius, '18px');
+  assert.equal(dMetrics.humanRoleHidden, true);
+  assert.equal(dMetrics.agentBorderBottom, '0px');
+  assert.equal(dMetrics.foldPadLeft, '0px');
+  await desktopPage.locator('.turn-fold').click();
+  assert.equal(await desktopPage.locator('.turn.role-agent .turn-body').evaluate((el) => getComputedStyle(el).paddingLeft), '0px');
+  await desktopPage.close();
+
   console.log('node transcript browser checks passed');
 } finally {
   await browser.close();

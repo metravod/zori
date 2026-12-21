@@ -39,6 +39,10 @@ ok('keyboard-open settled nodes do not reserve an empty metrics strip', css.incl
 ok('pinch-zoomed visual viewports do not count as keyboard compression', phone.includes('pinchScale <= 1.05') && phone.includes('vv.scale'));
 ok('reduced motion is explicitly honored', css.includes('@media (prefers-reduced-motion: reduce)'));
 ok('tap targets remain 44px on phone', css.includes('.phone .btn, .phone .ib') && css.includes('min-height: 44px'));
+ok('planner-fleet sliders icon is removed from composer and styles', !panels.includes('planner-fleet') && !phone.includes('onEditFleet') && !css.includes('.planner-fleet'));
+ok('desktop planner uses custom dark listbox dropdown while phone keeps native select', panels.includes('function PlannerModelSelect') && panels.includes('aria-haspopup="listbox"') && panels.includes('role="listbox"') && panels.includes('<select id="planner-model"') && css.includes('.desktop .planner-desktop .z-model-menu'));
+ok('desktop app sets dark color-scheme and unified mobile-style chat language', /\.app\.desktop\s*\{[\s\S]*color-scheme:\s*dark;/.test(css) && css.includes('.desktop .d-inspector .np-log .turn.role-human') && css.includes('.desktop .d-inspector .np-log .role-planner .model-tag { display: none; }') && css.includes('.desktop .d-inspector .np-log .turn-body,'));
+ok('PlannerProposal renders inline harness/model picker for desktop and phone', panels.includes('function ProposalAgentPicker') && panels.includes('prop-agent-btn') && css.includes('.prop-agent-pop') && css.includes('.prop-agent-sheet'));
 
 if (failed) { console.error(`dialogue-css: ${failed} failed, ${passed} passed`); process.exit(1); }
 console.log(`dialogue-css: ${passed} cases passed`);

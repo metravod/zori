@@ -3,12 +3,13 @@
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState, useLayoutEffect, useRef } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus, approveAction, rejectAction,
-  useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, hasPlannerNode, setOrchestration, stopRun, saveSettings, editFleet, logout } from './store.js';
+  useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, hasPlannerNode, setOrchestration, stopRun, saveSettings, logout } from './store.js';
 import { Pipelines, Fleet, PlannerPanel, usePlannerComposer, NodePanel, RerunMenu, Reply } from './panels.js';
 import { isBatchAction, batchActionView } from './store.js';
 import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
 import { Version } from './version.js';
+import { showZymi } from './zymi.js';
 
 export const PHONE_TABS = ['inbox', 'runs', 'launch', 'planner', 'fleet'];
 const STACK_VIEWS = ['run', 'node', 'analysis', 'derby'];
@@ -286,7 +287,7 @@ function usePhoneKeyboard() {
 function PhoneTop({ s, count }) {
   const host = typeof location === 'undefined' ? 'local' : location.hostname || 'local';
   return html`<header class="phone-top">
-    <div class="logo">ZORI<i /></div>
+    <div class="logo"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Zori</div>
     <div class="phone-host" title=${host}><i class=${'dot st-' + phoneHostStatus(s)} /> <span>${host}</span></div>
     <${Version} s=${s} />
     ${s.auth?.enabled && s.auth.authenticated && html`<button class="phone-bell" aria-label="Sign out" title="Sign out" onClick=${logout}>
@@ -425,7 +426,7 @@ function PhoneRuns({ s, memory }) {
       : d < 86400 ? Math.floor(d / 3600) + 'h ago' : Math.floor(d / 86400) + 'd ago';
   };
   return html`<section class="zr-index" ref=${scroll}>
-    <div class="zr-title"><h1><i class="z-sun" />Runs</h1>
+    <div class="zr-title"><h1><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Runs</h1>
       <button class="ib" aria-label="New canvas" onClick=${openPhoneDraft}><${Icon} n="plus" s=${23} /></button>
     </div>
     <label class="zr-search"><${Icon} n="search" s=${20} /><input type="search" placeholder="Search pipelines" aria-label="Search pipelines" value=${q} onInput=${e => { memory.q = e.target.value; search(memory.q); }} /></label>
@@ -499,7 +500,7 @@ function PhoneGraph({ ns, rows, list }) {
       ${row.map(n => html`<button key=${n.id} data-znode=${n.id} data-rank=${i}
         class=${'zr-node zr-' + n.status} onClick=${() => openPhoneNode(n.id)}>
         <span class="zr-topline">
-          <span class=${'zr-harness hz-' + n.harness}><${Icon} n=${n.harness === 'agy' ? 'planner' : n.harness === 'coddy' ? 'logs' : 'node'} s=${16} />${n.harness || 'agent'}</span>
+          <span class=${'zr-harness hz-' + n.harness}><${Icon} n=${n.harness === 'agy' ? 'sparkles' : n.harness === 'coddy' ? 'logs' : 'node'} s=${16} />${n.harness || 'agent'}</span>
           <span class="zr-check" aria-label=${n.status}><${Icon} n=${({done:'check', running:'ring', failed:'x', waiting:'clock'})[n.status] || 'clock'} s=${15} w=${2.3} /></span>
         </span>
         <b>${n.id}</b>
@@ -586,7 +587,7 @@ function PhoneScreen({ s, nav, parts }) {
   if (nav.tab === 'runs') return html`<${PhoneRuns} s=${s} memory=${indexView.current} />`;
   if (nav.tab === 'launch') return html`<div class="phone-panel"><${Pipelines} s=${s} onOpenPipeline=${openPhonePipeline} /></div>`;
   if (nav.tab === 'planner') return html`<div class="phone-panel"><${PlannerPanel} s=${s} composer=${plannerComposer} phoneInfo=${html`<${PhoneTop} s=${s} count=${attention().length} />`} onPlaceProposal=${(p) => { applyProposal(p); showPhoneGraph(); }}
-    onOpenRun=${openPhoneRun} onEditFleet=${() => { openPhoneTab('fleet'); editFleet(); }} /></div>`;
+    onOpenRun=${openPhoneRun} /></div>`;
   return html`<div class="phone-panel"><${Fleet} s=${s} /></div>`;
 }
 

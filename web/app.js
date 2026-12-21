@@ -4,7 +4,7 @@ import { Analysis } from './compare.js';
 import { Derby } from './derby.js';
 import {
   S, set, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, select,
-  setCenterView, setFocusCanvas, toggleRail, attention, urgent, openQuestionCount,
+  setCenterView, setFocusCanvas, toggleRail, attention, urgent,
   activePlannerProposal, proposalStatus, draftCount, hasPlannerNode, setOrchestration,
   runDrafts, rerunStale, rerun, stopRun, openAnalysis, openDerby, showPlanner,
   undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, openRun, savePipeline, saveSettings,
@@ -16,6 +16,7 @@ import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, 
 import { Icon, STATUS, clock, dur, size, liveNode, nonBypassMode, nowSecs, runSecs, MODE_BADGE } from './icons.js';
 import { Phone, initPhoneMode, phoneBack, phoneTop, runMeta, runStatus } from './phone.js';
 import { Version } from './version.js';
+import { showZymi } from './zymi.js';
 import {
   DESKTOP_RAIL_RANGE, DESKTOP_INSPECTOR_RANGE,
   clampPaneWidth, desktopLayoutMode, runConfigSummary, filterRuns, specialViewNodes,
@@ -187,6 +188,7 @@ function RunConfigMenu({ s, onOpenFolder }) {
   return html`<span class="menu-wrap">
     <button type="button" class=${'run-config m-' + mode + (needsOrch ? ' needs-orch' : '')}
       title=${needsOrch ? 'Planner node detected — enable Assisted or Autonomous mode so zori spawn is allowed' : 'Run configuration, orchestration & limits'}
+      aria-label=${`Run configuration: ${mode}${parallelLabel}`}
       aria-expanded=${open}
       onClick=${toggleOpen}>
       <${Icon} n="branch" s=${13} />
@@ -281,12 +283,9 @@ const shortAgo = (t) => {
   return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
 };
 
-function DesktopRail({ s, folded, onOpenFolder }) {
+function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
   const [query, setQuery] = useState('');
   const searchRef = useRef();
-  const u = attention().length;
-  const q = openQuestionCount();
-  const proposal = activePlannerProposal();
   const runs = filterRuns(s.runs, query);
   const cwd = s.settings?.default_cwd;
   const leftTool = ['fleet', 'pipelines', 'artifacts'].includes(s.left) ? s.left : 'runs';
@@ -304,10 +303,10 @@ function DesktopRail({ s, folded, onOpenFolder }) {
     requestAnimationFrame(() => searchRef.current?.focus());
   };
 
-  return html`<aside class=${'d-rail' + (folded ? ' is-folded' : '')} aria-label="Workspace sidebar">
+  return html`<aside class=${'d-rail' + (folded ? ' is-folded' : '')} aria-label="Workspace sidebar" inert=${inert}>
     ${!folded && html`<${Resizer} side="rail" />`}
     <div class="d-brand">
-      <span class="d-brand-mark"><i class="z-sun" aria-hidden="true" /><span>Zori</span></span>
+      <span class="d-brand-mark"><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button><span>Zori</span></span>
       <button type="button" class="d-icon" title=${folded ? 'Show sidebar' : 'Collapse sidebar'}
         aria-label=${folded ? 'Show sidebar' : 'Collapse sidebar'} aria-expanded=${!folded}
         onClick=${() => toggleRail(!folded)}><${Icon} n="pane" s=${18} /></button>
@@ -319,34 +318,31 @@ function DesktopRail({ s, folded, onOpenFolder }) {
     </button>
 
     <nav class="d-nav" aria-label="Primary navigation">
-      <button type="button" title="Runs  ⌥1" class=${leftTool === 'runs' && s.right !== 'planner' && s.right !== 'inbox' ? 'active' : ''}
+      <button type="button" title="Runs  ⌥1" class=${leftTool === 'runs' ? 'active' : ''}
+        aria-current=${leftTool === 'runs' ? 'page' : undefined}
         onClick=${() => openLeft('runs')}>
         <${Icon} n="workflow" s=${18} /><span>Runs</span>
       </button>
-      <button type="button" title="Planner (supermodel)" class=${s.right === 'planner' ? 'active' : ''}
-        onClick=${() => toggle('right', 'planner')}>
-        <${Icon} n="planner" s=${18} /><span>Planner</span>
-        ${proposal && html`<i class="d-nav-dot" title=${`Proposal ${proposalStatus(proposal)}`} />`}
-      </button>
-      <button type="button" title="Attention inbox  ⌥9" class=${(s.right === 'inbox' ? 'active' : '') + (q ? ' hot' : '')}
-        onClick=${() => toggle('right', 'inbox')}>
-        <${Icon} n="tray" s=${18} /><span>Inbox</span>
-        ${u > 0 && html`<b class=${'d-nav-badge' + (q ? ' hot' : '')}>${u}</b>`}
-      </button>
       <button type="button" title="Fleet · harness × model  ⌥3" class=${leftTool === 'fleet' ? 'active' : ''}
+        aria-current=${leftTool === 'fleet' ? 'page' : undefined}
         onClick=${() => openLeft('fleet')}>
         <${Icon} n="fleet" s=${18} /><span>Fleet</span>
+      </button>
+      <button type="button" title="Saved Pipelines  ⌥2" class=${leftTool === 'pipelines' ? 'active' : ''}
+        aria-current=${leftTool === 'pipelines' ? 'page' : undefined}
+        onClick=${() => openLeft('pipelines')}>
+        <${Icon} n="pipelines" s=${18} /><span>Pipelines</span>
+      </button>
+      <button type="button" title="Run Artifacts  ⌥4" class=${leftTool === 'artifacts' ? 'active' : ''}
+        aria-current=${leftTool === 'artifacts' ? 'page' : undefined}
+        onClick=${() => openLeft('artifacts')}>
+        <${Icon} n="artifacts" s=${18} /><span>Artifacts</span>
       </button>
     </nav>
 
     <div class="d-subnav" role="group" aria-label="Workspace tools">
-      <button type="button" title="Saved Pipelines  ⌥2" class=${leftTool === 'pipelines' ? 'active' : ''} onClick=${() => openLeft('pipelines')}>
-        <${Icon} n="pipelines" s=${14} /><span>Pipelines</span>
-      </button>
-      <button type="button" title="Run Artifacts  ⌥4" class=${leftTool === 'artifacts' ? 'active' : ''} onClick=${() => openLeft('artifacts')}>
-        <${Icon} n="artifacts" s=${14} /><span>Artifacts</span>
-      </button>
-      <button type="button" title="Live Logs  ⌥6" class=${s.bottom === 'logs' ? 'active' : ''} onClick=${() => toggle('bottom', 'logs')}>
+      <button type="button" title="Live Logs  ⌥6" class=${s.bottom === 'logs' ? 'active' : ''}
+        aria-pressed=${s.bottom === 'logs'} onClick=${() => toggle('bottom', 'logs')}>
         <${Icon} n="logs" s=${14} /><span>Logs</span>
       </button>
       <button type="button" title="Command palette  ⌘K" onClick=${() => set({ palette: '' })}>
@@ -404,6 +400,12 @@ function DesktopRail({ s, folded, onOpenFolder }) {
   </aside>`;
 }
 
+function compactElapsed(seconds) {
+  if (seconds >= 86400) return `${Math.floor(seconds / 86400)}d ${Math.floor((seconds % 86400) / 3600)}h`;
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, '0')}m`;
+  return clock(seconds);
+}
+
 function RunHeader({ s, onOpenFolder }) {
   const nowMs = useNow(s.snap?.status === 'running');
   const nowSec = nowMs ? Math.floor(nowMs / 1000) : nowSecs();
@@ -415,6 +417,10 @@ function RunHeader({ s, onOpenFolder }) {
   const st = STATUS[rst] || STATUS.pending;
   const statusText = s.runId ? (s.snap?.status || 'loading') : 'draft';
   const special = specialViewNodes(allNs);
+  const u = attention().length;
+  const urg = urgent();
+  const proposal = activePlannerProposal();
+  const hasRunActions = dr > 0 || stale > 0 || special.compare.length > 0 || special.derby.length > 0 || (s.runId && live);
 
   return html`<header class="d-head">
     <div class="d-head-info">
@@ -424,19 +430,36 @@ function RunHeader({ s, onOpenFolder }) {
       </div>
       <div class="d-meta">
         <span class="d-meta-item"><${Icon} n="steps" s=${14} />${s.runId ? `${done}/${ns.length} done` : `${allNs.length} ${allNs.length === 1 ? 'node' : 'nodes'}`}</span>
-        ${s.runId && html`<b class="d-dot" /><span class="d-meta-item"><${Icon} n="clock" s=${13} />${clock(elapsed)}</span>`}
-        ${s.runId && html`<b class="d-dot" /><span class=${'d-conn c-' + s.conn}>● ${s.conn}</span>`}
+        ${s.runId && html`<b class="d-dot" /><span class="d-meta-item" title=${`${clock(elapsed)} elapsed`}><${Icon} n="clock" s=${13} />${compactElapsed(elapsed)}</span>`}
+        ${s.runId && html`<span class=${'d-conn c-' + s.conn}>● ${s.conn}</span>`}
         <b class="d-dot" />
         <${RunConfigMenu} s=${s} onOpenFolder=${onOpenFolder} />
       </div>
     </div>
     <div class="d-head-actions">
-      ${dr > 0 && html`<button type="button" class="btn go" onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
-      ${!s.runId && dr > 0 && html`<button type="button" class="btn" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /> Save</button>`}
-      ${stale > 0 && html`<button type="button" class="btn" onClick=${rerunStale}><${Icon} n="refresh" s=${13} /> Rerun stale (${stale})</button>`}
-      ${special.compare.length > 0 && html`<button type="button" class="btn" title=${`Open Compare (${special.compare[0].id})`} onClick=${() => openAnalysis(special.compare[0].id)}><${Icon} n="compare" s=${13} /> Compare</button>`}
-      ${special.derby.length > 0 && html`<button type="button" class="btn" title=${`Open Derby (${special.derby[0].id})`} onClick=${() => openDerby(special.derby[0].id)}><${Icon} n="derby" s=${13} /> Derby</button>`}
-      ${s.runId && live && html`<button type="button" class="btn stop" title="Stop the entire run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${12} /> Stop run</button>`}
+      ${dr > 0 && html`<button type="button" class="btn go" aria-label=${s.runId ? `Run ${dr} new nodes` : `Run flow (${dr} nodes)`} title=${s.runId ? `Run ${dr} new nodes` : `Run flow (${dr} nodes)`} onClick=${() => runDrafts()}><${Icon} n="play" s=${12} /><span class="d-act-label">${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</span></button>`}
+      ${!s.runId && dr > 0 && html`<button type="button" class="btn compact-icon" aria-label="Save canvas as pipeline" title="Save canvas as pipeline" onClick=${savePipeline}><${Icon} n="artifacts" s=${13} /><span class="d-act-label">Save</span></button>`}
+      ${stale > 0 && html`<button type="button" class="btn compact-icon" aria-label=${`Rerun ${stale} stale nodes`} title=${`Rerun ${stale} stale nodes`} onClick=${rerunStale}><${Icon} n="refresh" s=${13} /><span class="d-act-label">Rerun stale (${stale})</span></button>`}
+      ${special.compare.length > 0 && html`<button type="button" class="btn compact-icon" aria-label=${`Open Compare (${special.compare[0].id})`} title=${`Open Compare (${special.compare[0].id})`} onClick=${() => openAnalysis(special.compare[0].id)}><${Icon} n="compare" s=${13} /><span class="d-act-label">Compare</span></button>`}
+      ${special.derby.length > 0 && html`<button type="button" class="btn compact-icon" aria-label=${`Open Derby (${special.derby[0].id})`} title=${`Open Derby (${special.derby[0].id})`} onClick=${() => openDerby(special.derby[0].id)}><${Icon} n="derby" s=${13} /><span class="d-act-label">Derby</span></button>`}
+      ${s.runId && live && html`<button type="button" class="btn stop" aria-label="Stop the entire run" title="Stop the entire run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${12} /><span class="d-act-label">Stop run</span></button>`}
+      ${hasRunActions && html`<span class="d-head-sep" aria-hidden="true" />`}
+      <div class="d-head-drawers" role="group" aria-label="Right panels">
+        <button type="button" title="Planner (supermodel)" data-panel-toggle="planner"
+          class=${'d-drawer-btn d-drawer-planner' + (s.right === 'planner' ? ' active' : '') + (proposal ? ' has-proposal' : '')}
+          aria-pressed=${s.right === 'planner'}
+          onClick=${() => toggle('right', 'planner')}>
+          <${Icon} n="planner" s=${15} /><span>Planner</span>
+          ${proposal && html`<i class="d-nav-dot" title=${`Proposal ${proposalStatus(proposal)}`} />`}
+        </button>
+        <button type="button" title="Attention inbox  ⌥9" data-panel-toggle="inbox"
+          class=${'d-drawer-btn d-drawer-inbox' + (s.right === 'inbox' ? ' active' : '') + (urg > 0 ? ' hot' : '')}
+          aria-pressed=${s.right === 'inbox'}
+          onClick=${() => toggle('right', 'inbox')}>
+          <${Icon} n="tray" s=${15} /><span>Inbox</span>
+          ${u > 0 && html`<b class=${'d-nav-badge' + (urg > 0 ? ' hot' : '')}>${u}</b>`}
+        </button>
+      </div>
     </div>
   </header>`;
 }
@@ -637,6 +660,11 @@ function QuickAdd({ q }) {
     onClose=${() => set({ quick: null })} /></div>`;
 }
 
+let lastDesktopFocus = null;
+document.addEventListener('focusin', (e) => {
+  if (e.target instanceof HTMLElement) lastDesktopFocus = e.target;
+}, true);
+
 const PHONE_PARTS = { Title, FolderPicker, Analysis, Derby };
 function App() {
   const s = useStore();
@@ -644,6 +672,9 @@ function App() {
   const plannerComposer = usePlannerComposer();
   const [bootPickerOpen, setBootPickerOpen] = useState(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const inspectorRef = useRef();
+  const inspectorRestoreRef = useRef(null);
+  const inspectorWasOverlayRef = useRef(false);
 
   useEffect(() => {
     const u = urgent();
@@ -654,8 +685,40 @@ function App() {
     if (s.settings && s.settings.default_cwd == null && !s.settingsLoading) setBootPickerOpen(true);
   }, [s.settings?.default_cwd]);
 
+  useEffect(() => {
+    const overlayOpen = authGateState(s.auth) === 'ready' && !s.narrow && !s.focusCanvas && !!s.right
+      && desktopLayoutMode({
+        width: viewportWidth,
+        railCollapsed: s.railCollapsed,
+        hasInspector: true,
+        focusCanvas: s.focusCanvas,
+        railWidth: s.size.rail,
+        inspectorWidth: s.size.right,
+      }).inspectorOverlay;
+    if (overlayOpen && !inspectorWasOverlayRef.current) {
+      const active = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : lastDesktopFocus;
+      inspectorRestoreRef.current = { el: active || null, panel: s.right };
+    }
+    if (overlayOpen) {
+      const panel = inspectorRef.current;
+      if (panel && !panel.contains(document.activeElement)) {
+        const target = panel.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])') || panel;
+        target.focus({ preventScroll: true });
+      }
+    } else if (inspectorWasOverlayRef.current) {
+      const restore = inspectorRestoreRef.current;
+      inspectorRestoreRef.current = null;
+      const fallback = restore?.panel ? document.querySelector(`[data-panel-toggle="${restore.panel}"]`) : null;
+      const target = fallback || (restore?.el?.isConnected && !restore.el.closest('.d-inspector') ? restore.el : null);
+      if (target?.isConnected) requestAnimationFrame(() => target.focus({ preventScroll: true }));
+    }
+    inspectorWasOverlayRef.current = overlayOpen;
+  }, [s.auth, s.narrow, s.focusCanvas, s.right, viewportWidth, s.railCollapsed, s.size.rail, s.size.right]);
+
   const gate = authGateState(s.auth);
-  if (gate === 'checking') return html`<div class="auth-screen"><div class="logo">ZORI<i /></div></div>`;
+  if (gate === 'checking') return html`<div class="auth-screen"><div class="z-brand-lockup checking"><span class="z-emblem" aria-hidden="true" /><strong>Zori</strong></div></div>`;
   if (gate === 'login') return html`<${Login} s=${s} />`;
   if (s.narrow) return html`<${Phone} s=${s} parts=${PHONE_PARTS} />`;
 
@@ -671,10 +734,11 @@ function App() {
   if (s.size.rail > 0) desktopStyle['--rail'] = `${s.size.rail}px`;
   if (s.size.right > 0) desktopStyle['--inspector'] = `${s.size.right}px`;
   const RightPanel = s.right ? PANELS[s.right] : null;
+  const inspectorOverlay = !s.focusCanvas && !!RightPanel && layout.inspectorOverlay;
 
   return html`<div class=${'app desktop' + (s.drag ? ' dragging' : '') + (layout.folded ? ' folded' : '') + (s.focusCanvas ? ' d-focus' : '')} style=${desktopStyle}>
-    ${!s.focusCanvas && html`<${DesktopRail} s=${s} folded=${layout.folded} onOpenFolder=${() => setFolderPickerOpen(true)} />`}
-    <main class="d-main">
+    ${!s.focusCanvas && html`<${DesktopRail} s=${s} folded=${layout.folded} onOpenFolder=${() => setFolderPickerOpen(true)} inert=${inspectorOverlay} />`}
+    <main class="d-main" inert=${inspectorOverlay}>
       <${RunHeader} s=${s} onOpenFolder=${() => setFolderPickerOpen(true)} />
       <div class="center">
         <${CenterStage} s=${s} />
@@ -683,7 +747,11 @@ function App() {
     </main>
     ${!s.focusCanvas && RightPanel && html`
       ${layout.inspectorOverlay && html`<div class="d-inspector-scrim" onPointerDown=${() => set({ right: null })} />`}
-      <aside class=${'panel p-right d-inspector' + (layout.inspectorOverlay ? ' is-overlay' : '')} key=${s.right}>
+      <aside ref=${inspectorRef} tabIndex="-1"
+        role=${layout.inspectorOverlay ? 'dialog' : undefined}
+        aria-modal=${layout.inspectorOverlay ? 'true' : undefined}
+        aria-label=${`${TOOLS.right.find(([id]) => id === s.right)?.[1] || 'Inspector'} panel`}
+        class=${'panel p-right d-inspector' + (layout.inspectorOverlay ? ' is-overlay' : '')} key=${s.right}>
         <${Resizer} side="right" />
         <${RightPanel} s=${s} composer=${plannerComposer} />
       </aside>`}
@@ -698,8 +766,24 @@ function App() {
   </div>`;
 }
 
+function inspectorOverlayActive() {
+  if (S.narrow || S.focusCanvas || !S.right || typeof innerWidth !== 'number') return false;
+  return desktopLayoutMode({
+    width: innerWidth,
+    railCollapsed: S.railCollapsed,
+    hasInspector: true,
+    focusCanvas: S.focusCanvas,
+    railWidth: S.size.rail,
+    inspectorWidth: S.size.right,
+  }).inspectorOverlay;
+}
+
 addEventListener('keydown', (e) => {
   if (authGateState(S.auth) !== 'ready') return;
+  // Native modal dialogs (zymi, sheets, harness pickers) own their keyboard
+  // interaction. Escape and shortcuts must not leak through the backdrop into
+  // canvas selection or workspace navigation.
+  if (document.querySelector('dialog[open]')) return;
   if (S.analysis && (!S.narrow || phoneTop(S.m)?.v === 'analysis')) {
     if (e.key === 'Escape') { e.preventDefault(); S.narrow ? phoneBack() : closeAnalysis(); }
     return;
@@ -709,23 +793,31 @@ addEventListener('keydown', (e) => {
     return;
   }
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
+  const overlayInspector = inspectorOverlayActive();
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
-    return set({ palette: S.palette == null ? '' : null });
+    if (!overlayInspector) return set({ palette: S.palette == null ? '' : null });
+    return;
   }
   if (e.key === 'Escape') {
     if (S.palette != null || S.quick || S.inbox) return set({ palette: null, quick: null, inbox: false });
+    if (overlayInspector) {
+      e.preventDefault();
+      return set({ right: null });
+    }
     if (!typing && S.focusCanvas) return setFocusCanvas(false);
     return set({ palette: null, quick: null, inbox: false, ...(typing ? {} : { sel: [], selEdge: null, nodeTabRequest: null }) });
   }
   if (e.altKey && /^Digit[1-9]$/.test(e.code)) {
     const t = ALL.find((x) => x.k === +e.code.slice(5));
     e.preventDefault();
+    if (overlayInspector && t?.side !== 'right') return;
     if (t.id === 'timeline') return setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline');
     if (t.id === 'runs') return set({ left: 'runs', railCollapsed: false, focusCanvas: false });
     return toggle(t.side, t.id);
   }
   if (typing) return;
+  if (overlayInspector) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return undoLast(); }
   if (e.key === 'Backspace' || e.key === 'Delete') return removeSelected();
   if (S.centerView === 'graph' && (e.key === 'f' || e.key === 'F')) return fitView();

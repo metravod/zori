@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { plannerTranscript, plannerTurnRow, proposalDetailSyncing, proposalSummary } from './panels.js';
-import { S, set, applyProposal, repairProposal, runProposal, proposalStatus } from './store.js';
+import { S, set, applyProposal, repairProposal, runProposal, proposalStatus, applyProposalOverrides, effectiveProposal, setProposalNodeOverride, clearProposalOverrides } from './store.js';
 
 const agent = (text) => ({ role: 'agent', text });
 const flowBlock = (body) => ['```zori-flow', body, '```'].join('\n');
@@ -118,4 +118,98 @@ test('attention summaries count invalid drafts from the preview and say they fai
   assert.equal(proposalSummary({ valid: true, spec: { tasks: [{ id: 'a' }, { id: 'b' }] } }), 'proposes 2 nodes');
   assert.equal(proposalSummary({ valid: false, preview: [{ id: 'a' }] }), 'proposed 1 node that failed validation');
   assert.equal(proposalSummary({ valid: false }), 'proposed 0 nodes that failed validation');
+});
+
+test('inline proposal harness/model overrides apply to Place and Run, clear unsupported models, and isolate hashes', async (t) => {
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  const harnesses = [
+    { id: 'probe', is_agent: true, supports_model: true, permission_modes: [{ id: 'plan' }, { id: 'bypass' }] },
+    { id: 'alt', is_agent: true, supports_model: true, permission_modes: [{ id: 'default' }] },
+    { id: 'plain', is_agent: true, supports_model: false },
+  ];
+  const proposalA = {
+    hash: 'hash-a', valid: true, status: 'proposed',
+    spec: {
+      name: 'edited-flow',
+      tasks: [
+        { id: 'build', harness: 'probe', model: 'probe-1', permission_mode: 'plan', in: 'Build it' },
+        { id: 'verify', harness: 'probe', model: 'probe-1', depends_on: ['build'], in: 'Verify it' },
+      ],
+    },
+    preview: [
+      { id: 'build', harness: 'probe', model: 'probe-1', depends_on: [] },
+      { id: 'verify', harness: 'probe', model: 'probe-1', depends_on: ['build'] },
+    ],
+  };
+  const proposalB = {
+    hash: 'hash-b', valid: true, status: 'proposed',
+    spec: { name: 'next-flow', tasks: [{ id: 'build', harness: 'probe', model: 'probe-1', in: 'Fresh task' }] },
+    preview: [{ id: 'build', harness: 'probe', model: 'probe-1', depends_on: [] }],
+  };
+  const snapshotBefore = JSON.stringify(proposalA);
+
+  set({
+    chat: 'chat-edit', runId: null, flow: { name: 'canvas', tasks: [] }, pos: {}, drafts: {},
+    settings: { default_cwd: '/project' }, harnesses, proposalEdits: null,
+  });
+
+  // Override build to alt/alt-2 (drops incompatible permission_mode 'plan') and verify to plain (clears model).
+  setProposalNodeOverride('hash-a', 'build', 'alt', 'alt-2');
+  setProposalNodeOverride('hash-a', 'verify', 'plain', 'should-be-cleared');
+
+  const resolvedA = effectiveProposal(proposalA);
+  assert.equal(resolvedA.spec.tasks[0].harness, 'alt');
+  assert.equal(resolvedA.spec.tasks[0].model, 'alt-2');
+  assert.equal(resolvedA.spec.tasks[0].permission_mode, undefined);
+  assert.equal(resolvedA.spec.tasks[1].harness, 'plain');
+  assert.equal(resolvedA.spec.tasks[1].model, undefined);
+  assert.equal(resolvedA.preview[1].harness, 'plain');
+  assert.equal(resolvedA.preview[1].model, undefined);
+  assert.equal(JSON.stringify(proposalA), snapshotBefore, 'original proposal spec is never mutated');
+
+  // Different hash must not inherit overrides from hash-a.
+  const resolvedB = effectiveProposal(proposalB);
+  assert.equal(resolvedB, proposalB);
+  assert.equal(resolvedB.spec.tasks[0].harness, 'probe');
+  assert.equal(resolvedB.spec.tasks[0].model, 'probe-1');
+
+  // Place on canvas applies overridden harness/model values.
+  applyProposal(proposalA);
+  assert.equal(S.flow.tasks[0].harness, 'alt');
+  assert.equal(S.flow.tasks[0].model, 'alt-2');
+  assert.equal(S.flow.tasks[1].harness, 'plain');
+  assert.equal(S.flow.tasks[1].model, undefined);
+
+  // Run as new run sends overridden flow with original hash and clears overrides after launch.
+  let postedBody = null;
+  let openedRun = null;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === '/api/runs') return new Response('[]');
+    assert.equal(url, '/api/runs/chat-edit/run-proposal');
+    postedBody = JSON.parse(options.body);
+    return new Response('{"run_id":"run-edited"}');
+  });
+  await runProposal(proposalA, (id) => { openedRun = id; });
+  assert.equal(openedRun, 'run-edited');
+  assert.equal(postedBody.hash, 'hash-a');
+  assert.equal(postedBody.flow.tasks[0].harness, 'alt');
+  assert.equal(postedBody.flow.tasks[0].model, 'alt-2');
+  assert.equal(postedBody.flow.tasks[1].harness, 'plain');
+  assert.equal('model' in postedBody.flow.tasks[1], false);
+  assert.equal(S.proposalEdits, null);
+
+  // Direct pure helper check for applyProposalOverrides.
+  const pure = applyProposalOverrides(proposalB, { build: { harness: 'plain', model: 'ignored' } }, harnesses);
+  assert.equal(pure.spec.tasks[0].harness, 'plain');
+  assert.equal('model' in pure.spec.tasks[0], false);
+
+  // A harness with an explicit empty permission-mode list is incompatible with every
+  // stale node mode, exactly like a harness that omits the field altogether.
+  const noModes = applyProposalOverrides(
+    { spec: { tasks: [{ id: 'build', harness: 'probe', permission_mode: 'plan' }] } },
+    { build: { harness: 'plain', model: null } },
+    [{ id: 'probe', permission_modes: [{ id: 'plan' }] }, { id: 'plain', permission_modes: [] }],
+  );
+  assert.equal('permission_mode' in noModes.spec.tasks[0], false);
+  clearProposalOverrides();
 });

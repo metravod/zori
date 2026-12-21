@@ -86,7 +86,8 @@ pub(super) async fn auth_guard(
 
 fn is_public_route(method: &Method, path: &str) -> bool {
     ((*method == Method::GET || *method == Method::HEAD)
-        && (path == "/" || path.starts_with("/web/")))
+        && (matches!(path, "/" | "/favicon.ico" | "/manifest.webmanifest")
+            || path.starts_with("/web/")))
         || (*method == Method::GET && path == "/api/auth/status")
         || (*method == Method::POST && matches!(path, "/api/auth/login" | "/api/auth/logout"))
 }

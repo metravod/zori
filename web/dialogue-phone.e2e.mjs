@@ -38,7 +38,7 @@ async function staticPage(context) {
 try {
   // Fine pointer at phone width: compact hover actions remain available and
   // do not consume transcript width before interaction.
-  const desktopish = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const desktopish = await browser.newContext({ viewport: { width: 375, height: 844 } });
   const fine = await staticPage(desktopish);
   await fine.evaluate(async ({ longTurn, longWord }) => {
     const { html, render } = await import('/vendor/preact-htm.js');
@@ -128,7 +128,7 @@ try {
 
   // Coarse pointer: inline hover actions disappear, the persistent overflow
   // trigger opens a bottom sheet, and folding is controlled from that sheet.
-  const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const mobile = await browser.newContext({ viewport: { width: 430, height: 844 }, isMobile: true, hasTouch: true });
   const touch = await staticPage(mobile);
   await touch.evaluate(async ({ longTurn, longWord }) => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copiedText = text; } }, configurable: true });
@@ -327,29 +327,37 @@ try {
   assert.equal(pureProposal.bodies, 0, JSON.stringify(pureProposal));
   assert.equal(pureProposal.noReply, false, JSON.stringify(pureProposal));
   assert.ok(pureProposal.header.includes('#29'), JSON.stringify(pureProposal));
-  const plannerMetrics = await touch.evaluate(() => {
-    const log = document.querySelector('.planner-log');
-    const card = document.querySelector('.prop');
-    const firstAction = document.querySelector('.prop-actions .btn');
-    const send = document.querySelector('.planner-send');
-    const human = document.querySelector('.planner-log .turn.role-human');
-    const lb = log.getBoundingClientRect(), hb = human.getBoundingClientRect();
-    return {
-      overflow: log.scrollWidth - log.clientWidth,
-      cardWidth: card.getBoundingClientRect().width,
-      actionHeight: firstAction.getBoundingClientRect().height,
-      sendWidth: send.getBoundingClientRect().width,
-      humanRightGap: lb.right - hb.right, humanWidth: hb.width,
-      humanBodyFont: getComputedStyle(human.querySelector('.turn-body')).fontSize,
-    };
-  });
-  assert.ok(plannerMetrics.overflow <= 1, JSON.stringify(plannerMetrics));
-  assert.ok(plannerMetrics.cardWidth <= 370, JSON.stringify(plannerMetrics));
-  assert.ok(plannerMetrics.actionHeight >= 44, JSON.stringify(plannerMetrics));
-  assert.ok(plannerMetrics.sendWidth >= 44, JSON.stringify(plannerMetrics));
-  assert.ok(plannerMetrics.humanRightGap >= 5 && plannerMetrics.humanRightGap <= 12, JSON.stringify(plannerMetrics));
-  assert.ok(plannerMetrics.humanWidth < 300, JSON.stringify(plannerMetrics));
-  assert.equal(plannerMetrics.humanBodyFont, '16px');
+  const measurePlanner = async (width) => {
+    await touch.setViewportSize({ width, height: 844 });
+    await touch.waitForTimeout(60);
+    return touch.evaluate(() => {
+      const log = document.querySelector('.planner-log');
+      const card = document.querySelector('.prop');
+      const firstAction = document.querySelector('.prop-actions .btn');
+      const send = document.querySelector('.planner-send');
+      const human = document.querySelector('.planner-log .turn.role-human');
+      const lb = log.getBoundingClientRect(), hb = human.getBoundingClientRect();
+      return {
+        viewportWidth: innerWidth,
+        overflow: log.scrollWidth - log.clientWidth,
+        cardWidth: card.getBoundingClientRect().width,
+        actionHeight: firstAction.getBoundingClientRect().height,
+        sendWidth: send.getBoundingClientRect().width,
+        humanRightGap: lb.right - hb.right, humanWidth: hb.width,
+        humanBodyFont: getComputedStyle(human.querySelector('.turn-body')).fontSize,
+      };
+    });
+  };
+  for (const width of [430, 375]) {
+    const plannerMetrics = await measurePlanner(width);
+    assert.ok(plannerMetrics.overflow <= 1, JSON.stringify(plannerMetrics));
+    assert.ok(plannerMetrics.cardWidth <= plannerMetrics.viewportWidth - 24, JSON.stringify(plannerMetrics));
+    assert.ok(plannerMetrics.actionHeight >= 44, JSON.stringify(plannerMetrics));
+    assert.ok(plannerMetrics.sendWidth >= 44, JSON.stringify(plannerMetrics));
+    assert.ok(plannerMetrics.humanRightGap >= 5 && plannerMetrics.humanRightGap <= 12, JSON.stringify(plannerMetrics));
+    assert.ok(plannerMetrics.humanWidth < 300, JSON.stringify(plannerMetrics));
+    assert.equal(plannerMetrics.humanBodyFont, '16px');
+  }
 
   // At 320px both the toolbar and the composer must fit the viewport.
   await touch.setViewportSize({ width: 320, height: 844 });
@@ -373,7 +381,7 @@ try {
   assert.ok(Math.max(...controlMetrics.rowOverflow) <= 1, JSON.stringify(controlMetrics));
   const selectedPlannerModel = await touch.locator('#planner-model').evaluate(el => el.options[el.selectedIndex]?.textContent);
   assert.ok(selectedPlannerModel.includes('probe · planner-model-with-a-very-long-name'), JSON.stringify({ selectedPlannerModel }));
-  await touch.setViewportSize({ width: 390, height: 844 });
+  await touch.setViewportSize({ width: 430, height: 844 });
 
   // Follow-tail: reading history is never yanked back by live output; the pill
   // is the explicit way down.
@@ -467,10 +475,10 @@ try {
   });
   const prompt = plannerPage.getByLabel('Message to planner');
   await prompt.fill('Restored draft');
-  await plannerPage.route('**/api/fleet', route => route.fulfill({ json: { huskies: [],
-    models: ['first', 'second'].map(model => ({ harness: 'probe', model })) } }));
-  await plannerPage.getByLabel('Configure fleet').tap();
-  await plannerPage.getByRole('button', { name: 'Save fleet' }).waitFor();
+  assert.equal(await plannerPage.locator('.planner-fleet').count(), 0, 'planner-fleet is removed on phone');
+  assert.equal(await plannerPage.locator('#planner-model').evaluate((el) => el.tagName), 'SELECT', 'phone keeps native select for planner model');
+  await plannerPage.locator('.phone-tabs').getByRole('button', { name: 'Fleet' }).tap();
+  await plannerPage.getByRole('button', { name: 'Edit fleet' }).waitFor();
   await plannerPage.locator('.phone-tabs').getByRole('button', { name: 'Planner' }).tap();
   assert.equal(await prompt.inputValue(), 'Restored draft');
   await plannerPage.getByLabel('Chat history').tap();
@@ -488,6 +496,84 @@ try {
   await plannerPage.locator('.z-model-label').waitFor();
   await newChat.tap();
   assert.equal(await prompt.inputValue(), '');
+
+  // Phone inline PlannerProposal harness/model editing via sheet + native selects,
+  // propagating to Place on canvas and Run as new run, and isolated by proposal hash.
+  await plannerPage.route('**/api/harnesses/*/models*', route => route.fulfill({ json: { default: 'alt-m1', models: ['alt-m1', 'alt-m2'] } }));
+  await plannerPage.route('**/api/runs/chat-phone/place-proposal', route => route.fulfill({ json: { ok: true } }));
+  await plannerPage.route('**/api/runs/chat-phone/run-proposal', route => route.fulfill({ json: { run_id: 'phone-run-edited' } }));
+  await plannerPage.route('**/api/runs', route => route.fulfill({ json: [] }));
+  const installPhoneProposal = async (hash = 'phone-hash-1') => {
+    await plannerPage.evaluate(async ({ hash }) => {
+      const { openPhoneTab } = await import('/phone.js');
+      const { set } = await import('/store.js');
+      const p = {
+        hash, valid: true, errors: [], warnings: [], status: 'proposed', turn: 1,
+        spec: { name: 'phone-flow', tasks: [
+          { id: 'build', harness: 'probe', model: 'first', in: 'Build on phone', depends_on: [] },
+          { id: 'lint', harness: 'probe', model: 'first', in: 'Lint', depends_on: ['build'] },
+        ] },
+        preview: [
+          { id: 'build', harness: 'probe', model: 'first', depends_on: [] },
+          { id: 'lint', harness: 'probe', model: 'first', depends_on: ['build'] },
+        ],
+      };
+      set({
+        narrow: true, chat: 'chat-phone', runId: null, flow: { name: 'canvas', tasks: [] }, pos: {}, drafts: {},
+        proposalEdits: null,
+        fleet: [{ harness: 'probe', model: 'first' }, { harness: 'alt', model: 'alt-m1' }],
+        harnesses: [
+          { id: 'probe', is_agent: true, supports_model: true, supports_resume: true },
+          { id: 'alt', is_agent: true, supports_model: true, supports_resume: true },
+          { id: 'plain', is_agent: true, supports_model: false, supports_resume: false },
+        ],
+        models: {},
+        chatSnap: { nodes: { chat: { id: 'chat', status: 'waiting', harness: 'probe', model: 'first' } } },
+        details: { 'chat-phone\0chat': { turns: [{ role: 'human', text: 'Plan' }, { role: 'agent', text: 'Here.' }], output: '', stderr: '', proposal: p } },
+      });
+      openPhoneTab('planner', true);
+    }, { hash });
+  };
+  await installPhoneProposal('phone-hash-1');
+  await plannerPage.getByRole('button', { name: 'Change harness and model for build' }).tap();
+  await plannerPage.locator('dialog[open]').waitFor();
+  await plannerPage.getByLabel('Node harness').selectOption('alt');
+  await plannerPage.getByLabel('Node model').selectOption('alt-m2');
+  await plannerPage.getByRole('button', { name: 'Done', exact: true }).tap();
+  await plannerPage.locator('dialog').waitFor({ state: 'detached' });
+  assert.ok((await plannerPage.getByRole('button', { name: 'Change harness and model for build' }).innerText()).includes('alt · alt-m2'));
+
+  await plannerPage.getByRole('button', { name: 'Change harness and model for lint' }).tap();
+  await plannerPage.locator('dialog[open]').waitFor();
+  await plannerPage.getByLabel('Node harness').selectOption('plain');
+  assert.equal(await plannerPage.getByLabel('Node model').count(), 0, 'model select hidden when harness does not support per-run model');
+  await plannerPage.getByRole('button', { name: 'Done', exact: true }).tap();
+  await plannerPage.locator('dialog').waitFor({ state: 'detached' });
+  assert.equal((await plannerPage.getByRole('button', { name: 'Change harness and model for lint' }).innerText()).trim(), 'plain');
+
+  const runReq = plannerPage.waitForRequest('**/api/runs/chat-phone/run-proposal');
+  await plannerPage.getByRole('button', { name: 'Run as new run' }).tap();
+  const runBody = (await runReq).postDataJSON();
+  assert.equal(runBody.hash, 'phone-hash-1');
+  assert.equal(runBody.flow.tasks[0].harness, 'alt');
+  assert.equal(runBody.flow.tasks[0].model, 'alt-m2');
+  assert.equal(runBody.flow.tasks[1].harness, 'plain');
+  assert.equal('model' in runBody.flow.tasks[1], false);
+  await plannerPage.waitForFunction(async () => (await import('/store.js')).S.runId === 'phone-run-edited');
+
+  await installPhoneProposal('phone-hash-2');
+  await plannerPage.getByRole('button', { name: 'Change harness and model for build' }).tap();
+  await plannerPage.locator('dialog[open] .prop-agent-fleet .prop-agent-opt', { hasText: 'alt-m1' }).tap();
+  await plannerPage.locator('dialog').waitFor({ state: 'detached' });
+  await plannerPage.getByRole('button', { name: 'Place on canvas' }).tap();
+  const phonePlaced = await plannerPage.evaluate(async () => {
+    const { S } = await import('/store.js');
+    return S.flow.tasks.map((t) => ({ id: t.id, harness: t.harness, model: t.model ?? null }));
+  });
+  assert.deepEqual(phonePlaced, [
+    { id: 'build', harness: 'alt', model: 'alt-m1' },
+    { id: 'lint', harness: 'probe', model: 'first' },
+  ]);
   // Each dependency has its own landing point on a converging node.
   await plannerPage.evaluate(async () => {
     const { html, render } = await import('/vendor/preact-htm.js');
