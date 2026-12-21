@@ -1,9 +1,9 @@
 ---
 status: active
 updated: 2026-12-21
-verified: 2026-12-20
+verified: 2026-12-21
 dreamed: 2026-12-08
-by: codex/gpt-6
+by: devin/swe-2-1-high
 ---
 ## Why
 From running agents to engineering workflows: design, execute, observe and compare AI coding workflows across local CLI agents without juggling terminals. The design grows from real tasks.
@@ -15,16 +15,12 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-08
 - [Release v0.7.6](https://github.com/metravod/zori/releases/tag/v0.7.6), four native archives and SHA256SUMS · how: gh release view v0.7.6 --repo metravod/zori · seen 2026-12-19
 - [Release v0.7.5](https://github.com/metravod/zori/releases/tag/v0.7.5), four native archives and SHA256SUMS · how: gh release view v0.7.5 --repo metravod/zori · seen 2026-12-19
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.8 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-20
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.9 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-21
 
 ## Now
-The local mobile console integration on top of v0.7.8 is ready for owner review. Runs opens a per-edge dependency graph. Nodes open in Chat with Settings and Artifacts tabs. Planner keeps drafts through history and Fleet navigation. [Mobile thread](threads/mobile-console.md)
+**Latest release: v0.7.9** on `main` (`5506139` + `c11b544`, tag `v0.7.9`): mobile console integration. Phone Runs uses a measured per-edge dependency graph; nodes expose Chat/Settings/Artifacts with review, messages and real artifacts; Planner keeps per-chat drafts and uses the selected model. Main CI (`50728935722`), Release (`50734802020`, four native targets + publish + `SHA256SUMS`) and tap update (`50736463440`) are green; linux x86_64 checksum matches, the extracted binary reports `zori 0.7.9`, and echo smoke passed 5/5. Physical iOS/Android/PWA behavior and the pre-existing long-path desktop topbar overflow remain open. [Mobile thread](threads/mobile-console.md)
 
-**Verified:** debug build, web units, Chromium phone dialogue, transcript and real-server Settings tests. Browser acceptance covered 320, 375 and 430 px phone widths and the 1440 px desktop. [Mobile thread](threads/mobile-console.md)
-
-**Not verified:** physical iOS Safari, Android Chrome and installed PWA input, safe-area and selection behavior.
-
-**Latest release: v0.7.8** shipped the shared node/Planner dialogue, phone composers, keyboard handling and retryable lazy detail loading. **v0.7.7** shipped activity journals, run-owned execution directories, retention GC and the mobile input focus fix. Release checks and artifact details are in the [log](log.md), [dialogue](threads/mobile-dialogue-redesign.md), [artifact](threads/artifact-offload.md), [execution](threads/execution-env-capture.md) and [retention](threads/retention-gc.md) threads.
+**Previous release: v0.7.8** shipped the shared node/Planner dialogue, phone composers, keyboard handling and retryable lazy detail loading. **v0.7.7** shipped activity journals, run-owned execution directories, retention GC and the mobile input focus fix. Release checks and artifact details are in the [log](log.md), [dialogue](threads/mobile-dialogue-redesign.md), [artifact](threads/artifact-offload.md), [execution](threads/execution-env-capture.md) and [retention](threads/retention-gc.md) threads.
 
 **Recent releases** (details in [log.md](log.md)):
 - **v0.7.6** (`c9e942a` + `86b20da`/`38a3025`): v0.7.5 run-history ordering fix — no-op shutdowns and empty/error HTTP requests no longer mint false activity; trusted `activity_at` plus inferred legacy evidence drives run ordering. [Thread](threads/history-ordering-regression.md)
