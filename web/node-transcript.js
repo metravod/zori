@@ -79,11 +79,10 @@ export function attemptNote(n, flow) {
   return { text: `${k} attempts`, title: `${k} attempts so far, session resumes included · watchdog retry budget ${retry}` };
 }
 
-// Which turns render, and how. `rows` follows `n.turns` one to one, so a
-// turn's number is its index in the transcript. The node's brief opens the
+// Which turns render, and how. Recorded turns keep their transcript numbers. The node's brief opens the
 // transcript as the first "you" block unless `planner` is set (a chat node
 // records its request as a real turn).
-export function transcriptView(n, { planner = false } = {}) {
+export function transcriptView(n, { planner = false, compact = false } = {}) {
   const turns = n.turns || [];
   const lastAgent = turns.map((t) => t.role).lastIndexOf('agent');
   const brief = !planner && n.task?.in?.trim() ? { kind: 'brief', role: 'human', k: null, num: null, ts: null, tag: 'brief', md: false,
@@ -96,6 +95,13 @@ export function transcriptView(n, { planner = false } = {}) {
     const report = i === lastAgent && n.status === 'done';
     return { ...base, kind: report ? 'report' : 'turn', tag: null, md: true, fold: !report && base.text.length > FOLD_CHARS };
   });
+  if (compact && !planner) {
+    if (brief && rows[0]?.role === 'human' && rows[0].text === brief.text) rows.shift();
+    const lastReply = turns[lastAgent]?.text;
+    if (n.output && (lastAgent < 0 || (n.status === 'done' && n.output.trim() !== lastReply?.trim()))) {
+      rows.push({ k: 'output', role: 'agent', text: n.output, md: true, fold: false });
+    }
+  }
   return { brief, rows };
 }
 
@@ -214,7 +220,7 @@ function TurnActionSheet({ actions, onClose, returnFocus }) {
   </div>`;
 }
 
-export function TurnBlock({ row, n, compact = false }) {
+export function TurnBlock({ row, n, compact = false, onEditTask }) {
   const [open, setOpen] = useState(!row.fold);
   const [sheet, setSheet] = useState(false);
   const body = useRef();
@@ -237,6 +243,7 @@ export function TurnBlock({ row, n, compact = false }) {
   };
   const closeSheet = () => { setSheet(false); };
   const actions = [
+    onEditTask ? { label: 'Edit task', run: onEditTask } : null,
     { label: 'Copy text as shown', run: () => copy(shownText()) },
     row.md ? { label: 'Copy markdown source', run: () => copy(row.text, 'Markdown copied') } : null,
     row.num ? { label: `Copy reference ${ref}`, run: () => copy(ref, `${ref} copied`) } : null,
@@ -344,16 +351,18 @@ export function AskCard({ n, q }) {
 
 // `failActions` are rendered inside the failure card (the rerun menu); the
 // analysis chat passes none. `compact` (the phone screen) shortens the stamps.
-export function Transcript({ n, planner = false, failActions = null, compact = false }) {
-  if (n.draft) return html`<div class="empty">Not run yet — write the brief, then ▶ Run.</div>`;
-  const { brief, rows } = transcriptView(n, { planner });
-  const lead = brief && html`<${TurnBlock} key="brief" row=${brief} n=${n} compact=${compact} />`;
+export function Transcript({ n, planner = false, failActions = null, compact = false, onEditTask }) {
+  if (n.draft && !compact) return html`<div class="empty">Not run yet — write the brief, then ▶ Run.</div>`;
+  const { brief, rows } = transcriptView(n, { planner, compact });
+  const lead = brief ? html`<${TurnBlock} key="brief" row=${brief} n=${n} compact=${compact} onEditTask=${onEditTask} />`
+    : onEditTask && html`<button class="btn" onClick=${onEditTask}>Add task</button>`;
+  if (n.draft) return lead;
   const live = n.status === 'running'
     && html`<div class="live-line"><span class="live-text"><i class="spin" /> ${n.progress?.activity || 'working…'}</span><span class="live-flag">live</span></div>`;
   if (!rows.length && n.status !== 'failed') return html`${lead}${live || html`<div class="empty">${activityOf(n)}</div>`}`;
   return html`${lead}
     ${rows.map((row) => row.kind === 'system' ? html`<${SystemLine} key=${row.k} row=${row} compact=${compact} />`
-      : row.kind === 'report' ? html`<${Report} key=${row.k} final text=${row.text} meta=${`#${row.num} · ${stamp(row.ts, compact)}`} />`
+      : row.kind === 'report' && (!compact || planner) ? html`<${Report} key=${row.k} final text=${row.text} meta=${`#${row.num} · ${stamp(row.ts, compact)}`} />`
       : html`<${TurnBlock} key=${row.k} row=${row} n=${n} compact=${compact} />`)}
     ${n.status === 'failed' && html`<${FailureCard} key="fail" n=${n}>${failActions}<//>`}
     ${live}`;

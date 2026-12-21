@@ -1,9 +1,9 @@
 ---
 status: active
-updated: 2026-12-20
+updated: 2026-12-21
 verified: 2026-12-20
 dreamed: 2026-12-08
-by: devin/swe-2-1-high
+by: codex/gpt-6
 ---
 ## Why
 From running agents to engineering workflows: design, execute, observe and compare AI coding workflows across local CLI agents without juggling terminals. The design grows from real tasks.
@@ -18,9 +18,13 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.7.8 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-20
 
 ## Now
-**Latest release: v0.7.8** on `main` (`d9702b7`, bump/tag `v0.7.8`): the compare-recommended hybrid mobile dialogue redesign. Node transcripts and planner chat now share one rail-gutter turn primitive — role glyph/name, turn number, timestamp, planner model tag, markdown agent/planner bodies, plaintext operator prompts, long-turn folding, copy-as-shown/copy-markdown/copy-reference actions, follow-tail new-output pill — and the legacy planner bubble presentation is retired entirely. Phone adds right-aligned width-limited operator anchors, capsule composers with 16px inputs, pinned wrapping ASK options with centered 44px chips, keyboard-trapped bottom sheets with explicit focus restoration, coarse-pointer true-44px targets, wide-table scroll containment, safe-area padding, and pinch-scale-aware `visualViewport` keyboard compression that hides bottom navigation and leaves no empty metrics strip. Lazy detail failures became retryable inline errors with owner-generation guards on both completion paths; proposal-only planner turns omit the misleading `no reply` body. Gates green pre-release: fmt, clippy, `cargo test --locked` (584 lib + 1 ignored, 8/9 ACP, 22/22 CLI), 14/14 web suites, both Chromium dialogue e2e suites, rendered probes at desktop/390/320. Main CI (`50654524000`), Release (`50654526980`, 4 native targets + publish + `SHA256SUMS`) and tap update (`50655739787`, `Formula/zori.rb` URLs/digests match `SHA256SUMS`) are green; linux x86_64 archive checksum verified, extracted binary reports `zori 0.7.8`, echo smoke passed 5/5. Accepted gap: no physical iOS Safari/Android Chrome pass — real safe-area, IME/keyboard, text-selection and tap-highlight verification stay open. [Dialogue thread](threads/mobile-dialogue-redesign.md) · [mobile thread](threads/mobile-console.md)
+The local mobile console integration on top of v0.7.8 is ready for owner review. Runs opens a per-edge dependency graph. Nodes open in Chat with Settings and Artifacts tabs. Planner keeps drafts through history and Fleet navigation. [Mobile thread](threads/mobile-console.md)
 
-**Previous release: v0.7.7** on `main` (`92aa720` + `7327894`, tag `v0.7.7`): P1 resource remediation + mobile input auto-zoom fix. Heavy node activity (turns, thoughts, tool calls, output, stderr) is offloaded to schema-2 append-only per-node `activity.jsonl` journals with sidecar byte indexes, incremental trust cursors, bounded `state.json`/compact SSE, fallible legacy mutations, and strict live/offline hydration (`GET /api/runs/:id`, `/events`, `zori runs show`/`output`). Harness executions use run-owned `zori-owned/tmp` + task-shared `zori-owned/build/cargo-target` with schema-1 inventory, Windows `TEMP`/`TMP`, and exact-component generated-directory capture exclusions audited in `diffstat.json`. New offline, dry-run-first `zori gc` safely reclaims old terminal run dirs, validated worktrees, exact `zori/<run-id>/<task>` branches, and inventoried caches under shared per-run kernel locks. Mobile console text inputs/textareas/selects compute at `16px` under `(pointer: coarse)` / `(max-width: 768px)` while keeping pinch zoom enabled. [Artifact thread](threads/artifact-offload.md) · [env/capture thread](threads/execution-env-capture.md) · [retention gc thread](threads/retention-gc.md) · [mobile thread](threads/mobile-console.md)
+**Verified:** debug build, web units, Chromium phone dialogue, transcript and real-server Settings tests. Browser acceptance covered 320, 375 and 430 px phone widths and the 1440 px desktop. [Mobile thread](threads/mobile-console.md)
+
+**Not verified:** physical iOS Safari, Android Chrome and installed PWA input, safe-area and selection behavior.
+
+**Latest release: v0.7.8** shipped the shared node/Planner dialogue, phone composers, keyboard handling and retryable lazy detail loading. **v0.7.7** shipped activity journals, run-owned execution directories, retention GC and the mobile input focus fix. Release checks and artifact details are in the [log](log.md), [dialogue](threads/mobile-dialogue-redesign.md), [artifact](threads/artifact-offload.md), [execution](threads/execution-env-capture.md) and [retention](threads/retention-gc.md) threads.
 
 **Recent releases** (details in [log.md](log.md)):
 - **v0.7.6** (`c9e942a` + `86b20da`/`38a3025`): v0.7.5 run-history ordering fix — no-op shutdowns and empty/error HTTP requests no longer mint false activity; trusted `activity_at` plus inferred legacy evidence drives run ordering. [Thread](threads/history-ordering-regression.md)
@@ -38,6 +42,6 @@ CI gates every push/PR (`cargo fmt --check`, `clippy -D warnings`, Rust + web su
 - Refresh `docs/img/console.png` (and add a Derby/Compare screenshot + GitHub social preview) before publishing social posts.
 - Extend permission-mode switching (D15) to a personal/global default and flow-aware `/api/harnesses`. [Thread](threads/agent-mode-toggle.md)
 - Smoke-test `pi` and `qwen` live with configured providers. [Thread](threads/harness-verification.md)
-- Review/integrate the hybrid mobile dialogue redesign candidate, then run the real-device phone pass over Tailscale. [Dialogue thread](threads/mobile-dialogue-redesign.md) · [mobile thread](threads/mobile-console.md)
+- Run the mobile console on physical iOS and Android devices, including installed PWA mode and real keyboard/safe-area behavior. [Dialogue thread](threads/mobile-dialogue-redesign.md) · [mobile thread](threads/mobile-console.md)
 - Canvas composition (nodes from runner/dir/skills → huskies) and remaining engine follow-ups (F4 history comments, `approve: true`, Coddy stage-2 turn streaming). [Canvas](threads/canvas-composition.md) · [Follow-ups](threads/one-engine-followups.md) · [Coddy stage 2](threads/coddy-live-activity.md)
 - Repeat the exact Devin/Codex Derby comparison once provider quota resets, and confirm D3/D6 amendments with the operator. [Derby](threads/derby.md) · [Decisions](decisions.md)

@@ -108,6 +108,17 @@ eq('single attempt hides the note', attemptNote({ attempts: [{}] }, {}), null);
   const pv = transcriptView({ status: 'done', task: { in: 'x' }, turns: [{ role: 'agent', text: 'p' }] }, { planner: true });
   eq('planner chats relabel agent turns and skip the brief', [pv.brief, pv.rows[0].role], [null, 'planner']);
 
+  const completed = { status: 'done', task: { in: 'Brief' }, output: 'Final result',
+    turns: [{ role: 'human', text: 'Brief' }, { role: 'agent', text: 'Progress' }] };
+  const phone = transcriptView(completed, { compact: true });
+  eq('phone keeps the distinct final output and the original turn reference',
+    phone.rows.map(r => [r.text, r.num]), [['Progress', '02'], ['Final result', undefined]]);
+  eq('matching final turn appears once', transcriptView({ ...completed, output: 'Progress\n' },
+    { compact: true }).rows.map(r => r.text), ['Progress']);
+  eq('desktop keeps the recorded turns', transcriptView(completed).rows.map(r => r.text), ['Brief', 'Progress']);
+  eq('streaming does not append an earlier output', transcriptView({ ...completed, status: 'running' },
+    { compact: true }).rows.map(r => r.text), ['Progress']);
+
   const nb = transcriptView({ status: 'running', task: { in: '  ' }, turns: [] });
   eq('a blank brief is not a turn', nb.brief, null);
 }

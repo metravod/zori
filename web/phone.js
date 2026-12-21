@@ -1,11 +1,10 @@
 // Narrow-viewport console shell: top bar, bottom tabs, inbox and per-tab
 // navigation stacks. Pure navigation/derivation helpers stay exported for the
 // Node unit suite; browser history wiring is inert outside a browser.
-import { html, useEffect, useState } from './vendor/preact-htm.js';
+import { html, useEffect, useState, useLayoutEffect, useRef } from './vendor/preact-htm.js';
 import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus, approveAction, rejectAction,
   useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, hasPlannerNode, setOrchestration, stopRun, saveSettings, editFleet, logout } from './store.js';
-import { Runs, Pipelines, Fleet, Planner, NodePanel, RerunMenu, Reply } from './panels.js';
-import { Card } from './canvas.js';
+import { Pipelines, Fleet, PlannerPanel, usePlannerComposer, NodePanel, RerunMenu, Reply } from './panels.js';
 import { isBatchAction, batchActionView } from './store.js';
 import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
@@ -88,7 +87,7 @@ export function phoneHostStatus(s) {
 export function runMeta(s, now = nowSecs()) {
   const ns = nodes(s).filter((n) => !n.draft), done = ns.filter((n) => n.status === 'done').length;
   const t0 = s.snap?.created_at, live = s.snap?.status === 'running';
-  const elapsed = t0 ? (live ? Math.floor(now / 1000) : s.snap.updated_at) - t0 : 0;
+  const elapsed = t0 ? (live ? now : s.snap.updated_at) - t0 : 0;
   return { ns, done, total: ns.length, elapsed: Math.max(0, elapsed), live: ns.some((n) => liveNode(n.status)) };
 }
 export const runStatus = (s) => (s.runId ? ({ completed: 'done', created: 'pending' }[s.snap?.status] || s.snap?.status || 'pending') : 'draft');
@@ -251,7 +250,7 @@ function usePhoneKeyboard() {
     const root = document.documentElement;
     const update = () => {
       const el = document.activeElement;
-      const composer = el?.closest?.('.np-steer, .planner-compose, .pib-reply, .analysis-chat');
+      const composer = el?.closest?.('.np-steer, .zb-scroll, .planner-compose, .pib-reply, .analysis-chat');
       const compressed = !!vv && keyboardCompressed(window.innerHeight, vv.height, vv.scale);
       const open = !!composer && (vv ? compressed : true);
       if (open && vv) {
@@ -308,7 +307,7 @@ function PhoneTabs({ s, nav, count }) {
 }
 function BackCrumb({ s, nav }) {
   const label = crumbLabel(nav.stacks[nav.tab], nav.tab, runName(s));
-  return html`<button class="phone-back" onClick=${phoneBack}><${Icon} n="chevL" s=${15} /> ${label}</button>`;
+  return html`<button class="phone-back phone-top" onClick=${phoneBack}><${Icon} n="chevL" s=${15} /> ${label}</button>`;
 }
 
 // ── inbox cards ────────────────────────────────────────────────────────────
@@ -398,13 +397,121 @@ export function PhoneInbox({ s }) {
 }
 
 // ── run: vertical level DAG ────────────────────────────────────────────────
-function Bus({ g }) {
-  return html`<div class="pf-bus" aria-hidden="true">
-    ${g.stems.map((x) => html`<i class="pf-stem" style=${{ left: `${x}%` }} />`)}
-    <i class="pf-bar" style=${{ left: `${g.bar[0]}%`, width: `${g.bar[1] - g.bar[0]}%` }} />
-    ${g.drops.map((x) => html`<i class="pf-drop" style=${{ left: `${x}%` }} />`)}
+// Keep the search and the last viewport when returning from a node.
+function useRunScroll(memory, key) {
+  const ref = useRef();
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const point = memory[key];
+    if (point) el.scrollTo(point.left, point.top);
+    const save = () => { memory[key] = { left: el.scrollLeft, top: el.scrollTop }; };
+    el.addEventListener('scroll', save);
+    return () => el.removeEventListener('scroll', save);
+  }, [memory, key]);
+  return ref;
+}
+
+function PhoneRuns({ s, memory }) {
+  const [q, search] = useState(memory.q || '');
+  const [filter, choose] = useState(memory.filter || 'all');
+  const scroll = useRunScroll(memory, 'index');
+  const runs = s.runs.filter(r => !r.chat_title);
+  const showDraft = !s.runId && !!s.flow?.tasks?.length && filter === 'all' && !q;
+  const items = runs.filter(r => (filter === 'all' || r.status === filter) &&
+    [r.flow_name,r.run_id].join(' ').toLowerCase().includes(q.trim().toLowerCase()));
+  const relative = (ts) => {
+    const d = Math.max(0, nowSecs() - ts);
+    return !ts ? '' : d < 60 ? 'now' : d < 3600 ? Math.floor(d / 60) + 'm ago'
+      : d < 86400 ? Math.floor(d / 3600) + 'h ago' : Math.floor(d / 86400) + 'd ago';
+  };
+  return html`<section class="zr-index" ref=${scroll}>
+    <div class="zr-title"><h1><i class="z-sun" />Runs</h1>
+      <button class="ib" aria-label="New canvas" onClick=${openPhoneDraft}><${Icon} n="plus" s=${23} /></button>
+    </div>
+    <label class="zr-search"><${Icon} n="search" s=${20} /><input type="search" placeholder="Search pipelines" aria-label="Search pipelines" value=${q} onInput=${e => { memory.q = e.target.value; search(memory.q); }} /></label>
+    <div class="zr-filters">${['all','running','completed','failed'].map(k =>
+      html`<button key=${k} aria-pressed=${filter === k} onClick=${() => { memory.filter = k; choose(k); }}>${k}</button>`)}</div>
+    <div class="zr-list">
+      ${showDraft && html`<button class="zr-row" onClick=${showPhoneGraph}>
+        <span class="zr-icon"><${Icon} n="compose" s=${21} /></span><span><b>${runName(s)}</b><small>Draft · ${s.flow.tasks.length} nodes</small></span>
+      </button>`}
+      ${items.map(r => html`<button class="zr-row" key=${r.run_id} onClick=${() => openPhoneRun(r.run_id)}>
+        <span class=${'zr-icon zr-' + r.status}><${Icon} n="workflow" s=${23} /></span>
+        <span class="zr-info"><b>${r.flow_name || r.run_id}</b>
+          <small><span class=${'zr-state zr-' + r.status}>${r.status}</span> · ${r.nodes} ${r.nodes === 1 ? 'node' : 'nodes'}</small></span>
+        <small>${relative(r.activity_at ?? r.updated_at)}</small><${Icon} n="chevR" s=${16} />
+      </button>`)}
+      ${!showDraft && !items.length && html`<p class="empty">${runs.length ? 'No matching pipelines' : 'No runs yet'}</p>`}
+    </div>
+  </section>`;
+}
+
+// Draw each edge from its own source. Route long edges beside intervening rows.
+function PhoneGraph({ ns, rows, list }) {
+  const root = useRef();
+  const [lines, setLines] = useState([]);
+  const signature = JSON.stringify(rows.map(row => row.map(n => [n.id, n.depends_on])));
+  useLayoutEffect(() => {
+    if (list || !root.current) return;
+    const el = root.current;
+    const measure = () => {
+      const rect = el.getBoundingClientRect(), map = new Map(), paths = [];
+      el.querySelectorAll('[data-znode]').forEach(b => {
+        const r = b.getBoundingClientRect();
+        map.set(b.dataset.znode, { x: r.left - rect.left + r.width/2, width: r.width, top: r.top - rect.top, bottom: r.bottom - rect.top, rank: Number(b.dataset.rank) });
+      });
+      for (const n of ns) {
+        const end = map.get(n.id);
+        if (!end) continue;
+        const parents = (n.depends_on || []).map(id => map.get(id))
+          .filter(start => start && start.rank < end.rank).sort((a, b) => a.x - b.x);
+        const spacing = Math.min(10, end.width / (parents.length + 1));
+        parents.forEach((start, index) => {
+          const a = start.bottom, b = end.top, x = start.x;
+          const y = end.x + (index - (parents.length - 1) / 2) * spacing;
+          const mid = (a + b) / 2;
+          let d;
+          if (end.rank === start.rank + 1) {
+            d = `M${x} ${a} C${x} ${mid+8},${y} ${mid-8},${y} ${b}`;
+          } else {
+            // Use the nearer outer gutter to avoid crossing the entire graph.
+            const left = x + y <= rect.width;
+            const gutter = left ? 6 : rect.width - 6;
+            const bend = left ? 8 : -8;
+            d = `M${x} ${a} v8 Q${x} ${a+14},${x-bend} ${a+14} H${gutter+bend} Q${gutter} ${a+14},${gutter} ${a+24} V${b-24} Q${gutter} ${b-14},${gutter+bend} ${b-14} H${y-bend} Q${y} ${b-14},${y} ${b-7} V${b}`;
+          }
+          paths.push({ d, x: y, y: b });
+        });
+      }
+      setLines(paths);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    el.querySelectorAll('[data-znode]').forEach(b => observer.observe(b));
+    return () => observer.disconnect();
+  }, [signature, list]);
+  const cols = Math.max(1, ...rows.map(r => r.length));
+  return html`<div ref=${root} class=${'zr-graph' + (list ? ' list-view' : '')}
+      style=${!list && cols > 2 ? { minWidth: (cols * 158 + 25) + 'px' } : null}>
+    ${!list && html`<svg class="zr-wires" aria-hidden="true">${lines.map(p => html`<g><path d=${p.d} /><circle cx=${p.x} cy=${p.y-3} r="2.5" /></g>`)}</svg>`}
+    ${rows.map((row, i) => html`<div class="zr-rank">
+      ${row.map(n => html`<button key=${n.id} data-znode=${n.id} data-rank=${i}
+        class=${'zr-node zr-' + n.status} onClick=${() => openPhoneNode(n.id)}>
+        <span class="zr-topline">
+          <span class=${'zr-harness hz-' + n.harness}><${Icon} n=${n.harness === 'agy' ? 'planner' : n.harness === 'coddy' ? 'logs' : 'node'} s=${16} />${n.harness || 'agent'}</span>
+          <span class="zr-check" aria-label=${n.status}><${Icon} n=${({done:'check', running:'ring', failed:'x', waiting:'clock'})[n.status] || 'clock'} s=${15} w=${2.3} /></span>
+        </span>
+        <b>${n.id}</b>
+        <span class="zr-foot"><span>${n.status}</span>${!!n.started_at && html` · ${dur(runSecs(n))}`}</span>
+        ${list && n.depends_on?.length > 0 && html`<small>Inputs · ${n.depends_on.join(', ')}</small>`}
+      </button>`)}
+    </div>`)}
+    ${!ns.length && html`<div class="empty big">${S.runId && !S.snap ? 'Loading pipeline…' : 'No nodes yet. Open Launch or ask the Planner.'}</div>`}
   </div>`;
 }
+
+
 function RunSheet({ s, onClose, onFolder }) {
   const stale = nodes(s).filter((n) => n.status === 'stale').length, dr = draftCount();
   const act = (f) => () => { onClose(); f(); };
@@ -431,10 +538,11 @@ function PhoneOrchBar({ s }) {
     ${needsOrch && html`<div class="phone-orch-hint">Planner needs Assisted or Autonomous for <code>zori spawn</code>.</div>`}
   </div>`;
 }
-function PhoneRun({ s, parts }) {
+function PhoneRun({ s, parts, memory }) {
   const [sheet, setSheet] = useState(false), [folder, setFolder] = useState(false);
   const ns = nodes(s), rows = flowRows(ns), dr = draftCount(), m = runMeta(s), rst = runStatus(s);
-  const cols = Math.max(0, ...rows.map((r) => r.length));
+  const [list, setList] = useState(!!memory.list);
+  const scroll = useRunScroll(memory, list ? 'rows' : 'graph');
   const { Title, FolderPicker } = parts || {};
   return html`<section class="phone-run">
     <div class="phone-run-head">
@@ -445,27 +553,24 @@ function PhoneRun({ s, parts }) {
           ${s.runId && html`<span>· ${clock(m.elapsed)} · ${m.done}/${m.total}</span>`}
           ${!s.runId && html`<span>· ${ns.length} nodes</span>`}</div>
         ${s.runId && m.live && html`<button class="btn stop" onClick=${() => stopRun()}>Stop run</button>`}
+        <button class="ib zr-toggle" aria-label=${list ? 'Show graph' : 'Show list'} onClick=${() => { memory.list = !list; setList(!list); }}><${Icon} n=${list ? 'workflow' : 'list'} s=${21} /></button>
         <button class="ib pr-more" aria-label="More run actions" onClick=${() => setSheet(true)}>···</button>
       </div>
       ${!s.runId && html`<${PhoneOrchBar} s=${s} />`}
       ${dr > 0 && html`<button class="btn go run-flow" onClick=${() => runDrafts()}><${Icon} n="play" s=${13} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     </div>
-    <div class="pf-scroll">
-      <div class="pf-dag" style=${cols > 3 ? { minWidth: `${cols * 128}px` } : null}>
-        ${rows.map((r, li) => html`
-          ${li > 0 && (() => { const g = busGeometry(rows[li - 1], r, ns); return g ? html`<${Bus} g=${g} />` : html`<div class="pf-gap" />`; })()}
-          <div class=${'pf-row' + (r.length === 1 ? ' one' : '')}>${r.map((n) => html`<div class="pf-slot" key=${n.id}>
-            <${Card} n=${n} flow sel=${s.sel[0] === n.id} spark=${s.spark?.[n.id]} onTap=${() => openPhoneNode(n.id)} /></div>`)}</div>`)}
-        ${!ns.length && html`<div class="empty big">No nodes yet.<br /><span class="dim">Open Launch or ask the Planner.</span></div>`}
-      </div>
-    </div>
+    <div class="pf-scroll" ref=${scroll} key=${list ? 'list' : 'graph'}><${PhoneGraph} ns=${ns} rows=${rows} list=${list} /></div>
     ${sheet && html`<${RunSheet} s=${s} onClose=${() => setSheet(false)} onFolder=${() => setFolder(true)} />`}
     ${folder && FolderPicker && html`<${FolderPicker} cwd=${s.settings?.default_cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setFolder(false)} />`}
   </section>`;
 }
 function PhoneScreen({ s, nav, parts }) {
+  const plannerComposer = usePlannerComposer();
+  const indexView = useRef({});
+  const runView = useRef({});
+  if (runView.current.id !== s.runId) runView.current = { id: s.runId };
   const top = phoneTop(nav);
-  if (top?.v === 'run') return html`<${PhoneRun} s=${s} parts=${parts} />`;
+  if (top?.v === 'run') return html`<${PhoneRun} key=${s.runId} s=${s} parts=${parts} memory=${runView.current} />`;
   const open = (node) => { openAnalysis(node); pushPhone({ v: 'analysis', node }); };
   const openDerbyView = (node) => { openDerby(node); pushPhone({ v: 'derby', node }); };
   if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone onOpenAnalysis=${open} onOpenDerby=${openDerbyView} /></div>`;
@@ -478,9 +583,9 @@ function PhoneScreen({ s, nav, parts }) {
     return s.derby?.node === top.node && html`<${Derby} key=${top.node} s=${s} phone />`;
   }
   if (nav.tab === 'inbox') return html`<${PhoneInbox} s=${s} />`;
-  if (nav.tab === 'runs') return html`<div class="phone-panel"><${Runs} s=${s} onOpenRun=${openPhoneRun} onNewCanvas=${openPhoneDraft} /></div>`;
+  if (nav.tab === 'runs') return html`<${PhoneRuns} s=${s} memory=${indexView.current} />`;
   if (nav.tab === 'launch') return html`<div class="phone-panel"><${Pipelines} s=${s} onOpenPipeline=${openPhonePipeline} /></div>`;
-  if (nav.tab === 'planner') return html`<div class="phone-panel"><${Planner} s=${s} onPlaceProposal=${(p) => { applyProposal(p); showPhoneGraph(); }}
+  if (nav.tab === 'planner') return html`<div class="phone-panel"><${PlannerPanel} s=${s} composer=${plannerComposer} phoneInfo=${html`<${PhoneTop} s=${s} count=${attention().length} />`} onPlaceProposal=${(p) => { applyProposal(p); showPhoneGraph(); }}
     onOpenRun=${openPhoneRun} onEditFleet=${() => { openPhoneTab('fleet'); editFleet(); }} /></div>`;
   return html`<div class="phone-panel"><${Fleet} s=${s} /></div>`;
 }
@@ -503,7 +608,7 @@ export function Phone({ s, parts }) {
     }
   });
   return html`<div class=${'phone' + (kbOpen ? ' kb-open' : '')}>
-    <${PhoneTop} s=${s} count=${count} />
+    ${!top && !['planner','runs'].includes(nav.tab) && html`<${PhoneTop} s=${s} count=${count} />`}
     <div class="phone-body">
       ${top && html`<${BackCrumb} s=${s} nav=${nav} />`}
       <div class="phone-content"><${PhoneScreen} s=${s} nav=${nav} parts=${parts} /></div>

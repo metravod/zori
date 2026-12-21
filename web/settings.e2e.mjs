@@ -13,7 +13,7 @@ const { chromium } = await import(process.env.ZORI_PLAYWRIGHT_MODULE || 'playwri
 const root = await realpath(await mkdtemp(join(tmpdir(), 'zori-cwd-review-')));
 const A = join(root, 'A'), B = join(root, 'B'), home = join(root, 'home');
 await Promise.all([A, B, join(home, '.zori')].map(p => mkdir(p, { recursive: true })));
-const proposalText = ['plan', '```zori-flow', 'name: proposal', 'tasks:', '  - id: own', '    harness: probe', `    cwd: ${A}`, '    in: own', '  - id: fallback', '    harness: probe', '    in: fallback', '```'].join('\n');
+const proposalText = ['plan', '```zori-flow', 'name: proposal', 'tasks:', '  - id: own', '    harness: probe', '    workspace: flow', `    cwd: ${A}`, '    in: own', '  - id: fallback', '    harness: probe', '    in: fallback', '```'].join('\n');
 await writeFile(join(root, 'probe.py'), `import os,sys\nprint('CWD='+os.getcwd(), flush=True)\nif 'PROPOSE_CWD' in ' '.join(sys.argv):\n print(${JSON.stringify(proposalText)})\n`);
 await writeFile(join(home, '.zori/harnesses.yml'), `probe:\n  command: [/usr/bin/python3, ${join(root, 'probe.py')}]\n  transcript_chat: true\n  model_flag: --model\n  models_cmd: [/bin/echo, test]\n`);
 const sock = net.createServer(); sock.listen(0, '127.0.0.1'); await once(sock, 'listening');
@@ -22,7 +22,7 @@ const url = `http://127.0.0.1:${port}`;
 let server, browser;
 const delay = ms => new Promise(r => setTimeout(r, ms));
 async function start() {
-  server = spawn(resolve('target/debug/zori'), ['ui', '--bind', `127.0.0.1:${port}`, '--runs-root', join(root, 'runs'), '--flows-root', join(root, 'flows')], {
+  server = spawn(resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug/zori'), ['ui', '--bind', `127.0.0.1:${port}`, '--runs-root', join(root, 'runs'), '--flows-root', join(root, 'flows')], {
     cwd: root, env: { ...process.env, HOME: home, ZORI_WEB_DIR: resolve('web') }, stdio: ['ignore', 'pipe', 'pipe'] });
   server.stderr.on('data', d => process.stderr.write(d));
   for (let i = 0; i < 100; i++) { try { if ((await fetch(url + '/api/settings')).ok) return; } catch {} await delay(50); }
@@ -99,7 +99,7 @@ try {
   await planner.click();
   await page.locator('.fl').filter({ hasText: 'probe' }).first().click();
   await page.getByPlaceholder('What should this agent do?').fill('first');
-  const cwdInput = () => page.getByPlaceholder('workspace rule (task directory or flow)');
+  const cwdInput = () => page.getByRole('textbox', { name: 'Working directory', exact: true });
   assert.equal(await cwdInput().inputValue(), A);
   await folder.click(); await picker.locator('input').fill(B); await picker.getByRole('button', { name: 'Save', exact: true }).click();
   await picker.waitFor({ state: 'detached' });
@@ -123,30 +123,31 @@ try {
     assert.ok(disk.flow, JSON.stringify(disk));
     await writeFile(join(root, id + '-saved.yml'), await readFile(snap.flow_path));
     for (const [node, cwd] of Object.entries(expected)) {
-      const output = snap.nodes[node].output;
-      assert.ok(output.includes('CWD=' + cwd), `${node}: ${output} vs ${cwd}`);
       // Cross-check attempt metadata as well as the server's persisted flow.
       const { readdir } = await import('node:fs/promises');
       const safe = node.replace(/[^a-zA-Z0-9_]/g, c => '-' + c.charCodeAt(0).toString(16));
       const attempts = join(root, 'runs', id, 'tasks', safe);
       const dirs = (await readdir(attempts)).filter(d => /^(r|t)[0-9]+(-[0-9]+)?$/.test(d)).sort((a,b)=>a.localeCompare(b, undefined, {numeric:true}));
       const meta = JSON.parse(await readFile(join(attempts, dirs.at(-1), 'meta.json')));
-      assert.equal(meta.cwd, cwd);
       const task = flow.tasks.find(t => t.id === node), diskTask = disk.flow.tasks.find(t => t.id === node);
       // The rerun persistence gate covers the run-owned flow file, so the
       // saved spec must always match the effective one.
       assert.equal(diskTask.cwd, task.cwd);
       assert.equal(diskTask.workspace, task.workspace);
-      if (task.cwd) assert.equal(task.cwd, cwd);
-      else if (task.workspace === 'flow') assert.equal(flow.cwd, cwd);
-      evidence.push({ run: id, node, taskCwd: task.cwd ?? null, diskTaskCwd: diskTask.cwd ?? null, flowCwd: flow.cwd ?? null, workspace: task.workspace ?? 'task', actualCwd: cwd });
+      assert.equal(task.cwd ?? (task.workspace === 'flow' ? flow.cwd : null), cwd);
+      // A/B are outside Git. Automatic workspace runs in scratch even with a
+      // configured project cwd, while an in-place task runs in that directory.
+      const actualCwd = task.workspace === 'flow' ? cwd : join(attempts, 'work');
+      assert.equal(meta.cwd, actualCwd);
+      assert.ok(snap.nodes[node].output.includes('CWD=' + actualCwd), node);
+      evidence.push({ run: id, node, taskCwd: task.cwd ?? null, diskTaskCwd: diskTask.cwd ?? null, flowCwd: flow.cwd ?? null, workspace: task.workspace ?? 'automatic', actualCwd });
     }
   }
   await check(run, Object.fromEntries(before.map(t => [t.id, t.cwd])));
   await page.getByTitle('Planner (supermodel)').click();
   await page.locator('.steer textarea').fill('PROPOSE_CWD');
   await page.getByRole('button', { name: 'Send', exact: false }).click();
-  await until(async () => { const m = await import('/web/store.js'); return m.S.chatSnap?.nodes.chat.proposal?.valid; });
+  await until(async () => { const m = await import('/web/store.js'); return m.plannerNode()?.proposal?.valid; });
   const chat = await store('return m.S.chat;'); await check(chat, { chat: B });
   await page.getByRole('button', { name: 'Place on canvas', exact: true }).click();
   const drafts = await store('return m.S.drafts;'); assert.equal(drafts.own.cwd, A); assert.equal(drafts.fallback.cwd, B);
@@ -175,7 +176,7 @@ try {
   await store('await m.openRun(m.S.runId);');
   assert.equal(await store("return m.S.flow.tasks.find(t=>t.id==='own').cwd;"), A);
   // Direct proposal launch must resolve its new tasks just like placement.
-  await store('await m.runProposal(m.S.chatSnap.nodes.chat.proposal);');
+  await store('await m.runProposal(m.plannerNode().proposal);');
   await until(async old => { const m = await import('/web/store.js'); return m.S.runId !== old && m.S.snap?.status === 'completed'; }, run);
   await check(await store('return m.S.runId;'), { own: A, fallback: B });
   // Legacy graph merge: real store + real runner; only fixture injection skips UI.
@@ -185,10 +186,10 @@ try {
     await m.runDrafts();`, { A, B });
   await until(async () => { const m = await import('/web/store.js'); return m.S.flow.name === 'legacy' && m.S.snap?.status === 'completed'; });
   const legacy = await store('return m.S.runId;');
-  await check(legacy, { isolated: join(root, 'runs', legacy, 'tasks/isolated/work'), flow: A, new: B });
+  await check(legacy, { isolated: null, flow: A, new: B });
   await store(`m.applyProposal({spec:{tasks:[{id:'isolated',cwd:arg},{id:'flow',cwd:arg},{id:'live',harness:'probe',in:'live'}]}}); await m.runDrafts();`, B);
   await until(async () => { const m = await import('/web/store.js'); return m.S.snap?.nodes.live?.status === 'done'; });
-  await check(legacy, { isolated: join(root, 'runs', legacy, 'tasks/isolated/work'), flow: A, live: B });
+  await check(legacy, { isolated: null, flow: A, live: B });
   // Rerun persistence (server fix 2026-11-28): the Brief cwd edit on a
   // graph-patched run survives a server restart — the reload must use the
   // edited path, not the pre-edit one the run was booted with.

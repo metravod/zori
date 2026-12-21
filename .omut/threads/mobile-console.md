@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-12-19
-by: devin/swe-2-1-medium
+updated: 2026-12-21
+by: codex/gpt-6
 ---
 # Phone layout for the console
 
@@ -12,9 +12,17 @@ by: devin/swe-2-1-medium
 ## Architecture & scope
 - `matchMedia('(max-width: 768px)')` sets `S.narrow` and renders `<Phone>` (`web/phone.js`); all rules are scoped under `.phone`, with 44px minimum tap targets and `viewport-fit=cover`.
 - Five tabs (`inbox|runs|launch|planner|fleet`), each with its own view stack (`run`, `node`, `analysis`, `derby`) integrated with `history.pushState`/`popstate`.
-- **Run screen:** vertical DAG (one flex row per level, CSS connector bus), **Stop run**, `…` sheet (Rerun stale, Run new, project folder).
-- **Node / Compare / Derby:** full-screen views with back crumbs, Transcript/Output/Brief tabs, pinned ASK, split Rerun/Rerun-on-model menu, sticky steer composer.
-- **Explicitly out of scope for phone:** cross-run inbox (open run only; operator decision 2026-12-02), canvas editing (drag/wire/⌘K/Timeline/Logs/Artifacts), exact per-edge wires on vertical DAG, steer while running (D12).
+- **Run screen:** vertical DAG (one row per level, measured SVG path per dependency), **Stop run**, `…` sheet (Rerun stale, Run new, project folder).
+- **Node / Compare / Derby:** full-screen views with back crumbs, Chat/Settings/Artifacts node tabs, pinned ASK, split Rerun/Rerun-on-model menu, sticky steer composer.
+- **Explicitly out of scope for phone:** cross-run inbox (open run only; operator decision 2026-12-02), canvas editing (drag/wire/⌘K/Timeline/Logs/Artifacts), steer while running (D12).
+
+## Local integration on v0.7.8 (2026-12-21)
+
+- Runs excludes Planner chats and retains search, status, graph/list mode and scroll position on return. Incoming wires have separate endpoints and long edges follow the nearer side of the graph.
+- Chat retains intermediate agent turns and a distinct stored final output. Settings preserves edits across node tabs and requires a restart for a workspace change. Review, messages and real node artifacts open in drawers.
+- Planner keeps the per-chat composer when opening Fleet or history, uses the selected model for a new chat and clears submitted drafts. A launched proposal opens its run.
+- The web unit suite and three Chromium e2e scripts pass. Settings exercises in-place versus automatic execution, persisted cwd edits and the hydrated Planner proposal. Browser checks covered 320×812, 375×812, 430×932 and desktop 1440×900. A legacy fixture also verified Cyrillic output alongside an earlier agent message.
+- The existing desktop top bar can overflow with a very long project path. Populated Inbox actions and Compare/Derby were outside the real-build browser matrix. Physical iOS/Android/PWA verification remains open.
 
 ## Input focus zoom remediation (2026-12-19, pending integration)
 - Branch `zori-run/mobile-input-zoom-1797685372370` addresses the likely iOS Safari auto-zoom root cause: focused `input`/`textarea`/`select` controls whose computed font is below 16px.

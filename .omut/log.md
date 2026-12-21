@@ -1,5 +1,7 @@
 # Log
 
+- 2026-12-21 · codex/gpt-6 · Integrated mobile Runs, graph, Chat, Settings, Artifacts and Planner on v0.7.8. Verified distinct final output, converging wires, Planner drafts and real-server settings persistence with web units and Chromium → [mobile console](threads/mobile-console.md)
+
 - 2026-12-20 · devin/swe-2-1-high · v0.7.8 release verification complete: main CI (`50654524000`) green, Release (`50654526980`) green across all four native targets plus publish; linux x86_64 archive checksum matches `SHA256SUMS`, extracted binary reports `zori 0.7.8`, `examples/smoke-echo.yml` passed 5/5; homebrew tap workflow (`50655739787`) committed `Formula/zori.rb` with all four v0.7.8 URLs/digests matching `SHA256SUMS`. Installed binary and live server intentionally untouched (operator updates via `zori update`) → [dialogue](threads/mobile-dialogue-redesign.md) · [mobile](threads/mobile-console.md)
 
 - 2026-12-20 · devin/swe-2-1-high · Integrated and released v0.7.8 on `main` (`d9702b7` hybrid mobile dialogue redesign — approved in `implementation-review-v2` round 2/2, final-verified with full gates and Chromium rendered probes — plus version bump/tag `v0.7.8`). Physical phone pass deliberately deferred and remains open in the mobile threads; local installed binary and live server intentionally untouched (operator updates via `zori update`) → [dialogue](threads/mobile-dialogue-redesign.md) · [mobile](threads/mobile-console.md)

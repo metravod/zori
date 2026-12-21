@@ -90,7 +90,7 @@ try {
   assert.ok(metrics.sendWidth >= 44 && metrics.sendHeight >= 44, JSON.stringify(metrics));
   assert.equal(metrics.sendRadius, '50%');
   assert.equal(metrics.inputFont, '16px');
-  assert.equal(metrics.composerRadius, '22px');
+  assert.equal(metrics.composerRadius, '27px');
 
   await fine.locator('.np-more').click();
   await fine.locator('.node-sheet').waitFor();
@@ -228,6 +228,56 @@ try {
   await touch.locator('.node-sheet').waitFor({ state: 'detached' });
   await touch.waitForFunction(() => document.activeElement?.textContent === 'Rerun on another model');
 
+  // A very long handoff and a review must never push a completed result
+  // or its tabs out of the viewport. Opening the drawer retains the tab.
+  await touch.evaluate(async () => {
+    const { html, render } = await import('/vendor/preact-htm.js');
+    const { NodePanel } = await import('/panels.js');
+    const store = await import('/store.js');
+    const n = { id: 'review', status: 'done', output: 'Result', harness: 'probe', continues: 'audit',
+      turns: [{ role: 'agent', text: 'Review in progress' }],
+      review_verdict: { verdict: 'approved', round: 1, target: 'run', summary: 'Audit '.repeat(2000) },
+      messages: [{ id: 1, from: 'run', to: 'review', body: 'Handoff '.repeat(2000) }] };
+    store.set({ sel: ['review'], flow: { tasks: [{ id: 'review', in: 'Review the report' }] }, snap: { nodes: { review: n } } });
+    render(html`<div class="phone"><div class="phone-panel"><${NodePanel} key="review" s=${store.S} phone /></div></div>`, document.querySelector('#panel'));
+  });
+  assert.deepEqual(await touch.locator('.role-agent .turn-body').allInnerTexts(), ['Review in progress', 'Result']);
+  assert.equal(await touch.locator('.prov button').first().innerText(), 'continues: audit');
+  for (const name of ['Approved', 'Messages']) {
+    await touch.getByRole('button', { name: new RegExp(name) }).tap();
+    await touch.locator('dialog[open]').waitFor();
+    assert.ok(await touch.locator('.z-detail').evaluate(el => el.scrollHeight > el.clientHeight));
+    if (name === 'Messages') assert.equal(await touch.locator('.node-messages li').evaluate(el => getComputedStyle(el).fontSize), '16px');
+    await touch.getByRole('button', { name: 'Close', exact: true }).tap();
+    await touch.locator('dialog').waitFor({ state: 'detached' });
+    assert.equal(await touch.locator('.tabs button.on').innerText(), 'Chat');
+  }
+
+  // Keep tab geometry stable and retain edits while checking the report.
+  const briefTabs = touch.locator('.np-phone .tabs');
+  const briefTop = (await briefTabs.boundingBox()).y;
+  await briefTabs.getByText('Settings').tap();
+  await touch.getByRole('button', { name: 'Edit settings' }).waitFor();
+  assert.ok(Math.abs((await briefTabs.boundingBox()).y - briefTop) < 1);
+  assert.equal(await touch.locator('.np-steer').count(), 0);
+  await touch.getByRole('button', { name: 'Edit settings' }).tap();
+  assert.equal(await touch.getByLabel('Task', { exact: true }).count(), 0);
+  const taskField = touch.getByLabel('Expected output');
+  await taskField.fill('Recheck the report');
+  await briefTabs.getByText('Artifacts').tap();
+  await touch.getByText('review-output.md').tap();
+  assert.equal(await touch.locator('dialog .report-b').innerText(), 'Result');
+  await touch.getByRole('button', { name: 'Close', exact: true }).tap();
+  await briefTabs.getByText('Settings').tap();
+  assert.equal(await taskField.inputValue(), 'Recheck the report');
+
+  await touch.getByLabel('Working directory').fill('analysis');
+  await touch.getByRole('button', { name: 'Run options' }).tap();
+  assert.ok(await touch.getByRole('button', { name: /Continue with changes/ }).isDisabled());
+  await touch.getByRole('button', { name: 'Close', exact: true }).tap();
+  await touch.getByRole('button', { name: 'Discard' }).tap();
+  await touch.getByRole('button', { name: 'Edit settings' }).waitFor();
+
   // Planner reuses the same rail grammar, exposes the proposal as an in-place
   // artifact and keeps the live activity honest.
   await touch.evaluate(async ({ proposal }) => {
@@ -299,10 +349,9 @@ try {
   assert.ok(plannerMetrics.sendWidth >= 44, JSON.stringify(plannerMetrics));
   assert.ok(plannerMetrics.humanRightGap >= 5 && plannerMetrics.humanRightGap <= 12, JSON.stringify(plannerMetrics));
   assert.ok(plannerMetrics.humanWidth < 300, JSON.stringify(plannerMetrics));
-  assert.equal(plannerMetrics.humanBodyFont, '15px');
+  assert.equal(plannerMetrics.humanBodyFont, '16px');
 
-  // New-chat planner controls stay in two compact rows at 320px: chat picker,
-  // model picker and fleet entry do not create horizontal overflow.
+  // At 320px both the toolbar and the composer must fit the viewport.
   await touch.setViewportSize({ width: 320, height: 844 });
   await touch.evaluate(async () => {
     const { html, render } = await import('/vendor/preact-htm.js');
@@ -315,7 +364,7 @@ try {
   });
   const controlMetrics = await touch.evaluate(() => {
     const controls = document.querySelector('.planner-controls');
-    const rows = [...controls.children].map(el => ({ bottom: el.getBoundingClientRect().bottom, overflow: el.scrollWidth - el.clientWidth }));
+    const rows = [controls, document.querySelector('.planner-compose-row')].map(el => ({ overflow: el.scrollWidth - el.clientWidth }));
     return { overflow: controls.scrollWidth - controls.clientWidth, rows: rows.length, rowOverflow: rows.map(r => r.overflow), doc: document.documentElement.scrollWidth - document.documentElement.clientWidth };
   });
   assert.equal(controlMetrics.rows, 2);
@@ -402,6 +451,59 @@ try {
   await touch.locator('.np-steer textarea').blur();
   await touch.waitForTimeout(120);
   assert.equal(await touch.locator('.phone').evaluate(el => el.classList.contains('kb-open')), false);
+
+  // A draft can visit another chat, be restored and sent exactly once.
+  const plannerPage = await staticPage(mobile);
+  await plannerPage.evaluate(async () => {
+    const { html, render } = await import('/vendor/preact-htm.js');
+    const { Phone, openPhoneTab } = await import('/phone.js');
+    const { set, useStore } = await import('/store.js');
+    set({ narrow: true, runs: [{ run_id: 'older', chat_title: 'Earlier conversation' }],
+      fleet: ['first', 'second'].map(model => ({ harness: 'probe', model })),
+      harnesses: [{ id: 'probe', is_agent: true, supports_model: true, supports_resume: true }] });
+    openPhoneTab('planner');
+    const App = () => html`<${Phone} s=${useStore()} parts=${{}} />`;
+    render(html`<${App} />`, document.querySelector('#panel'));
+  });
+  const prompt = plannerPage.getByLabel('Message to planner');
+  await prompt.fill('Restored draft');
+  await plannerPage.route('**/api/fleet', route => route.fulfill({ json: { huskies: [],
+    models: ['first', 'second'].map(model => ({ harness: 'probe', model })) } }));
+  await plannerPage.getByLabel('Configure fleet').tap();
+  await plannerPage.getByRole('button', { name: 'Save fleet' }).waitFor();
+  await plannerPage.locator('.phone-tabs').getByRole('button', { name: 'Planner' }).tap();
+  assert.equal(await prompt.inputValue(), 'Restored draft');
+  await plannerPage.getByLabel('Chat history').tap();
+  await plannerPage.getByRole('button', { name: 'Earlier conversation' }).tap();
+  assert.equal(await prompt.inputValue(), '');
+  const newChat = plannerPage.getByRole('button', { name: 'New chat', exact: true });
+  await newChat.tap();
+  assert.equal(await prompt.inputValue(), 'Restored draft');
+  await plannerPage.getByLabel('Planner model').selectOption({ label: 'probe · second' });
+  await plannerPage.route('**/api/chats', route => route.fulfill({ json: { run_id: 'sent' } }));
+  const posted = plannerPage.waitForRequest('**/api/chats');
+  await plannerPage.getByLabel('Send planner message').tap();
+  const payload = (await posted).postDataJSON();
+  assert.deepEqual([payload.prompt, payload.harness, payload.model], ['Restored draft', 'probe', 'second']);
+  await plannerPage.locator('.z-model-label').waitFor();
+  await newChat.tap();
+  assert.equal(await prompt.inputValue(), '');
+  // Each dependency has its own landing point on a converging node.
+  await plannerPage.evaluate(async () => {
+    const { html, render } = await import('/vendor/preact-htm.js');
+    const { Phone, showPhoneGraph } = await import('/phone.js');
+    const store = await import('/store.js');
+    const tasks = [{ id: 'root' }, { id: 'left', depends_on: ['root'] },
+      { id: 'right', depends_on: ['root'] }, { id: 'join', depends_on: ['root', 'left', 'right'] }];
+    store.set({ runId: null, flow: { name: 'Branch and join', tasks } });
+    showPhoneGraph();
+    render(html`<${Phone} s=${store.S} parts=${{}} />`, document.querySelector('#panel'));
+  });
+  await plannerPage.waitForFunction(() => document.querySelectorAll('.zr-wires path').length === 5);
+  const endpoints = await plannerPage.locator('.zr-wires circle').evaluateAll(circles =>
+    circles.map(circle => [circle.getAttribute('cx'), circle.getAttribute('cy')].join(',')));
+  assert.equal(new Set(endpoints).size, 5);
+  await plannerPage.close();
 
   await mobile.close();
   console.log('dialogue phone browser checks passed');

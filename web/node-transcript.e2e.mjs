@@ -59,6 +59,8 @@ try {
 
   await page.locator('.np .tabs button').last().focus();
   await page.keyboard.press('Tab');
+  assert.equal(await page.locator(':focus').getAttribute('title'), 'Turn actions');
+  await page.keyboard.press('Tab');
   assert.equal(await page.locator(':focus').getAttribute('title'), 'Copy the text as shown');
   assert.equal(await page.locator(':focus').evaluate(el => getComputedStyle(el.parentElement).opacity), '1');
 
