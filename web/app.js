@@ -315,11 +315,13 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
     </div>
 
     <div class="crew-new" role="group" aria-label="New run">
-      <button type="button" class=${isCrew(s) ? 'd-create btn' : 'd-primary d-create'} title="New Pipeline" aria-label="New Pipeline"
+      <button type="button" class="d-primary d-create" title="New Pipeline" aria-label="New Pipeline"
         onClick=${() => { newCanvas(); setCenterView('graph'); }}>
-        <${Icon} n="plus" s=${17} w=${2.2} /><span>Pipeline</span>
+        <${Icon} n="pipelinePlus" s=${18} w=${2} /><span>Pipeline</span>
       </button>
-      <button class=${isCrew(s) ? 'd-primary d-create' : 'd-create btn'} title="New Crew" aria-label="New Crew" onClick=${newCrew}><${Icon} n="fleet" /><span>Crew</span></button>
+      <button type="button" class="d-primary d-create" title="New Crew" aria-label="New Crew" onClick=${newCrew}>
+        <${Icon} n="usersPlus" s=${18} w=${2} /><span>Crew</span>
+      </button>
     </div>
 
     <nav class="d-nav" aria-label="Primary navigation">

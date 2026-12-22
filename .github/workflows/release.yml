@@ -76,7 +76,10 @@ jobs:
           # A hand-written note ships as docs/release-notes/<tag>.md; otherwise
           # GitHub generates the changelog.
           notes="$GITHUB_WORKSPACE/docs/release-notes/$GITHUB_REF_NAME.md"
-          notes_args=--generate-notes
-          if [ -f "$notes" ]; then notes_args="--notes-file $notes"; fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Zori $GITHUB_REF_NAME" "$notes_args" *.tar.gz SHA256SUMS
+          if [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Zori $GITHUB_REF_NAME" --notes-file "$notes" *.tar.gz SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Zori $GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS
+          fi

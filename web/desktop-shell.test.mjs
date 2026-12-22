@@ -213,3 +213,27 @@ test('desktop shell • Option A navigation splits left rail from RunHeader righ
   assert.ok(app.includes("['planner', 'Planner (supermodel)', 8]") && app.includes("['inbox', 'Attention inbox', 9]"));
   assert.ok(app.includes('/^Digit[1-9]$/') && app.includes("e.key.toLowerCase() === 'k'"));
 });
+
+test('desktop shell • New Pipeline and New Crew share equal primary style, icons and folded centering', () => {
+  const app = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  const icons = readFileSync(new URL('./icons.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+
+  const railStart = app.indexOf('function DesktopRail(');
+  const headStart = app.indexOf('function RunHeader(');
+  const railSrc = app.slice(railStart, headStart);
+
+  assert.ok(icons.includes('pipelinePlus:'), 'icons.js defines pipelinePlus');
+  assert.ok(icons.includes('usersPlus:'), 'icons.js defines usersPlus');
+  assert.ok(railSrc.includes('<button type="button" class="d-primary d-create" title="New Pipeline" aria-label="New Pipeline"'), 'New Pipeline uses fixed primary create class');
+  assert.ok(railSrc.includes('<button type="button" class="d-primary d-create" title="New Crew" aria-label="New Crew"'), 'New Crew uses fixed primary create class');
+  assert.ok(railSrc.includes('<${Icon} n="pipelinePlus" s=${18} w=${2} /><span>Pipeline</span>'), 'New Pipeline uses 18px pipelinePlus icon');
+  assert.ok(railSrc.includes('<${Icon} n="usersPlus" s=${18} w=${2} /><span>Crew</span>'), 'New Crew uses 18px usersPlus icon');
+  assert.ok(!railSrc.includes("isCrew(s) ? 'd-create btn'"), 'New Pipeline no longer swaps to .btn');
+  assert.ok(!railSrc.includes("isCrew(s) ? 'd-primary d-create'"), 'New Crew no longer swaps to .btn');
+
+  assert.ok(css.includes('.crew-new { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 2px 0 14px; flex: none; }'));
+  assert.ok(css.includes('.d-rail.is-folded .crew-new { flex-direction: column; gap: 8px; }'));
+  assert.ok(css.includes('.d-rail.is-folded .crew-new .d-create { flex: none; width: 100%; padding: 0; gap: 0; }'));
+  assert.ok(!css.includes('.crew-new .d-create.btn'), 'obsolete .d-create.btn override removed');
+});

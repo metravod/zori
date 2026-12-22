@@ -850,9 +850,70 @@ try {
     assert.equal(await inboxBtn.getAttribute('aria-pressed'), 'true');
     assert.equal(await fleetBtn.evaluate((el) => el.classList.contains('active')), true, 'Fleet stays active when Inbox opens');
 
+    // Equal New Pipeline / New Crew rail buttons: identical primary styling and centered content at default, 200px min, and folded 68px.
+    const checkCreatePair = async (phase) => {
+      const pair = await page.evaluate(() => {
+        const group = document.querySelector('.crew-new');
+        const gs = getComputedStyle(group);
+        return {
+          gap: gs.gap,
+          marginTop: gs.marginTop,
+          marginBottom: gs.marginBottom,
+          buttons: [...group.querySelectorAll('button')].map((btn) => {
+            const cs = getComputedStyle(btn);
+            const br = btn.getBoundingClientRect();
+            const sr = btn.querySelector('svg').getBoundingClientRect();
+            const sp = btn.querySelector('span');
+            const tr = sp && getComputedStyle(sp).display !== 'none' ? sp.getBoundingClientRect() : null;
+            const leftPad = sr.left - br.left;
+            const rightPad = br.right - (tr ? tr.right : sr.right);
+            return {
+              label: btn.getAttribute('aria-label'),
+              cls: btn.className,
+              bg: cs.backgroundColor,
+              color: cs.color,
+              fontSize: cs.fontSize,
+              fontWeight: cs.fontWeight,
+              justifyContent: cs.justifyContent,
+              w: br.width,
+              h: br.height,
+              overflows: btn.scrollWidth > btn.clientWidth,
+              centerDeltaX: Math.abs(leftPad - rightPad),
+              centerDeltaY: Math.abs((sr.top - br.top) - (br.bottom - sr.bottom)),
+            };
+          }),
+        };
+      });
+      assert.equal(pair.gap, '8px', `${phase}: group gap 8px`);
+      assert.equal(pair.marginTop, '2px', `${phase}: group margin-top`);
+      assert.equal(pair.marginBottom, '14px', `${phase}: group margin-bottom`);
+      assert.deepEqual(pair.buttons.map((b) => b.label), ['New Pipeline', 'New Crew']);
+      const [pBtn, cBtn] = pair.buttons;
+      assert.equal(pBtn.cls, 'd-primary d-create', `${phase}: pipeline primary class`);
+      assert.equal(cBtn.cls, 'd-primary d-create', `${phase}: crew primary class`);
+      assert.equal(pBtn.bg, cBtn.bg, `${phase}: matching background`);
+      assert.equal(pBtn.color, cBtn.color, `${phase}: matching text color`);
+      assert.equal(pBtn.fontSize, '13px', `${phase}: 13px label`);
+      assert.equal(cBtn.fontSize, '13px', `${phase}: 13px label`);
+      assert.equal(pBtn.justifyContent, 'center', `${phase}: pipeline centered`);
+      assert.equal(cBtn.justifyContent, 'center', `${phase}: crew centered`);
+      assert.equal(pBtn.h, 40, `${phase}: pipeline height 40`);
+      assert.equal(cBtn.h, 40, `${phase}: crew height 40`);
+      assert.ok(Math.abs(pBtn.w - cBtn.w) <= 0.5, `${phase}: equal button widths`);
+      assert.equal(pBtn.overflows, false, `${phase}: pipeline fits without overflow`);
+      assert.equal(cBtn.overflows, false, `${phase}: crew fits without overflow`);
+      assert.ok(pBtn.centerDeltaX <= 1.5 && pBtn.centerDeltaY <= 1.5, `${phase}: pipeline centered geometrically`);
+      assert.ok(cBtn.centerDeltaX <= 1.5 && cBtn.centerDeltaY <= 1.5, `${phase}: crew centered geometrically`);
+    };
+    await checkCreatePair('expanded default');
+    await page.evaluate(() => document.querySelector('.app.desktop').style.setProperty('--rail', '200px'));
+    await checkCreatePair('expanded 200px min');
+    await page.evaluate(() => document.querySelector('.app.desktop').style.removeProperty('--rail'));
+
     // Collapsing the left rail leaves Planner & Inbox accessible in RunHeader.
     await page.getByRole('button', { name: 'Collapse sidebar' }).click();
     assert.equal(await page.locator('.d-rail.is-folded').count(), 1);
+    await checkCreatePair('folded 68px');
     assert.equal(await plannerBtn.isVisible(), true);
     assert.equal(await inboxBtn.isVisible(), true);
     await plannerBtn.click();
