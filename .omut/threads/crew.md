@@ -1,5 +1,5 @@
 ---
-status: in-review
+status: active
 created: 2026-12-22
 updated: 2026-12-22
 by: opencode/glm-5.4
@@ -80,11 +80,13 @@ patch.
 - Version 0.8.0 in `Cargo.toml`/`Cargo.lock`; release note `docs/release-notes/v0.8.0.md`.
 - `release.yml` publishes `docs/release-notes/<tag>.md` as the release body when the file exists.
 - Committed to `main` and tagged `v0.8.0` (single commit, author `zori/opencode`).
-- Remaining: watch the Release run (four targets + `SHA256SUMS`), update the homebrew tap (`gh workflow run update-zori.yml --repo metravod/homebrew-tap`), `zori update` on the console host, record the result here and in `log.md`.
+- Release run `50963823525`: green on x86_64/aarch64 Linux and macOS after one rerun — the first attempt failed only on `macos-15-intel` in `ui_tests::run_proposal_validates_and_boots_the_edited_flow_end_to_end` (6 s `wait_node_status` timeout on a slow runner; the test is untouched by this patch). Worth raising that timeout or moving the test off wall-clock.
+- Push CI `50963819881` green; linux x86_64 archive checksum matches `SHA256SUMS`, binary reports `zori 0.8.0`; tap update `50967378685` regenerated the formula.
+- The release body first came out auto-generated: the `publish` job had no checkout, so `docs/release-notes/<tag>.md` was never found. Fixed in the follow-up commit (checkout + `$GITHUB_WORKSPACE` path); v0.8.0's body was edited by hand to the written note. First release that exercises the fix: the next one.
 
 ## Open / unfinished
 
-- Nothing is committed: the patch lives in the task worktree and must be committed with all new files (L5).
+- `zori update` on the console host was not run (the task rules kept the live console untouched).
 - Physical iOS/Android check of the Crew phone layout (only headless Chromium at 390×844 was run).
 - The Crew flow example has no file under `examples/`; the guide documents the YAML inline.
 - `dialogue-desktop.e2e.mjs` is still sensitive to headless frame timing in this environment (7–8 of 8 runs before the final hardening; 2/2 full rounds after); worth a follow-up to drive sheets through their focus contract everywhere.

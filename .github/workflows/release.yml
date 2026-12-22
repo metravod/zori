@@ -60,6 +60,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -72,7 +75,7 @@ jobs:
           sha256sum *.tar.gz > SHA256SUMS
           # A hand-written note ships as docs/release-notes/<tag>.md; otherwise
           # GitHub generates the changelog.
-          notes="../docs/release-notes/$GITHUB_REF_NAME.md"
+          notes="$GITHUB_WORKSPACE/docs/release-notes/$GITHUB_REF_NAME.md"
           notes_args=--generate-notes
           if [ -f "$notes" ]; then notes_args="--notes-file $notes"; fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
