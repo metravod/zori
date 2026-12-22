@@ -26,7 +26,8 @@ ok('permanent phone np-acts action strip is gone', !css.includes('.np-acts') && 
 ok('phone node overflow actions are in a sheet', panels.includes('NodeActionsSheet') && panels.includes('aria-label="Node actions"'));
 ok('live phone stop control remains inline while running', panels.includes('np-stop-inline'));
 ok('phone failure card keeps transcript-local recovery actions', panels.includes('PhoneFailureActions') && panels.includes('includeCurrent=${false}'));
-ok('ASK options are vertically capped and wrap-safe on phone', css.includes('max-height: 32dvh') && css.includes('.ask-chip') && /white-space:\s*normal/.test(css) && css.includes('align-items: center; padding: 8px 10px'));
+ok('ASK height cap applies only to pinned NodePanel cards while inline cards expand cleanly', css.includes('.ask-pin { max-height: 34%; overflow-y: auto;') && css.includes('.ask-inline { max-height: none; overflow: visible; }') && /\.phone \.ask-pin \{[^}]*max-height: 32dvh;/.test(css) && css.includes('.ask-chip') && /white-space:\s*normal/.test(css) && css.includes('align-items: center; padding: 8px 10px'));
+ok('ASK reply uses full-width capsule composer with bottom-aligned amber send button', css.includes('.ask-reply {') && css.includes('.ask-reply .ask-send {') && css.includes('.phone .np-compose.ask-reply') && css.includes('align-items: flex-end'));
 ok('phone composer is a capsule with a circular send target', /border-radius:\s*22px/.test(css) && /\.phone \.send-round[\s\S]*border-radius:\s*50%/.test(css));
 ok('keyboard mode collapses bottom tabs and uses visual viewport height', css.includes('.phone.kb-open .phone-tabs') && css.includes('height: var(--vv-h, 100dvh)') && phone.includes('visualViewport'));
 ok('markdown tables are contained for narrow screens', css.includes('.md-table-wrap') && css.includes('overflow-x: auto'));

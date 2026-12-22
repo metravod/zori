@@ -257,7 +257,7 @@ function usePhoneKeyboard() {
     const root = document.documentElement;
     const update = () => {
       const el = document.activeElement;
-      const composer = el?.closest?.('.np-steer, .zb-scroll, .planner-compose, .pib-reply, .analysis-chat, .crew-compose');
+      const composer = el?.closest?.('.np-steer, .zb-scroll, .planner-compose, .pib-reply, .analysis-chat, .crew-compose, .ask-reply');
       const compressed = !!vv && keyboardCompressed(window.innerHeight, vv.height, vv.scale);
       const open = !!composer && (vv ? compressed : true);
       if (open && vv) {
@@ -322,17 +322,35 @@ function BackCrumb({ s, nav }) {
 const Hz = ({ h }) => html`<span class=${'hz hz-' + h}>${h}</span>`;
 const runName = (s) => s.snap?.flow_name || s.flow?.name || 'run';
 function QuestionCard({ a, s }) {
-  const [reply, setReply] = useState(false);
+  const hasOptions = (a.q.options || []).length > 0;
+  const [reply, setReply] = useState(!hasOptions);
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const n = a.node;
-  return html`<article class="pib-card k-question" onClick=${() => openPhoneNode(n.id)}>
-    <div class="pib-title"><i class="dot st-waiting" /><b>Question</b><span>${runName(s)}</span></div>
-    <div class="pib-meta">${n.id} · <${Hz} h=${n.harness} /> · ${n.model || 'default model'}</div>
-    <div class="pib-text">${a.q.text}</div>
-    <div class="pib-actions">
-      ${(a.q.options || []).map((o, i) => html`<button class=${'btn' + (i === 0 ? ' pri' : '')} onClick=${(e) => { e.stopPropagation(); answer(n.id, o, a.q.id); }}>${o}</button>`)}
-      <button class="btn" onClick=${(e) => { e.stopPropagation(); setReply(!reply); }}>Answer…</button>
+  const stop = (e) => e.stopPropagation();
+  const submit = async (text) => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setBusy(true);
+    try { return await answer(n.id, text, a.q.id); }
+    finally { busyRef.current = false; setBusy(false); }
+  };
+  const showReply = !hasOptions || reply;
+  return html`<article class="pib-card k-question ask-card ask-inline" onClick=${() => openPhoneNode(n.id)}>
+    <div class="ask-h pib-title">
+      <span class="ask-label"><${Icon} n="user" s=${13} /> ASK</span>
+      <span class="ask-run">${runName(s)}</span>
     </div>
-    ${reply && html`<div class="pib-reply" onClick=${(e) => e.stopPropagation()}><${Reply} n=${n} q=${a.q} /></div>`}
+    <div class="pib-meta">${n.id} · <${Hz} h=${n.harness} /> · ${n.model || 'default model'}</div>
+    <div class="ask-q pib-text">${a.q.text}</div>
+    ${hasOptions && html`<div class="opts">${a.q.options.map((o) => html`<button type="button" class="chip btn-chip ask-chip" disabled=${busy}
+      onClick=${(e) => { stop(e); submit(o); }} onKeyDown=${stop}>${o}</button>`)}</div>`}
+    ${hasOptions && html`<button type="button" class="btn ask-toggle" aria-expanded=${reply}
+      onClick=${(e) => { stop(e); setReply(!reply); }} onKeyDown=${stop}>Answer…</button>`}
+    ${showReply && html`<div class="pib-reply" onClick=${stop} onKeyDown=${stop}>
+      <${Reply} n=${n} q=${a.q} value=${draft} onValue=${setDraft} busy=${busy} onSend=${submit} stopPropagation />
+    </div>`}
   </article>`;
 }
 function FailedCard({ a, s }) {

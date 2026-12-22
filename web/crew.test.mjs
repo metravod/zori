@@ -10,7 +10,8 @@ import { filterRuns, crewBadge } from './desktop.js';
 import { Card, memberStatus, usageLabel } from './canvas.js';
 import { NodePanel } from './panels.js';
 import { TeamChat, address, mentionAt, messagePayload, replyTo, messageFiles,
-  artifactUrl, previewKind, openAttempt, attemptUrl, attemptNode } from './crew.js';
+  artifactUrl, previewKind, openAttempt, attemptUrl, attemptNode, integrationInfo, parseNumstat,
+  WorkspacePanel } from './crew.js';
 
 const members = [{ id: 'dev', harness: 'echo', role: 'Backend' }, { id: 'qa_1', harness: 'echo' }];
 const draft = { body: 'Review this @qa', to: ['dev'], new_session: true };
@@ -158,6 +159,53 @@ test('attempt isolation, explicit artifact links, queue, waiting barrier and com
 });
 
 
+test('worktree integration chips and trunk numstat formatting', () => {
+  assert.equal(integrationInfo({ status:'integrated', to:'abcdef123456' }).label, 'Integrated · abcdef12');
+  assert.equal(integrationInfo({ status:'conflict', conflict_files:['a','b'] }).label, 'Conflict · 2 files');
+  assert.equal(integrationInfo({ status:'discarded' }).label, 'Discarded · archived');
+  assert.equal(integrationInfo({ status:'error', error:'merge exploded' }).title, 'merge exploded');
+  assert.deepEqual(parseNumstat(['3\t2\tsrc/a.js', '-\t-\tbin/x', 'bad']), [
+    { added:3, deleted:2, binary:false, path:'src/a.js' },
+    { added:null, deleted:null, binary:true, path:'bin/x' },
+  ]);
+});
+
+test('workspace panel renders trunk diff, member divergence and posts conflict/land/migration actions', async t => {
+  start();
+  set({ crewWorkspace: { workspace:'worktree', idle:true, git_repo:true, checkout_dirty:[], integration_blockers:{} },
+    crewTrunk: { target:'main', base_commit:'1111111111', trunk_head:'2222222222', upstream_synced_at:null,
+      diffstat:['4\t1\tsrc/app.js', '-\t-\tassets/logo.png'],
+      members:[{ id:'dev', branch:'zori/run/dev', path:'/run/worktrees/dev', exists:true, ahead:2, behind:1 }],
+      integration_blockers:{ dev:{ since_invocation:'inv-9', status:'conflict', conflict_files:['src/app.js'], error:null, fix_attempts:1 } } } });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push([url, init && JSON.parse(init.body)]);
+    return response({ ok:true, invocation:{ id:'inv-fix' }, status:'landed', target:'main', commit:'abc1234567',
+      workspace:'shared', changed:true, fresh_sessions:1 });
+  });
+  const oldConfirm = globalThis.confirm;
+  globalThis.confirm = () => true;
+  t.after(() => { if (oldConfirm) globalThis.confirm = oldConfirm; else delete globalThis.confirm; });
+  const root = mount(t);
+  render(html`<${WorkspacePanel} s=${S} />`, root);
+  assert.match(root.text, /Isolated worktrees.*target main.*src\/app\.js.*\+4 −1.*assets\/logo\.png.*binary/s);
+  assert.match(root.text, /@dev.*\+2.*−1.*zori\/run\/dev/s);
+  assert.match(root.text, /Integration problems.*since inv-9.*fix attempts 1.*Manual resolution/s);
+  await root.click('Retry fix');
+  assert.deepEqual(calls[0], ['/api/runs/team%2F1/crew/conflicts/dev/retry', {}]);
+  await root.click('Discard + archive');
+  assert.deepEqual(calls[1], ['/api/runs/team%2F1/crew/conflicts/dev/discard', {}]);
+  set({ crewTrunk: { ...S.crewTrunk, integration_blockers:{} } });
+  render(html`<${WorkspacePanel} s=${S} />`, root);
+  await root.click('Land trunk');
+  assert.deepEqual(calls[2], ['/api/runs/team%2F1/crew/land', { mode:'squash' }]);
+
+  set({ crewWorkspace: { ...S.crewWorkspace, workspace:'shared' }, crewTrunk: null });
+  render(html`<${WorkspacePanel} s=${S} />`, root);
+  await root.click('Switch to worktree');
+  assert.deepEqual(calls[3], ['/api/runs/team%2F1/crew/workspace', { workspace:'worktree', abandon_trunk:false }]);
+});
+
 // Minimal DOM adapter for the bundled Preact renderer. No external test
 // dependencies or backend are required to exercise hooks and tab switches.
 class Element {
@@ -246,8 +294,51 @@ test('phone Chat, Team, Files, keyboard, stateless card and ASK inbox', async t 
   render(html`<${Card} n=${{...members[0],task:members[0],status:'pending',resumable:false}} />`,root);
   assert.ok(!root.all().some(n => n.attrs.class?.startsWith('port')));
   assert.match(root.text, /idle.*stateless/s);
-  assert.match(readFileSync(new URL('./phone.js',import.meta.url),'utf8'), /closest.*\.crew-compose/);
+  assert.match(readFileSync(new URL('./phone.js',import.meta.url),'utf8'), /closest.*\.crew-compose.*\.ask-reply/);
   assert.match(readFileSync(new URL('./styles.css',import.meta.url),'utf8'), /\.phone\.kb-open \.crew-chat/);
+});
+
+test('Team Chat ASK card uses inline layout, accessible Reply capsule, shared busy lock and error draft retention', async t => {
+  start();
+  const frame = snapshot(1, 0);
+  frame.nodes.dev.questions.push({ id: 7, text: 'Ship now?', options: ['Ship', 'Hold'] });
+  await applySnapshot(runId, frame);
+  const root = mount(t);
+  let failOnce = true;
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.endsWith('/answer')) {
+      sent.push(JSON.parse(init.body));
+      if (failOnce) { failOnce = false; return new Response('busy', { status: 500 }); }
+      return response({ ok: true });
+    }
+    return response({ items: [], next_after_seq: 0 });
+  });
+  render(html`<${TeamChat} s=${S} />`, root);
+  const card = root.all().find(n => (n.attrs.class || '').includes('ask-card'));
+  assert.ok(card, 'renders .ask-card');
+  assert.ok((card.attrs.class || '').includes('ask-inline'), 'Team Chat ASK uses .ask-inline');
+  assert.ok(!(card.attrs.class || '').includes('ask-pin'), 'Team Chat ASK omits pinned height-cap class');
+  const ta = root.all().find(n => n.attrs['aria-label'] === 'Answer to dev');
+  const sendBtn = root.all().find(n => n.attrs['aria-label'] === 'Send answer');
+  assert.ok(ta && sendBtn, 'Reply exposes Answer to <name> and Send answer');
+  assert.ok('disabled' in sendBtn.attrs, 'blank answer disables Send answer');
+  // Type multiline draft
+  ta.events.Input.call(ta, { type: 'Input', target: { value: 'Go ahead\nline 2' } });
+  await delay(0);
+  assert.ok(!('disabled' in root.all().find(n => n.attrs['aria-label'] === 'Send answer').attrs));
+  // IME composition ignores Ctrl+Enter
+  ta.events.KeyDown.call(ta, { type: 'KeyDown', key: 'Enter', ctrlKey: true, isComposing: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(sent.length, 0, 'IME composition must not submit');
+  // Failed submit preserves draft
+  await root.click('Send answer');
+  await until(() => sent.length === 1);
+  assert.equal(sent[0].text, 'Go ahead\nline 2');
+  assert.equal(root.all().find(n => n.attrs['aria-label'] === 'Answer to dev').attrs.value, 'Go ahead\nline 2', 'failed submit preserves draft');
+  // Retry succeeds and clears draft
+  await root.click('Send answer');
+  await until(() => sent.length === 2);
+  assert.equal(root.all().find(n => n.attrs['aria-label'] === 'Answer to dev').attrs.value, '');
 });
 
 test('create a team from drafts and open its compact event stream without launching a DAG', async t => {

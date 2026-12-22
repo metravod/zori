@@ -56,6 +56,11 @@ pub struct CrewState {
     /// claimed a turn; the next claim renders the delta against it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub roster_seen: BTreeMap<String, Vec<CrewRosterEntry>>,
+    /// Members whose latest trunk integration is not present in trunk because
+    /// a conflict/error left an open member-side merge. While present, only
+    /// `integration-fix` invocations may run for that member (ADR P2).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub integration_blockers: BTreeMap<String, IntegrationBlocker>,
 }
 
 impl CrewState {
@@ -288,6 +293,8 @@ impl CrewState {
             active_invocations,
             waiting_replies,
             active_chains,
+            workspace: self.config.workspace,
+            integration_blockers: self.integration_blockers.clone(),
         }
     }
 }
@@ -316,6 +323,44 @@ impl CrewMessageKind {
     }
 }
 
+/// Result of folding one member turn into the Zori-owned Crew trunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IntegrationStatus {
+    Integrated,
+    Conflict,
+    Error,
+    /// The operator deliberately abandoned the member's unintegrated branch
+    /// state after archiving it; this resolves older conflict/error blockers.
+    Discarded,
+}
+
+impl IntegrationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Integrated => "integrated",
+            Self::Conflict => "conflict",
+            Self::Error => "error",
+            Self::Discarded => "discarded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationRecord {
+    pub status: IntegrationStatus,
+    /// Trunk commit before this integration attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// New trunk commit after a successful integration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrewMessage {
     pub id: String,
@@ -335,6 +380,10 @@ pub struct CrewMessage {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<CrewMessageMetrics>,
+    /// Trunk integration outcome for the invocation that produced this message
+    /// (`crew.workspace: worktree` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<IntegrationRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,6 +444,9 @@ pub enum InvocationTrigger {
     Ask,
     Handoff,
     AskResume,
+    /// System-generated member turn that resolves an open integration merge in
+    /// the member's own worktree (ADR crew-worktrees P2).
+    IntegrationFix,
 }
 
 impl InvocationTrigger {
@@ -404,8 +456,29 @@ impl InvocationTrigger {
             Self::Ask => "ask",
             Self::Handoff => "handoff",
             Self::AskResume => "ask-resume",
+            Self::IntegrationFix => "integration-fix",
         }
     }
+}
+
+/// Persistent blocker for one member's unresolved integration conflict/error.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationBlocker {
+    pub since_invocation: String,
+    pub status: IntegrationStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Number of automatic integration-fix turns already scheduled.
+    #[serde(default)]
+    pub fix_attempts: u32,
+    /// Consultation left unanswered because integration failed. If automatic
+    /// fixing escalates to the operator, the next successful integration for
+    /// this member may adopt and answer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ask_id: Option<String>,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,6 +521,10 @@ pub struct CrewInvocation {
     pub tokens: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Explicitly authorized by the operator (currently conflict retry). Such
+    /// an integration-fix may run while general Crew autonomy remains paused.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub operator_forced: bool,
     /// When true, the scheduler waits for `parent_invocation` to settle its
     /// current turn (fixing `output.md` and `changes.diff`) before starting.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -466,6 +543,13 @@ pub struct CrewInvocation {
     /// since this member's previous turn (ADR §4.5(B)); fixed at claim time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_updates: Option<String>,
+    /// Prompt-visible workspace assignment for this invocation. For worktree
+    /// mode this names the stable member worktree and branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_note: Option<String>,
+    /// Trunk integration outcome recorded when this invocation finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<IntegrationRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,6 +628,10 @@ pub struct AskWait {
 pub struct CompactCrewSummary {
     pub version: u64,
     pub auto_paused: bool,
+    #[serde(default)]
+    pub workspace: crate::config::CrewWorkspaceMode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub integration_blockers: BTreeMap<String, IntegrationBlocker>,
     pub messages_count: usize,
     pub last_message_seq: u64,
     pub invocations_count: usize,

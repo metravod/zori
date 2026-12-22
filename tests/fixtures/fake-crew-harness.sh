@@ -87,6 +87,27 @@ write_shared() {
   printf '%s\n' "$1" >> shared.log
 }
 
+if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+  printf 'resolved-by-%s\n' "$member" > conflict.txt
+  git add conflict.txt
+  echo "INTEGRATION-FIXED-BY-$member"
+  exit 0
+fi
+
+if has 'PARALLEL-CONFLICT'; then
+  barrier="$state/parallel-conflict-started"
+  printf '%s\n' "$member" >> "$barrier"
+  for _ in $(seq 1 500); do
+    if [ "$(sort -u "$barrier" 2>/dev/null | wc -l)" -ge 2 ]; then
+      break
+    fi
+    sleep 0.02
+  done
+  printf '%s\n' "$member" > conflict.txt
+  echo "PARALLEL-CONFLICT-WRITE-$member"
+  exit 0
+fi
+
 if has 'LONG-STOP'; then
   echo "LONG-RUNNING-READY $member"
   sleep 120

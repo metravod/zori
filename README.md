@@ -77,10 +77,12 @@ Every run keeps its prompts, outputs, patches, diffstats and attempt metadata un
 ### Crew: a team, not a graph
 
 When the job is a conversation rather than a pipeline, create a **Crew**: named
-members in one working directory with one **Team Chat**. You write to `@architect`;
-she asks `@qa` through `zori crew say --ask`; answers come back as artifacts and
-messages you can open, stop or pause. Chains run on a hops budget, cycles are
-detected, edits land as `changes.diff`, and the team survives a restart.
+members with one **Team Chat**. In Git projects, new Crews default to persistent
+per-member worktrees integrated through a Zori-owned trunk, while existing and
+non-Git Crews can still share one directory. You write to `@architect`; she asks
+`@qa` through `zori crew say --ask`; answers come back as artifacts and messages
+you can open, stop or pause. Chains run on a hops budget, cycles are detected,
+edits land as `changes.diff`, and the team survives a restart.
 [Crew guide](docs/guide.md#crew-a-standing-team-with-a-team-chat)
 
 ## Compare and judge

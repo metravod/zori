@@ -668,6 +668,24 @@ enum CrewCommand {
         #[arg(long = "run")]
         run_id: Option<String>,
     },
+    /// Land the integrated Crew trunk on its target branch (worktree mode).
+    Land {
+        /// Landing mode; defaults to crew.land.mode or squash.
+        #[arg(long, value_parser = ["squash", "merge"], conflicts_with_all = ["squash", "merge"])]
+        mode: Option<String>,
+        /// Land as one content commit on top of the target branch.
+        #[arg(long, conflicts_with = "merge")]
+        squash: bool,
+        /// Land as a merge commit preserving Crew trunk history.
+        #[arg(long)]
+        merge: bool,
+        /// Commit message for the land commit.
+        #[arg(long, short = 'm')]
+        message: Option<String>,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
     /// Stop one invocation or an entire chain.
     Stop {
         /// Invocation id (`inv-...`) to stop.
@@ -1402,6 +1420,27 @@ async fn real() -> Result<()> {
                 }
                 CrewCommand::Resume { run_id } => {
                     cli_runtime::cmd_crew_pause(&opts, false, run_id.as_deref())
+                }
+                CrewCommand::Land {
+                    mode,
+                    squash,
+                    merge,
+                    message,
+                    run_id,
+                } => {
+                    let mode = mode.or(if squash {
+                        Some("squash".to_string())
+                    } else if merge {
+                        Some("merge".to_string())
+                    } else {
+                        None
+                    });
+                    cli_runtime::cmd_crew_land(
+                        &opts,
+                        mode.as_deref(),
+                        message.as_deref(),
+                        run_id.as_deref(),
+                    )
                 }
                 CrewCommand::Stop {
                     invocation,

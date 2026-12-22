@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use futures_util::FutureExt;
 
-use crate::config::{ResolvedCrewConfig, Workspace};
+use crate::config::{CrewWorkspaceMode, ResolvedCrewConfig, Workspace};
 use crate::control::{AgentClaims, AgentScope};
 use crate::crew::context::{
     build_artifact_record, is_connector_resumable, is_member_read_only, render_fresh_prompt,
@@ -17,7 +17,8 @@ use crate::crew::context::{
 };
 use crate::crew::model::{
     AskWait, AskWaitStatus, ChainStatus, CrewArtifact, CrewChain, CrewInvocation, CrewMessage,
-    CrewMessageKind, CrewMessageMetrics, CrewState, InvocationStatus, InvocationTrigger,
+    CrewMessageKind, CrewMessageMetrics, CrewState, IntegrationBlocker, IntegrationRecord,
+    IntegrationStatus, InvocationStatus, InvocationTrigger,
 };
 use crate::runner::core::{ResetPolicy, TokenGrant, TurnInput, TurnRequest, WorkspaceStrategy};
 use crate::runner::TrackedRun;
@@ -104,6 +105,23 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug)]
+struct NotAGitRepository {
+    cwd: PathBuf,
+}
+
+impl std::fmt::Display for NotAGitRepository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "crew workspace mode 'worktree' requires the flow cwd {} to be inside a git repository",
+            self.cwd.display()
+        )
+    }
+}
+
+impl std::error::Error for NotAGitRepository {}
+
 fn dedup_preserve(items: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -125,6 +143,8 @@ pub struct CrewCoordinator {
     wakeup: Arc<tokio::sync::Notify>,
     in_flight_members: Arc<StdMutex<HashSet<String>>>,
     parent_done: Arc<tokio::sync::Notify>,
+    /// Serializes all Git trunk mutations (prepare sync, integration, land).
+    integration_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Owns one member's slot in `in_flight_members` for the lifetime of a
@@ -158,6 +178,7 @@ impl CrewCoordinator {
             wakeup: Arc::new(tokio::sync::Notify::new()),
             in_flight_members: Arc::new(StdMutex::new(HashSet::new())),
             parent_done: Arc::new(tokio::sync::Notify::new()),
+            integration_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -252,10 +273,26 @@ impl CrewCoordinator {
                 if inv.status != InvocationStatus::Queued {
                     continue;
                 }
-                if crew.has_waiting_reply(member) && inv.trigger != InvocationTrigger::AskResume {
+                if crew.integration_blockers.contains_key(member)
+                    && !matches!(
+                        inv.trigger,
+                        InvocationTrigger::IntegrationFix | InvocationTrigger::User
+                    )
+                {
                     continue;
                 }
-                if crew.auto_paused && inv.trigger != InvocationTrigger::User {
+                if crew.has_waiting_reply(member)
+                    && !matches!(
+                        inv.trigger,
+                        InvocationTrigger::AskResume | InvocationTrigger::IntegrationFix
+                    )
+                {
+                    continue;
+                }
+                if crew.auto_paused
+                    && inv.trigger != InvocationTrigger::User
+                    && !inv.operator_forced
+                {
                     continue;
                 }
                 return true;
@@ -308,19 +345,36 @@ impl CrewCoordinator {
                     continue;
                 };
                 let waiting_reply = crew.has_waiting_reply(&member);
-                let Some((trigger, was_paused_by_gate)) = crew
+                let Some((trigger, was_paused_by_gate, operator_forced)) = crew
                     .invocation(&head_id)
-                    .map(|i| (i.trigger, i.paused_by_gate))
+                    .map(|i| (i.trigger, i.paused_by_gate, i.operator_forced))
                 else {
                     continue;
                 };
+                // While a member-side integration merge is open, autonomous
+                // traffic waits behind the system-generated fix turn. Explicit
+                // user messages remain the operator's recovery escape hatch
+                // (for example after resolving the merge out-of-band).
+                if crew.integration_blockers.contains_key(&member)
+                    && !matches!(
+                        trigger,
+                        InvocationTrigger::IntegrationFix | InvocationTrigger::User
+                    )
+                {
+                    continue;
+                }
                 // Decision #2: while member is in WaitingReply, only its own
                 // AskResume may run; other queued messages wait behind it.
-                if waiting_reply && trigger != InvocationTrigger::AskResume {
+                if waiting_reply
+                    && !matches!(
+                        trigger,
+                        InvocationTrigger::AskResume | InvocationTrigger::IntegrationFix
+                    )
+                {
                     continue;
                 }
                 // Pause gate blocks autonomous invocations (`Ask`/`Handoff`/`AskResume`).
-                if crew.auto_paused && trigger != InvocationTrigger::User {
+                if crew.auto_paused && trigger != InvocationTrigger::User && !operator_forced {
                     if !was_paused_by_gate {
                         if let Some(inv) = crew.invocation_mut(&head_id) {
                             inv.paused_by_gate = true;
@@ -453,6 +507,7 @@ impl CrewCoordinator {
                 chain_id: chain_id.clone(),
                 created_at: now,
                 metrics: None,
+                integration: None,
             };
 
             let mut invs = Vec::with_capacity(targets.len());
@@ -489,11 +544,14 @@ impl CrewCoordinator {
                     ended_at: None,
                     tokens: None,
                     cost_usd: None,
+                    operator_forced: false,
                     wait_for_parent_finish: false,
                     explicit_reply_message: None,
                     ask_resume_waits: Vec::new(),
                     reserved_ask_resume: false,
                     team_updates: None,
+                    workspace_note: None,
+                    integration: None,
                 };
                 crew.queues
                     .entry(m.clone())
@@ -641,6 +699,7 @@ impl CrewCoordinator {
                         chain_id: sender_inv.chain_id.clone(),
                         created_at: now,
                         metrics: None,
+                    integration: None,
                     };
                     if let Some(inv) = crew.invocation_mut(inv_id) {
                         inv.explicit_reply_message = Some(msg.id.clone());
@@ -754,6 +813,7 @@ impl CrewCoordinator {
                             chain_id: sender_inv.chain_id.clone(),
                             created_at: now,
                             metrics: None,
+                    integration: None,
                         });
                         if let Some(ch) = crew.chains.get_mut(&sender_inv.chain_id) {
                             ch.status = ChainStatus::BudgetExhausted;
@@ -789,6 +849,7 @@ impl CrewCoordinator {
                         chain_id: sender_inv.chain_id.clone(),
                         created_at: now,
                         metrics: None,
+                    integration: None,
                     };
 
                     let mut created_invs = Vec::with_capacity(targets.len());
@@ -826,11 +887,14 @@ impl CrewCoordinator {
                             ended_at: None,
                             tokens: None,
                             cost_usd: None,
+                            operator_forced: false,
                             wait_for_parent_finish: true,
                             explicit_reply_message: None,
                             ask_resume_waits: Vec::new(),
                             reserved_ask_resume: false,
             team_updates: None,
+                    workspace_note: None,
+                    integration: None,
                         };
                         let wait = AskWait {
                             id: ask_id.clone(),
@@ -945,6 +1009,7 @@ impl CrewCoordinator {
                                 chain_id: sender_inv.chain_id.clone(),
                                 created_at: now,
                                 metrics: None,
+                    integration: None,
                             });
                             crew.bump_version();
                             outcome = Err(CrewError::conflict(
@@ -979,6 +1044,7 @@ impl CrewCoordinator {
                             chain_id: sender_inv.chain_id.clone(),
                             created_at: now,
                             metrics: None,
+                    integration: None,
                         });
                         if let Some(ch) = crew.chains.get_mut(&sender_inv.chain_id) {
                             ch.status = ChainStatus::BudgetExhausted;
@@ -1012,6 +1078,7 @@ impl CrewCoordinator {
                         chain_id: sender_inv.chain_id.clone(),
                         created_at: now,
                         metrics: None,
+                    integration: None,
                     };
 
                     // Transfer fulfills_ask_id when handing off a single consultation.
@@ -1054,11 +1121,14 @@ impl CrewCoordinator {
                             ended_at: None,
                             tokens: None,
                             cost_usd: None,
+                            operator_forced: false,
                             wait_for_parent_finish: true,
                             explicit_reply_message: None,
                             ask_resume_waits: Vec::new(),
                             reserved_ask_resume: false,
             team_updates: None,
+                    workspace_note: None,
+                    integration: None,
                         };
                         if let Some(ref ask_id) = transferred_ask {
                             if let Some(wait) = crew.ask_waits.get_mut(ask_id) {
@@ -1234,6 +1304,1012 @@ impl CrewCoordinator {
     }
 
     /// Pause or resume autonomous inter-agent communication (§4.2.5).
+    fn run_id(&self) -> String {
+        self.emitter.read(|st| st.run_id.clone())
+    }
+
+    fn require_worktree_crew(
+        &self,
+    ) -> Result<(crate::config::Flow, ResolvedCrewConfig, PathBuf), CrewError> {
+        let flow = self.tracked.effective_flow();
+        let config = self.crew_config();
+        if config.workspace != CrewWorkspaceMode::Worktree {
+            return Err(CrewError::bad(
+                "not_worktree_crew",
+                "crew is not configured with crew.workspace: worktree",
+            ));
+        }
+        let project_cwd = Self::flow_project_cwd(&flow);
+        Ok((flow, config, project_cwd))
+    }
+
+    /// Operator-facing trunk summary (`GET /api/runs/:id/crew/trunk`).
+    pub async fn crew_trunk_status(&self) -> Result<serde_json::Value, CrewError> {
+        let (flow, config, project_cwd) = self.require_worktree_crew()?;
+        let member_ids: Vec<String> = flow
+            .tasks
+            .iter()
+            .filter(|task| Self::use_member_worktree(task, &config))
+            .map(|task| task.id.clone())
+            .collect();
+        let blockers = self.emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .map(|crew| crew.integration_blockers.clone())
+                .unwrap_or_default()
+        });
+        let run_dir = self.tracked.out_dir.clone();
+        let run_id = self.run_id();
+        let integration_mutex = self.integration_lock.clone();
+        let _integration_guard = integration_mutex.lock().await;
+        let result = tokio::task::spawn_blocking(move || {
+            let trunk = crate::crew::workspace::CrewTrunk::ensure(
+                &run_dir,
+                &project_cwd,
+                &run_id,
+                config.land_target.as_deref(),
+            )?;
+            let diffstat = trunk.diffstat_since_base()?;
+            let mut members = Vec::new();
+            for member in member_ids {
+                let divergence = trunk.member_divergence(&member)?;
+                members.push(serde_json::json!({
+                    "id": member,
+                    "branch": trunk.member_branch(&member),
+                    "path": trunk.member_path(&member),
+                    "exists": divergence.is_some(),
+                    "ahead": divergence.map(|(ahead, _)| ahead).unwrap_or(0),
+                    "behind": divergence.map(|(_, behind)| behind).unwrap_or(0),
+                }));
+            }
+            Ok::<_, anyhow::Error>((trunk.state.clone(), diffstat, members))
+        })
+        .await;
+        match result {
+            Ok(Ok((state, diffstat, members))) => Ok(serde_json::json!({
+                "target": state.target,
+                "base_commit": state.base_commit,
+                "trunk_head": state.trunk_head,
+                "upstream_synced_at": state.upstream_synced_at,
+                "integrations": state.integrations,
+                "lands": state.lands,
+                "diffstat": diffstat,
+                "members": members,
+                "integration_blockers": blockers,
+            })),
+            Ok(Err(e)) => Err(CrewError::conflict(
+                "trunk_unavailable",
+                format!("reading crew trunk: {e:#}"),
+            )),
+            Err(e) => Err(CrewError::Internal(format!(
+                "crew trunk status worker failed to join: {e}"
+            ))),
+        }
+    }
+
+    /// Whether the Crew is idle enough for a workspace-mode migration.
+    fn crew_is_idle(&self) -> bool {
+        self.emitter.read(|st| {
+            if st.nodes.values().any(|n| n.status.is_active()) {
+                return false;
+            }
+            let Some(crew) = st.crew.as_ref() else {
+                return false;
+            };
+            !crew.invocations.iter().any(|inv| !inv.status.is_terminal())
+                && crew.queues.values().all(Vec::is_empty)
+        })
+    }
+
+    /// Operator-facing workspace/migration status. Unlike `crew_trunk_status`
+    /// this endpoint also works for shared-mode Crews.
+    pub async fn crew_workspace_status(&self) -> Result<serde_json::Value, CrewError> {
+        let flow = self.tracked.effective_flow();
+        let config = self.crew_config();
+        let project_cwd = Self::flow_project_cwd(&flow);
+        let idle = self.crew_is_idle();
+        let blockers = self.emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .map(|crew| crew.integration_blockers.clone())
+                .unwrap_or_default()
+        });
+        let probe = tokio::task::spawn_blocking(move || {
+            let root = crate::crew::diff::find_git_root(&project_cwd)?;
+            let dirty = match root.as_ref() {
+                Some(root) => crate::crew::workspace::status_porcelain_lines(root)?,
+                None => Vec::new(),
+            };
+            Ok::<_, anyhow::Error>((root, dirty))
+        })
+        .await;
+        let (git_root, checkout_dirty) = match probe {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                return Err(CrewError::bad(
+                    "workspace_status_unavailable",
+                    format!("inspecting crew workspace migration state: {e:#}"),
+                ))
+            }
+            Err(e) => {
+                return Err(CrewError::Internal(format!(
+                    "crew workspace status worker failed to join: {e}"
+                )))
+            }
+        };
+        Ok(serde_json::json!({
+            "workspace": config.workspace,
+            "idle": idle,
+            "git_repo": git_root.is_some(),
+            "git_root": git_root,
+            "checkout_dirty": checkout_dirty,
+            "integration_blockers": blockers,
+        }))
+    }
+
+    /// Migrate an idle Crew between shared and worktree execution. Mode switches
+    /// deliberately start every member fresh: the filesystem meaning of its cwd
+    /// changes, so native session resume would otherwise carry stale mental state.
+    pub async fn set_crew_workspace(
+        &self,
+        workspace: crate::config::CrewWorkspaceMode,
+        abandon_trunk: bool,
+    ) -> Result<serde_json::Value, CrewError> {
+        let flow = self.tracked.effective_flow();
+        let mut config = self.crew_config();
+        if config.workspace == workspace {
+            return Ok(serde_json::json!({
+                "workspace": workspace,
+                "changed": false,
+                "warning": null,
+            }));
+        }
+        if !self.crew_is_idle() {
+            return Err(CrewError::conflict(
+                "crew_not_idle",
+                "workspace mode can only be changed while the Crew has no queued, running or waiting invocations",
+            ));
+        }
+        let blocker_members: Vec<String> = self.emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .map(|crew| crew.integration_blockers.keys().cloned().collect())
+                .unwrap_or_default()
+        });
+        if !blocker_members.is_empty() {
+            return Err(CrewError::conflict(
+                "integration_conflicts_open",
+                format!(
+                    "resolve or discard open integration conflicts before changing workspace mode: {}",
+                    blocker_members.join(", ")
+                ),
+            ));
+        }
+        let project_cwd = Self::flow_project_cwd(&flow);
+        let mut warning: Option<String> = None;
+        let mut unlanded_files = 0usize;
+
+        match (config.workspace, workspace) {
+            (
+                crate::config::CrewWorkspaceMode::Shared,
+                crate::config::CrewWorkspaceMode::Worktree,
+            ) => {
+                let run_dir = self.tracked.out_dir.clone();
+                let run_id = self.run_id();
+                let probe_cwd = project_cwd.clone();
+                let land_target = config.land_target.clone();
+                let prepared = tokio::task::spawn_blocking(move || {
+                    let root = crate::crew::diff::find_git_root(&probe_cwd)?.ok_or_else(|| {
+                        NotAGitRepository {
+                            cwd: probe_cwd.clone(),
+                        }
+                    })?;
+                    let dirty = crate::crew::workspace::status_porcelain_lines(&root)?;
+                    crate::crew::workspace::CrewTrunk::ensure(
+                        &run_dir,
+                        &probe_cwd,
+                        &run_id,
+                        land_target.as_deref(),
+                    )?;
+                    Ok::<_, anyhow::Error>(dirty)
+                })
+                .await;
+                let dirty = match prepared {
+                    Ok(Ok(dirty)) => dirty,
+                    Ok(Err(e)) => {
+                        let code = if e.downcast_ref::<NotAGitRepository>().is_some() {
+                            "not_a_git_repo"
+                        } else {
+                            "workspace_migration_failed"
+                        };
+                        return Err(CrewError::bad(
+                            code,
+                            format!("initialising Crew worktree trunk: {e:#}"),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(CrewError::Internal(format!(
+                            "workspace migration worker failed to join: {e}"
+                        )))
+                    }
+                };
+                if !dirty.is_empty() {
+                    warning = Some(format!(
+                        "the original checkout has {} uncommitted status entr{}; uncommitted files were not copied into the Crew trunk",
+                        dirty.len(),
+                        if dirty.len() == 1 { "y" } else { "ies" }
+                    ));
+                }
+            }
+            (
+                crate::config::CrewWorkspaceMode::Worktree,
+                crate::config::CrewWorkspaceMode::Shared,
+            ) => {
+                let run_dir = self.tracked.out_dir.clone();
+                let run_id = self.run_id();
+                let project_cwd_for_diff = project_cwd.clone();
+                let land_target = config.land_target.clone();
+                let integration_mutex = self.integration_lock.clone();
+                let diff = {
+                    let _integration_guard = integration_mutex.lock().await;
+                    tokio::task::spawn_blocking(move || {
+                        let trunk = crate::crew::workspace::CrewTrunk::ensure(
+                            &run_dir,
+                            &project_cwd_for_diff,
+                            &run_id,
+                            land_target.as_deref(),
+                        )?;
+                        trunk.diffstat_since_base()
+                    })
+                    .await
+                };
+                let diffstat = match diff {
+                    Ok(Ok(diffstat)) => diffstat,
+                    Ok(Err(e)) => {
+                        return Err(CrewError::conflict(
+                            "trunk_unavailable",
+                            format!("reading crew trunk before workspace migration: {e:#}"),
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(CrewError::Internal(format!(
+                            "workspace migration worker failed to join: {e}"
+                        )))
+                    }
+                };
+                unlanded_files = diffstat.len();
+                if unlanded_files > 0 && !abandon_trunk {
+                    return Err(CrewError::conflict(
+                        "unlanded_trunk",
+                        format!(
+                            "the Crew trunk still has unlanded changes in {unlanded_files} file(s); land the trunk or repeat with abandon_trunk=true"
+                        ),
+                    ));
+                }
+                if unlanded_files > 0 {
+                    warning = Some(format!(
+                        "unlanded Crew trunk changes in {unlanded_files} file(s) remain only in zori branch/archive refs"
+                    ));
+                }
+            }
+            // Equality returns before the match; these arms only satisfy exhaustiveness.
+            (
+                crate::config::CrewWorkspaceMode::Shared,
+                crate::config::CrewWorkspaceMode::Shared,
+            )
+            | (
+                crate::config::CrewWorkspaceMode::Worktree,
+                crate::config::CrewWorkspaceMode::Worktree,
+            ) => {}
+        }
+
+        // Durably commit the mode in flow.yml before changing live Crew state.
+        // If the write fails, nothing user-visible has migrated yet and the
+        // operator can correct the filesystem and retry. On restart the loader
+        // reconciles Crew state with this durable value (clearing sessions on a
+        // mode change), so the flow-first ordering is the commit point.
+        let persist_result = (|| -> Result<(), String> {
+            let admission = self.tracked.lock_graph();
+            let mut desired_flow = self.tracked.effective_flow();
+            desired_flow
+                .crew
+                .get_or_insert_with(crate::config::CrewConfig::default)
+                .workspace = Some(workspace);
+            let yaml = crate::husky::snapshot_yaml(&desired_flow)
+                .map_err(|e| format!("serialising migrated crew flow: {e}"))?;
+            let path = self.tracked.out_dir.join("flow.yml");
+            crate::artifacts::write_atomic(&path, yaml.as_bytes())
+                .map_err(|e| format!("writing {}: {e}", path.display()))?;
+            // Keep the admission lock until the in-memory commit point too:
+            // a concurrent graph patch must not persist the pre-migration
+            // workspace back over the flow-first write.
+            self.tracked.set_crew_workspace_override(workspace);
+            drop(admission);
+            Ok(())
+        })();
+        if let Err(e) = persist_result {
+            return Err(CrewError::Internal(format!(
+                "cannot persist workspace migration: {e}"
+            )));
+        }
+
+        config.workspace = workspace;
+        let now = now_secs();
+        let mut fresh_sessions = 0usize;
+        self.emitter.mutate_control(|st| {
+            for node in st.nodes.values_mut() {
+                if node.session.take().is_some() {
+                    fresh_sessions += 1;
+                }
+            }
+            let Some(crew) = st.crew.as_mut() else {
+                return;
+            };
+            crew.config.workspace = workspace;
+            let chain_id = crew
+                .chains
+                .values()
+                .rev()
+                .find(|c| c.status == ChainStatus::Active)
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "system".to_string());
+            let body = match workspace {
+                crate::config::CrewWorkspaceMode::Worktree => {
+                    "Crew workspace mode switched to worktree. Future member turns start fresh in persistent per-member worktrees; uncommitted state in the original checkout is not part of the Crew trunk.".to_string()
+                }
+                crate::config::CrewWorkspaceMode::Shared => {
+                    if unlanded_files > 0 {
+                        "Crew workspace mode switched to shared. The unlanded trunk was explicitly abandoned in place; zori branches remain as archive/history. Future member turns start fresh in the shared checkout.".to_string()
+                    } else {
+                        "Crew workspace mode switched to shared. Future member turns start fresh in the shared checkout.".to_string()
+                    }
+                }
+            };
+            let seq = crew.alloc_seq();
+            crew.messages.push(CrewMessage {
+                id: format!("msg-{seq}"),
+                seq,
+                author: "system".to_string(),
+                to: Vec::new(),
+                reply_to: None,
+                kind: CrewMessageKind::System,
+                body,
+                artifacts: Vec::new(),
+                invocation: None,
+                chain_id,
+                created_at: now,
+                metrics: None,
+                integration: None,
+            });
+            crew.bump_version();
+        });
+        Ok(serde_json::json!({
+            "workspace": workspace,
+            "changed": true,
+            "fresh_sessions": fresh_sessions,
+            "unlanded_files": unlanded_files,
+            "warning": warning,
+        }))
+    }
+
+    /// Operator action: authorize one more automatic integration-fix turn even
+    /// if the automatic attempt budget was exhausted. This does not resume the
+    /// rest of autonomous Crew traffic.
+    pub fn retry_integration_fix(&self, member: &str) -> Result<serde_json::Value, CrewError> {
+        if self.crew_config().workspace != crate::config::CrewWorkspaceMode::Worktree {
+            return Err(CrewError::bad(
+                "not_worktree_crew",
+                "crew is not configured with crew.workspace: worktree",
+            ));
+        }
+        let (parent_inv, record) = self.emitter.read(|st| {
+            let Some(crew) = st.crew.as_ref() else {
+                return Err(CrewError::bad("not_crew", "run has no Crew state"));
+            };
+            if !st.nodes.contains_key(member) {
+                return Err(CrewError::not_found(
+                    "unknown_member",
+                    format!("unknown crew member '{member}'"),
+                ));
+            }
+            let Some(blocker) = crew.integration_blockers.get(member).cloned() else {
+                return Err(CrewError::not_found(
+                    "integration_blocker_not_found",
+                    format!("crew member '@{member}' has no open integration conflict/error"),
+                ));
+            };
+            let fix_in_flight = crew.invocations.iter().any(|inv| {
+                inv.member == member
+                    && inv.trigger == InvocationTrigger::IntegrationFix
+                    && matches!(
+                        inv.status,
+                        InvocationStatus::Queued
+                            | InvocationStatus::Running
+                            | InvocationStatus::WaitingOperator
+                    )
+            });
+            if fix_in_flight {
+                return Err(CrewError::conflict(
+                    "integration_fix_in_flight",
+                    format!("an integration-fix turn for '@{member}' is already queued or running"),
+                ));
+            }
+            let Some(parent) = crew.invocation(&blocker.since_invocation).cloned() else {
+                return Err(CrewError::conflict(
+                    "integration_origin_missing",
+                    format!("original integration invocation '{}' is missing", blocker.since_invocation),
+                ));
+            };
+            if crew
+                .chains
+                .get(&parent.chain_id)
+                .is_some_and(|chain| chain.status == ChainStatus::Stopped)
+            {
+                return Err(CrewError::conflict(
+                    "chain_stopped",
+                    "the chain that caused this integration conflict is stopped; use an explicit user message or discard instead",
+                ));
+            }
+            Ok((
+                parent,
+                IntegrationRecord {
+                    status: blocker.status,
+                    from: None,
+                    to: None,
+                    conflict_files: blocker.conflict_files.clone(),
+                    error: blocker.error.clone(),
+                },
+            ))
+        })?;
+        self.emitter.mutate_control(|st| {
+            if let Some(crew) = st.crew.as_mut() {
+                if let Some(blocker) = crew.integration_blockers.get_mut(member) {
+                    blocker.fix_attempts = 0;
+                    blocker.updated_at = now_secs();
+                }
+                crew.bump_version();
+            }
+        });
+        self.handle_integration_problem(member, &parent_inv.id, None, &record, true);
+        let fix = self.emitter.read(|st| {
+            st.crew.as_ref().and_then(|crew| {
+                crew.invocations
+                    .iter()
+                    .rev()
+                    .find(|inv| {
+                        inv.member == member
+                            && inv.trigger == InvocationTrigger::IntegrationFix
+                            && inv.parent_invocation.as_deref() == Some(parent_inv.id.as_str())
+                            && matches!(
+                                inv.status,
+                                InvocationStatus::Queued
+                                    | InvocationStatus::Running
+                                    | InvocationStatus::WaitingOperator
+                            )
+                    })
+                    .cloned()
+            })
+        });
+        Ok(serde_json::json!({
+            "member": member,
+            "status": if fix.is_some() { "queued" } else { "not-queued" },
+            "invocation": fix,
+        }))
+    }
+
+    /// Atomically reject a discard while its fix is active, otherwise cancel
+    /// queued fix attempts before git mutation starts. Keeping both operations
+    /// in one control-state mutation closes the discard/scheduler TOCTOU race.
+    pub(crate) fn cancel_queued_integration_fixes_for_discard(
+        &self,
+        member: &str,
+    ) -> Result<(), CrewError> {
+        let mut outcome = Ok(());
+        self.emitter.mutate_control(|st| {
+            let Some(crew) = st.crew.as_mut() else {
+                outcome = Err(CrewError::bad("not_crew", "run has no Crew state"));
+                return;
+            };
+            let active_fix = crew.invocations.iter().any(|inv| {
+                inv.member == member
+                    && inv.trigger == InvocationTrigger::IntegrationFix
+                    && matches!(
+                        inv.status,
+                        InvocationStatus::Running | InvocationStatus::WaitingOperator
+                    )
+            });
+            if active_fix {
+                outcome = Err(CrewError::conflict(
+                    "integration_fix_running",
+                    format!("stop the running integration-fix turn for '@{member}' before discarding its work"),
+                ));
+                return;
+            }
+            let now = now_secs();
+            let mut changed = false;
+            for inv in &mut crew.invocations {
+                if inv.member == member
+                    && inv.trigger == InvocationTrigger::IntegrationFix
+                    && inv.status == InvocationStatus::Queued
+                {
+                    inv.status = InvocationStatus::Cancelled;
+                    inv.ended_at = Some(now);
+                    inv.error = Some(
+                        "cancelled because the operator started discarding the conflicted member state"
+                            .to_string(),
+                    );
+                    changed = true;
+                }
+            }
+            if changed {
+                crew.bump_version();
+            }
+        });
+        outcome
+    }
+
+    /// Operator action: abandon a member's unintegrated branch state after
+    /// archiving its tip in a sibling zori branch, then reset the member to trunk.
+    pub async fn discard_integration(&self, member: &str) -> Result<serde_json::Value, CrewError> {
+        let (flow, config, project_cwd) = self.require_worktree_crew()?;
+        if !flow.tasks.iter().any(|task| task.id == member) {
+            return Err(CrewError::not_found(
+                "unknown_member",
+                format!("unknown crew member '{member}'"),
+            ));
+        }
+        let blocker = self.emitter.read(|st| {
+            let Some(crew) = st.crew.as_ref() else {
+                return Err(CrewError::bad("not_crew", "run has no Crew state"));
+            };
+            let active_fix = crew.invocations.iter().any(|inv| {
+                inv.member == member
+                    && inv.trigger == InvocationTrigger::IntegrationFix
+                    && matches!(
+                        inv.status,
+                        InvocationStatus::Running | InvocationStatus::WaitingOperator
+                    )
+            });
+            if active_fix {
+                return Err(CrewError::conflict(
+                    "integration_fix_running",
+                    format!("stop the running integration-fix turn for '@{member}' before discarding its work"),
+                ));
+            }
+            crew.integration_blockers.get(member).cloned().ok_or_else(|| {
+                CrewError::not_found(
+                    "integration_blocker_not_found",
+                    format!("crew member '@{member}' has no open integration conflict/error"),
+                )
+            })
+        })?;
+
+        self.cancel_queued_integration_fixes_for_discard(member)?;
+
+        let run_dir = self.tracked.out_dir.clone();
+        let run_id = self.run_id();
+        let member_owned = member.to_string();
+        let conflict_files = blocker.conflict_files.clone();
+        let integration_mutex = self.integration_lock.clone();
+        let result = {
+            let _integration_guard = integration_mutex.lock().await;
+            tokio::task::spawn_blocking(move || {
+                let mut trunk = crate::crew::workspace::CrewTrunk::ensure(
+                    &run_dir,
+                    &project_cwd,
+                    &run_id,
+                    config.land_target.as_deref(),
+                )?;
+                let checkout = crate::crew::workspace::existing_member_checkout(
+                    &trunk,
+                    &project_cwd,
+                    &member_owned,
+                )?;
+                crate::crew::workspace::discard_member_integration(
+                    &mut trunk,
+                    &checkout,
+                    &format!("operator-discard-{}", now_secs()),
+                    conflict_files,
+                )
+            })
+            .await
+        };
+        let (record, archive_branch) = match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                return Err(CrewError::conflict(
+                    "discard_failed",
+                    format!("discarding member integration state: {e:#}"),
+                ))
+            }
+            Err(e) => {
+                return Err(CrewError::Internal(format!(
+                    "crew discard worker failed to join: {e}"
+                )))
+            }
+        };
+
+        let now = now_secs();
+        self.emitter.mutate_control(|st| {
+            let pending_ask = {
+                let Some(crew) = st.crew.as_mut() else {
+                    return;
+                };
+                for inv in &mut crew.invocations {
+                    if inv.member == member
+                        && inv.trigger == InvocationTrigger::IntegrationFix
+                        && inv.status == InvocationStatus::Queued
+                    {
+                        inv.status = InvocationStatus::Cancelled;
+                        inv.ended_at = Some(now);
+                        inv.error = Some(
+                            "cancelled because the operator discarded the conflicted member state"
+                                .to_string(),
+                        );
+                    }
+                }
+                let cancelled_fixes: std::collections::HashSet<String> = crew
+                    .invocations
+                    .iter()
+                    .filter(|inv| {
+                        inv.member == member
+                            && inv.trigger == InvocationTrigger::IntegrationFix
+                            && inv.status == InvocationStatus::Cancelled
+                    })
+                    .map(|inv| inv.id.clone())
+                    .collect();
+                if let Some(q) = crew.queues.get_mut(member) {
+                    q.retain(|id| !cancelled_fixes.contains(id));
+                }
+                let pending_ask = crew
+                    .integration_blockers
+                    .get(member)
+                    .and_then(|b| b.pending_ask_id.clone());
+                crew.integration_blockers.remove(member);
+                let chain_id = crew
+                    .invocation(&blocker.since_invocation)
+                    .map(|inv| inv.chain_id.clone())
+                    .or_else(|| {
+                        crew.chains
+                            .values()
+                            .rev()
+                            .find(|c| c.status == ChainStatus::Active)
+                            .map(|c| c.id.clone())
+                    })
+                    .unwrap_or_else(|| "system".to_string());
+                let seq = crew.alloc_seq();
+                crew.messages.push(CrewMessage {
+                    id: format!("msg-{seq}"),
+                    seq,
+                    author: "system".to_string(),
+                    to: Vec::new(),
+                    reply_to: None,
+                    kind: CrewMessageKind::System,
+                    body: format!(
+                        "Discarded unintegrated work of @{member}; committed state is archived on branch '{archive_branch}'. The member worktree was reset to the Crew trunk."
+                    ),
+                    artifacts: Vec::new(),
+                    invocation: None,
+                    chain_id,
+                    created_at: now,
+                    metrics: None,
+                    integration: Some(record.clone()),
+                });
+                crew.bump_version();
+                pending_ask
+            };
+            if let Some(ask_id) = pending_ask {
+                resolve_ask_wait_and_check_barrier(
+                    st,
+                    &ask_id,
+                    AskWaitStatus::Failed,
+                    None,
+                    Some(format!(
+                        "@{member}'s conflicted work was discarded by the operator; no answer was integrated"
+                    )),
+                    Vec::new(),
+                    now,
+                );
+            }
+        });
+        self.wake();
+        Ok(serde_json::json!({
+            "member": member,
+            "status": "discarded",
+            "archive_branch": archive_branch,
+            "integration": record,
+        }))
+    }
+
+    /// Operator action: land the integrated Crew trunk onto its target branch.
+    pub async fn land_crew_trunk(
+        &self,
+        mode: Option<crate::config::CrewLandMode>,
+        message: Option<String>,
+    ) -> Result<serde_json::Value, CrewError> {
+        let (_flow, config, project_cwd) = self.require_worktree_crew()?;
+        let run_dir = self.tracked.out_dir.clone();
+        let run_id = self.run_id();
+        let mode = mode.unwrap_or(config.land_mode);
+        // `land.members` is an authorization list for participant-initiated
+        // landing (P2), not a filter of which already-integrated work lands.
+        let integration_mutex = self.integration_lock.clone();
+        let _integration_guard = integration_mutex.lock().await;
+        let result = tokio::task::spawn_blocking(move || {
+            let mut trunk = crate::crew::workspace::CrewTrunk::ensure(
+                &run_dir,
+                &project_cwd,
+                &run_id,
+                config.land_target.as_deref(),
+            )?;
+            crate::crew::workspace::land_trunk(&mut trunk, mode, message.as_deref())
+        })
+        .await;
+        let outcome = match result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(e)) => {
+                return Err(CrewError::conflict(
+                    "land_failed",
+                    format!("landing crew trunk: {e:#}"),
+                ))
+            }
+            Err(e) => {
+                return Err(CrewError::Internal(format!(
+                    "crew land worker failed to join: {e}"
+                )))
+            }
+        };
+        let commit = outcome.commit.clone();
+        let body = if outcome.already_up_to_date {
+            format!(
+                "Crew trunk is already up to date with target '{}' ({}); no land commit created.",
+                outcome.target, outcome.target_before
+            )
+        } else {
+            format!(
+                "Crew trunk landed on '{}' as {} ({:?}).",
+                outcome.target,
+                commit.as_deref().unwrap_or("?"),
+                outcome.mode
+            )
+        };
+        let now = now_secs();
+        self.emitter.mutate_control(|st| {
+            let Some(crew) = st.crew.as_mut() else {
+                return;
+            };
+            let chain_id = crew
+                .chains
+                .values()
+                .rev()
+                .find(|c| c.status == ChainStatus::Active)
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "system".to_string());
+            let seq = crew.alloc_seq();
+            crew.messages.push(CrewMessage {
+                id: format!("msg-{seq}"),
+                seq,
+                author: "system".to_string(),
+                to: Vec::new(),
+                reply_to: None,
+                kind: CrewMessageKind::System,
+                body,
+                artifacts: Vec::new(),
+                invocation: None,
+                chain_id,
+                created_at: now,
+                metrics: None,
+                integration: None,
+            });
+            crew.bump_version();
+        });
+        Ok(serde_json::json!({
+            "status": if outcome.already_up_to_date { "already-up-to-date" } else { "landed" },
+            "target": outcome.target,
+            "mode": outcome.mode,
+            "target_before": outcome.target_before,
+            "commit": outcome.commit,
+            "trunk_head": outcome.trunk_head,
+        }))
+    }
+
+    /// Participant-side landing (P2): commit the calling member's current
+    /// mid-turn state as a checkpoint, integrate that checkpoint under the
+    /// Crew-wide mutex, then land the whole trunk atomically. Authorization is
+    /// both scope-based (`crew-land`) and config-based (`crew.land.members`).
+    pub async fn agent_land_crew_trunk(
+        &self,
+        claims: &AgentClaims,
+        mode: Option<crate::config::CrewLandMode>,
+        message: Option<String>,
+    ) -> Result<serde_json::Value, CrewError> {
+        let Some(inv_id) = claims.invocation_id.clone() else {
+            return Err(CrewError::forbidden(
+                "missing_invocation_claim",
+                "agent token is not bound to a Crew invocation",
+            ));
+        };
+        let member = claims.node_id.clone();
+        let (flow, config, project_cwd) = self.require_worktree_crew()?;
+        if !claims.has_scope(AgentScope::CrewLand) {
+            return Err(CrewError::forbidden(
+                "missing_land_scope",
+                "agent token does not include the crew-land scope",
+            ));
+        }
+        if !config.land_members.iter().any(|m| m == &member) {
+            return Err(CrewError::forbidden(
+                "land_not_allowed",
+                format!("crew member '@{member}' is not listed in crew.land.members"),
+            ));
+        }
+        let Some(task) = flow.tasks.iter().find(|t| t.id == member).cloned() else {
+            return Err(CrewError::forbidden(
+                "unknown_member",
+                format!("unknown crew member '{member}'"),
+            ));
+        };
+        if !Self::use_member_worktree(&task, &config) {
+            return Err(CrewError::bad(
+                "member_not_integrated",
+                format!("crew member '@{member}' uses an explicit non-worktree workspace"),
+            ));
+        }
+        self.emitter.read(|st| {
+            let inv = st.crew.as_ref().and_then(|c| c.invocation(&inv_id));
+            if inv.is_none_or(|i| i.member != member || !i.status.is_running()) {
+                return Err(CrewError::forbidden(
+                    "inactive_invocation",
+                    format!("invocation '{inv_id}' is not actively running for '@{member}'"),
+                ));
+            }
+            Ok(())
+        })?;
+
+        let run_dir = self.tracked.out_dir.clone();
+        let run_id = self.run_id();
+        let land_mode = mode.unwrap_or(config.land_mode);
+        let integration_mutex = self.integration_lock.clone();
+        let inv_for_checkpoint = inv_id.clone();
+        let member_for_checkpoint = member.clone();
+        let result = {
+            let _integration_guard = integration_mutex.lock().await;
+            tokio::task::spawn_blocking(move || {
+                let mut trunk = crate::crew::workspace::CrewTrunk::ensure(
+                    &run_dir,
+                    &project_cwd,
+                    &run_id,
+                    config.land_target.as_deref(),
+                )?;
+                let checkout = crate::crew::workspace::existing_member_checkout(
+                    &trunk,
+                    &project_cwd,
+                    &member_for_checkpoint,
+                )?;
+                let turn = crate::crew::workspace::turn_commit_with_summary(
+                    &checkout,
+                    &trunk.run_id,
+                    &inv_for_checkpoint,
+                    Some("checkpoint land"),
+                )?;
+                let integration = crate::crew::workspace::integrate_member(
+                    &mut trunk,
+                    &checkout,
+                    &inv_for_checkpoint,
+                    &config.union_paths,
+                )?;
+                if integration.status != IntegrationStatus::Integrated {
+                    let detail = if integration.status == IntegrationStatus::Conflict {
+                        format!(
+                            "checkpoint integration conflicts in {}",
+                            if integration.conflict_files.is_empty() {
+                                "(unreported files)".to_string()
+                            } else {
+                                integration.conflict_files.join(", ")
+                            }
+                        )
+                    } else {
+                        integration
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "unknown integration error".to_string())
+                    };
+                    return Err(anyhow::anyhow!(
+                        "participant checkpoint was committed but could not be integrated into the Crew trunk: {detail}"
+                    ));
+                }
+                let outcome = crate::crew::workspace::land_trunk(
+                    &mut trunk,
+                    land_mode,
+                    message.as_deref(),
+                )?;
+                Ok::<_, anyhow::Error>((outcome, integration, turn.commit))
+            })
+            .await
+        };
+        let (outcome, integration, checkpoint_commit) = match result {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(e)) => {
+                return Err(CrewError::conflict(
+                    "land_failed",
+                    format!("participant crew land: {e:#}"),
+                ))
+            }
+            Err(e) => {
+                return Err(CrewError::Internal(format!(
+                    "participant crew land worker failed to join: {e}"
+                )))
+            }
+        };
+
+        if integration.status == IntegrationStatus::Integrated {
+            self.adopt_pending_integration_ask(&member, &inv_id);
+        }
+        let commit = outcome.commit.clone();
+        let body = if outcome.already_up_to_date {
+            format!(
+                "Crew trunk is already up to date with target '{}' ({}); checkpoint land requested by @{member} created no land commit.",
+                outcome.target, outcome.target_before
+            )
+        } else {
+            format!(
+                "Crew trunk landed on '{}' as {} ({:?}) after a checkpoint requested by @{member}.",
+                outcome.target,
+                commit.as_deref().unwrap_or("?"),
+                outcome.mode
+            )
+        };
+        let now = now_secs();
+        self.emitter.mutate_control(|st| {
+            let Some(crew) = st.crew.as_mut() else {
+                return;
+            };
+            if integration.status == IntegrationStatus::Integrated {
+                crew.integration_blockers.remove(&member);
+            }
+            let chain_id = crew
+                .invocation(&inv_id)
+                .map(|i| i.chain_id.clone())
+                .or_else(|| {
+                    crew.chains
+                        .values()
+                        .rev()
+                        .find(|c| c.status == ChainStatus::Active)
+                        .map(|c| c.id.clone())
+                })
+                .unwrap_or_else(|| "system".to_string());
+            let seq = crew.alloc_seq();
+            crew.messages.push(CrewMessage {
+                id: format!("msg-{seq}"),
+                seq,
+                author: "system".to_string(),
+                to: Vec::new(),
+                reply_to: None,
+                kind: CrewMessageKind::System,
+                body,
+                artifacts: Vec::new(),
+                invocation: Some(inv_id.clone()),
+                chain_id,
+                created_at: now,
+                metrics: None,
+                integration: Some(integration.clone()),
+            });
+            crew.bump_version();
+        });
+        Ok(serde_json::json!({
+            "status": if outcome.already_up_to_date { "already-up-to-date" } else { "landed" },
+            "target": outcome.target,
+            "mode": outcome.mode,
+            "target_before": outcome.target_before,
+            "commit": outcome.commit,
+            "trunk_head": outcome.trunk_head,
+            "participant": member,
+            "invocation": inv_id,
+            "checkpoint_commit": checkpoint_commit,
+            "integration": integration,
+        }))
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<(bool, usize, u64), CrewError> {
         let mut resumed = 0usize;
         let mut version = 0u64;
@@ -1459,6 +2535,7 @@ impl CrewCoordinator {
                 chain_id: chain_id.to_string(),
                 created_at: now,
                 metrics: None,
+                integration: None,
             });
             crew.bump_version();
             outcome = Ok((chain_copy, stopped_invs));
@@ -1498,6 +2575,143 @@ impl CrewCoordinator {
             true
         });
         outcome
+    }
+
+    fn crew_config(&self) -> ResolvedCrewConfig {
+        self.emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .map(|c| c.config.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn flow_project_cwd(flow: &crate::config::Flow) -> PathBuf {
+        flow.cwd
+            .as_deref()
+            .map(crate::artifacts::absolute)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
+    fn use_member_worktree(task: &crate::config::Task, config: &ResolvedCrewConfig) -> bool {
+        config.workspace == CrewWorkspaceMode::Worktree
+            && task.cwd.is_none()
+            && !matches!(task.workspace, Some(Workspace::Flow | Workspace::Task))
+    }
+
+    fn worktree_lock_path(&self, member: &str) -> PathBuf {
+        self.tracked
+            .out_dir
+            .join("worktrees")
+            .join(crate::artifacts::sanitize_component(member))
+    }
+
+    fn post_system_notice(
+        &self,
+        chain_id: &str,
+        invocation: Option<String>,
+        body: String,
+        integration: Option<IntegrationRecord>,
+    ) {
+        let now = now_secs();
+        self.emitter.mutate_control(|st| {
+            let Some(crew) = st.crew.as_mut() else {
+                return;
+            };
+            if crew.messages.iter().any(|m| {
+                m.kind == CrewMessageKind::System && m.chain_id == chain_id && m.body == body
+            }) {
+                return;
+            }
+            let seq = crew.alloc_seq();
+            crew.messages.push(CrewMessage {
+                id: format!("msg-{seq}"),
+                seq,
+                author: "system".to_string(),
+                to: Vec::new(),
+                reply_to: None,
+                kind: CrewMessageKind::System,
+                body,
+                artifacts: Vec::new(),
+                invocation,
+                chain_id: chain_id.to_string(),
+                created_at: now,
+                metrics: None,
+                integration,
+            });
+            crew.bump_version();
+        });
+    }
+
+    /// P2 upstream synchronisation: before a user-rooted worktree turn starts,
+    /// fold an advanced target branch into the Zori-owned trunk. Conflicts are
+    /// non-fatal by design: the chain continues on the old trunk (ADR §10).
+    async fn sync_upstream_before_user_chain(
+        &self,
+        project_cwd: PathBuf,
+        crew_config: ResolvedCrewConfig,
+        chain_id: String,
+    ) {
+        let run_dir = self.tracked.out_dir.clone();
+        let run_id = self.run_id();
+        let integration_mutex = self.integration_lock.clone();
+        let result = {
+            let _integration_guard = integration_mutex.lock().await;
+            tokio::task::spawn_blocking(move || {
+                let mut trunk = crate::crew::workspace::CrewTrunk::ensure(
+                    &run_dir,
+                    &project_cwd,
+                    &run_id,
+                    crew_config.land_target.as_deref(),
+                )?;
+                crate::crew::workspace::sync_upstream(&mut trunk, &crew_config.union_paths)
+            })
+            .await
+        };
+        match result {
+            Ok(Ok(crate::crew::workspace::UpstreamSyncOutcome::Conflict {
+                target_head,
+                conflict_files,
+            })) => {
+                self.post_system_notice(
+                    &chain_id,
+                    None,
+                    format!(
+                        "Upstream target advanced to {target_head}, but merging it into the Crew trunk conflicts in {}; this chain continues on the previous Crew trunk state.",
+                        if conflict_files.is_empty() {
+                            "(unreported files)".to_string()
+                        } else {
+                            conflict_files.join(", ")
+                        }
+                    ),
+                    None,
+                );
+            }
+            Ok(Ok(
+                crate::crew::workspace::UpstreamSyncOutcome::Current { .. }
+                | crate::crew::workspace::UpstreamSyncOutcome::Merged { .. },
+            )) => {}
+            Ok(Err(e)) => {
+                self.post_system_notice(
+                    &chain_id,
+                    None,
+                    format!(
+                        "Upstream target synchronisation failed before this chain started: {e:#}. The chain continues on the previous Crew trunk state."
+                    ),
+                    None,
+                );
+            }
+            Err(e) => {
+                self.post_system_notice(
+                    &chain_id,
+                    None,
+                    format!(
+                        "Upstream target synchronisation worker failed to join: {e}. The chain continues on the previous Crew trunk state."
+                    ),
+                    None,
+                );
+            }
+        }
     }
 
     /// Execute one claimed invocation end-to-end.
@@ -1608,7 +2822,27 @@ impl CrewCoordinator {
             }
         };
         let read_only = is_member_read_only(&flow, &task, &conn);
-        let cwd_path = if task.workspace == Some(Workspace::Task) {
+        let crew_config = self.crew_config();
+        let member_worktree = Self::use_member_worktree(&task, &crew_config);
+        let (invocation_trigger, integration_conflict_files) = self.emitter.read(|st| {
+            let Some(crew) = st.crew.as_ref() else {
+                return (None, Vec::new());
+            };
+            let trigger = crew.invocation(inv_id).map(|i| i.trigger);
+            let conflict_files = if trigger == Some(InvocationTrigger::IntegrationFix) {
+                crew.integration_blockers
+                    .get(member)
+                    .map(|b| b.conflict_files.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (trigger, conflict_files)
+        });
+        let project_cwd = Self::flow_project_cwd(&flow);
+        let cwd_path = if member_worktree {
+            self.worktree_lock_path(member)
+        } else if task.workspace == Some(Workspace::Task) {
             self.tracked.art.dirs.work_dir(&task.id)
         } else {
             task.cwd
@@ -1617,6 +2851,21 @@ impl CrewCoordinator {
                 .map(crate::artifacts::absolute)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
         };
+        if member_worktree && invocation_trigger == Some(InvocationTrigger::User) {
+            if let Some(chain_id) = self.emitter.read(|st| {
+                st.crew
+                    .as_ref()
+                    .and_then(|c| c.invocation(inv_id))
+                    .map(|i| i.chain_id.clone())
+            }) {
+                self.sync_upstream_before_user_chain(
+                    project_cwd.clone(),
+                    crew_config.clone(),
+                    chain_id,
+                )
+                .await;
+            }
+        }
         let cwd_lock = self.cwd_lock_for(&cwd_path);
         let settings =
             crate::runner::supervision_settings(&flow, &task, self.tracked.is_unattended());
@@ -1665,6 +2914,106 @@ impl CrewCoordinator {
                 return;
             }
         };
+
+        // In worktree mode the member checkout is part of the execution
+        // environment: create/sync it before prompt construction so both the
+        // harness cwd and the prompt-visible workspace note are stable.
+        let mut member_checkout: Option<crate::crew::workspace::MemberCheckout> = None;
+        if member_worktree {
+            let run_dir = self.tracked.out_dir.clone();
+            let project_cwd_for_prepare = project_cwd.clone();
+            let crew_config_for_prepare = crew_config.clone();
+            let member_for_prepare = member.to_string();
+            let run_id_for_prepare = self.run_id();
+            let integration_fix_prepare =
+                invocation_trigger == Some(InvocationTrigger::IntegrationFix);
+            let integration_conflict_files_for_prepare = integration_conflict_files.clone();
+            // Preparation only reads the trunk head and mutates the member's own
+            // branch/worktree. Per ADR §8 the integration mutex is deliberately
+            // not taken while cwd_guard is held; it is reserved for post-capture
+            // trunk mutation after `drop(cwd_guard)`.
+            let prepared = {
+                tokio::task::spawn_blocking(move || {
+                    let mut trunk = crate::crew::workspace::CrewTrunk::ensure(
+                        &run_dir,
+                        &project_cwd_for_prepare,
+                        &run_id_for_prepare,
+                        crew_config_for_prepare.land_target.as_deref(),
+                    )?;
+                    if integration_fix_prepare {
+                        crate::crew::workspace::prepare_member_for_integration_fix(
+                            &mut trunk,
+                            &project_cwd_for_prepare,
+                            &member_for_prepare,
+                            &crew_config_for_prepare.link_ignored,
+                            &crew_config_for_prepare.union_paths,
+                            integration_conflict_files_for_prepare,
+                        )
+                    } else {
+                        crate::crew::workspace::prepare_member(
+                            &mut trunk,
+                            &project_cwd_for_prepare,
+                            &member_for_prepare,
+                            &crew_config_for_prepare.link_ignored,
+                            &crew_config_for_prepare.union_paths,
+                        )
+                    }
+                })
+                .await
+            };
+            let checkout = match prepared {
+                Ok(Ok(checkout)) => checkout,
+                Ok(Err(e)) => {
+                    self.settle_invocation_failure(
+                        member,
+                        inv_id,
+                        TaskStatus::Failed,
+                        InvocationStatus::Failed,
+                        format!("preparing crew member worktree: {e:#}"),
+                    );
+                    guard.release();
+                    return;
+                }
+                Err(e) => {
+                    self.settle_invocation_failure(
+                        member,
+                        inv_id,
+                        TaskStatus::Failed,
+                        InvocationStatus::Failed,
+                        format!("preparing crew member worktree failed to join: {e}"),
+                    );
+                    guard.release();
+                    return;
+                }
+            };
+            let contributors = if checkout.trunk_contributors.is_empty() {
+                "none yet".to_string()
+            } else {
+                checkout
+                    .trunk_contributors
+                    .iter()
+                    .map(|member| format!("@{member}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let note = format!(
+                "mode: crew worktree\npath: {}\nbranch: {}\ntrunk: {} at {}\nintegrated work visible from: {}\nrules: edit inside this checkout; do not pull/merge upstream or push, rewrite, or delete zori-managed branches",
+                checkout.path.display(),
+                checkout.branch,
+                checkout.trunk_branch,
+                checkout.trunk_head_at_prepare,
+                contributors,
+            );
+            self.emitter.mutate_control(|st| {
+                if let Some(crew) = st.crew.as_mut() {
+                    if let Some(inv) = crew.invocation_mut(inv_id) {
+                        inv.workspace_note = Some(note);
+                    }
+                    crew.bump_version();
+                }
+            });
+            member_checkout = Some(checkout);
+        }
 
         // Determine native resume vs fresh session (§5.3).
         let (inv_snap, node_session) = self.emitter.read(|st| {
@@ -1841,11 +3190,24 @@ impl CrewCoordinator {
                     conn: &conn,
                     input: turn_input,
                     nonce_hint: &next_nonce_hint,
-                    workspace: WorkspaceStrategy::CrewShared {
-                        capture_git_diff: !read_only,
+                    workspace: if let Some(ref checkout) = member_checkout {
+                        WorkspaceStrategy::CrewWorktree {
+                            capture_git_diff: !read_only,
+                            cwd: checkout.cwd.clone(),
+                        }
+                    } else {
+                        WorkspaceStrategy::CrewShared {
+                            capture_git_diff: !read_only,
+                        }
                     },
                     token_grant: TokenGrant {
-                        scopes: AgentScope::crew(),
+                        scopes: {
+                            let mut scopes = AgentScope::crew();
+                            if crew_config.land_members.iter().any(|m| m == member) {
+                                scopes.push(AgentScope::CrewLand);
+                            }
+                            scopes
+                        },
                         depth: inv_cur.ask_depth,
                         invocation_id: Some(inv_id.to_string()),
                     },
@@ -2021,13 +3383,424 @@ impl CrewCoordinator {
         // Release cwd_lock now that execution & diff capture are complete.
         drop(cwd_guard);
 
+        // Worktree mode: first make the member branch self-contained, then fold
+        // exactly that branch into the trunk under the Crew-wide integration mutex.
+        // Shared mode intentionally keeps the old capture-and-route-only behaviour.
+        let mut integration_record: Option<IntegrationRecord> = None;
+        if member_worktree && !read_only {
+            if let Ok(outcome) = &final_outcome {
+                if outcome.status == TaskStatus::Done {
+                    if let Some(checkout) = member_checkout.clone() {
+                        let run_dir = self.tracked.out_dir.clone();
+                        let project_cwd_for_integrate = project_cwd.clone();
+                        let crew_config_for_integrate = crew_config.clone();
+                        let inv_for_integrate = inv_id.to_string();
+                        let turn_summary = outcome.reply.clone();
+                        let run_id_for_integrate = self.run_id();
+                        let integration_mutex = self.integration_lock.clone();
+                        let integrated = {
+                            let _integration_guard = integration_mutex.lock().await;
+                            tokio::task::spawn_blocking(move || {
+                                let mut trunk = crate::crew::workspace::CrewTrunk::ensure(
+                                    &run_dir,
+                                    &project_cwd_for_integrate,
+                                    &run_id_for_integrate,
+                                    crew_config_for_integrate.land_target.as_deref(),
+                                )?;
+                                let turn = crate::crew::workspace::turn_commit_with_summary(
+                                    &checkout,
+                                    &trunk.run_id,
+                                    &inv_for_integrate,
+                                    Some(&turn_summary),
+                                )?;
+                                let record = crate::crew::workspace::integrate_member(
+                                    &mut trunk,
+                                    &checkout,
+                                    &inv_for_integrate,
+                                    &crew_config_for_integrate.union_paths,
+                                )?;
+                                Ok::<_, anyhow::Error>((record, turn.recovered_branch_switch))
+                            })
+                            .await
+                        };
+                        let mut recovered_branch_switch = false;
+                        let record = match integrated {
+                            Ok(Ok((record, recovered))) => {
+                                recovered_branch_switch = recovered;
+                                record
+                            }
+                            Ok(Err(e)) => IntegrationRecord {
+                                status: IntegrationStatus::Error,
+                                from: None,
+                                to: None,
+                                conflict_files: Vec::new(),
+                                error: Some(format!("{e:#}")),
+                            },
+                            Err(e) => IntegrationRecord {
+                                status: IntegrationStatus::Error,
+                                from: None,
+                                to: None,
+                                conflict_files: Vec::new(),
+                                error: Some(format!("integration worker failed to join: {e}")),
+                            },
+                        };
+                        if recovered_branch_switch {
+                            self.emitter.append_turn(
+                                member,
+                                Role::System,
+                                "[crew] agent switched branch or detached HEAD; final tree was preserved as a squash commit on the member branch".to_string(),
+                            );
+                        }
+                        integration_record = Some(record);
+                    }
+                }
+            }
+        }
+
+        if integration_record
+            .as_ref()
+            .is_some_and(|r| r.status == IntegrationStatus::Integrated)
+        {
+            self.adopt_pending_integration_ask(member, inv_id);
+        }
+        let integration_for_problem = integration_record.clone();
         match final_outcome {
-            Ok(outcome) => self.finalize_invocation_outcome(member, inv_id, outcome),
+            Ok(outcome) => {
+                self.finalize_invocation_outcome(member, inv_id, outcome, integration_record)
+            }
             Err((task_status, inv_status, reason)) => {
                 self.settle_invocation_failure(member, inv_id, task_status, inv_status, reason);
             }
         }
+        if let Some(record) = integration_for_problem {
+            if matches!(
+                record.status,
+                IntegrationStatus::Conflict | IntegrationStatus::Error
+            ) {
+                self.handle_integration_problem(
+                    member,
+                    inv_id,
+                    member_checkout.as_ref().map(|c| c.path.as_path()),
+                    &record,
+                    false,
+                );
+            }
+        }
         guard.release();
+    }
+
+    /// Let an operator-driven recovery turn answer a consultation orphaned by
+    /// exhausted integration-fix attempts. The ask remains unanswered while the
+    /// work is absent from trunk; once the operator resolves the merge and the
+    /// same member integrates successfully through an explicit user turn, that
+    /// integrated turn is the first trustworthy answer.
+    fn adopt_pending_integration_ask(&self, member: &str, inv_id: &str) {
+        self.emitter.mutate_control_if_changed(|st| {
+            let Some(crew) = st.crew.as_mut() else {
+                return false;
+            };
+            let Some(ask_id) = crew
+                .integration_blockers
+                .get(member)
+                .and_then(|b| b.pending_ask_id.clone())
+            else {
+                return false;
+            };
+            if crew
+                .invocation(inv_id)
+                .and_then(|i| i.fulfills_ask_id.as_ref())
+                .is_some()
+            {
+                return false;
+            }
+            let Some(wait) = crew.ask_waits.get(&ask_id) else {
+                return false;
+            };
+            if wait.status != AskWaitStatus::Waiting || wait.target_member != member {
+                return false;
+            }
+            let orphaned_fix = crew
+                .invocation(&wait.target_invocation)
+                .is_some_and(|target| {
+                    target.trigger == InvocationTrigger::IntegrationFix
+                        && target.status.is_terminal()
+                });
+            if !orphaned_fix {
+                return false;
+            }
+            if let Some(wait) = crew.ask_waits.get_mut(&ask_id) {
+                wait.target_invocation = inv_id.to_string();
+            }
+            if let Some(inv) = crew.invocation_mut(inv_id) {
+                inv.fulfills_ask_id = Some(ask_id);
+            }
+            crew.bump_version();
+            true
+        });
+    }
+
+    /// P2 conflict automation: keep the member queue blocked behind one
+    /// system-generated integration-fix turn. The original turn remains visible
+    /// in Team Chat, but open asks are retargeted to the fix invocation because
+    /// conflicted work is not yet an answer present in the integration trunk.
+    fn handle_integration_problem(
+        &self,
+        member: &str,
+        inv_id: &str,
+        checkout_path: Option<&std::path::Path>,
+        record: &IntegrationRecord,
+        operator_forced: bool,
+    ) {
+        let now = now_secs();
+        let mut wake = false;
+        self.emitter.mutate_control_if_changed(|st| {
+            let Some(crew) = st.crew.as_mut() else {
+                return false;
+            };
+            let Some(parent_inv) = crew.invocation(inv_id).cloned() else {
+                return false;
+            };
+
+            {
+                let blocker = crew
+                    .integration_blockers
+                    .entry(member.to_string())
+                    .or_insert_with(|| IntegrationBlocker {
+                        since_invocation: inv_id.to_string(),
+                        status: record.status,
+                        conflict_files: Vec::new(),
+                        error: None,
+                        fix_attempts: 0,
+                        pending_ask_id: None,
+                        updated_at: now,
+                    });
+                blocker.status = record.status;
+                if !record.conflict_files.is_empty() {
+                    blocker.conflict_files = record.conflict_files.clone();
+                }
+                blocker.error = record.error.clone();
+                blocker.updated_at = now;
+            }
+
+            // If a fix is already queued/running (for example after an unusual
+            // external integration attempt), do not enqueue duplicates.
+            let fix_in_flight = crew.invocations.iter().any(|inv| {
+                inv.member == member
+                    && inv.trigger == InvocationTrigger::IntegrationFix
+                    && matches!(
+                        inv.status,
+                        InvocationStatus::Queued
+                            | InvocationStatus::Running
+                            | InvocationStatus::WaitingOperator
+                    )
+            });
+            if fix_in_flight {
+                return false;
+            }
+
+            let chain_snapshot = crew.chains.get(&parent_inv.chain_id).cloned();
+            let attempts_used = crew
+                .integration_blockers
+                .get(member)
+                .map(|b| b.fix_attempts)
+                .unwrap_or(0);
+            let max_attempts = crew.config.fix_attempts;
+            let location = checkout_path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "the member worktree".to_string());
+            let conflict_files = if record.conflict_files.is_empty() {
+                "(not reported)".to_string()
+            } else {
+                record.conflict_files.join(", ")
+            };
+
+            let mut escalation_reason: Option<String> = None;
+            let mut budget_exhausted = false;
+            if chain_snapshot
+                .as_ref()
+                .is_none_or(|ch| ch.status == ChainStatus::Stopped)
+            {
+                escalation_reason = Some("its chain is stopped".to_string());
+            } else if crew.auto_paused && !operator_forced {
+                escalation_reason = Some("Crew autonomy is already paused".to_string());
+            } else if attempts_used >= max_attempts && !operator_forced {
+                escalation_reason = Some(format!(
+                    "automatic integration-fix attempts are exhausted ({attempts_used}/{max_attempts})"
+                ));
+            } else if let Some(ch) = chain_snapshot.as_ref() {
+                let projected = ch
+                    .autonomous_hops_used
+                    .saturating_add(ch.reserved_ask_resumes)
+                    .saturating_add(1);
+                if !operator_forced
+                    && (ch.status == ChainStatus::BudgetExhausted
+                        || projected > ch.autonomous_hops_limit)
+                {
+                    budget_exhausted = true;
+                    escalation_reason = Some(format!(
+                        "the autonomous hop budget cannot pay for one integration-fix turn ({}/{} used, {} reserved)",
+                        ch.autonomous_hops_used, ch.autonomous_hops_limit, ch.reserved_ask_resumes
+                    ));
+                }
+            }
+
+            if let Some(reason) = escalation_reason {
+                crew.auto_paused = true;
+                for inv in &mut crew.invocations {
+                    if inv.status == InvocationStatus::Queued && inv.trigger != InvocationTrigger::User
+                    {
+                        inv.paused_by_gate = true;
+                    }
+                }
+                if budget_exhausted {
+                    if let Some(ch) = crew.chains.get_mut(&parent_inv.chain_id) {
+                        ch.status = ChainStatus::BudgetExhausted;
+                        ch.updated_at = Some(now);
+                    }
+                }
+                let body = if record.status == IntegrationStatus::Conflict {
+                    format!(
+                        "Crew trunk integration conflict in @{member} turn {inv_id} could not be fixed automatically because {reason}. Conflicting files: {conflict_files}. Autonomous communication is paused. Operator actions: use Workspace/Trunk to retry the fix or discard+archive the member state; alternatively resolve the open merge in {location} and commit it, then send @{member} a user message so Zori can close and integrate the branch."
+                    )
+                } else {
+                    format!(
+                        "Crew trunk integration error in @{member} turn {inv_id} could not be fixed automatically because {reason}: {}. Autonomous communication is paused. Inspect {location} and correct the workspace, then send @{member} a user message to retry integration.",
+                        record.error.as_deref().unwrap_or("unknown error")
+                    )
+                };
+                let seq = crew.alloc_seq();
+                crew.messages.push(CrewMessage {
+                    id: format!("msg-{seq}"),
+                    seq,
+                    author: "system".to_string(),
+                    to: Vec::new(),
+                    reply_to: None,
+                    kind: CrewMessageKind::System,
+                    body,
+                    artifacts: Vec::new(),
+                    invocation: Some(inv_id.to_string()),
+                    chain_id: parent_inv.chain_id.clone(),
+                    created_at: now,
+                    metrics: None,
+                    integration: Some(record.clone()),
+                });
+                crew.bump_version();
+                return true;
+            }
+
+            // Transfer an unanswered consultation to the fix turn. The original
+            // conflicted reply stays visible in chat, but does not resolve the ask.
+            let transferred_ask = if parent_inv.status == InvocationStatus::Done {
+                crew.invocation_mut(inv_id)
+                    .and_then(|inv| inv.fulfills_ask_id.take())
+            } else {
+                // A WaitingReply invocation may itself be waiting on a fan-out.
+                // The fix only unblocks integration; the original invocation
+                // still owns the upstream consultation until its full answer.
+                None
+            };
+
+            let fix_seq = crew.alloc_seq();
+            let fix_id = format!("inv-{fix_seq}");
+            let msg_seq = crew.alloc_seq();
+            let msg_id = format!("msg-{msg_seq}");
+            let task = if record.status == IntegrationStatus::Conflict {
+                format!(
+                    "Automatic integration-fix task for @{member}: resolve the merge conflict already open in the member worktree. Conflicting files: {conflict_files}. Inspect `git status` and `git log --merge`, edit the conflicted files, `git add` the resolutions, run the relevant checks when available, and finish the turn. Do not pull/merge upstream or rewrite zori-managed branches. Zori will close the merge, commit the resolution, integrate it into the Crew trunk, and then release the member queue."
+                )
+            } else {
+                format!(
+                    "Automatic integration-fix task for @{member}: inspect and correct the member worktree after trunk integration error: {}. Finish the turn when the worktree is consistent; do not pull/merge upstream or rewrite zori-managed branches.",
+                    record.error.as_deref().unwrap_or("unknown error")
+                )
+            };
+            let paused = crew.auto_paused && !operator_forced;
+            let node = st.nodes.get(member).cloned();
+            let Some(node) = node else {
+                return false;
+            };
+            let fix_inv = CrewInvocation {
+                id: fix_id.clone(),
+                seq: fix_seq,
+                member: member.to_string(),
+                attempt_nonce: None,
+                trigger: InvocationTrigger::IntegrationFix,
+                trigger_message: msg_id.clone(),
+                initiated_by: "system".to_string(),
+                parent_invocation: Some(inv_id.to_string()),
+                fulfills_ask_id: transferred_ask.clone(),
+                chain_id: parent_inv.chain_id.clone(),
+                hop_index: parent_inv.hop_index.saturating_add(1),
+                ask_depth: parent_inv.ask_depth,
+                fresh_session: false,
+                paused_by_gate: paused,
+                status: InvocationStatus::Queued,
+                harness: node.harness.clone(),
+                model: node.model.clone(),
+                input_artifacts: parent_inv.artifacts.clone(),
+                artifacts: Vec::new(),
+                result_message: None,
+                error: None,
+                queued_at: now,
+                started_at: None,
+                ended_at: None,
+                tokens: None,
+                cost_usd: None,
+                operator_forced,
+                wait_for_parent_finish: false,
+                explicit_reply_message: None,
+                ask_resume_waits: Vec::new(),
+                reserved_ask_resume: false,
+                team_updates: None,
+                workspace_note: None,
+                integration: None,
+            };
+            if let Some(ref ask_id) = transferred_ask {
+                if let Some(wait) = crew.ask_waits.get_mut(ask_id) {
+                    if wait.status == AskWaitStatus::Waiting {
+                        wait.target_member = member.to_string();
+                        wait.target_invocation = fix_id.clone();
+                        if let Some(blocker) = crew.integration_blockers.get_mut(member) {
+                            blocker.pending_ask_id = Some(ask_id.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(ch) = crew.chains.get_mut(&parent_inv.chain_id) {
+                ch.autonomous_hops_used = ch.autonomous_hops_used.saturating_add(1);
+                ch.updated_at = Some(now);
+            }
+            if let Some(blocker) = crew.integration_blockers.get_mut(member) {
+                blocker.fix_attempts = blocker.fix_attempts.saturating_add(1);
+                blocker.updated_at = now;
+            }
+            crew.messages.push(CrewMessage {
+                id: msg_id.clone(),
+                seq: msg_seq,
+                author: "system".to_string(),
+                to: vec![member.to_string()],
+                reply_to: None,
+                kind: CrewMessageKind::System,
+                body: task,
+                artifacts: Vec::new(),
+                invocation: Some(fix_id.clone()),
+                chain_id: parent_inv.chain_id.clone(),
+                created_at: now,
+                metrics: None,
+                integration: Some(record.clone()),
+            });
+            crew.queues
+                .entry(member.to_string())
+                .or_default()
+                .insert(0, fix_id);
+            crew.invocations.push(fix_inv);
+            crew.bump_version();
+            wake = true;
+            true
+        });
+        if wake {
+            self.wake();
+        }
     }
 
     fn release_member(&self, member: &str) {
@@ -2048,6 +3821,12 @@ impl CrewCoordinator {
         inv_status: InvocationStatus,
         reason: String,
     ) {
+        let invocation_trigger = self.emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(inv_id))
+                .map(|inv| inv.trigger)
+        });
         let now = now_secs();
         self.emitter.mutate_control(|st| {
             if let Some(node) = st.nodes.get_mut(member) {
@@ -2100,31 +3879,49 @@ impl CrewCoordinator {
                     cost_usd: None,
                     attempt_nonce: inv.attempt_nonce.clone(),
                 }),
+                integration: inv.integration.clone(),
             });
             if let Some(inv_mut) = crew.invocation_mut(inv_id) {
                 inv_mut.result_message = Some(msg_id.clone());
             }
             if let Some(ref ask_id) = inv.fulfills_ask_id {
-                let wait_st = match inv_status {
-                    InvocationStatus::Stopped => AskWaitStatus::Stopped,
-                    InvocationStatus::Cancelled => AskWaitStatus::Cancelled,
-                    _ => AskWaitStatus::Failed,
-                };
-                resolve_ask_wait_and_check_barrier(
-                    st,
-                    ask_id,
-                    wait_st,
-                    Some(msg_id),
-                    Some(format!("@{member} {}: {reason}", inv_status.as_str())),
-                    inv.artifacts.clone(),
-                    now,
-                );
+                // A failed integration-fix does not answer the consultation.
+                // The fix scheduler either retargets the wait to another fix
+                // attempt or leaves it open for operator-directed recovery.
+                if inv.trigger != InvocationTrigger::IntegrationFix {
+                    let wait_st = match inv_status {
+                        InvocationStatus::Stopped => AskWaitStatus::Stopped,
+                        InvocationStatus::Cancelled => AskWaitStatus::Cancelled,
+                        _ => AskWaitStatus::Failed,
+                    };
+                    resolve_ask_wait_and_check_barrier(
+                        st,
+                        ask_id,
+                        wait_st,
+                        Some(msg_id),
+                        Some(format!("@{member} {}: {reason}", inv_status.as_str())),
+                        inv.artifacts.clone(),
+                        now,
+                    );
+                }
             }
             if let Some(crew) = st.crew.as_mut() {
                 crew.refresh_chain_status(&inv.chain_id, now);
                 crew.bump_version();
             }
         });
+        if invocation_trigger == Some(InvocationTrigger::IntegrationFix)
+            && inv_status == InvocationStatus::Failed
+        {
+            let record = IntegrationRecord {
+                status: IntegrationStatus::Error,
+                from: None,
+                to: None,
+                conflict_files: Vec::new(),
+                error: Some(format!("integration-fix execution failed: {reason}")),
+            };
+            self.handle_integration_problem(member, inv_id, None, &record, false);
+        }
     }
 
     fn finalize_invocation_outcome(
@@ -2132,6 +3929,7 @@ impl CrewCoordinator {
         member: &str,
         inv_id: &str,
         outcome: crate::runner::core::TurnOutcome,
+        integration_record: Option<IntegrationRecord>,
     ) {
         let now = outcome.ended_at;
         let run_dir = self.tracked.out_dir.clone();
@@ -2154,6 +3952,10 @@ impl CrewCoordinator {
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
             .filter(|b| !b.is_empty());
+        let upstream_marker = outcome
+            .crew_upstream
+            .as_ref()
+            .map(crate::crew::diff::CrewUpstreamCapture::chat_marker);
 
         let (summary_text, truncated) =
             truncate_chat_summary(&outcome.reply, CHAT_SUMMARY_MAX_CHARS);
@@ -2169,6 +3971,33 @@ impl CrewCoordinator {
             let Some(inv_before) = crew.invocation(inv_id).cloned() else {
                 return;
             };
+            if let Some(inv_mut) = crew.invocation_mut(inv_id) {
+                inv_mut.integration = integration_record.clone();
+            }
+            if let Some(ref record) = integration_record {
+                if record.status == IntegrationStatus::Integrated {
+                    crew.integration_blockers.remove(member);
+                } else {
+                    let blocker = crew
+                        .integration_blockers
+                        .entry(member.to_string())
+                        .or_insert_with(|| IntegrationBlocker {
+                            since_invocation: inv_id.to_string(),
+                            status: record.status,
+                            conflict_files: Vec::new(),
+                            error: None,
+                            fix_attempts: 0,
+                            pending_ask_id: None,
+                            updated_at: now,
+                        });
+                    blocker.status = record.status;
+                    if !record.conflict_files.is_empty() {
+                        blocker.conflict_files = record.conflict_files.clone();
+                    }
+                    blocker.error = record.error.clone();
+                    blocker.updated_at = now;
+                }
+            }
             let nonce = if !outcome.nonce.is_empty() {
                 outcome.nonce.clone()
             } else {
@@ -2304,6 +4133,9 @@ impl CrewCoordinator {
             if !outgoing_ask_msgs.is_empty() || !outgoing_handoff_msgs.is_empty() {
                 for mid in outgoing_ask_msgs.iter().chain(&outgoing_handoff_msgs) {
                     if let Some(m) = crew.message_mut(mid) {
+                        if let Some(ref marker) = upstream_marker {
+                            m.body = append_upstream_marker(std::mem::take(&mut m.body), marker);
+                        }
                         if let Some(ref did) = diff_art_id {
                             if !m.artifacts.contains(did) {
                                 m.artifacts.push(did.clone());
@@ -2319,6 +4151,7 @@ impl CrewCoordinator {
                         if m.metrics.is_none() {
                             m.metrics = Some(metrics.clone());
                         }
+                        m.integration = integration_record.clone();
                     }
                 }
                 if let Some(inv_mut) = crew.invocation_mut(inv_id) {
@@ -2358,12 +4191,16 @@ impl CrewCoordinator {
                 let reply_msg_id = if let Some(ref explicit_id) = inv_before.explicit_reply_message
                 {
                     if let Some(m) = crew.message_mut(explicit_id) {
+                        if let Some(ref marker) = upstream_marker {
+                            m.body = append_upstream_marker(std::mem::take(&mut m.body), marker);
+                        }
                         for aid in &chat_artifacts {
                             if !m.artifacts.contains(aid) {
                                 m.artifacts.push(aid.clone());
                             }
                         }
                         m.metrics = Some(metrics);
+                        m.integration = integration_record.clone();
                     }
                     explicit_id.clone()
                 } else {
@@ -2385,6 +4222,11 @@ impl CrewCoordinator {
                                 .unwrap_or_else(|| "execution failed".to_string());
                             format!("(failed: {detail})")
                         }
+                    };
+                    let body = if let Some(ref marker) = upstream_marker {
+                        append_upstream_marker(body, marker)
+                    } else {
+                        body
                     };
                     let msg_kind = if inv_before.fulfills_ask_id.is_some() {
                         CrewMessageKind::Reply
@@ -2414,6 +4256,7 @@ impl CrewCoordinator {
                         chain_id: inv_before.chain_id.clone(),
                         created_at: now,
                         metrics: Some(metrics),
+                        integration: integration_record.clone(),
                     });
                     msg_id
                 };
@@ -2433,21 +4276,33 @@ impl CrewCoordinator {
 
                 // Resolve AskWait if this invocation was answering someone's ask.
                 if let Some(ref ask_id) = inv_before.fulfills_ask_id {
-                    let wait_st = match inv_final_status {
-                        InvocationStatus::Done => AskWaitStatus::Answered,
-                        InvocationStatus::Stopped => AskWaitStatus::Stopped,
-                        InvocationStatus::Cancelled => AskWaitStatus::Cancelled,
-                        _ => AskWaitStatus::Failed,
-                    };
-                    resolve_ask_wait_and_check_barrier(
-                        st,
-                        ask_id,
-                        wait_st,
-                        Some(reply_msg_id),
-                        Some(reply_body),
-                        all_inv_artifacts,
-                        now,
-                    );
+                    let integration_problem = integration_record.as_ref().is_some_and(|r| {
+                        matches!(
+                            r.status,
+                            IntegrationStatus::Conflict | IntegrationStatus::Error
+                        )
+                    });
+                    // P2: a conflicted answer is visible in Team Chat, but it is
+                    // not an answer about work present in trunk. Keep the wait
+                    // open; `handle_integration_problem` retargets it to the
+                    // system-generated integration-fix invocation.
+                    if !integration_problem {
+                        let wait_st = match inv_final_status {
+                            InvocationStatus::Done => AskWaitStatus::Answered,
+                            InvocationStatus::Stopped => AskWaitStatus::Stopped,
+                            InvocationStatus::Cancelled => AskWaitStatus::Cancelled,
+                            _ => AskWaitStatus::Failed,
+                        };
+                        resolve_ask_wait_and_check_barrier(
+                            st,
+                            ask_id,
+                            wait_st,
+                            Some(reply_msg_id),
+                            Some(reply_body),
+                            all_inv_artifacts,
+                            now,
+                        );
+                    }
                 }
             }
 
@@ -2593,11 +4448,14 @@ fn try_fire_ask_barrier(st: &mut RunState, asker_inv_id: &str, now: u64) {
         ended_at: None,
         tokens: None,
         cost_usd: None,
+        operator_forced: false,
         wait_for_parent_finish: false,
         explicit_reply_message: None,
         ask_resume_waits: wait_ids,
         reserved_ask_resume: false,
         team_updates: None,
+        workspace_note: None,
+        integration: None,
     };
 
     // Decision #2: AskResume has priority over other waiting messages for this member.
@@ -2621,6 +4479,26 @@ pub fn handle_members_removed(tracked: &TrackedRun, st: &mut RunState, removed: 
     let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
     let mut chains_to_refresh: HashSet<String> = HashSet::new();
     let mut asks_from_removed_targets: Vec<(String, String)> = Vec::new();
+
+    // In worktree mode the branch is the archive; the checkout itself is only
+    // a mutable execution sandbox and is removed with the member (ADR §7).
+    if st
+        .crew
+        .as_ref()
+        .is_some_and(|c| c.config.workspace == CrewWorkspaceMode::Worktree)
+    {
+        let flow = tracked.effective_flow();
+        let project_cwd = CrewCoordinator::flow_project_cwd(&flow);
+        for member in removed {
+            if let Err(e) = crate::crew::workspace::remove_member_checkout(
+                &tracked.out_dir,
+                &project_cwd,
+                member,
+            ) {
+                eprintln!("warning: removing worktree for crew member '{member}': {e:#}");
+            }
+        }
+    }
 
     if let Some(crew) = st.crew.as_mut() {
         for member in removed {
@@ -2816,9 +4694,20 @@ pub fn recover_crew_on_load(snap: &mut RunState, flow: &crate::config::Flow, now
         }
     }
 
+    let flow_crew_config = ResolvedCrewConfig::from_flow(flow);
     let crew = snap
         .crew
-        .get_or_insert_with(|| CrewState::from_config(ResolvedCrewConfig::from_flow(flow), false));
+        .get_or_insert_with(|| CrewState::from_config(flow_crew_config.clone(), false));
+    if crew.config.workspace != flow_crew_config.workspace {
+        crew.config.workspace = flow_crew_config.workspace;
+        // The filesystem meaning of member cwd changes with the mode. Treat a
+        // durable flow/state divergence the same as a migration: native agent
+        // sessions must not resume against assumptions from the other mode.
+        for node in snap.nodes.values_mut() {
+            node.session = None;
+        }
+        changed = true;
+    }
 
     let mut interrupted_invs: HashSet<String> = HashSet::new();
     for inv in &mut crew.invocations {
@@ -2919,6 +4808,7 @@ pub fn recover_crew_on_load(snap: &mut RunState, flow: &crate::config::Flow, now
                     chain_id,
                     created_at: now,
                     metrics: None,
+                    integration: None,
                 });
                 crew.bump_version();
                 changed = true;
@@ -2969,6 +4859,17 @@ fn commit_published(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
+    }
+}
+
+fn append_upstream_marker(body: String, marker: &str) -> String {
+    if body.contains(marker) {
+        return body;
+    }
+    if body.trim().is_empty() {
+        marker.to_string()
+    } else {
+        format!("{}\n\n{}", body.trim_end(), marker)
     }
 }
 

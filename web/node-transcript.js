@@ -110,7 +110,7 @@ export function transcriptView(n, { planner = false, compact = false } = {}) {
 // The composer for a node: answering a parked question, steering a settled
 // session, or locked. `canSteer` is the existing canSteerNode rule.
 export function composerState(n, q, canSteer, phone = false) {
-  if (q) return { mode: 'answer', placeholder: phone ? '› answer' : `› answer ${n.id}…`, label: 'Answer', aria: `Answer ${n.id}`, hint: '⌘↵ to answer · or pick a chip above' };
+  if (q) return { mode: 'answer', placeholder: phone ? '› answer' : `› answer ${n.id}…`, label: 'Answer', aria: `Answer to ${n.id}`, hint: '⌘↵ to answer · or pick a chip above' };
   if (canSteer) return { mode: 'steer', placeholder: phone ? 'Steer this agent…' : '› steer the agent (continues its session)…', label: 'Send & steer', aria: `Steer ${n.id}`, hint: '⌘↵ to send · continues the agent’s session' };
   const running = n.status === 'running';
   return { mode: 'locked', placeholder: running ? 'working — steer once it settles' : 'nothing to steer yet', label: 'Send & steer', aria: `Steer ${n.id}`,
@@ -342,22 +342,32 @@ export function FailureCard({ n, children = null }) {
   </div>`;
 }
 
-// The node's open question, pinned above the composer. A chip sends its
-// answer at once; typed text goes through the composer in answer mode.
-export function AskCard({ n, q }) {
-  const [busy, setBusy] = useState(false);
+// The node's open question. Pinned above the composer in NodePanel, or rendered
+// inline with its own Reply composer in Team Chat and Inbox.
+export function AskCard({
+  n, q, pinned = true, reply = false, busy: extBusy = false, onAnswer = null,
+  stopPropagation = false, header = null, meta = null, children = null,
+}) {
+  const [ownBusy, setOwnBusy] = useState(false);
   const busyRef = useRef(false);
-  const choose = async (option) => {
-    if (busyRef.current) return;
+  const busy = extBusy || ownBusy;
+  const stop = (e) => { if (stopPropagation) e.stopPropagation(); };
+  const submit = async (text) => {
+    if (onAnswer) return onAnswer(text);
+    if (busyRef.current) return false;
     busyRef.current = true;
-    setBusy(true);
-    try { await answer(n.id, option, q.id); }
-    finally { busyRef.current = false; setBusy(false); }
+    setOwnBusy(true);
+    try { return await answer(n.id, text, q.id); }
+    finally { busyRef.current = false; setOwnBusy(false); }
   };
-  return html`<div class="ask-pin" role="region" aria-label=${`${n.id} asks`}>
-    <div class="ask-h"><span class="ask-label"><${Icon} n="user" s=${13} /> ASK</span><span class="dim">${n.id} is waiting for your answer</span></div>
+  return html`<div class=${'ask-card' + (pinned ? ' ask-pin' : ' ask-inline')} role="region" aria-label=${`${n.id} asks`}>
+    ${header || html`<div class="ask-h"><span class="ask-label"><${Icon} n="user" s=${13} /> ASK</span><span class="ask-author">${n.id} is waiting for your answer</span></div>`}
+    ${meta}
     <div class="ask-q">${q.text}</div>
-    ${q.options?.length > 0 && html`<div class="opts">${q.options.map((o) => html`<button type="button" class="chip btn-chip ask-chip" disabled=${busy} onClick=${() => choose(o)}>${o}</button>`)}</div>`}
+    ${q.options?.length > 0 && html`<div class="opts">${q.options.map((o) => html`<button type="button" class="chip btn-chip ask-chip" disabled=${busy}
+      onClick=${(e) => { stop(e); submit(o); }} onKeyDown=${stop}>${o}</button>`)}</div>`}
+    ${reply && html`<${Reply} n=${n} q=${q} busy=${busy} onSend=${submit} stopPropagation=${stopPropagation} />`}
+    ${children}
   </div>`;
 }
 
@@ -394,10 +404,45 @@ export function PhoneDrawer({ title, children, close }) {
   </dialog>`;
 }
 
-export function Reply({ n, q }) {
-  const [v, setV] = useState('');
-  return html`<div class="row-in"><input class="inp" placeholder="reply…" value=${v} onClick=${(e) => e.stopPropagation()} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && v && answer(n.id, v, q.id)} />
-    <button class="ib" onClick=${(e) => { e.stopPropagation(); v && answer(n.id, v, q.id); }}><${Icon} n="send" /></button></div>`;
+export function Reply({ n, q, value, onValue, busy: extBusy = false, onSend = null, stopPropagation = false }) {
+  const [local, setLocal] = useState('');
+  const [ownBusy, setOwnBusy] = useState(false);
+  const busyRef = useRef(false);
+  const controlled = value !== undefined;
+  const text = controlled ? value : local;
+  const setText = controlled ? (v) => onValue?.(v) : setLocal;
+  const busy = extBusy || ownBusy;
+  const trimmed = text.trim();
+  const stop = (e) => { if (stopPropagation) e.stopPropagation(); };
+  const submit = async () => {
+    if (!trimmed || busy || busyRef.current) return;
+    if (onSend) {
+      if (await onSend(trimmed)) setText('');
+      return;
+    }
+    busyRef.current = true;
+    setOwnBusy(true);
+    try {
+      if (await answer(n.id, trimmed, q.id)) setText('');
+    } finally {
+      busyRef.current = false;
+      setOwnBusy(false);
+    }
+  };
+  return html`<div class="row-in np-compose ask-reply" onClick=${stop} onKeyDown=${stop}>
+    <textarea class="inp ta" rows="1" aria-label=${`Answer to ${n.id}`} placeholder=${`Answer ${n.id}…`}
+      value=${text} disabled=${busy}
+      onInput=${(e) => setText(e.target.value)}
+      onKeyDown=${(e) => {
+        stop(e);
+        if (e.isComposing) return;
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); }
+      }} />
+    <button type="button" class="btn pri send-round ask-send" title="Send answer (⌘↵)" aria-label="Send answer"
+      disabled=${busy || !trimmed} onClick=${(e) => { stop(e); submit(); }}>
+      <${Icon} n="arrowUp" s=${18} w=${2.2} />
+    </button>
+  </div>`;
 }
 export const ARTIFACT_PREVIEW_LIMIT = 1024 * 1024;
 export function ServerArtifactPreview({ file, renderText }) {

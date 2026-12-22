@@ -680,7 +680,9 @@ export const crewLive = (inv) => ['queued', 'running', 'waiting-operator', 'wait
 export const crewPath = (id, path) => `/api/runs/${enc(id)}/crew/${path}`;
 function blankComposer() { return { to: [], body: '', new_session: false }; }
 function clearCrew() {
-  return { crewCursor: null, crewCompose: blankComposer(), crewTab: 'Chat', crewMember: null, crewMemberError: null, crewAttempt: null };
+  return { crewCursor: null, crewCompose: blankComposer(), crewTab: 'Chat', crewMember: null, crewMemberError: null,
+    crewAttempt: null, crewWorkspace: null, crewWorkspaceError: null, crewTrunk: null, crewTrunkError: null,
+    crewWorkspaceOpen: false };
 }
 function crewCursor(id, instance) {
   return { id, instance, msgSeq: 0, invSeq: 0, messages: [], invocations: [], artifacts: {},
@@ -751,6 +753,35 @@ export function syncCrew() {
   const c = S.crewCursor;
   if (!c || !S.snap?.crew) return;
   return Promise.all(['messages', 'invocations', 'artifacts'].map(type => followCrew(c, type)));
+}
+
+let crewWorkspaceRequest = 0;
+export async function syncCrewWorkspace(force = false) {
+  const run = S.runId, crew = S.snap?.crew;
+  if (!run || !crew?.workspace) return null;
+  if (!force && S.crewWorkspace?.version === crew.version && S.crewWorkspace.instance === S.snap.instance) {
+    return S.crewWorkspace;
+  }
+  const request = ++crewWorkspaceRequest, instance = S.snap.instance;
+  try {
+    const workspace = await api(crewPath(run, 'workspace'));
+    let trunk = null, trunkError = null;
+    if (workspace.workspace === 'worktree') {
+      try { trunk = await api(crewPath(run, 'trunk')); }
+      catch (e) { trunkError = e.message; }
+    }
+    if (request !== crewWorkspaceRequest || S.runId !== run || S.snap?.instance !== instance) return null;
+    set({ crewWorkspace: { ...workspace, instance, version: crew.version, at: Date.now() },
+      crewWorkspaceError: null, crewTrunk: trunk, crewTrunkError: trunkError });
+    return workspace;
+  } catch (e) {
+    if (request === crewWorkspaceRequest && S.runId === run) set({ crewWorkspaceError: e.message });
+    return null;
+  }
+}
+export function openCrewWorkspace(open = true) {
+  set({ crewWorkspaceOpen: open });
+  if (open) syncCrewWorkspace(true);
 }
 
 export function newCrew() {
@@ -976,7 +1007,11 @@ export async function applySnapshot(id, snap) {
     ...(crew && !prev && { right: 'crew-chat', centerView: 'graph', focusCanvas: false }),
     ...(crew && { crewCompose: { ...S.crewCompose, to: S.crewCompose.to.filter(m => Object.hasOwn(snap.nodes, m)) } }),
   });
-  if (crew && (fresh || prev?.crew?.version !== crew.version)) syncCrew();
+  if (crew && (fresh || prev?.crew?.version !== crew.version)) {
+    syncCrew();
+    const staleWorkspace = !S.crewWorkspace?.at || Date.now() - S.crewWorkspace.at > 4000;
+    if (crew.workspace && (fresh || staleWorkspace || prev?.crew?.workspace !== crew.workspace)) syncCrewWorkspace();
+  }
   if (S.sel[0] && !S.crewAttempt) ensureNodeDetail(id, S.sel[0]);
   if (S.analysis?.node) ensureNodeDetail(id, S.analysis.node);
   if (S.derby?.node) ensureNodeDetail(id, S.derby.node);

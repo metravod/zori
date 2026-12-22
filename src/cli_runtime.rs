@@ -2689,6 +2689,39 @@ pub fn cmd_crew_pause(opts: &RuntimeOpts, paused: bool, run_id: Option<&str>) ->
     Ok(())
 }
 
+pub fn cmd_crew_land(
+    opts: &RuntimeOpts,
+    mode: Option<&str>,
+    message: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let resp: serde_json::Value = client.post_json(
+        &format!("/api/runs/{run_id}/crew/land"),
+        &json!({
+            "mode": mode,
+            "message": message,
+        }),
+    )?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        let status = resp
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("landed");
+        let target = resp.get("target").and_then(|v| v.as_str()).unwrap_or("?");
+        if let Some(commit) = resp.get("commit").and_then(|v| v.as_str()) {
+            println!("crew trunk {status} on '{target}': {commit}");
+        } else {
+            println!("crew trunk {status} on '{target}'");
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_crew_stop(
     opts: &RuntimeOpts,
     invocation: Option<&str>,

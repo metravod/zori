@@ -15,3 +15,4 @@ pub use scheduler::{CrewCoordinator, CrewError};
 
 #[cfg(test)]
 mod tests;
+pub mod workspace;

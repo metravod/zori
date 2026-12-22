@@ -194,6 +194,8 @@ try {
   const config = page.locator('.crew-config');
   await config.getByLabel('Team name').fill('integration-crew');
   await config.getByLabel('Working directory').fill(repo);
+  assert.equal(await config.getByLabel('Workspace isolation').inputValue(), 'auto');
+  await config.getByLabel('Workspace isolation').selectOption('shared');
   assert.equal(await config.getByLabel('Max parallel').inputValue(), '2');
   await config.getByRole('button', { name: 'Create Crew', exact: true }).click();
   const runId = await waitApi('created crew run', async () => {
@@ -306,8 +308,13 @@ try {
   await sendToMember(page, 'architect', 'NEED-OPERATOR: ask whether to use safe fixture path');
   const question = page.locator('.crew-question').last();
   await question.getByText('Should I use the safe fixture path?', { exact: false }).waitFor();
-  await question.locator('input[placeholder="reply…"]').fill('operator-approved-42');
-  await question.locator('.row-in button').last().click();
+  const askCard = question.locator('.ask-card.ask-inline');
+  assert.equal(await askCard.evaluate((el) => el.scrollHeight <= el.clientHeight + 1 && getComputedStyle(el).overflowY === 'visible'), true, 'Crew ASK card must not clip');
+  const answerInput = question.getByRole('textbox', { name: 'Answer to architect', exact: true });
+  const answerSend = question.getByRole('button', { name: 'Send answer', exact: true });
+  assert.equal(await answerSend.isDisabled(), true, 'blank answer keeps Send answer disabled');
+  await answerInput.fill('operator-approved-42');
+  await answerSend.click();
   await waitMessage(page, runId, 'OPERATOR-ANSWER-CONTINUED: operator-approved-42');
 
   // 10b. Pause/resume auto-communication, stop one invocation without stopping
@@ -361,6 +368,55 @@ try {
   await sendToMember(page, 'architect', 'AFTER-RESTART: continue with the saved team and history');
   await waitMessage(page, runId, 'RESTART-CONTINUED: saved team history visible');
   recordStep(evidence, '11_restart_preserves_crew_history_autopause', true, 'server restarted; PAUSED banner/system message; Resume; continuation saw saved history');
+
+  // 12. P3 worktree UI on a second Crew in the same git repository. The API
+  // deliberately omits crew.workspace: because cwd is a git checkout, the new
+  // default must become worktree. A parallel same-file write produces a real
+  // conflict, the automatic fix resolves it, chips/branch state render, and
+  // the operator lands the trunk from the dialog.
+  const wtCreated = await api('/api/crews', { method: 'POST', body: JSON.stringify({
+    name: 'worktree-ui-crew', cwd: repo, permission_mode: 'bypass', max_parallel: 2,
+    crew: { max_parallel: 2, max_autonomous_hops: 12, max_ask_depth: 6, max_queue_per_member: 32,
+      history_window: 5, skill: true, integration: { fix_attempts: 1 } },
+    tasks: [
+      { id: 'architect', role: 'Worktree writer A', harness: 'crew-alpha', model: 'alpha-mini', in: '' },
+      { id: 'dev', role: 'Worktree writer B', harness: 'crew-beta', model: 'beta-mini', in: '' },
+    ],
+  }) });
+  const wtRun = wtCreated.run_id;
+  const wtFlow = await api(`/api/runs/${encodeURIComponent(wtRun)}/flow`);
+  assert.equal(wtFlow.crew?.workspace, 'worktree', 'new git Crew must default to worktree mode');
+  await page.goto(`${url}/#run=${encodeURIComponent(wtRun)}`);
+  await page.reload(); // hash-only navigation does not by itself reopen a run in the SPA
+  await page.locator('.crew-auto').waitFor({ timeout: 10000 });
+  await api(`/api/runs/${encodeURIComponent(wtRun)}/crew/messages`, { method: 'POST', body: JSON.stringify({
+    to: ['architect', 'dev'], body: 'PARALLEL-CONFLICT: both write conflict.txt now',
+  }) });
+  const fixInv = await waitApi('automatic integration fix completion', async () =>
+    (await crewInvocations(wtRun)).find(i => i.trigger === 'integration-fix' && i.status === 'done' && i.integration?.status === 'integrated'), 20000);
+  await page.locator('.crew-integration.conflict').first().waitFor({ timeout: 10000 });
+  await page.locator('.crew-integration.integrated').first().waitFor({ timeout: 10000 });
+  await page.locator('.crew-message', { hasText: 'INTEGRATION-FIXED-BY-' }).first().waitFor();
+  await page.locator('.canvas .crew-branch').first().waitFor({ timeout: 10000 });
+  const trunkBefore = await api(`/api/runs/${encodeURIComponent(wtRun)}/crew/trunk`);
+  assert.ok(trunkBefore.diffstat.some(line => line.endsWith('\tconflict.txt')), `trunk diffstat: ${trunkBefore.diffstat}`);
+  assert.equal(trunkBefore.members.length, 2);
+  assert.ok(trunkBefore.members.every(m => typeof m.ahead === 'number' && typeof m.behind === 'number'));
+
+  await page.getByRole('button', { name: 'Trunk', exact: true }).click();
+  const trunkDrawer = page.locator('dialog[open]', { hasText: 'Workspace and trunk' });
+  await trunkDrawer.getByText('conflict.txt', { exact: false }).waitFor();
+  await trunkDrawer.getByText('Member branches', { exact: true }).waitFor();
+  await trunkDrawer.getByLabel('Land message').fill('e2e worktree crew land');
+  await trunkDrawer.getByRole('button', { name: 'Land trunk', exact: true }).click();
+  await trunkDrawer.getByText(/Landed on|already up to date/, { exact: false }).waitFor({ timeout: 10000 });
+  const landedConflict = await readFile(join(repo, 'conflict.txt'), 'utf8');
+  assert.match(landedConflict, /^resolved-by-(architect|dev)\n$/);
+  const wtState = await api(`/api/runs/${encodeURIComponent(wtRun)}/crew/state`);
+  assert.deepEqual(wtState.integration_blockers, {});
+  recordStep(evidence, '12_worktree_p3_trunk_ui', true,
+    `default worktree crew ${wtRun}; conflict fixed by ${fixInv.id}; chip/branch/diffstat rendered; landed ${landedConflict.trim()}`);
+  await trunkDrawer.getByRole('button', { name: 'Close', exact: true }).click();
 
   // Phone viewport against the same real run: Team Chat is the primary crew
   // surface, recipient selection and Details navigation work, artifacts render,

@@ -6,6 +6,7 @@
 //! spoof the capture, and only changes made during this specific invocation
 //! appear in `changes.diff` — even inside a dirty working tree.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -20,15 +21,59 @@ use crate::artifacts;
 pub struct PreDiffSnapshot {
     pub repo_root: PathBuf,
     pub pre_tree: String,
+    pub pre_head: Option<String>,
+    pub pre_refs: BTreeSet<String>,
 }
 
 /// Result of capturing a post-invocation diff.
 #[derive(Debug, Clone)]
 pub struct CapturedCrewDiff {
-    pub diff_path: PathBuf,
+    pub diff_path: Option<PathBuf>,
     pub stat_path: PathBuf,
     pub bytes: u64,
     pub stat: CrewDiffStat,
+    pub upstream: Option<CrewUpstreamCapture>,
+}
+
+/// Upstream commits that became reachable during the invocation. The JSON file
+/// intentionally stays small and contains only commit ids; the in-memory copy
+/// also carries the attribution outcome used by the scheduler's chat note.
+#[derive(Debug, Clone)]
+pub struct CrewUpstreamCapture {
+    pub path: PathBuf,
+    pub imported: Vec<String>,
+    pub own_commits: Vec<String>,
+    pub newest_tip: Option<String>,
+    pub pre_head: Option<String>,
+    pub attribution_failed: bool,
+}
+
+impl CrewUpstreamCapture {
+    /// Short human-readable marker for the automatic Team Chat result.
+    pub fn chat_marker(&self) -> String {
+        let count = self.imported.len();
+        let noun = if count == 1 { "commit" } else { "commits" };
+        let tip = self
+            .newest_tip
+            .as_deref()
+            .or(self.imported.first().map(String::as_str));
+        let range = match (self.pre_head.as_deref(), tip) {
+            (Some(base), Some(tip)) => format!(" {}..{}", short_oid(base), short_oid(tip)),
+            (None, Some(tip)) => format!(" ..{}", short_oid(tip)),
+            _ => String::new(),
+        };
+        if self.attribution_failed {
+            format!(
+                "[pulled {count} upstream {noun}{range}; changes.diff omitted: attribution conflict]"
+            )
+        } else {
+            format!("[pulled {count} upstream {noun}{range}]")
+        }
+    }
+}
+
+fn short_oid(oid: &str) -> &str {
+    oid.get(..7).unwrap_or(oid)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -39,6 +84,8 @@ pub struct CrewDiffStat {
     pub bytes: u64,
     pub pre_tree: String,
     pub post_tree: String,
+    #[serde(default)]
+    pub includes_upstream: bool,
 }
 
 /// Upper bound for the `changes.diff` written into the attempt directory.
@@ -81,6 +128,15 @@ fn run_git(mut cmd: Command, context_msg: &str) -> Result<Output> {
     Ok(out)
 }
 
+fn stdout_lines(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Probe whether `cwd` sits inside a Git working tree. Returns `Ok(None)` if
 /// `cwd` is not a Git repository (or `git` is not installed).
 pub fn find_git_root(cwd: &Path) -> Result<Option<PathBuf>> {
@@ -102,11 +158,52 @@ pub fn find_git_root(cwd: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(PathBuf::from(root)))
 }
 
-fn has_head(repo_root: &Path) -> bool {
-    git_cmd(repo_root, None)
+fn head_oid(repo_root: &Path) -> Result<Option<String>> {
+    let out = git_cmd(repo_root, None)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()
-        .is_ok_and(|o| o.status.success())
+        .context("reading HEAD for crew diff capture")?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|oid| !oid.is_empty())
+        .map(str::to_string))
+}
+
+fn ref_object_ids(repo_root: &Path, patterns: &[&str]) -> Result<BTreeSet<String>> {
+    let out = run_git(
+        {
+            let mut cmd = git_cmd(repo_root, None);
+            cmd.args(["for-each-ref", "--format=%(objectname)"])
+                .args(patterns);
+            cmd
+        },
+        "git for-each-ref for crew diff capture",
+    )?;
+    Ok(stdout_lines(&out.stdout).into_iter().collect())
+}
+
+fn rev_list_excluding(
+    repo_root: &Path,
+    tip: &str,
+    negative_tips: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let out = run_git(
+        {
+            let mut cmd = git_cmd(repo_root, None);
+            cmd.args(["rev-list", "--topo-order", tip]);
+            if !negative_tips.is_empty() {
+                cmd.arg("--not").args(negative_tips.iter());
+            }
+            cmd
+        },
+        "git rev-list for crew upstream attribution",
+    )?;
+    Ok(stdout_lines(&out.stdout))
 }
 
 /// Snapshot the entire working tree of `repo_root` into a temporary index file
@@ -114,7 +211,7 @@ fn has_head(repo_root: &Path) -> bool {
 fn snapshot_tree(repo_root: &Path, index_path: &Path) -> Result<String> {
     let _ = fs::remove_file(index_path);
     let result = (|| -> Result<String> {
-        if has_head(repo_root) {
+        if head_oid(repo_root)?.is_some() {
             run_git(
                 {
                     let mut cmd = git_cmd(repo_root, Some(index_path));
@@ -161,70 +258,221 @@ pub fn capture_pre_snapshot(cwd: &Path, attempt_dir: &Path) -> Result<Option<Pre
         .with_context(|| format!("creating attempt dir {}", attempt_dir.display()))?;
     let pre_index = attempt_dir.join("pre.index");
     let pre_tree = snapshot_tree(&repo_root, &pre_index)?;
+    let pre_head = head_oid(&repo_root)?;
+    let pre_refs = ref_object_ids(&repo_root, &[])?;
     Ok(Some(PreDiffSnapshot {
         repo_root,
         pre_tree,
+        pre_head,
+        pre_refs,
     }))
+}
+
+struct DetectedUpstreamCommits {
+    imported: Vec<String>,
+    own_commits: Vec<String>,
+    newest_tip: Option<String>,
+}
+
+fn detect_upstream_commits(
+    pre: &PreDiffSnapshot,
+    post_head: Option<&str>,
+) -> Result<Option<DetectedUpstreamCommits>> {
+    let Some(post_head) = post_head else {
+        return Ok(None);
+    };
+
+    let mut pre_negative = BTreeSet::new();
+    if let Some(pre_head) = &pre.pre_head {
+        pre_negative.insert(pre_head.clone());
+    }
+    let new_reachable = rev_list_excluding(&pre.repo_root, post_head, &pre_negative)?;
+    if new_reachable.is_empty() {
+        return Ok(None);
+    }
+
+    let post_foreign_refs = ref_object_ids(&pre.repo_root, &["refs/remotes", "refs/tags"])?;
+    let mut foreign_tips = pre.pre_refs.clone();
+    foreign_tips.extend(post_foreign_refs);
+    let mut own_negative = pre_negative;
+    own_negative.extend(foreign_tips);
+    let own_commits = rev_list_excluding(&pre.repo_root, post_head, &own_negative)?;
+    let own: BTreeSet<&str> = own_commits.iter().map(String::as_str).collect();
+    let imported: Vec<String> = new_reachable
+        .into_iter()
+        .filter(|oid| !own.contains(oid.as_str()))
+        .collect();
+    if imported.is_empty() {
+        return Ok(None);
+    }
+
+    // `rev-list --topo-order` emits descendants before their parents, so after
+    // removing own commits the first imported entry is an imported tip. With
+    // several independent upstream lines this is the newest-looking tip git
+    // chose; the one-tip attribution rule is deliberate in ADR §6.
+    let newest_tip = imported.first().cloned();
+    Ok(Some(DetectedUpstreamCommits {
+        imported,
+        own_commits,
+        newest_tip,
+    }))
+}
+
+/// Build the synthetic baseline described in ADR §6: the pre-invocation dirty
+/// tree with the imported upstream tip three-way-applied on top of `pre_head`.
+/// `git read-tree -m` can exit successfully while leaving unmerged entries, so
+/// success is defined by whether `write-tree` can materialize the result.
+fn upstream_attribution_base(
+    repo_root: &Path,
+    index_path: &Path,
+    pre_head: &str,
+    pre_tree: &str,
+    imported_tip: &str,
+) -> Option<String> {
+    let _ = fs::remove_file(index_path);
+    let result = (|| {
+        let read = git_cmd(repo_root, Some(index_path))
+            .args(["read-tree", "-m", "-i", pre_head, pre_tree, imported_tip])
+            .output()
+            .ok()?;
+        if !read.status.success() {
+            return None;
+        }
+        let write = git_cmd(repo_root, Some(index_path))
+            .arg("write-tree")
+            .output()
+            .ok()?;
+        if !write.status.success() {
+            return None;
+        }
+        let tree = String::from_utf8_lossy(&write.stdout).trim().to_string();
+        (!tree.is_empty()).then_some(tree)
+    })();
+    let _ = fs::remove_file(index_path);
+    result
+}
+
+fn diff_bytes(
+    repo_root: &Path,
+    base_tree: &str,
+    post_tree: &str,
+    numstat: bool,
+) -> Result<Vec<u8>> {
+    let mut cmd = git_cmd(repo_root, None);
+    cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-renames"]);
+    if numstat {
+        cmd.args(["--numstat", "-z"]);
+    } else {
+        cmd.args([
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--binary",
+        ]);
+    }
+    cmd.args([base_tree, post_tree, "--"]);
+    let context = if numstat {
+        "git diff --numstat between attribution base and post_tree"
+    } else {
+        "git diff between attribution base and post_tree"
+    };
+    Ok(run_git(cmd, context)?.stdout)
 }
 
 /// Capture the post-invocation Git working-tree snapshot and, if anything
 /// changed relative to `pre`, write `<attempt_dir>/changes.diff` and
-/// `<attempt_dir>/diffstat.json`. Returns `Ok(None)` when no changes occurred.
+/// `<attempt_dir>/diffstat.json`. Returns `Ok(None)` when neither own nor
+/// upstream changes occurred. If upstream commits were imported, writes
+/// `<attempt_dir>/upstream.json` even when the own-change diff is empty.
 pub fn capture_post_diff(
     pre: &PreDiffSnapshot,
     attempt_dir: &Path,
 ) -> Result<Option<CapturedCrewDiff>> {
     let post_index = attempt_dir.join("post.index");
     let post_tree = snapshot_tree(&pre.repo_root, &post_index)?;
-    if post_tree == pre.pre_tree {
+    let post_head = head_oid(&pre.repo_root)?;
+    let detected = detect_upstream_commits(pre, post_head.as_deref())?;
+
+    if detected.is_none() && post_tree == pre.pre_tree {
         return Ok(None);
     }
 
-    let diff_out = run_git(
-        {
-            let mut cmd = git_cmd(&pre.repo_root, None);
-            cmd.args([
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--submodule=short",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "--no-color",
-                "--binary",
+    let mut attribution_base = pre.pre_tree.clone();
+    let mut attribution_failed = false;
+    if let Some(ref detected_upstream) = detected {
+        let merged = match (&pre.pre_head, &detected_upstream.newest_tip) {
+            (Some(pre_head), Some(tip)) => upstream_attribution_base(
+                &pre.repo_root,
+                &attempt_dir.join("attribution.index"),
+                pre_head,
                 &pre.pre_tree,
-                &post_tree,
-                "--",
-            ]);
-            cmd
-        },
-        "git diff between pre_tree and post_tree",
-    )?;
-    if diff_out.stdout.is_empty() {
+                tip,
+            ),
+            _ => None,
+        };
+        if let Some(base) = merged {
+            attribution_base = base;
+        } else {
+            attribution_failed = true;
+        }
+    }
+
+    let (raw_diff, files, added, deleted) = if !attribution_failed && post_tree != attribution_base
+    {
+        let raw_diff = diff_bytes(&pre.repo_root, &attribution_base, &post_tree, false)?;
+        let numstat = diff_bytes(&pre.repo_root, &attribution_base, &post_tree, true)?;
+        let (files, added, deleted) = parse_numstat_z(&numstat);
+        (raw_diff, files, added, deleted)
+    } else {
+        (Vec::new(), 0, 0, 0)
+    };
+
+    if detected.is_none() && raw_diff.is_empty() {
         return Ok(None);
     }
 
-    let numstat_out = run_git(
-        {
-            let mut cmd = git_cmd(&pre.repo_root, None);
-            cmd.args([
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--numstat",
-                "-z",
-                &pre.pre_tree,
-                &post_tree,
-                "--",
-            ]);
-            cmd
-        },
-        "git diff --numstat between pre_tree and post_tree",
-    )?;
-    let (files, added, deleted) = parse_numstat_z(&numstat_out.stdout);
-    let bytes = diff_out.stdout.len() as u64;
+    let diff_path = attempt_dir.join("changes.diff");
+    let write_diff = detected.is_some() || !raw_diff.is_empty();
+    let diff_path = if !attribution_failed && write_diff {
+        fs::write(&diff_path, capped_changes_diff(&raw_diff))
+            .with_context(|| format!("writing {}", diff_path.display()))?;
+        Some(diff_path)
+    } else {
+        None
+    };
+
+    let (upstream, includes_upstream) = if let Some(detected_upstream) = detected {
+        let DetectedUpstreamCommits {
+            imported,
+            own_commits,
+            newest_tip,
+        } = detected_upstream;
+        let upstream_path = attempt_dir.join("upstream.json");
+        let upstream_json = serde_json::json!({
+            "imported": imported,
+            "own_commits": own_commits,
+        });
+        let upstream_bytes =
+            serde_json::to_vec_pretty(&upstream_json).context("serializing upstream.json")?;
+        fs::write(&upstream_path, upstream_bytes)
+            .with_context(|| format!("writing {}", upstream_path.display()))?;
+        (
+            Some(CrewUpstreamCapture {
+                path: upstream_path,
+                imported,
+                own_commits,
+                newest_tip,
+                pre_head: pre.pre_head.clone(),
+                attribution_failed,
+            }),
+            attribution_failed,
+        )
+    } else {
+        (None, false)
+    };
+
+    let bytes = raw_diff.len() as u64;
     let stat = CrewDiffStat {
         files,
         added,
@@ -232,12 +480,9 @@ pub fn capture_post_diff(
         bytes,
         pre_tree: pre.pre_tree.clone(),
         post_tree,
+        includes_upstream,
     };
-
-    let diff_path = attempt_dir.join("changes.diff");
     let stat_path = attempt_dir.join("diffstat.json");
-    fs::write(&diff_path, capped_changes_diff(&diff_out.stdout))
-        .with_context(|| format!("writing {}", diff_path.display()))?;
     let stat_bytes = serde_json::to_vec_pretty(&stat).context("serializing diffstat.json")?;
     fs::write(&stat_path, stat_bytes)
         .with_context(|| format!("writing {}", stat_path.display()))?;
@@ -247,6 +492,7 @@ pub fn capture_post_diff(
         stat_path,
         bytes,
         stat,
+        upstream,
     }))
 }
 

@@ -25,6 +25,11 @@ pub struct TrackedRun {
     /// fields (model, prompt, out, cwd, timeout, args, env, optional) but not
     /// ids or edges. Every driver sees the same corrections.
     pub(super) overrides: Arc<std::sync::RwLock<HashMap<String, Task>>>,
+    /// Operator-migrated Crew workspace mode. Kept separate from the boot flow
+    /// so `effective_flow()` and every later flow.yml persistence preserve the
+    /// migration even though the original flow spec remains immutable.
+    pub(super) crew_workspace_override:
+        Arc<std::sync::RwLock<Option<crate::config::CrewWorkspaceMode>>>,
     /// Wakes waiters after an addressed answer is committed to the snapshot.
     answers: Arc<tokio::sync::Notify>,
     operator_input_closed: Arc<AtomicBool>,
@@ -395,6 +400,7 @@ impl TrackedRun {
             out_dir,
             art,
             overrides: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            crew_workspace_override: Arc::new(std::sync::RwLock::new(None)),
             answers: Arc::new(tokio::sync::Notify::new()),
             operator_input_closed: Arc::new(AtomicBool::new(false)),
             unattended: false,
@@ -605,7 +611,25 @@ impl TrackedRun {
     pub fn effective_flow(&self) -> Flow {
         let mut f = self.flow.clone();
         f.tasks = self.tasks();
+        if let Some(mode) = *self
+            .crew_workspace_override
+            .read()
+            .expect("crew workspace override lock")
+        {
+            f.crew
+                .get_or_insert_with(crate::config::CrewConfig::default)
+                .workspace = Some(mode);
+        }
         f
+    }
+
+    /// Record a live Crew workspace migration so future effective-flow reads
+    /// and flow.yml persistence cannot silently revert it.
+    pub fn set_crew_workspace_override(&self, mode: crate::config::CrewWorkspaceMode) {
+        *self
+            .crew_workspace_override
+            .write()
+            .expect("crew workspace override lock") = Some(mode);
     }
 
     /// Combine the live `# Zori team context` block (when enabled for this

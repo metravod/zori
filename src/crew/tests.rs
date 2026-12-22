@@ -19,8 +19,8 @@ use crate::crew::diff::{
     capped_changes_diff, capture_post_diff, capture_pre_snapshot, MAX_CHANGES_DIFF_BYTES,
 };
 use crate::crew::model::{
-    AskWaitStatus, ChainStatus, CrewMessage, CrewMessageKind, CrewState, InvocationStatus,
-    InvocationTrigger,
+    AskWaitStatus, ChainStatus, CrewMessage, CrewMessageKind, CrewState, IntegrationBlocker,
+    InvocationStatus, InvocationTrigger,
 };
 use crate::crew::scheduler::{
     handle_members_removed, recover_crew_on_load, settle_crew_shutdown, CrewCoordinator,
@@ -477,7 +477,8 @@ fn crew_diff_captures_only_invocation_edits_in_dirty_repo() {
     let captured = capture_post_diff(&pre, &attempt)
         .unwrap()
         .expect("non-empty diff expected");
-    let diff_text = std::fs::read_to_string(&captured.diff_path).unwrap();
+    let diff_path = captured.diff_path.as_ref().expect("changes.diff written");
+    let diff_text = std::fs::read_to_string(diff_path).unwrap();
     assert!(diff_text.contains("agent-line"), "{diff_text}");
     assert!(diff_text.contains("agent-new.txt"), "{diff_text}");
     assert!(
@@ -511,6 +512,301 @@ fn crew_diff_captures_only_invocation_edits_in_dirty_repo() {
     assert!(
         !hook_marker.exists(),
         "the repo's post-index-change hook must not run during a crew snapshot"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn git_ok(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn git_stdout(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Base repo with one pre-existing upstream commit on branch `upstream` and
+/// HEAD back at the pre-invocation commit. Returns `(dir, repo, attempt, upstream_oid)`.
+fn upstream_merge_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, String) {
+    let dir = temp_dir(tag);
+    let repo = dir.join("repo");
+    let attempt = dir.join("attempt");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&attempt).unwrap();
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    std::fs::write(repo.join("upstream.txt"), "before\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    let base_head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+    git_ok(&repo, &["checkout", "-q", "-b", "upstream"]);
+    std::fs::write(repo.join("upstream.txt"), "before\nupstream-line\n").unwrap();
+    std::fs::write(repo.join("upstream-only.txt"), "imported\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "upstream work"]);
+    let upstream_oid = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+    git_ok(&repo, &["checkout", "-q", &base_head]);
+    (dir, repo, attempt, upstream_oid)
+}
+
+fn upstream_json(attempt: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(attempt.join("upstream.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn crew_diff_ff_upstream_import_has_empty_own_diff_and_upstream_json() {
+    let (dir, repo, attempt, upstream_oid) = upstream_merge_fixture("crew-upstream-ff");
+    let pre = capture_pre_snapshot(&repo, &attempt)
+        .unwrap()
+        .expect("git repo detected");
+
+    git_ok(&repo, &["merge", "-q", "--ff-only", "upstream"]);
+
+    let captured = capture_post_diff(&pre, &attempt)
+        .unwrap()
+        .expect("upstream metadata is captured even without own edits");
+    let diff_path = captured
+        .diff_path
+        .as_ref()
+        .expect("empty changes.diff written");
+    assert_eq!(
+        std::fs::read(diff_path).unwrap(),
+        b"",
+        "a pure fast-forward upstream import must produce no own-change diff"
+    );
+    let upstream = upstream_json(&attempt);
+    assert_eq!(upstream["imported"].as_array().unwrap().len(), 1);
+    assert_eq!(upstream["imported"][0], upstream_oid);
+    assert_eq!(upstream["own_commits"].as_array().unwrap().len(), 0);
+    assert!(!captured.stat.includes_upstream);
+    assert_eq!(captured.stat.files, 0);
+    assert_eq!(captured.stat.bytes, 0);
+    assert!(
+        captured
+            .upstream
+            .as_ref()
+            .unwrap()
+            .chat_marker()
+            .contains("pulled 1 upstream commit"),
+        "{}",
+        captured.upstream.as_ref().unwrap().chat_marker()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_diff_upstream_merge_plus_edit_attributes_only_the_edit() {
+    let (dir, repo, attempt, upstream_oid) = upstream_merge_fixture("crew-upstream-edit");
+    // Real Crew workspaces are often dirty before the turn. Those files must
+    // survive in the synthetic attribution baseline rather than appearing in
+    // the agent's diff next to (or instead of) the imported upstream changes.
+    std::fs::write(repo.join("base.txt"), "base\npre-existing dirt\n").unwrap();
+    std::fs::write(repo.join("dirty-untracked.txt"), "pre-existing\n").unwrap();
+    let pre = capture_pre_snapshot(&repo, &attempt)
+        .unwrap()
+        .expect("git repo detected");
+
+    git_ok(&repo, &["merge", "-q", "--ff-only", "upstream"]);
+    std::fs::write(repo.join("agent-owned.txt"), "only this file\n").unwrap();
+
+    let captured = capture_post_diff(&pre, &attempt)
+        .unwrap()
+        .expect("own edit plus upstream metadata expected");
+    let diff_path = captured.diff_path.as_ref().expect("changes.diff written");
+    let diff_text = std::fs::read_to_string(diff_path).unwrap();
+    assert!(diff_text.contains("agent-owned.txt"), "{diff_text}");
+    assert!(diff_text.contains("only this file"), "{diff_text}");
+    assert!(
+        !diff_text.contains("upstream-only.txt"),
+        "imported upstream file must not be attributed to the agent: {diff_text}"
+    );
+    assert!(
+        !diff_text.contains("upstream-line"),
+        "imported upstream edit must not be attributed to the agent: {diff_text}"
+    );
+    assert!(
+        !diff_text.contains("pre-existing dirt"),
+        "pre-existing dirty tracked edit must stay out of the agent diff: {diff_text}"
+    );
+    assert!(
+        !diff_text.contains("dirty-untracked.txt"),
+        "pre-existing untracked file must stay out of the agent diff: {diff_text}"
+    );
+    assert_eq!(captured.stat.files, 1);
+    assert!(!captured.stat.includes_upstream);
+    let upstream = upstream_json(&attempt);
+    assert_eq!(upstream["imported"][0], upstream_oid);
+    assert_eq!(upstream["own_commits"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_diff_own_merge_commit_records_upstream_and_own_commit_ids() {
+    let (dir, repo, attempt, upstream_oid) = upstream_merge_fixture("crew-own-merge");
+    let pre = capture_pre_snapshot(&repo, &attempt)
+        .unwrap()
+        .expect("git repo detected");
+
+    git_ok(
+        &repo,
+        &["merge", "-q", "--no-ff", "-m", "merge upstream", "upstream"],
+    );
+    let merge_oid = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+    let captured = capture_post_diff(&pre, &attempt)
+        .unwrap()
+        .expect("upstream metadata is captured for an own merge commit");
+    let diff_path = captured
+        .diff_path
+        .as_ref()
+        .expect("empty changes.diff written");
+    assert_eq!(
+        std::fs::read(diff_path).unwrap(),
+        b"",
+        "a clean merge commit imports upstream but adds no own content diff"
+    );
+    let upstream = upstream_json(&attempt);
+    assert_eq!(upstream["imported"][0], upstream_oid);
+    assert_eq!(upstream["own_commits"].as_array().unwrap().len(), 1);
+    assert_eq!(upstream["own_commits"][0], merge_oid);
+    assert!(!captured.stat.includes_upstream);
+
+    let stat_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(attempt.join("diffstat.json")).unwrap()).unwrap();
+    assert_eq!(stat_json["includes_upstream"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_diff_upstream_attribution_conflict_omits_changes_diff() {
+    let dir = temp_dir("crew-upstream-conflict");
+    let repo = dir.join("repo");
+    let attempt = dir.join("attempt");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&attempt).unwrap();
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(
+        repo.join("conflict.txt"),
+        "base
+",
+    )
+    .unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    let base_head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+    git_ok(&repo, &["checkout", "-q", "-b", "upstream"]);
+    std::fs::write(
+        repo.join("conflict.txt"),
+        "upstream
+",
+    )
+    .unwrap();
+    git_ok(&repo, &["commit", "-q", "-am", "upstream edit"]);
+    let upstream_oid = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    git_ok(&repo, &["checkout", "-q", &base_head]);
+
+    // The pre-turn tree has an uncommitted user edit in the same file. Moving
+    // HEAD without touching the worktree then makes upstream reachable while
+    // preserving that conflicting dirty state.
+    std::fs::write(
+        repo.join("conflict.txt"),
+        "user dirt
+",
+    )
+    .unwrap();
+    let pre = capture_pre_snapshot(&repo, &attempt)
+        .unwrap()
+        .expect("git repo detected");
+    git_ok(&repo, &["reset", "-q", "--soft", "upstream"]);
+
+    let captured = capture_post_diff(&pre, &attempt)
+        .unwrap()
+        .expect("upstream metadata is captured when attribution fails");
+    assert!(
+        captured.diff_path.is_none(),
+        "changes.diff must be omitted when the upstream attribution merge conflicts"
+    );
+    assert!(
+        !attempt.join("changes.diff").exists(),
+        "changes.diff must not be written on attribution failure"
+    );
+    assert!(captured.stat.includes_upstream);
+    assert!(captured
+        .upstream
+        .as_ref()
+        .is_some_and(|u| u.attribution_failed));
+    let upstream = upstream_json(&attempt);
+    assert_eq!(upstream["imported"][0], upstream_oid);
+    let stat_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(attempt.join("diffstat.json")).unwrap()).unwrap();
+    assert_eq!(stat_json["includes_upstream"], true);
+    assert!(
+        captured
+            .upstream
+            .as_ref()
+            .unwrap()
+            .chat_marker()
+            .contains("changes.diff omitted"),
+        "{}",
+        captured.upstream.as_ref().unwrap().chat_marker()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_diff_own_commit_without_upstream_import_behaves_like_before() {
+    let (dir, repo, attempt, _upstream_oid) = upstream_merge_fixture("crew-own-commit");
+    let pre = capture_pre_snapshot(&repo, &attempt)
+        .unwrap()
+        .expect("git repo detected");
+
+    std::fs::write(repo.join("base.txt"), "base\nagent-line\n").unwrap();
+    git_ok(&repo, &["add", "base.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "agent work"]);
+
+    let captured = capture_post_diff(&pre, &attempt)
+        .unwrap()
+        .expect("own commit content is still captured");
+    let diff_path = captured.diff_path.as_ref().expect("changes.diff written");
+    let diff_text = std::fs::read_to_string(diff_path).unwrap();
+    assert!(diff_text.contains("agent-line"), "{diff_text}");
+    assert!(captured.upstream.is_none());
+    assert!(!captured.stat.includes_upstream);
+    assert!(
+        !attempt.join("upstream.json").exists(),
+        "no upstream.json is written when nothing was imported"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1195,6 +1491,7 @@ fn restart_recovery_preserves_sessions_and_auto_pauses_unfinished_work() {
             chain_id: "system".into(),
             created_at: 10004,
             metrics: None,
+            integration: None,
         });
         crew.invocation_mut(&alice_inv).unwrap().status = InvocationStatus::Running;
     }
@@ -1873,5 +2170,2108 @@ async fn native_resume_prompt_reports_roster_delta_since_last_turn() {
     .await;
     let prompt = resume_prompt(&fourth[0]);
     assert!(prompt.contains("- - @bob (Reviewer)"), "{prompt}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --------------------------------------------------------------------------
+// Crew worktrees (P1): trunk, member integration, wrong-branch recovery, land
+// --------------------------------------------------------------------------
+
+fn worktree_repo_fixture(tag: &str) -> (PathBuf, PathBuf) {
+    let dir = temp_dir(tag);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), ".omut/local/\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    (dir, repo)
+}
+
+#[test]
+fn crew_workspace_commit_integrate_and_squash_land() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-basic");
+    let run_dir = dir.join("run-basic");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(repo.join(".omut/local")).unwrap();
+    std::fs::write(repo.join(".omut/local/instance.md"), "local\n").unwrap();
+
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-basic", None).unwrap();
+    assert!(run_dir.join("crew-trunk.json").is_file());
+    let checkout = crate::crew::workspace::prepare_member(
+        &mut trunk,
+        &repo,
+        "alice",
+        &[".omut/local".to_string()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(checkout.cwd, checkout.path);
+    assert!(checkout.path.join(".omut/local").is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(checkout.path.join(".omut/local/instance.md")).unwrap(),
+        "local\n"
+    );
+
+    std::fs::write(checkout.path.join("alice.txt"), "alice work\n").unwrap();
+    let turn = crate::crew::workspace::turn_commit(&checkout, "run-basic", "inv-1").unwrap();
+    assert!(turn.commit.is_some());
+    let turn_commit = turn.commit.clone().unwrap();
+    assert_eq!(
+        git_stdout(&repo, &["show", "-s", "--format=%an", &turn_commit]),
+        "zori/alice"
+    );
+    assert_eq!(
+        git_stdout(&repo, &["show", "-s", "--format=%s", &turn_commit]),
+        "crew(alice): turn [inv-1]"
+    );
+    let record =
+        crate::crew::workspace::integrate_member(&mut trunk, &checkout, "inv-1", &[]).unwrap();
+    assert_eq!(
+        record.status,
+        crate::crew::model::IntegrationStatus::Integrated
+    );
+    assert_eq!(
+        std::fs::read_to_string(trunk.path.join("alice.txt")).unwrap(),
+        "alice work\n"
+    );
+    assert!(
+        !repo.join("alice.txt").exists(),
+        "integration must not touch the original checkout before land"
+    );
+    let bob_view =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "bob", &[], &[]).unwrap();
+    assert_eq!(
+        bob_view.trunk_contributors,
+        vec!["alice".to_string()],
+        "the workspace context must know whose integrated work is visible"
+    );
+
+    let landed = crate::crew::workspace::land_trunk(
+        &mut trunk,
+        crate::config::CrewLandMode::Squash,
+        Some("crew squash land"),
+    )
+    .unwrap();
+    assert!(!landed.already_up_to_date);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("alice.txt")).unwrap(),
+        "alice work\n"
+    );
+    assert_eq!(
+        git_stdout(&repo, &["rev-parse", "HEAD"]),
+        landed.commit.clone().unwrap()
+    );
+    let message = git_stdout(&repo, &["log", "-1", "--format=%B", "HEAD"]);
+    assert!(message.contains("Co-authored-by: zori/alice"), "{message}");
+
+    // Squash landing intentionally resets the trunk onto the target commit.
+    // The next prepare is therefore a non-FF sync of the member's historical
+    // branch with the identical trunk tree; it must complete cleanly.
+    let resynced =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    assert_eq!(
+        git_stdout(&resynced.path, &["status", "--porcelain"]),
+        "",
+        "post-land non-FF sync must leave a clean member worktree"
+    );
+    let contains_trunk = Command::new("git")
+        .current_dir(&resynced.path)
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            &trunk.state.trunk_head,
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(contains_trunk.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_ensure_refuses_trunk_checkout_on_foreign_branch() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-trunk-branch");
+    let run_dir = dir.join("run-trunk-branch");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-trunk-branch", None)
+            .unwrap();
+    git_ok(&trunk.path, &["checkout", "-q", "-b", "operator-topic"]);
+
+    let err = crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-trunk-branch", None)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("refusing to mutate a non-zori branch"),
+        "{err:#}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_link_ignored_shares_ignored_directory_without_tracking_it() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-link-ignored");
+    std::fs::write(
+        repo.join(".gitignore"),
+        "shared-cache/\n/cache\\ dir\\*\\#/\n",
+    )
+    .unwrap();
+    git_ok(&repo, &["add", ".gitignore"]);
+    git_ok(&repo, &["commit", "-q", "-m", "ignore shared cache"]);
+    std::fs::create_dir_all(repo.join("shared-cache")).unwrap();
+    std::fs::write(repo.join("shared-cache/token.txt"), "shared\n").unwrap();
+    std::fs::create_dir_all(repo.join("cache dir*#")).unwrap();
+    std::fs::write(repo.join("cache dir*#/token.txt"), "special\n").unwrap();
+    let run_dir = dir.join("run-link-ignored");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-link-ignored", None)
+            .unwrap();
+
+    let checkout = crate::crew::workspace::prepare_member(
+        &mut trunk,
+        &repo,
+        "alice",
+        &["shared-cache".to_string(), "cache dir*#".to_string()],
+        &[],
+    )
+    .unwrap();
+    let dest = checkout.path.join("shared-cache");
+    assert!(
+        std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "ignored directory must be shared as a symlink"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("token.txt")).unwrap(),
+        "shared\n"
+    );
+    std::fs::write(dest.join("member.txt"), "through symlink\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shared-cache/member.txt")).unwrap(),
+        "through symlink\n"
+    );
+    let special = checkout.path.join("cache dir*#");
+    assert!(
+        std::fs::symlink_metadata(&special)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "special-character ignored directory must also be linked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(special.join("token.txt")).unwrap(),
+        "special\n"
+    );
+    assert_eq!(
+        git_stdout(&checkout.path, &["status", "--porcelain"]),
+        "",
+        "ignored shared files must not become member turn changes"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_wrong_branch_turn_is_squashed_back_to_member_branch() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-wrong-branch");
+    let run_dir = dir.join("run-wrong");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-wrong", None).unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "bob", &[], &[]).unwrap();
+
+    git_ok(&checkout.path, &["checkout", "-q", "-b", "evil"]);
+    std::fs::write(checkout.path.join("rescued.txt"), "final tree\n").unwrap();
+    let turn = crate::crew::workspace::turn_commit(&checkout, "run-wrong", "inv-2").unwrap();
+    assert!(turn.commit.is_some());
+    assert_eq!(
+        git_stdout(&checkout.path, &["symbolic-ref", "--short", "HEAD"]),
+        checkout.branch
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.path.join("rescued.txt")).unwrap(),
+        "final tree\n"
+    );
+    assert_eq!(
+        git_stdout(&checkout.path, &["status", "--porcelain"]),
+        "",
+        "wrong-branch recovery must leave the member checkout clean"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_worktree_members_integrate_distinct_files_without_touching_original() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-scheduler");
+    let script = "printf \"$ZORI_NODE_ID content\\n\" > \"$ZORI_NODE_ID.txt\"; echo done";
+    let mut flow = crew_flow(
+        "worktree-crew",
+        Some(repo.clone()),
+        vec![
+            crew_task("alice", "writer", Some("A"), false),
+            crew_task("bob", "writer", Some("B"), false),
+        ],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(script));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+
+    let run_dir = dir.join("run-worktree");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    let (_msg, _chain, invs) = coord
+        .send_user_message(
+            vec!["alice".into(), "bob".into()],
+            "write".into(),
+            None,
+            false,
+        )
+        .unwrap();
+
+    wait_until(Duration::from_secs(10), || {
+        emitter.read(|st| {
+            st.crew.as_ref().is_some_and(|c| {
+                c.invocations
+                    .iter()
+                    .all(|i| i.status == InvocationStatus::Done)
+            })
+        })
+    })
+    .await;
+
+    let trunk_path = run_dir.join("worktrees/.trunk");
+    assert_eq!(
+        std::fs::read_to_string(trunk_path.join("alice.txt")).unwrap(),
+        "alice content\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(trunk_path.join("bob.txt")).unwrap(),
+        "bob content\n"
+    );
+    assert!(
+        !repo.join("alice.txt").exists() && !repo.join("bob.txt").exists(),
+        "member integration must not edit the original checkout before land"
+    );
+
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        assert_eq!(crew.invocations.len(), 2);
+        for inv in &crew.invocations {
+            assert_eq!(
+                inv.integration.as_ref().map(|r| r.status),
+                Some(crate::crew::model::IntegrationStatus::Integrated),
+                "invocation {inv:?}"
+            );
+            assert!(
+                inv.workspace_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("mode: crew worktree")),
+                "workspace note missing in {inv:?}"
+            );
+            let member_file = format!("{}.txt", inv.member);
+            let other_file = if inv.member == "alice" {
+                "bob.txt"
+            } else {
+                "alice.txt"
+            };
+            let diff_art = inv
+                .artifacts
+                .iter()
+                .map(|id| &crew.artifacts[id])
+                .find(|a| a.kind == "diff")
+                .expect("each writer must produce a nonempty changes.diff");
+            let diff = std::fs::read_to_string(run_dir.join(&diff_art.path)).unwrap();
+            assert!(diff.contains(&member_file), "{diff}");
+            assert!(
+                !diff.contains(other_file),
+                "colleague's trunk file must not be attributed to this member: {diff}"
+            );
+        }
+        assert!(crew.invocations.iter().all(|i| i
+            .integration
+            .as_ref()
+            .and_then(|r| r.to.as_ref())
+            .is_some()));
+    });
+    assert_eq!(
+        git_stdout(&run_dir.join("worktrees/alice"), &["status", "--porcelain"]),
+        ""
+    );
+    assert_eq!(
+        git_stdout(&run_dir.join("worktrees/bob"), &["status", "--porcelain"]),
+        ""
+    );
+    assert_eq!(invs.len(), 2);
+    for member in ["alice", "bob"] {
+        let subject = git_stdout(
+            &run_dir.join(format!("worktrees/{member}")),
+            &["log", "-1", "--format=%an|%s"],
+        );
+        assert!(
+            subject.starts_with(&format!("zori/{member}|crew({member}): done [")),
+            "turn commit must use the ADR author/message shape, got: {subject}"
+        );
+    }
+
+    // Exercise the same coordinator path used by `POST /crew/land` and the
+    // `zori crew land` CLI: squash the integrated trunk onto the original
+    // target branch without touching member worktrees.
+    let landed = coord
+        .land_crew_trunk(
+            Some(crate::config::CrewLandMode::Squash),
+            Some("test crew land".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(landed["status"].as_str(), Some("landed"));
+    assert!(landed["commit"].as_str().is_some_and(|c| !c.is_empty()));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("alice.txt")).unwrap(),
+        "alice content\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("bob.txt")).unwrap(),
+        "bob content\n"
+    );
+    emitter.read(|st| {
+        assert!(st.crew.as_ref().unwrap().messages.iter().any(|m| {
+            m.kind == CrewMessageKind::System && m.body.contains("Crew trunk landed")
+        }));
+    });
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_worktree_conflicting_members_trigger_automatic_integration_fix() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-conflict");
+    let barrier_dir = dir.join("barrier");
+    std::fs::create_dir_all(&barrier_dir).unwrap();
+    let started = barrier_dir.join("started");
+    let fix_marker = barrier_dir.join("fix-attempted");
+    let script = format!(
+        "if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then \
+             if [ ! -f '{1}' ]; then \
+                 touch '{1}'; \
+                 printf \"<<<<<<< ours\\nconflict\\n>>>>>>> theirs\\n\" > conflict.txt; \
+                 git add conflict.txt; \
+             else \
+                 printf \"resolved\\n\" > conflict.txt; \
+                 git add conflict.txt; \
+             fi; \
+         else \
+             echo \"$ZORI_NODE_ID\" >> '{0}'; \
+             while [ $(sort -u '{0}' 2>/dev/null | wc -l) -lt 2 ]; do sleep 0.02; done; \
+             printf \"$ZORI_NODE_ID\\n\" > conflict.txt; \
+         fi; \
+         echo done",
+        started.display(),
+        fix_marker.display()
+    );
+    let mut flow = crew_flow(
+        "worktree-conflict-crew",
+        Some(repo.clone()),
+        vec![
+            crew_task("alice", "writer", Some("A"), false),
+            crew_task("bob", "writer", Some("B"), false),
+        ],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(&script));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        integration: Some(crate::config::CrewIntegrationConfig {
+            union_paths: Vec::new(),
+            fix_attempts: Some(2),
+        }),
+        ..Default::default()
+    });
+
+    let run_dir = dir.join("run-conflict");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    coord
+        .send_user_message(
+            vec!["alice".into(), "bob".into()],
+            "write".into(),
+            None,
+            false,
+        )
+        .unwrap();
+
+    wait_until(Duration::from_secs(10), || {
+        emitter.read(|st| {
+            st.crew.as_ref().is_some_and(|c| {
+                c.invocations.len() == 4
+                    && c.invocations
+                        .iter()
+                        .all(|i| i.status == InvocationStatus::Done)
+            })
+        })
+    })
+    .await;
+
+    let (integrated, conflicts) = emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        (
+            crew.invocations
+                .iter()
+                .filter(|i| {
+                    i.integration.as_ref().map(|r| r.status)
+                        == Some(crate::crew::model::IntegrationStatus::Integrated)
+                })
+                .count(),
+            crew.invocations
+                .iter()
+                .filter(|i| {
+                    i.integration.as_ref().map(|r| r.status)
+                        == Some(crate::crew::model::IntegrationStatus::Conflict)
+                })
+                .count(),
+        )
+    });
+    assert_eq!((integrated, conflicts), (2, 1));
+
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        assert!(
+            !crew.auto_paused,
+            "successful automatic integration-fix must not pause autonomy"
+        );
+        assert!(
+            crew.integration_blockers.is_empty(),
+            "successful integration-fix must release the member blocker: {:?}",
+            crew.integration_blockers
+        );
+        assert!(crew.messages.iter().any(|m| {
+            m.kind == CrewMessageKind::System
+                && m.body.contains("Automatic integration-fix task")
+                && m.body.contains("conflict.txt")
+        }));
+        let conflict_inv = crew
+            .invocations
+            .iter()
+            .find(|i| {
+                i.integration.as_ref().map(|r| r.status)
+                    == Some(crate::crew::model::IntegrationStatus::Conflict)
+            })
+            .unwrap();
+        assert_eq!(
+            conflict_inv.integration.as_ref().unwrap().conflict_files,
+            vec!["conflict.txt".to_string()]
+        );
+        let result = crew
+            .message(conflict_inv.result_message.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(
+            result.integration.as_ref().map(|r| r.status),
+            Some(crate::crew::model::IntegrationStatus::Conflict)
+        );
+        let fixes = crew
+            .invocations
+            .iter()
+            .filter(|i| i.trigger == InvocationTrigger::IntegrationFix)
+            .collect::<Vec<_>>();
+        assert_eq!(fixes.len(), 2, "marker-only resolution must earn one retry");
+        assert!(fixes.iter().all(|f| f.member == conflict_inv.member));
+        assert_eq!(
+            fixes[0].parent_invocation.as_deref(),
+            Some(conflict_inv.id.as_str())
+        );
+        assert_eq!(
+            fixes[0].integration.as_ref().map(|r| r.status),
+            Some(crate::crew::model::IntegrationStatus::Error),
+            "textual conflict markers must fail the first fix turn commit: {:?}",
+            fixes[0]
+        );
+        assert_eq!(
+            fixes[1].parent_invocation.as_deref(),
+            Some(fixes[0].id.as_str())
+        );
+        assert_eq!(
+            fixes[1].integration.as_ref().map(|r| r.status),
+            Some(crate::crew::model::IntegrationStatus::Integrated),
+            "retry must integrate the resolved member branch: {:?}",
+            fixes[1]
+        );
+        let chain = &crew.chains[&fixes[0].chain_id];
+        assert_eq!(chain.autonomous_hops_used, 2);
+    });
+
+    let conflict_member = emitter.read(|st| {
+        st.crew
+            .as_ref()
+            .unwrap()
+            .invocations
+            .iter()
+            .find(|i| {
+                i.integration.as_ref().map(|r| r.status)
+                    == Some(crate::crew::model::IntegrationStatus::Conflict)
+            })
+            .map(|i| i.member.clone())
+            .unwrap()
+    });
+    let conflict_tree = run_dir.join("worktrees").join(&conflict_member);
+    assert_eq!(
+        git_stdout(&conflict_tree, &["ls-files", "-u"]),
+        "",
+        "automatic fix must close the open member merge state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("worktrees/.trunk/conflict.txt")).unwrap(),
+        "resolved\n"
+    );
+    assert!(
+        !repo.join("conflict.txt").exists(),
+        "conflict integration must not touch the original checkout"
+    );
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_worktree_integration_fix_exhaustion_pauses_for_operator() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-fix-exhausted");
+    std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "conflict.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "conflict base"]);
+    let barrier_dir = dir.join("barrier-exhausted");
+    std::fs::create_dir_all(&barrier_dir).unwrap();
+    let started = barrier_dir.join("started");
+    let script = format!(
+        "if ! git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then \
+             echo \"$ZORI_NODE_ID\" >> '{0}'; \
+             while [ $(sort -u '{0}' 2>/dev/null | wc -l) -lt 2 ]; do sleep 0.02; done; \
+             printf \"$ZORI_NODE_ID\\n\" > conflict.txt; \
+         fi; \
+         echo done",
+        started.display()
+    );
+    let mut flow = crew_flow(
+        "worktree-fix-exhausted-crew",
+        Some(repo.clone()),
+        vec![
+            crew_task("alice", "writer", Some("A"), false),
+            crew_task("bob", "writer", Some("B"), false),
+        ],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(&script));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+
+    let run_dir = dir.join("run-fix-exhausted");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    coord
+        .send_user_message(
+            vec!["alice".into(), "bob".into()],
+            "write".into(),
+            None,
+            false,
+        )
+        .unwrap();
+
+    wait_until(Duration::from_secs(10), || {
+        emitter.read(|st| {
+            st.crew.as_ref().is_some_and(|c| {
+                c.invocations.len() == 3
+                    && c.invocations
+                        .iter()
+                        .all(|i| i.status == InvocationStatus::Done)
+            })
+        })
+    })
+    .await;
+
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        let fixes = crew
+            .invocations
+            .iter()
+            .filter(|i| i.trigger == InvocationTrigger::IntegrationFix)
+            .collect::<Vec<_>>();
+        assert_eq!(fixes.len(), 1, "default fix_attempts=1 must not retry");
+        assert_eq!(
+            fixes[0].integration.as_ref().map(|r| r.status),
+            Some(crate::crew::model::IntegrationStatus::Error)
+        );
+        let member = fixes[0].member.clone();
+        let blocker = crew
+            .integration_blockers
+            .get(&member)
+            .expect("failed fix must keep the member integration blocker");
+        assert_eq!(blocker.fix_attempts, 1);
+        assert_eq!(blocker.conflict_files, vec!["conflict.txt".to_string()]);
+        assert!(
+            crew.auto_paused,
+            "exhausted automatic fix must pause autonomous communication"
+        );
+        assert!(crew.messages.iter().any(|m| {
+            m.kind == CrewMessageKind::System
+                && m.body
+                    .contains("automatic integration-fix attempts are exhausted (1/1)")
+                && m.body.contains("conflict.txt")
+        }));
+    });
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_integration_fix_retargets_open_ask_before_resume() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-ask-fix");
+    std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "conflict.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "conflict base"]);
+    let control = dir.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let script = format!(
+        "if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then \
+             printf \"resolved\\n\" > conflict.txt; \
+             git add conflict.txt; \
+         elif [ \"$ZORI_NODE_ID\" = alice ]; then \
+             if [ ! -f '{0}/alice-first-done' ]; then \
+                 touch '{0}/alice-started'; \
+                 while [ ! -f '{0}/alice-release' ]; do sleep 0.02; done; \
+                 printf \"alice\\n\" > alice.txt; \
+                 touch '{0}/alice-first-done'; \
+             else \
+                 printf \"resumed\\n\" > alice-resume.txt; \
+             fi; \
+         elif [ \"$ZORI_NODE_ID\" = bob ]; then \
+             printf \"bob\\n\" > conflict.txt; \
+             touch '{0}/bob-started'; \
+             while [ ! -f '{0}/bob-release' ]; do sleep 0.02; done; \
+         else \
+             while [ ! -f '{0}/bob-started' ]; do sleep 0.02; done; \
+             printf \"carol\\n\" > conflict.txt; \
+         fi; \
+         echo done",
+        control.display()
+    );
+    let mut flow = crew_flow(
+        "worktree-ask-fix-crew",
+        Some(repo.clone()),
+        vec![
+            crew_task("alice", "writer", Some("A"), false),
+            crew_task("bob", "writer", Some("B"), false),
+            crew_task("carol", "writer", Some("C"), false),
+        ],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(&script));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+
+    let run_dir = dir.join("run-ask-fix");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    let (_msg, _chain, invs) = coord
+        .send_user_message(
+            vec!["alice".into(), "carol".into()],
+            "work".into(),
+            None,
+            false,
+        )
+        .unwrap();
+    let alice_inv = invs[0].id.clone();
+    let carol_inv = invs[1].id.clone();
+
+    wait_until(Duration::from_secs(5), || {
+        control.join("alice-started").is_file()
+    })
+    .await;
+    let alice_claims = AgentClaims {
+        run_id: emitter.persistence_snapshot().run_id,
+        node_id: "alice".into(),
+        scopes: AgentScope::crew(),
+        depth: 0,
+        invocation_id: Some(alice_inv.clone()),
+    };
+    let ask = coord
+        .agent_say(
+            &alice_claims,
+            vec!["bob".into()],
+            CrewMessageKind::Ask,
+            "please implement the conflicting piece".into(),
+            vec![],
+        )
+        .unwrap();
+    let ask_id = ask.ask_waits[0].id.clone();
+    std::fs::write(control.join("alice-release"), "go").unwrap();
+
+    wait_until(Duration::from_secs(8), || {
+        emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&carol_inv))
+                .is_some_and(|i| i.status == InvocationStatus::Done)
+        })
+    })
+    .await;
+    assert!(
+        control.join("bob-started").is_file(),
+        "carol must not finish before bob has prepared and written his side"
+    );
+    std::fs::write(control.join("bob-release"), "go").unwrap();
+
+    wait_until(Duration::from_secs(12), || {
+        emitter.read(|st| {
+            st.crew.as_ref().is_some_and(|c| {
+                c.invocations.len() == 5
+                    && c.invocations
+                        .iter()
+                        .all(|i| i.status == InvocationStatus::Done)
+            })
+        })
+    })
+    .await;
+
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        let wait = &crew.ask_waits[&ask_id];
+        assert_eq!(wait.status, AskWaitStatus::Answered);
+        let fix = crew
+            .invocations
+            .iter()
+            .find(|i| i.trigger == InvocationTrigger::IntegrationFix)
+            .expect("bob conflict must enqueue an integration-fix");
+        assert_eq!(fix.member, "bob");
+        assert_eq!(fix.fulfills_ask_id.as_deref(), Some(ask_id.as_str()));
+        assert_eq!(wait.target_invocation, fix.id);
+        assert_eq!(
+            wait.reply_message_id,
+            fix.result_message.clone(),
+            "the successful fix invocation, not the conflicted turn, must answer the ask"
+        );
+        assert_eq!(
+            fix.integration.as_ref().map(|r| r.status),
+            Some(crate::crew::model::IntegrationStatus::Integrated)
+        );
+        assert!(crew.integration_blockers.is_empty());
+        assert!(!crew.auto_paused);
+        assert!(crew
+            .invocations
+            .iter()
+            .any(|i| i.trigger == InvocationTrigger::AskResume && i.member == "alice"));
+        let chain = &crew.chains[&fix.chain_id];
+        assert_eq!(chain.autonomous_hops_used, 3);
+    });
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("worktrees/.trunk/conflict.txt")).unwrap(),
+        "resolved\n"
+    );
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_operator_recovery_user_turn_adopts_orphaned_integration_ask() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-operator-ask-recovery");
+    std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "conflict.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "conflict base"]);
+    let control = dir.join("control-operator-recovery");
+    std::fs::create_dir_all(&control).unwrap();
+    let script = format!(
+        "if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then \
+             : deliberately leave the automatic fix unresolved; \
+         elif [ \"$ZORI_NODE_ID\" = alice ]; then \
+             if [ ! -f '{0}/alice-first-done' ]; then \
+                 touch '{0}/alice-started'; \
+                 while [ ! -f '{0}/alice-release' ]; do sleep 0.02; done; \
+                 printf \"alice\\n\" > alice.txt; \
+                 touch '{0}/alice-first-done'; \
+             else \
+                 printf \"resumed\\n\" > alice-resume.txt; \
+             fi; \
+         elif [ \"$ZORI_NODE_ID\" = bob ]; then \
+             if [ ! -f '{0}/bob-initial-done' ]; then \
+                 printf \"bob\\n\" > conflict.txt; \
+                 touch '{0}/bob-started'; \
+                 while [ ! -f '{0}/bob-release' ]; do sleep 0.02; done; \
+                 touch '{0}/bob-initial-done'; \
+             else \
+                 printf \"operator recovery\\n\" > bob-recovery.txt; \
+             fi; \
+         else \
+             while [ ! -f '{0}/bob-started' ]; do sleep 0.02; done; \
+             printf \"carol\\n\" > conflict.txt; \
+         fi; \
+         echo done",
+        control.display()
+    );
+    let mut flow = crew_flow(
+        "operator-ask-recovery-crew",
+        Some(repo.clone()),
+        vec![
+            crew_task("alice", "writer", Some("A"), false),
+            crew_task("bob", "writer", Some("B"), false),
+            crew_task("carol", "writer", Some("C"), false),
+        ],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(&script));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+
+    let run_dir = dir.join("run-operator-ask-recovery");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    let (_msg, _chain, invs) = coord
+        .send_user_message(
+            vec!["alice".into(), "carol".into()],
+            "work".into(),
+            None,
+            false,
+        )
+        .unwrap();
+    let alice_inv = invs[0].id.clone();
+    let carol_inv = invs[1].id.clone();
+
+    wait_until(Duration::from_secs(5), || {
+        control.join("alice-started").is_file()
+    })
+    .await;
+    let alice_claims = AgentClaims {
+        run_id: emitter.persistence_snapshot().run_id,
+        node_id: "alice".into(),
+        scopes: AgentScope::crew(),
+        depth: 0,
+        invocation_id: Some(alice_inv.clone()),
+    };
+    let ask = coord
+        .agent_say(
+            &alice_claims,
+            vec!["bob".into()],
+            CrewMessageKind::Ask,
+            "please implement the conflicting piece".into(),
+            vec![],
+        )
+        .unwrap();
+    let ask_id = ask.ask_waits[0].id.clone();
+    std::fs::write(control.join("alice-release"), "go").unwrap();
+
+    wait_until(Duration::from_secs(8), || {
+        emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&carol_inv))
+                .is_some_and(|i| i.status == InvocationStatus::Done)
+        })
+    })
+    .await;
+    std::fs::write(control.join("bob-release"), "go").unwrap();
+
+    wait_until(Duration::from_secs(8), || {
+        emitter.read(|st| {
+            st.crew.as_ref().is_some_and(|c| {
+                c.auto_paused
+                    && c.invocations.iter().any(|i| {
+                        i.trigger == InvocationTrigger::IntegrationFix
+                            && i.status == InvocationStatus::Done
+                    })
+            })
+        })
+    })
+    .await;
+
+    let bob_tree = run_dir.join("worktrees").join("bob");
+    std::fs::write(bob_tree.join("conflict.txt"), "resolved\n").unwrap();
+    git_ok(&bob_tree, &["add", "conflict.txt"]);
+    let (_recovery_msg, _recovery_chain, recovery_invs) = coord
+        .send_user_message(
+            vec!["bob".into()],
+            "continue after manual resolution".into(),
+            None,
+            false,
+        )
+        .unwrap();
+    let recovery_inv = recovery_invs[0].id.clone();
+    wait_until(Duration::from_secs(8), || {
+        emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&recovery_inv))
+                .is_some_and(|i| i.status == InvocationStatus::Done)
+        })
+    })
+    .await;
+
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        let wait = &crew.ask_waits[&ask_id];
+        assert_eq!(wait.status, AskWaitStatus::Answered);
+        assert_eq!(
+            wait.target_invocation, recovery_inv,
+            "successful operator-recovery integration must adopt the orphaned ask"
+        );
+        assert!(crew.integration_blockers.is_empty());
+    });
+
+    coord.set_paused(false).unwrap();
+    wait_until(Duration::from_secs(8), || {
+        emitter.read(|st| {
+            st.crew.as_ref().is_some_and(|c| {
+                c.invocations.iter().any(|i| {
+                    i.trigger == InvocationTrigger::AskResume && i.status == InvocationStatus::Done
+                })
+            })
+        })
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("worktrees/.trunk/alice-resume.txt")).unwrap(),
+        "resumed
+"
+    );
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_sync_upstream_merges_advanced_target_before_land() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-upstream-sync");
+    let run_dir = dir.join("run-upstream-sync");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-upstream-sync", None)
+            .unwrap();
+    let base_before = trunk.state.base_commit.clone();
+
+    std::fs::write(repo.join("upstream.txt"), "upstream\n").unwrap();
+    git_ok(&repo, &["add", "upstream.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "upstream work"]);
+    let upstream_head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(upstream_head, base_before);
+
+    let outcome = crate::crew::workspace::sync_upstream(&mut trunk, &[]).unwrap();
+    assert_eq!(
+        outcome,
+        crate::crew::workspace::UpstreamSyncOutcome::Merged {
+            target_head: upstream_head.clone(),
+            from: base_before.clone(),
+            to: trunk.state.trunk_head.clone(),
+        }
+    );
+    assert_eq!(trunk.state.base_commit, upstream_head);
+    assert!(trunk.state.upstream_synced_at.is_some());
+    assert_eq!(
+        std::fs::read_to_string(trunk.path.join("upstream.txt")).unwrap(),
+        "upstream\n"
+    );
+
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    assert!(checkout.path.join("upstream.txt").is_file());
+    std::fs::write(checkout.path.join("crew.txt"), "crew\n").unwrap();
+    crate::crew::workspace::turn_commit(&checkout, "run-upstream-sync", "inv-1").unwrap();
+    crate::crew::workspace::integrate_member(&mut trunk, &checkout, "inv-1", &[]).unwrap();
+    let landed = crate::crew::workspace::land_trunk(
+        &mut trunk,
+        crate::config::CrewLandMode::Squash,
+        Some("crew plus upstream"),
+    )
+    .unwrap();
+    assert!(landed.commit.is_some());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("crew.txt")).unwrap(),
+        "crew\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("upstream.txt")).unwrap(),
+        "upstream\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_sync_upstream_conflict_aborts_and_keeps_old_trunk() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-upstream-conflict");
+    std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "conflict.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "conflict base"]);
+    let run_dir = dir.join("run-upstream-conflict");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-upstream-conflict", None)
+            .unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    std::fs::write(checkout.path.join("conflict.txt"), "crew\n").unwrap();
+    crate::crew::workspace::turn_commit(&checkout, "run-upstream-conflict", "inv-1").unwrap();
+    crate::crew::workspace::integrate_member(&mut trunk, &checkout, "inv-1", &[]).unwrap();
+    let trunk_before = trunk.state.trunk_head.clone();
+    let base_before = trunk.state.base_commit.clone();
+
+    std::fs::write(repo.join("conflict.txt"), "upstream\n").unwrap();
+    git_ok(&repo, &["add", "conflict.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "upstream conflicting work"]);
+    let upstream_head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+    let outcome = crate::crew::workspace::sync_upstream(&mut trunk, &[]).unwrap();
+    assert_eq!(
+        outcome,
+        crate::crew::workspace::UpstreamSyncOutcome::Conflict {
+            target_head: upstream_head,
+            conflict_files: vec!["conflict.txt".to_string()],
+        }
+    );
+    assert_eq!(trunk.state.trunk_head, trunk_before);
+    assert_eq!(trunk.state.base_commit, base_before);
+    assert_eq!(git_stdout(&trunk.path, &["ls-files", "-u"]), "");
+    assert_eq!(
+        std::fs::read_to_string(trunk.path.join("conflict.txt")).unwrap(),
+        "crew\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_user_chain_syncs_advanced_upstream_before_first_member_turn() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-upstream-hook");
+    let run_dir = dir.join("run-upstream-hook");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-upstream-hook", None).unwrap();
+
+    std::fs::write(repo.join("upstream.txt"), "upstream\n").unwrap();
+    git_ok(&repo, &["add", "upstream.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "upstream before chain"]);
+
+    let script = "cp upstream.txt upstream-seen.txt 2>/dev/null || printf missing > upstream-seen.txt; echo done";
+    let mut flow = crew_flow(
+        "upstream-hook-crew",
+        Some(repo.clone()),
+        vec![crew_task("alice", "writer", Some("A"), false)],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(script));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    let (_, _, invs) = coord
+        .send_user_message(vec!["alice".into()], "write".into(), None, false)
+        .unwrap();
+    wait_until(Duration::from_secs(8), || {
+        emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&invs[0].id))
+                .is_some_and(|i| i.status == InvocationStatus::Done)
+        })
+    })
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("worktrees/.trunk/upstream-seen.txt")).unwrap(),
+        "upstream\n"
+    );
+    let state: crate::crew::workspace::CrewTrunkState =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("crew-trunk.json")).unwrap())
+            .unwrap();
+    assert!(state.upstream_synced_at.is_some());
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_participant_land_commits_checkpoint_and_enforces_membership() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-participant-land");
+    let mut flow = crew_flow(
+        "participant-land-crew",
+        Some(repo.clone()),
+        vec![crew_task("alice", "echo", Some("A"), false)],
+    );
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        land: Some(crate::config::CrewLandConfig {
+            target: None,
+            mode: None,
+            members: vec!["alice".to_string()],
+        }),
+        ..Default::default()
+    });
+    let run_dir = dir.join("run-participant-land");
+    let (emitter, _tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let (_msg, _chain, invs) = coord
+        .send_user_message(vec!["alice".into()], "work".into(), None, false)
+        .unwrap();
+    let inv_id = invs[0].id.clone();
+    emitter.mutate_control(|st| {
+        st.nodes.get_mut("alice").unwrap().status = TaskStatus::Running;
+        let crew = st.crew.as_mut().unwrap();
+        crew.queues.get_mut("alice").unwrap().clear();
+        crew.invocation_mut(&inv_id).unwrap().status = InvocationStatus::Running;
+    });
+
+    let run_id = run_dir.file_name().unwrap().to_string_lossy().into_owned();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, &run_id, None).unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    std::fs::write(checkout.path.join("checkpoint.txt"), "checkpoint\n").unwrap();
+
+    let run_id_for_claims = emitter.persistence_snapshot().run_id;
+    let unauthorized_scope = AgentClaims {
+        run_id: run_id_for_claims.clone(),
+        node_id: "alice".into(),
+        scopes: AgentScope::crew(),
+        depth: 0,
+        invocation_id: Some(inv_id.clone()),
+    };
+    let err = coord
+        .agent_land_crew_trunk(&unauthorized_scope, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "missing_land_scope");
+
+    let mut scopes = AgentScope::crew();
+    scopes.push(AgentScope::CrewLand);
+    let unauthorized_member = AgentClaims {
+        run_id: run_id_for_claims.clone(),
+        node_id: "bob".into(),
+        scopes: scopes.clone(),
+        depth: 0,
+        invocation_id: Some(inv_id.clone()),
+    };
+    let err = coord
+        .agent_land_crew_trunk(&unauthorized_member, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "land_not_allowed");
+
+    let claims = AgentClaims {
+        run_id: run_id_for_claims,
+        node_id: "alice".into(),
+        scopes,
+        depth: 0,
+        invocation_id: Some(inv_id.clone()),
+    };
+    let landed = coord
+        .agent_land_crew_trunk(&claims, None, Some("participant checkpoint land".into()))
+        .await
+        .unwrap();
+    assert_eq!(landed["status"].as_str(), Some("landed"));
+    let checkpoint = landed["checkpoint_commit"].as_str().unwrap();
+    assert!(!checkpoint.is_empty());
+    assert_eq!(
+        git_stdout(&repo, &["show", "-s", "--format=%an", checkpoint]),
+        "zori/alice"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("checkpoint.txt")).unwrap(),
+        "checkpoint\n"
+    );
+    let land_message = git_stdout(&repo, &["log", "-1", "--format=%B", "HEAD"]);
+    assert!(
+        land_message.contains("Co-authored-by: zori/alice"),
+        "{land_message}"
+    );
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        assert!(crew.messages.iter().any(|m| {
+            m.kind == CrewMessageKind::System && m.body.contains("checkpoint requested by @alice")
+        }));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_discard_archives_resets_and_unblocks_land() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-discard");
+    let run_dir = dir.join("run-discard");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-discard", None).unwrap();
+    let alice =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    let bob = crate::crew::workspace::prepare_member(&mut trunk, &repo, "bob", &[], &[]).unwrap();
+
+    std::fs::write(alice.path.join("conflict.txt"), "alice\n").unwrap();
+    std::fs::write(bob.path.join("conflict.txt"), "bob\n").unwrap();
+    crate::crew::workspace::turn_commit(&alice, "run-discard", "inv-a").unwrap();
+    crate::crew::workspace::turn_commit(&bob, "run-discard", "inv-b").unwrap();
+    let first = crate::crew::workspace::integrate_member(&mut trunk, &alice, "inv-a", &[]).unwrap();
+    assert_eq!(
+        first.status,
+        crate::crew::model::IntegrationStatus::Integrated
+    );
+    let conflict =
+        crate::crew::workspace::integrate_member(&mut trunk, &bob, "inv-b", &[]).unwrap();
+    assert_eq!(
+        conflict.status,
+        crate::crew::model::IntegrationStatus::Conflict
+    );
+    assert!(run_dir.join("worktrees/bob/.git").exists());
+    assert!(crate::crew::workspace::land_trunk(
+        &mut trunk,
+        crate::config::CrewLandMode::Squash,
+        None
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("unresolved crew integration conflict"));
+
+    let divergence_before = trunk.member_divergence("bob").unwrap().unwrap();
+    assert!(
+        divergence_before.0 > 0,
+        "conflicted bob branch must be ahead of trunk: {divergence_before:?}"
+    );
+    let (discarded, archive) = crate::crew::workspace::discard_member_integration(
+        &mut trunk,
+        &bob,
+        "operator-discard-test",
+        conflict.conflict_files.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        discarded.status,
+        crate::crew::model::IntegrationStatus::Discarded
+    );
+    assert_eq!(
+        git_stdout(&repo, &["show", &format!("{archive}:conflict.txt")]),
+        "bob"
+    );
+    assert_eq!(
+        std::fs::read_to_string(bob.path.join("conflict.txt")).unwrap(),
+        "alice\n"
+    );
+    assert_eq!(trunk.member_divergence("bob").unwrap(), Some((0, 0)));
+
+    let landed = crate::crew::workspace::land_trunk(
+        &mut trunk,
+        crate::config::CrewLandMode::Squash,
+        Some("land after discard"),
+    )
+    .unwrap();
+    assert!(!landed.already_up_to_date);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("conflict.txt")).unwrap(),
+        "alice\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_operator_forced_retry_runs_fix_without_unpausing_autonomy() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-retry");
+    let mut flow = crew_flow(
+        "retry-conflict-crew",
+        Some(repo.clone()),
+        vec![crew_task("alice", "echo", Some("A"), false)],
+    );
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        integration: Some(crate::config::CrewIntegrationConfig {
+            union_paths: Vec::new(),
+            fix_attempts: Some(1),
+        }),
+        ..Default::default()
+    });
+    let run_dir = dir.join("run-retry");
+    let (emitter, _tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let (_msg, _chain, invs) = coord
+        .send_user_message(vec!["alice".into()], "write".into(), None, false)
+        .unwrap();
+    let parent_id = invs[0].id.clone();
+    emitter.mutate_control(|st| {
+        let crew = st.crew.as_mut().unwrap();
+        let parent = crew.invocation_mut(&parent_id).unwrap();
+        parent.status = InvocationStatus::Done;
+        parent.integration = Some(crate::crew::model::IntegrationRecord {
+            status: crate::crew::model::IntegrationStatus::Conflict,
+            from: None,
+            to: None,
+            conflict_files: vec!["conflict.txt".into()],
+            error: None,
+        });
+        crew.auto_paused = true;
+        crew.integration_blockers.insert(
+            "alice".into(),
+            IntegrationBlocker {
+                since_invocation: parent_id.clone(),
+                status: crate::crew::model::IntegrationStatus::Conflict,
+                conflict_files: vec!["conflict.txt".into()],
+                error: None,
+                fix_attempts: 1,
+                pending_ask_id: None,
+                updated_at: 1,
+            },
+        );
+    });
+
+    let retried = coord.retry_integration_fix("alice").unwrap();
+    assert_eq!(retried["status"].as_str(), Some("queued"));
+    let fix_id = retried["invocation"]["id"].as_str().unwrap().to_string();
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        let fix = crew.invocation(&fix_id).unwrap();
+        assert_eq!(fix.trigger, InvocationTrigger::IntegrationFix);
+        assert!(fix.operator_forced);
+        assert!(!fix.paused_by_gate);
+        assert_eq!(
+            crew.queues.get("alice").unwrap().first(),
+            Some(&fix_id),
+            "operator retry must jump ahead of the ordinary user turn"
+        );
+        assert!(
+            crew.auto_paused,
+            "operator-forced retry must not resume unrelated autonomous traffic"
+        );
+        assert_eq!(crew.integration_blockers["alice"].fix_attempts, 1);
+    });
+
+    let err = coord.retry_integration_fix("alice").unwrap_err();
+    assert_eq!(err.code(), "integration_fix_in_flight");
+
+    // Once that fix is running, discard must fail before touching git or the
+    // queue. Exercise both the cheap production precheck and the atomic helper
+    // used for the recheck inside the control-state mutation.
+    emitter.mutate_control(|st| {
+        let crew = st.crew.as_mut().unwrap();
+        crew.invocation_mut(&fix_id).unwrap().status = InvocationStatus::Running;
+    });
+    let err = coord
+        .cancel_queued_integration_fixes_for_discard("alice")
+        .unwrap_err();
+    assert_eq!(err.code(), "integration_fix_running");
+    let err = coord.discard_integration("alice").await.unwrap_err();
+    assert_eq!(err.code(), "integration_fix_running");
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        assert_eq!(
+            crew.invocation(&fix_id).unwrap().status,
+            InvocationStatus::Running
+        );
+        assert_eq!(crew.queues.get("alice").unwrap().first(), Some(&fix_id));
+        assert!(crew.integration_blockers.contains_key("alice"));
+    });
+
+    // When no fix is active, the same atomic transition cancels exactly the
+    // queued fix before any git mutation can begin.
+    emitter.mutate_control(|st| {
+        let crew = st.crew.as_mut().unwrap();
+        crew.invocation_mut(&fix_id).unwrap().status = InvocationStatus::Queued;
+    });
+    coord
+        .cancel_queued_integration_fixes_for_discard("alice")
+        .unwrap();
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        let fix = crew.invocation(&fix_id).unwrap();
+        assert_eq!(fix.status, InvocationStatus::Cancelled);
+        assert!(
+            fix.error
+                .as_deref()
+                .is_some_and(|error| error.contains("operator started discarding")),
+            "{fix:?}"
+        );
+        assert!(crew.integration_blockers.contains_key("alice"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_workspace_migration_switches_idle_team_and_resets_sessions() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-migration");
+    let flow = crew_flow(
+        "migration-crew",
+        Some(repo.clone()),
+        vec![crew_task("alice", "echo", Some("A"), false)],
+    );
+    let run_dir = dir.join("run-migration");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    emitter.mutate_control(|st| {
+        st.nodes.get_mut("alice").unwrap().session = Some(SessionRef::Echo);
+    });
+    std::fs::write(repo.join("dirty.txt"), "not committed\n").unwrap();
+
+    let status = coord.crew_workspace_status().await.unwrap();
+    assert_eq!(status["workspace"].as_str(), Some("shared"));
+    assert_eq!(status["idle"].as_bool(), Some(true));
+    assert_eq!(status["git_repo"].as_bool(), Some(true));
+    assert_eq!(status["checkout_dirty"].as_array().unwrap().len(), 1);
+
+    let migrated = coord
+        .set_crew_workspace(crate::config::CrewWorkspaceMode::Worktree, false)
+        .await
+        .unwrap();
+    assert_eq!(migrated["changed"].as_bool(), Some(true));
+    assert_eq!(migrated["fresh_sessions"].as_u64(), Some(1));
+    assert!(
+        migrated["warning"]
+            .as_str()
+            .unwrap()
+            .contains("uncommitted"),
+        "{migrated}"
+    );
+    assert!(run_dir.join("worktrees/.trunk").is_dir());
+    let persisted = std::fs::read_to_string(run_dir.join("flow.yml")).unwrap();
+    assert!(
+        persisted.contains("workspace: worktree"),
+        "migration must persist flow.yml before live state changes: {persisted}"
+    );
+    emitter.read(|st| {
+        assert_eq!(
+            st.crew.as_ref().unwrap().config.workspace,
+            crate::config::CrewWorkspaceMode::Worktree
+        );
+        assert!(st.nodes["alice"].session.is_none());
+        assert!(st.crew.as_ref().unwrap().messages.iter().any(|m| {
+            m.kind == CrewMessageKind::System && m.body.contains("switched to worktree")
+        }));
+    });
+    assert_eq!(
+        tracked.effective_flow().crew.unwrap().workspace,
+        Some(crate::config::CrewWorkspaceMode::Worktree)
+    );
+
+    // Simulate integrated-but-unlanded trunk content, then require explicit abandonment.
+    let trunk_path = run_dir.join("worktrees/.trunk");
+    std::fs::write(trunk_path.join("trunk-only.txt"), "trunk\n").unwrap();
+    git_ok(&trunk_path, &["add", "trunk-only.txt"]);
+    git_ok(&trunk_path, &["commit", "-q", "-m", "integrated"]);
+    let err = coord
+        .set_crew_workspace(crate::config::CrewWorkspaceMode::Shared, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "unlanded_trunk");
+    let back = coord
+        .set_crew_workspace(crate::config::CrewWorkspaceMode::Shared, true)
+        .await
+        .unwrap();
+    assert_eq!(back["workspace"].as_str(), Some("shared"));
+    assert_eq!(back["unlanded_files"].as_u64(), Some(1));
+    assert!(
+        back["warning"].as_str().unwrap().contains("unlanded"),
+        "{back}"
+    );
+    emitter.read(|st| {
+        assert_eq!(
+            st.crew.as_ref().unwrap().config.workspace,
+            crate::config::CrewWorkspaceMode::Shared
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_mode_recovers_from_persisted_flow_and_clears_sessions() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-recover-mode");
+    let mut flow = crew_flow(
+        "recover-mode-crew",
+        Some(repo),
+        vec![crew_task("alice", "echo", Some("A"), false)],
+    );
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+    let run_dir = dir.join("run-recover-mode");
+    let (emitter, _tracked, _coord) = build_crew_runtime(flow.clone(), &run_dir);
+    emitter.mutate_control(|st| {
+        st.nodes.get_mut("alice").unwrap().session = Some(SessionRef::Echo);
+        // Simulate the crash window after flow.yml was written but before the
+        // live Crew state mutation was persisted: durable flow is worktree,
+        // while the old state snapshot still says shared.
+        st.crew.as_mut().unwrap().config.workspace = crate::config::CrewWorkspaceMode::Shared;
+    });
+    let mut snap = emitter.read(|st| st.clone());
+    assert!(recover_crew_on_load(&mut snap, &flow, 42));
+    assert_eq!(
+        snap.crew.as_ref().unwrap().config.workspace,
+        crate::config::CrewWorkspaceMode::Worktree
+    );
+    assert!(snap.nodes["alice"].session.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_workspace_migration_guards_busy_team_and_non_git_cwd() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-migration-guards");
+    let flow = crew_flow(
+        "migration-busy-crew",
+        Some(repo.clone()),
+        vec![crew_task("alice", "echo", Some("A"), false)],
+    );
+    let run_dir = dir.join("run-migration-busy");
+    let (_emitter, _tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let (_msg, _chain, invs) = coord
+        .send_user_message(
+            vec!["alice".into()],
+            "keep the crew busy".into(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(invs.len(), 1);
+    let err = coord
+        .set_crew_workspace(crate::config::CrewWorkspaceMode::Worktree, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "crew_not_idle");
+
+    let plain = dir.join("plain-cwd");
+    std::fs::create_dir_all(&plain).unwrap();
+    let plain_flow = crew_flow(
+        "migration-non-git-crew",
+        Some(plain),
+        vec![crew_task("alice", "echo", Some("A"), false)],
+    );
+    let plain_run_dir = dir.join("run-migration-non-git");
+    let (_emitter, _tracked, coord) = build_crew_runtime(plain_flow, &plain_run_dir);
+    let err = coord
+        .set_crew_workspace(crate::config::CrewWorkspaceMode::Worktree, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "not_a_git_repo");
+    assert!(
+        err.message().contains("requires the flow cwd"),
+        "non-git failure should explain the precondition: {}",
+        err.message()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_worktree_config_validation_rejects_unsafe_or_conflicting_shapes() {
+    let mut flow = crew_flow(
+        "bad-worktree",
+        None,
+        vec![crew_task("alice", "echo", Some("A"), false)],
+    );
+    flow.tasks[0].cwd = Some(PathBuf::from("/tmp/x"));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        integration: Some(crate::config::CrewIntegrationConfig {
+            union_paths: vec!["../escape".to_string()],
+            fix_attempts: Some(0),
+        }),
+        land: Some(crate::config::CrewLandConfig {
+            target: Some("bad branch".to_string()),
+            mode: None,
+            members: vec!["missing".to_string()],
+        }),
+        link_ignored: vec!["".to_string()],
+        ..Default::default()
+    });
+    let errors = crate::config::validate_crew_flow(&flow);
+    assert!(errors.iter().any(|e| e.contains("../escape")), "{errors:?}");
+    assert!(
+        errors.iter().any(|e| e.contains("fix_attempts")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("land.target")),
+        "{errors:?}"
+    );
+    assert!(errors.iter().any(|e| e.contains("missing")), "{errors:?}");
+
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+    flow.tasks[0].cwd = Some(PathBuf::from("/tmp/x"));
+    flow.tasks[0].workspace = Some(crate::config::Workspace::Task);
+    let errors = crate::config::validate_crew_flow(&flow);
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("cwd") || e.contains("workspace")),
+        "explicit cwd/task members are valid non-integrated escape hatches: {errors:?}"
+    );
+
+    flow.tasks[0].cwd = None;
+    flow.tasks[0].workspace = Some(crate::config::Workspace::Flow);
+    let errors = crate::config::validate_crew_flow(&flow);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("cannot force workspace flow")),
+        "{errors:?}"
+    );
+
+    flow.tasks[0].workspace = None;
+    flow.tasks[0].id = "crew".to_string();
+    let errors = crate::config::validate_crew_flow(&flow);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("collides with the zori-managed trunk branch")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn crew_workspace_union_paths_merge_parallel_log_edits_without_conflict() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-union");
+    std::fs::create_dir_all(repo.join(".omut")).unwrap();
+    std::fs::write(repo.join(".omut/log.md"), "- base entry\n").unwrap();
+    git_ok(&repo, &["add", ".omut/log.md"]);
+    git_ok(&repo, &["commit", "-q", "-m", "log base"]);
+    let run_dir = dir.join("run-union");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let union = vec![".omut/log.md".to_string()];
+
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-union", None).unwrap();
+    let alice =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &union).unwrap();
+    let bob =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "bob", &[], &union).unwrap();
+    std::fs::write(
+        alice.path.join(".omut/log.md"),
+        "- alice entry\n- base entry\n",
+    )
+    .unwrap();
+    crate::crew::workspace::turn_commit(&alice, "run-union", "inv-a").unwrap();
+    std::fs::write(bob.path.join(".omut/log.md"), "- bob entry\n- base entry\n").unwrap();
+    crate::crew::workspace::turn_commit(&bob, "run-union", "inv-b").unwrap();
+
+    let ra = crate::crew::workspace::integrate_member(&mut trunk, &alice, "inv-a", &union).unwrap();
+    let rb = crate::crew::workspace::integrate_member(&mut trunk, &bob, "inv-b", &union).unwrap();
+    assert_eq!(ra.status, crate::crew::model::IntegrationStatus::Integrated);
+    assert_eq!(
+        rb.status,
+        crate::crew::model::IntegrationStatus::Integrated,
+        "union path must avoid the overlapping top-insert conflict: {rb:?}"
+    );
+    let merged = std::fs::read_to_string(trunk.path.join(".omut/log.md")).unwrap();
+    assert!(merged.contains("alice entry"), "{merged}");
+    assert!(merged.contains("bob entry"), "{merged}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_land_refuses_dirty_overlapping_original_checkout() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-dirty-land");
+    let run_dir = dir.join("run-dirty-land");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-dirty", None).unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    std::fs::write(checkout.path.join("alice.txt"), "crew version\n").unwrap();
+    crate::crew::workspace::turn_commit(&checkout, "run-dirty", "inv-1").unwrap();
+    crate::crew::workspace::integrate_member(&mut trunk, &checkout, "inv-1", &[]).unwrap();
+    let target_before = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+    // The same path exists as an untracked operator file in the original
+    // checkout. Git itself must veto the FF update rather than overwriting it.
+    std::fs::write(repo.join("alice.txt"), "operator local\n").unwrap();
+    let err =
+        crate::crew::workspace::land_trunk(&mut trunk, crate::config::CrewLandMode::Squash, None)
+            .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("updating checked-out target branch failed"),
+        "{err:#}"
+    );
+    assert_eq!(git_stdout(&repo, &["rev-parse", "HEAD"]), target_before);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("alice.txt")).unwrap(),
+        "operator local\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_ensure_aborts_unfinished_trunk_merge_after_crash() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-crash");
+    std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "conflict.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "conflict base"]);
+    let run_dir = dir.join("run-crash");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-crash", None).unwrap();
+    let alice =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    let bob = crate::crew::workspace::prepare_member(&mut trunk, &repo, "bob", &[], &[]).unwrap();
+    std::fs::write(alice.path.join("conflict.txt"), "alice\n").unwrap();
+    crate::crew::workspace::turn_commit(&alice, "run-crash", "inv-a").unwrap();
+    std::fs::write(bob.path.join("conflict.txt"), "bob\n").unwrap();
+    crate::crew::workspace::turn_commit(&bob, "run-crash", "inv-b").unwrap();
+    crate::crew::workspace::integrate_member(&mut trunk, &alice, "inv-a", &[]).unwrap();
+
+    // Simulate a crash in the middle of integrating bob: a real conflicted
+    // merge is open in .trunk, but no integration record was written.
+    let merge = Command::new("git")
+        .current_dir(&trunk.path)
+        .args(["merge", "--no-ff", "--no-edit", &bob.branch])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    assert!(!git_stdout(&trunk.path, &["ls-files", "-u"]).is_empty());
+
+    let reopened =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-crash", None).unwrap();
+    assert_eq!(
+        git_stdout(&reopened.path, &["ls-files", "-u"]),
+        "",
+        "ensure must abort the crashed trunk merge before reuse"
+    );
+    let trunk_status = git_stdout(&reopened.path, &["status", "--porcelain"]);
+    assert_eq!(
+        trunk_status
+            .lines()
+            .filter(|l| !l.ends_with("crew-trunk.json"))
+            .count(),
+        0,
+        "trunk must have no tracked/merge dirt after crash recovery: {trunk_status}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_merge_land_preserves_trunk_as_second_parent() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-merge-land");
+    let run_dir = dir.join("run-merge-land");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-merge", None).unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    std::fs::write(checkout.path.join("alice.txt"), "alice work\n").unwrap();
+    crate::crew::workspace::turn_commit(&checkout, "run-merge", "inv-1").unwrap();
+    crate::crew::workspace::integrate_member(&mut trunk, &checkout, "inv-1", &[]).unwrap();
+    let trunk_before = trunk.state.trunk_head.clone();
+
+    let landed = crate::crew::workspace::land_trunk(
+        &mut trunk,
+        crate::config::CrewLandMode::Merge,
+        Some("crew merge land"),
+    )
+    .unwrap();
+    let commit = landed.commit.unwrap();
+    let parents = git_stdout(&repo, &["show", "-s", "--format=%P", &commit]);
+    let parts: Vec<&str> = parents.split_whitespace().collect();
+    assert_eq!(
+        parts.len(),
+        2,
+        "merge land must have two parents: {parents}"
+    );
+    assert_eq!(parts[1], trunk_before);
+    assert_eq!(git_stdout(&trunk.path, &["rev-parse", "HEAD"]), commit);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_remove_member_checkout_keeps_archive_branch() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-remove");
+    let run_dir = dir.join("run-remove");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-remove", None).unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    std::fs::write(checkout.path.join("archived.txt"), "archive\n").unwrap();
+    let turn = crate::crew::workspace::turn_commit(&checkout, "run-remove", "inv-1").unwrap();
+    let archived_commit = turn.commit.clone().unwrap();
+
+    assert!(crate::crew::workspace::remove_member_checkout(&run_dir, &repo, "alice").unwrap());
+    assert!(!checkout.path.exists());
+    assert_eq!(
+        git_stdout(&repo, &["show", "-s", "--format=%H", &checkout.branch]),
+        archived_commit,
+        "member removal must keep the zori archive branch"
+    );
+    assert_eq!(
+        git_stdout(
+            &repo,
+            &["show", &format!("{}:archived.txt", checkout.branch)]
+        ),
+        "archive"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_land_updates_non_checkedout_target_by_cas_ref() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-target-ref");
+    git_ok(&repo, &["branch", "crew-target"]);
+    let main_before = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    let run_dir = dir.join("run-target-ref");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk = crate::crew::workspace::CrewTrunk::ensure(
+        &run_dir,
+        &repo,
+        "run-target-ref",
+        Some("crew-target"),
+    )
+    .unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    std::fs::write(checkout.path.join("target.txt"), "target work\n").unwrap();
+    crate::crew::workspace::turn_commit(&checkout, "run-target-ref", "inv-1").unwrap();
+    crate::crew::workspace::integrate_member(&mut trunk, &checkout, "inv-1", &[]).unwrap();
+
+    let landed =
+        crate::crew::workspace::land_trunk(&mut trunk, crate::config::CrewLandMode::Squash, None)
+            .unwrap();
+    let commit = landed.commit.unwrap();
+    assert_eq!(git_stdout(&repo, &["rev-parse", "crew-target"]), commit);
+    assert_eq!(
+        git_stdout(&repo, &["rev-parse", "HEAD"]),
+        main_before,
+        "the unrelated checked-out branch must not move"
+    );
+    assert!(
+        !repo.join("target.txt").exists(),
+        "landing a different target must not edit the original checkout"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_preserves_repo_relative_flow_cwd_inside_member_checkout() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-subdir");
+    std::fs::create_dir_all(repo.join("crates/app")).unwrap();
+    std::fs::write(repo.join("crates/app/file.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "crates/app/file.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "subdirectory"]);
+    let flow_cwd = repo.join("crates/app");
+    let run_dir = dir.join("run-subdir");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &flow_cwd, "run-subdir", None).unwrap();
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &flow_cwd, "alice", &[], &[]).unwrap();
+    assert_eq!(
+        checkout.cwd,
+        checkout.path.join("crates/app"),
+        "member execution cwd must mirror the flow cwd's repo-relative subdirectory"
+    );
+    assert!(checkout.cwd.join("file.txt").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_worktree_member_cwd_is_stable_across_turns() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-stable-cwd");
+    let paths_log = dir.join("paths.txt");
+    let script = format!("pwd >> '{}'; echo done", paths_log.display());
+    let mut flow = crew_flow(
+        "worktree-stable-cwd",
+        Some(repo.clone()),
+        vec![crew_task("alice", "writer", Some("A"), false)],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(&script));
+    flow.crew = Some(CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Worktree),
+        ..Default::default()
+    });
+
+    let run_dir = dir.join("run-stable-cwd");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    for text in ["first", "second"] {
+        let (_, _, invs) = coord
+            .send_user_message(vec!["alice".into()], text.into(), None, false)
+            .unwrap();
+        wait_until(Duration::from_secs(8), || {
+            emitter.read(|st| {
+                st.crew
+                    .as_ref()
+                    .and_then(|c| c.invocation(&invs[0].id))
+                    .is_some_and(|i| i.status == InvocationStatus::Done)
+            })
+        })
+        .await;
+    }
+
+    let lines: Vec<String> = std::fs::read_to_string(&paths_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "both turns must execute");
+    assert_eq!(lines[0], lines[1], "member cwd must be stable across turns");
+    assert!(
+        lines[0].ends_with("worktrees/alice"),
+        "unexpected member cwd: {}",
+        lines[0]
+    );
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_operator_resolved_member_conflict_integrates_on_next_turn() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-operator-resolve");
+    std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "conflict.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "conflict base"]);
+    let run_dir = dir.join("run-operator-resolve");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-operator-resolve", None)
+            .unwrap();
+    let alice =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    let bob = crate::crew::workspace::prepare_member(&mut trunk, &repo, "bob", &[], &[]).unwrap();
+    std::fs::write(alice.path.join("conflict.txt"), "alice\n").unwrap();
+    crate::crew::workspace::turn_commit(&alice, "run-operator-resolve", "inv-a").unwrap();
+    std::fs::write(bob.path.join("conflict.txt"), "bob\n").unwrap();
+    crate::crew::workspace::turn_commit(&bob, "run-operator-resolve", "inv-b").unwrap();
+    crate::crew::workspace::integrate_member(&mut trunk, &alice, "inv-a", &[]).unwrap();
+    let conflict =
+        crate::crew::workspace::integrate_member(&mut trunk, &bob, "inv-b", &[]).unwrap();
+    assert_eq!(
+        conflict.status,
+        crate::crew::model::IntegrationStatus::Conflict
+    );
+    assert!(!git_stdout(&bob.path, &["ls-files", "-u"]).is_empty());
+    let land_err =
+        crate::crew::workspace::land_trunk(&mut trunk, crate::config::CrewLandMode::Squash, None)
+            .unwrap_err();
+    assert!(
+        format!("{land_err:#}").contains("unresolved crew integration conflict"),
+        "{land_err:#}"
+    );
+
+    // Operator resolution happens directly in the member worktree: edit, add,
+    // and close the already-open merge commit.
+    std::fs::write(bob.path.join("conflict.txt"), "resolved\n").unwrap();
+    git_ok(&bob.path, &["add", "conflict.txt"]);
+    git_ok(&bob.path, &["commit", "--no-edit", "-q"]);
+
+    let bob = crate::crew::workspace::prepare_member(&mut trunk, &repo, "bob", &[], &[]).unwrap();
+    crate::crew::workspace::turn_commit(&bob, "run-operator-resolve", "inv-fix").unwrap();
+    let integrated =
+        crate::crew::workspace::integrate_member(&mut trunk, &bob, "inv-fix", &[]).unwrap();
+    assert_eq!(
+        integrated.status,
+        crate::crew::model::IntegrationStatus::Integrated,
+        "operator-resolved member branch must integrate cleanly: {integrated:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(trunk.path.join("conflict.txt")).unwrap(),
+        "resolved\n"
+    );
+    let landed = crate::crew::workspace::land_trunk(
+        &mut trunk,
+        crate::config::CrewLandMode::Squash,
+        Some("resolved crew land"),
+    )
+    .unwrap();
+    assert!(
+        landed.commit.is_some(),
+        "land must be allowed once the conflict is superseded by integration"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("conflict.txt")).unwrap(),
+        "resolved\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crew_workspace_implicit_target_is_sticky_after_operator_switches_branch() {
+    let (dir, repo) = worktree_repo_fixture("crew-worktree-sticky-target");
+    let original_target = git_stdout(&repo, &["branch", "--show-current"]);
+    let run_dir = dir.join("run-sticky-target");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-sticky", None).unwrap();
+    git_ok(&repo, &["checkout", "-q", "-b", "operator-topic"]);
+
+    let reopened =
+        crate::crew::workspace::CrewTrunk::ensure(&run_dir, &repo, "run-sticky", None).unwrap();
+    assert_eq!(reopened.target, original_target);
+    assert_eq!(reopened.state.target, original_target);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_default_shared_mode_still_uses_original_checkout_without_trunk() {
+    let (dir, repo) = worktree_repo_fixture("crew-default-shared");
+    let script = "printf shared > shared.txt; echo done";
+    let mut flow = crew_flow(
+        "default-shared-crew",
+        Some(repo.clone()),
+        vec![crew_task("alice", "writer", Some("A"), false)],
+    );
+    flow.harnesses.insert("writer".into(), sh_override(script));
+    // No `crew` block at all: the pre-P1 default shared execution must remain
+    // byte-for-byte the operational model of existing Crews.
+    flow.crew = None;
+
+    let run_dir = dir.join("run-default-shared");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+    let (_, _, invs) = coord
+        .send_user_message(vec!["alice".into()], "write".into(), None, false)
+        .unwrap();
+    wait_until(Duration::from_secs(8), || {
+        emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&invs[0].id))
+                .is_some_and(|i| i.status == InvocationStatus::Done)
+        })
+    })
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+        "shared"
+    );
+    assert!(
+        !run_dir.join("worktrees").exists(),
+        "shared mode must not allocate member worktrees or a trunk"
+    );
+    emitter.read(|st| {
+        let inv = st.crew.as_ref().unwrap().invocation(&invs[0].id).unwrap();
+        assert!(inv.integration.is_none());
+        assert!(inv.workspace_note.is_none());
+    });
+
+    tracked.shutdown();
+    let _ = bg.await;
     let _ = std::fs::remove_dir_all(&dir);
 }

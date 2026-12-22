@@ -14,7 +14,9 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 
 use super::*;
-use crate::config::{Flow, FlowMode, ResolvedCrewConfig};
+use crate::config::{
+    CrewConfig, CrewLandMode, CrewWorkspaceMode, Flow, FlowMode, ResolvedCrewConfig,
+};
 use crate::crew::context::{is_connector_resumable, is_member_read_only};
 use crate::crew::model::{CrewArtifact, CrewMessageKind, CrewState};
 use crate::crew::{CrewCoordinator, CrewError};
@@ -174,6 +176,29 @@ pub(super) async fn boot_crew_flow(
         })
         .collect();
 
+    let resolved_cfg = ResolvedCrewConfig::from_flow(&flow);
+    if resolved_cfg.workspace == CrewWorkspaceMode::Worktree {
+        let project_cwd = flow
+            .cwd
+            .as_deref()
+            .map(crate::artifacts::absolute)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let trunk_run_dir = run_dir.clone();
+        let trunk_run_id = run_id.clone();
+        let land_target = resolved_cfg.land_target.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::crew::workspace::CrewTrunk::ensure(
+                &trunk_run_dir,
+                &project_cwd,
+                &trunk_run_id,
+                land_target.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("joining crew trunk initialisation: {e}"))?
+        .map_err(|e| anyhow::anyhow!("initialising crew trunk: {e:#}"))?;
+    }
+
     let mut run_state = RunState::new(
         run_id.clone(),
         flow.name.clone(),
@@ -184,7 +209,6 @@ pub(super) async fn boot_crew_flow(
     );
     run_state.kind = RunKind::Crew;
     run_state.is_chat = false;
-    let resolved_cfg = ResolvedCrewConfig::from_flow(&flow);
     let initial_paused = flow.crew.as_ref().is_some_and(|c| c.auto_paused);
     run_state.crew = Some(CrewState::from_config(resolved_cfg, initial_paused));
 
@@ -230,6 +254,24 @@ pub(super) async fn boot_crew_flow(
     Ok(run_id)
 }
 
+/// Apply the product default for a newly created Crew: isolated worktrees in a
+/// git checkout unless the caller explicitly chose shared/worktree. Existing
+/// Crews never pass through here, so their mode remains unchanged.
+pub(crate) fn apply_crew_workspace_default(flow: &mut Flow) {
+    if flow.crew.as_ref().and_then(|crew| crew.workspace).is_some() {
+        return;
+    }
+    let cwd = flow
+        .cwd
+        .as_deref()
+        .map(crate::artifacts::absolute)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    if matches!(crate::crew::diff::find_git_root(&cwd), Ok(Some(_))) {
+        flow.crew.get_or_insert_with(CrewConfig::default).workspace =
+            Some(CrewWorkspaceMode::Worktree);
+    }
+}
+
 /// `POST /api/crews` — create and register a persistent Crew (§4.2.1).
 pub(super) async fn create_crew(
     State(state): State<Arc<AppState>>,
@@ -250,6 +292,7 @@ pub(super) async fn create_crew(
         message: format!("invalid crew spec: {e}"),
     })?;
     flow.mode = FlowMode::Crew;
+    apply_crew_workspace_default(&mut flow);
     let run_id = boot_crew_flow(state, flow, Vec::new())
         .await
         .map_err(|e| CrewApiError {
@@ -324,6 +367,7 @@ pub(super) async fn crew_state(
             "chains": crew.chains,
             "queues": crew.queues,
             "ask_waits": ask_waits,
+            "integration_blockers": crew.integration_blockers.clone(),
             "messages_count": crew.messages.len(),
             "invocations_count": crew.invocations.len(),
             "artifacts_count": crew.artifacts.len(),
@@ -789,6 +833,103 @@ pub(super) async fn crew_pause(
         "resumed_invocations": resumed_invocations,
         "version": version,
     })))
+}
+
+/// `GET /api/runs/:id/crew/trunk` — operator/UI trunk summary for worktree mode.
+pub(super) async fn crew_trunk(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: Extensions,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    require_operator(&extensions)?;
+    let (_, coord) = require_crew_coordinator(&state, &id)?;
+    Ok(Json(coord.crew_trunk_status().await?))
+}
+
+/// `GET /api/runs/:id/crew/workspace` — shared/worktree mode plus migration warnings.
+pub(super) async fn crew_workspace(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: Extensions,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    require_operator(&extensions)?;
+    let (_, coord) = require_crew_coordinator(&state, &id)?;
+    Ok(Json(coord.crew_workspace_status().await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WorkspaceReq {
+    workspace: CrewWorkspaceMode,
+    #[serde(default)]
+    abandon_trunk: bool,
+}
+
+/// `POST /api/runs/:id/crew/workspace` — operator-only idle-mode migration.
+pub(super) async fn crew_set_workspace(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: Extensions,
+    Json(req): Json<WorkspaceReq>,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    require_operator(&extensions)?;
+    let (_, coord) = require_crew_coordinator(&state, &id)?;
+    Ok(Json(
+        coord
+            .set_crew_workspace(req.workspace, req.abandon_trunk)
+            .await?,
+    ))
+}
+
+/// `POST /api/runs/:id/crew/conflicts/:member/retry` — operator-authorized fix retry.
+pub(super) async fn crew_retry_integration(
+    State(state): State<Arc<AppState>>,
+    AxPath((id, member)): AxPath<(String, String)>,
+    extensions: Extensions,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    require_operator(&extensions)?;
+    let (_, coord) = require_crew_coordinator(&state, &id)?;
+    Ok(Json(coord.retry_integration_fix(&member)?))
+}
+
+/// `POST /api/runs/:id/crew/conflicts/:member/discard` — archive + reset member state.
+pub(super) async fn crew_discard_integration(
+    State(state): State<Arc<AppState>>,
+    AxPath((id, member)): AxPath<(String, String)>,
+    extensions: Extensions,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    require_operator(&extensions)?;
+    let (_, coord) = require_crew_coordinator(&state, &id)?;
+    Ok(Json(coord.discard_integration(&member).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct LandReq {
+    #[serde(default)]
+    mode: Option<CrewLandMode>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// `POST /api/runs/:id/crew/land`: operator landing, or participant-side
+/// checkpoint landing for a member explicitly present in `crew.land.members`.
+pub(super) async fn crew_land(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: Extensions,
+    Json(req): Json<LandReq>,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    let (_, coord) = require_crew_coordinator(&state, &id)?;
+    match extensions.get::<super::auth::CallerIdentity>() {
+        Some(super::auth::CallerIdentity::Agent(claims)) => Ok(Json(
+            coord
+                .agent_land_crew_trunk(claims, req.mode, req.message)
+                .await?,
+        )),
+        _ => {
+            require_operator(&extensions)?;
+            Ok(Json(coord.land_crew_trunk(req.mode, req.message).await?))
+        }
+    }
 }
 
 /// `POST /api/runs/:id/crew/invocations/:inv_id/stop` (operator-only, §4.2.5).

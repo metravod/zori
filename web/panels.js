@@ -939,6 +939,17 @@ function PipelineNodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, on
       setSending(false);
     }
   };
+  const answerOption = async (option) => {
+    if (!q || sendBusy.current) return false;
+    sendBusy.current = true;
+    setSending(true);
+    try {
+      return await answer(id, option, q.id);
+    } finally {
+      sendBusy.current = false;
+      setSending(false);
+    }
+  };
   const live = liveNode(n.status);
   const canSteer = canSteerNode(n, q);
   const compose = composerState(n, q, canSteer, phone);
@@ -985,14 +996,17 @@ function PipelineNodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, on
       </div>
       ${away && html`<button class="np-jump" onClick=${tail.jump}>↓ new output</button>`}
     </div>
-    ${q && html`<${AskCard} n=${n} q=${q} />`}
+    ${q && html`<${AskCard} n=${n} q=${q} busy=${sending} onAnswer=${answerOption} />`}
     ${canEditTask && editingTask === briefKey && html`<${TaskEditor} key=${briefKey} n=${n} close=${() => editTask(null)} />`}
     ${tab !== 'Transcript' && !q ? null : n.draft ? html`<div class="steer np-steer"><div class="row-in np-bar"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim np-hint">or ▶ Run all new nodes in the top bar</span></div></div>`
       : html`<div class=${'steer np-steer ' + compose.mode + (phone ? ' steer-phone' : '')}>
         <div class="row-in np-compose">
-          <textarea class="inp ta" rows="1" aria-label=${compose.aria} disabled=${!canSteer} placeholder=${compose.placeholder}
-            value=${msg} onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && send()} />
-          <button class="btn pri send-round" title=${compose.label + ' (⌘↵)'} aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim() || sending} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
+          <textarea class="inp ta" rows="1" aria-label=${compose.aria} disabled=${!canSteer || sending} placeholder=${compose.placeholder}
+            value=${msg} onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => {
+              if (e.isComposing) return;
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); }
+            }} />
+          <button type="button" class="btn pri send-round" title=${compose.label + ' (⌘↵)'} aria-label=${q ? 'Send answer' : 'Send and steer'} disabled=${!canSteer || !msg.trim() || sending} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
         </div>
       </div>`}
     ${actionsOpen && !n.draft && html`<${NodeActionsSheet} n=${n} onClose=${closeActions} returnFocus=${moreRef} />`}</div>`;
@@ -1795,17 +1809,41 @@ function ActionCard({ a }) {
     </div>
   </div>`;
 }
+function InboxQuestion({ a, runName }) {
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const submit = async (text) => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setBusy(true);
+    try { return await answer(a.node.id, text, a.q.id); }
+    finally { busyRef.current = false; setBusy(false); }
+  };
+  const stop = (e) => e.stopPropagation();
+  return html`<div class="ib-item k-question ask-card ask-inline" onClick=${() => focusNode(a.node.id)}>
+    <div class="ask-h">
+      <span class="ask-label"><${Icon} n="user" s=${13} /> ASK</span>
+      <span class="ask-author"><b>${a.node.id}</b> is waiting for your answer</span>
+      ${runName && html`<span class="ask-run">${runName}</span>`}
+    </div>
+    <div class="ask-q">${a.q.text}</div>
+    ${a.q.options?.length > 0 && html`<div class="opts">${a.q.options.map((o) => html`<button type="button" class="chip btn-chip ask-chip" disabled=${busy}
+      onClick=${(e) => { stop(e); submit(o); }} onKeyDown=${stop}>${o}</button>`)}</div>`}
+    <${Reply} n=${a.node} q=${a.q} busy=${busy} onSend=${submit} stopPropagation />
+  </div>`;
+}
 export function InboxList({ s }) {
   const items = attention();
   if (!items.length) return html`<div class="empty big"><${Icon} n="check" s=${18} /><br />Nothing needs you.</div>`;
-  return html`<div class="inbox">${items.map((a) => html`<div class=${'ib-item k-' + a.kind} onClick=${() => a.node && focusNode(a.node.id)}>
-    ${a.kind === 'action' && html`<${ActionCard} a=${a} />`}
-    ${a.kind === 'question' && html`<div class="ib-t"><${Icon} n="user" s=${14} /> <b>${a.node.id}</b> asks: ${a.q.text}</div>
-      ${a.q.options?.length > 0 && html`<div class="opts">${a.q.options.map((o) => html`<button class="chip btn-chip" onClick=${(e) => { e.stopPropagation(); answer(a.node.id, o, a.q.id); }}>${o}</button>`)}</div>`}<${Reply} n=${a.node} q=${a.q} />`}
-    ${a.kind === 'failed' && html`<div class="ib-t"><${Icon} n="x" s=${14} /> <b>${a.node.id}</b> failed${a.node.exit_code != null ? ` · exit ${a.node.exit_code}` : ''}${a.node.optional ? html` <span class="dim">(optional)</span>` : ''}</div>
-      <div class="dim clip">${firstLine(a.node.stderr || a.node.stderr_preview)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}
-    ${a.kind === 'stale' && html`<div class="ib-t"><${Icon} n="clock" s=${14} /> ${a.nodes.map((n) => n.id).join(', ')} ${a.nodes.length > 1 ? 'are' : 'is'} stale</div>
-      <div class="row-in"><button class="btn" onClick=${(e) => { e.stopPropagation(); rerunStale(); }}>Rerun stale</button></div>`}
-  </div>`)}</div>`;
+  const runName = s?.snap?.flow_name || s?.flow?.name || '';
+  return html`<div class="inbox">${items.map((a) => a.kind === 'question'
+    ? html`<${InboxQuestion} key=${a.node.id + ':' + a.q.id} a=${a} runName=${runName} />`
+    : html`<div class=${'ib-item k-' + a.kind} onClick=${() => a.node && focusNode(a.node.id)}>
+      ${a.kind === 'action' && html`<${ActionCard} a=${a} />`}
+      ${a.kind === 'failed' && html`<div class="ib-t"><${Icon} n="x" s=${14} /> <b>${a.node.id}</b> failed${a.node.exit_code != null ? ` · exit ${a.node.exit_code}` : ''}${a.node.optional ? html` <span class="dim">(optional)</span>` : ''}</div>
+        <div class="dim clip">${firstLine(a.node.stderr || a.node.stderr_preview)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}
+      ${a.kind === 'stale' && html`<div class="ib-t"><${Icon} n="clock" s=${14} /> ${a.nodes.map((n) => n.id).join(', ')} ${a.nodes.length > 1 ? 'are' : 'is'} stale</div>
+        <div class="row-in"><button class="btn" onClick=${(e) => { e.stopPropagation(); rerunStale(); }}>Rerun stale</button></div>`}
+    </div>`)}</div>`;
 }
 export const Inbox = ({ s }) => html`<div class="np"><${Head} title=${`Attention inbox (${attention().length})`}><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="np-body"><${InboxList} s=${s} /></div></div>`;

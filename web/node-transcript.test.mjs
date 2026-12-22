@@ -135,6 +135,7 @@ eq('single attempt hides the note', attemptNote({ attempts: [{}] }, {}), null);
   const answered = composerState({ id: 'a', status: 'running' }, q, true);
   eq('a parked question is answer mode', answered.mode, 'answer');
   eq('answer label', answered.label, 'Answer');
+  eq('answer aria label names the recipient', answered.aria, 'Answer to a');
   ok('answer placeholder names the node', answered.placeholder.includes('a'));
   const phoneAnswer = composerState({ id: 'a', status: 'running' }, q, true, true);
   eq('phone keeps the short placeholder', phoneAnswer.placeholder, '› answer');

@@ -43,6 +43,59 @@ pub const DEFAULT_CREW_MAX_ASK_DEPTH: u32 = 6;
 pub const DEFAULT_CREW_MAX_QUEUE_PER_MEMBER: usize = 32;
 pub const DEFAULT_CREW_HISTORY_WINDOW: usize = 5;
 
+/// How Crew members share filesystem state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrewWorkspaceMode {
+    /// All members execute in the flow's working directory; Zori only captures
+    /// and routes diffs. This is the backwards-compatible Crew MVP behaviour.
+    #[default]
+    Shared,
+    /// Every member executes in its own persistent Git worktree, synchronised
+    /// through a Zori-owned integration trunk.
+    Worktree,
+}
+
+/// Merge/integration settings for `crew.workspace: worktree`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CrewIntegrationConfig {
+    /// Repo-relative paths merged with `union` in the Zori-owned trunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub union_paths: Vec<String>,
+    /// Maximum automatic `integration-fix` turns per unresolved integration
+    /// conflict/error before escalating to the operator. Defaults to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_attempts: Option<u32>,
+}
+
+/// Landing strategy for a Crew trunk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrewLandMode {
+    /// One content commit on top of the target branch.
+    #[default]
+    Squash,
+    /// A merge commit preserving the Crew trunk as a second parent.
+    Merge,
+}
+
+/// Operator landing defaults for `crew.workspace: worktree`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CrewLandConfig {
+    /// Target branch. If omitted, the branch checked out in the flow cwd at
+    /// Crew creation is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Landing mode (`squash` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CrewLandMode>,
+    /// Members allowed to initiate participant-side landing. Empty means
+    /// only the operator can land. This does not filter which integrated work
+    /// lands: the trunk always lands atomically as a whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+}
+
 /// Scheduler and budget configuration for a Crew-mode flow.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CrewConfig {
@@ -71,6 +124,19 @@ pub struct CrewConfig {
     /// Whether autonomous inter-agent execution starts paused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_paused: bool,
+    /// Member workspace mode. Defaults to `shared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<CrewWorkspaceMode>,
+    /// Trunk integration settings for worktree mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<CrewIntegrationConfig>,
+    /// Operator landing defaults for worktree mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<CrewLandConfig>,
+    /// Ignored repo-relative paths symlinked into every member worktree
+    /// (for local machine state such as `.omut/local`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_ignored: Vec<String>,
 }
 
 /// Crew configuration with all defaults resolved.
@@ -82,6 +148,24 @@ pub struct ResolvedCrewConfig {
     pub max_queue_per_member: usize,
     pub history_window: usize,
     pub skill: bool,
+    #[serde(default)]
+    pub workspace: CrewWorkspaceMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub union_paths: Vec<String>,
+    #[serde(default = "default_crew_fix_attempts")]
+    pub fix_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_target: Option<String>,
+    #[serde(default)]
+    pub land_mode: CrewLandMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub land_members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_ignored: Vec<String>,
+}
+
+fn default_crew_fix_attempts() -> u32 {
+    1
 }
 
 impl Default for ResolvedCrewConfig {
@@ -93,6 +177,13 @@ impl Default for ResolvedCrewConfig {
             max_queue_per_member: DEFAULT_CREW_MAX_QUEUE_PER_MEMBER,
             history_window: DEFAULT_CREW_HISTORY_WINDOW,
             skill: true,
+            workspace: CrewWorkspaceMode::Shared,
+            union_paths: Vec::new(),
+            fix_attempts: default_crew_fix_attempts(),
+            land_target: None,
+            land_mode: CrewLandMode::Squash,
+            land_members: Vec::new(),
+            link_ignored: Vec::new(),
         }
     }
 }
@@ -122,6 +213,29 @@ impl ResolvedCrewConfig {
                 .and_then(|c| c.history_window)
                 .unwrap_or(DEFAULT_CREW_HISTORY_WINDOW),
             skill: crew.and_then(|c| c.skill).unwrap_or(true),
+            workspace: crew
+                .and_then(|c| c.workspace)
+                .unwrap_or(CrewWorkspaceMode::Shared),
+            union_paths: crew
+                .and_then(|c| c.integration.as_ref())
+                .map(|i| i.union_paths.clone())
+                .unwrap_or_default(),
+            fix_attempts: crew
+                .and_then(|c| c.integration.as_ref())
+                .and_then(|i| i.fix_attempts)
+                .unwrap_or_else(default_crew_fix_attempts),
+            land_target: crew
+                .and_then(|c| c.land.as_ref())
+                .and_then(|l| l.target.clone()),
+            land_mode: crew
+                .and_then(|c| c.land.as_ref())
+                .and_then(|l| l.mode)
+                .unwrap_or(CrewLandMode::Squash),
+            land_members: crew
+                .and_then(|c| c.land.as_ref())
+                .map(|l| l.members.clone())
+                .unwrap_or_default(),
+            link_ignored: crew.map(|c| c.link_ignored.clone()).unwrap_or_default(),
         }
     }
 }
@@ -196,6 +310,29 @@ pub fn validate_crew_task(task: &Task) -> Vec<String> {
     errors
 }
 
+fn plausible_branch_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !(name.starts_with('-') || name.starts_with('/'))
+        && !(name.ends_with('/') || name.ends_with('.'))
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+}
+
+fn valid_repo_relative_path(path: &str) -> bool {
+    use std::path::{Component, Path};
+    !path.trim().is_empty()
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// Validate Crew-specific flow settings and every member task.
 pub fn validate_crew_flow(flow: &Flow) -> Vec<String> {
     let mut errors = Vec::new();
@@ -211,6 +348,39 @@ pub fn validate_crew_flow(flow: &Flow) -> Vec<String> {
         }
         if crew.max_queue_per_member == Some(0) {
             errors.push("crew.max_queue_per_member must be >= 1".to_string());
+        }
+        if crew.integration.as_ref().and_then(|i| i.fix_attempts) == Some(0) {
+            errors.push("crew.integration.fix_attempts must be >= 1".to_string());
+        }
+        for path in crew
+            .integration
+            .as_ref()
+            .map(|i| i.union_paths.iter())
+            .into_iter()
+            .flatten()
+            .chain(crew.link_ignored.iter())
+        {
+            if !valid_repo_relative_path(path) {
+                errors.push(format!(
+                    "crew path '{path}' must be a non-empty repo-relative path without '..'"
+                ));
+            }
+        }
+        if let Some(land) = &crew.land {
+            if land
+                .target
+                .as_deref()
+                .is_some_and(|t| !plausible_branch_name(t))
+            {
+                errors.push("crew.land.target must be a valid non-empty branch name".to_string());
+            }
+            for member in &land.members {
+                if !valid_crew_member_id(member) {
+                    errors.push(format!(
+                        "crew.land.members entry '{member}' is not a valid crew member id"
+                    ));
+                }
+            }
         }
     }
     if flow
@@ -229,6 +399,38 @@ pub fn validate_crew_flow(flow: &Flow) -> Vec<String> {
             errors.push(format!("duplicate crew member id '{}'", task.id));
         }
         errors.extend(validate_crew_task(task));
+    }
+    if let Some(crew) = &flow.crew {
+        if crew.workspace == Some(CrewWorkspaceMode::Worktree) {
+            for task in &flow.tasks {
+                // Explicit `cwd` and `workspace: task` are deliberate escape
+                // hatches: they execute outside the Crew trunk and skip trunk
+                // integration (ADR §3). `workspace: flow` is the only unsafe
+                // mixture because it writes the original shared checkout while
+                // the rest of the Crew treats trunk as truth.
+                if task.id == "crew" {
+                    errors.push(
+                        "crew member id 'crew' collides with the zori-managed trunk branch in worktree mode"
+                            .to_string(),
+                    );
+                }
+                if task.workspace == Some(Workspace::Flow) {
+                    errors.push(format!(
+                        "crew member '{}' cannot force workspace flow when crew.workspace is worktree",
+                        task.id
+                    ));
+                }
+            }
+        }
+        if let Some(land) = &crew.land {
+            for member in &land.members {
+                if valid_crew_member_id(member) && !flow.tasks.iter().any(|t| t.id == *member) {
+                    errors.push(format!(
+                        "crew.land.members entry '{member}' is not a member of this crew"
+                    ));
+                }
+            }
+        }
     }
     errors
 }

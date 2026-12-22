@@ -1,10 +1,11 @@
 // Team Chat and the attempt view share the console's dialogue primitives.
 import { html, useEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
 import { S, set, nodes, useNow, api, addNode, createCrew, showCrewChat, crewAction, crewPath,
-  crewLive, toggleRecipient, validMemberId, syncCrew, openQuestions, focusNode, retryNodeDetail } from './store.js';
+  crewLive, toggleRecipient, validMemberId, syncCrew, openQuestions, focusNode, retryNodeDetail,
+  syncCrewWorkspace, openCrewWorkspace } from './store.js';
 import { Icon, dur, nowSecs, size } from './icons.js';
 import { Card, usageLabel } from './canvas.js';
-import { TurnBlock, Transcript, Report, AskCard, Reply, stamp, useFollowTail, DialogueComposer,
+import { TurnBlock, Transcript, Report, AskCard, stamp, useFollowTail, DialogueComposer,
   PhoneDrawer, ServerArtifactPreview, TranscriptSkeleton, DetailLoadError } from './node-transcript.js';
 import { effectiveHuskies } from './husky.js';
 
@@ -300,6 +301,7 @@ function Message({ msg, s, inv, childrenInv, chain, details, reply, phone, paren
     <div class="crew-foot">
       ${links.length > 0 && html`<${FileList} run=${s.runId} items=${links} chips />`}
       <div class="crew-row">
+        <${IntegrationChip} record=${msg.integration || inv?.integration} />
         ${metrics && html`<small>${[inv?.status || metrics.status, elapsed != null && dur(elapsed), usageLabel(metrics)].filter(Boolean).join(' · ')}</small>`}
         ${(msg.invocation || nonce) && html`<button class="crew-link" onClick=${() => details(inv?.member || msg.author, msg.invocation, nonce)}>Details</button>`}
         ${canReply && html`<button class="crew-link" onClick=${() => reply(msg)}>Reply</button>`}
@@ -313,6 +315,155 @@ function Message({ msg, s, inv, childrenInv, chain, details, reply, phone, paren
   </article>`;
 }
 
+const shortHash = value => value ? String(value).slice(0, 8) : '';
+export function integrationInfo(record) {
+  if (!record) return null;
+  const files = record.conflict_files?.length || 0;
+  if (record.status === 'integrated') return { label: 'Integrated' + (record.to ? ' · ' + shortHash(record.to) : ''), cls: 'integrated',
+    title: 'Member branch merged into the Crew trunk' };
+  if (record.status === 'conflict') return { label: `Conflict · ${files || '?'} file${files === 1 ? '' : 's'}`, cls: 'conflict',
+    title: 'Open integration conflict — open Workspace for retry, manual resolution or discard' };
+  if (record.status === 'discarded') return { label: 'Discarded · archived', cls: 'discarded',
+    title: 'Unintegrated member state was archived and reset to trunk' };
+  return { label: 'Integration error', cls: 'error', title: record.error || 'Integration error' };
+}
+function IntegrationChip({ record }) {
+  const info = integrationInfo(record);
+  if (!info) return null;
+  return html`<button class=${'crew-integration ' + info.cls} title=${info.title} onClick=${() => openCrewWorkspace(true)}>
+    ⎇ ${info.label}</button>`;
+}
+
+export function parseNumstat(lines = []) {
+  return (lines || []).map(line => {
+    const parts = String(line).split('\t');
+    if (parts.length < 3) return null;
+    const path = parts.slice(2).join('\t');
+    const binary = parts[0] === '-' && parts[1] === '-';
+    return { added: binary ? null : Number(parts[0]), deleted: binary ? null : Number(parts[1]), binary, path };
+  }).filter(Boolean);
+}
+
+export function WorkspacePanel({ s }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const [landMode, setLandMode] = useState('squash');
+  const [landMessage, setLandMessage] = useState('');
+  const [abandon, setAbandon] = useState(false);
+  useEffect(() => { syncCrewWorkspace(true); }, [s.runId, s.snap?.crew?.version]);
+  const ws = s.crewWorkspace, trunk = s.crewTrunk;
+  const mode = ws?.workspace || s.snap?.crew?.workspace || s.flow.crew?.workspace || 'shared';
+  const blockers = trunk?.integration_blockers || s.snap?.crew?.integration_blockers || {};
+  const blockerRows = Object.entries(blockers);
+  const rows = parseNumstat(trunk?.diffstat);
+  const memberRows = trunk?.members || [];
+  const dirty = ws?.checkout_dirty || [];
+  const targetMode = mode === 'worktree' ? 'shared' : 'worktree';
+  const run = async (path, body, ok) => {
+    if (busy) return null;
+    setBusy(true); setError(null); setNotice(null);
+    try {
+      const result = await api(crewPath(s.runId, path), body);
+      await syncCrewWorkspace(true);
+      setNotice(typeof ok === 'function' ? ok(result) : ok);
+      return result;
+    } catch (e) { setError(e.message); return null; }
+    finally { setBusy(false); }
+  };
+  const retry = member => run('conflicts/' + enc(member) + '/retry', {}, r =>
+    r?.invocation ? `Retry fix queued as ${r.invocation.id}.` : 'Retry was not queued; inspect the latest system message for the blocking reason.');
+  const discard = member => {
+    if (!confirm(`Discard all unintegrated work of @${member}? The committed member branch tip will be archived in a zori branch, then reset to trunk. Uncommitted conflict edits will be lost.`)) return;
+    run('conflicts/' + enc(member) + '/discard', {}, r => `Discarded @${member}; archive: ${r?.archive_branch || 'created'}.`);
+  };
+  const land = () => run('land', { mode: landMode, message: landMessage.trim() || undefined }, r =>
+    r?.status === 'already-up-to-date' ? 'Trunk is already up to date.' : `Landed on ${r?.target}: ${shortHash(r?.commit)}`);
+  const switchWorkspace = () => {
+    if (!ws?.idle) return;
+    if (targetMode === 'worktree') {
+      const dirtyText = dirty.length ? ` The original checkout currently has ${dirty.length} uncommitted status entr${dirty.length === 1 ? 'y' : 'ies'}; they will NOT be copied into the trunk.` : '';
+      if (!confirm(`Switch this Crew to isolated worktrees? Existing member sessions will restart fresh.${dirtyText}`)) return;
+    } else if (rows.length) {
+      if (!abandon) { setError('Confirm explicit abandonment of the unlanded trunk first.'); return; }
+      if (!confirm(`Switch to shared mode and abandon ${rows.length} unlanded trunk file change${rows.length === 1 ? '' : 's'}? Zori branches remain as archive.`)) return;
+    } else if (!confirm('Switch this Crew back to the shared checkout? Existing member sessions will restart fresh.')) return;
+    run('workspace', { workspace: targetMode, abandon_trunk: abandon }, r =>
+      `Workspace switched to ${r?.workspace}; ${r?.fresh_sessions || 0} saved session(s) reset.` + (r?.warning ? ' ' + r.warning : ''));
+  };
+  return html`<div class="crew-workspace">
+    <div class="crew-row crew-ws-summary">
+      <span class=${'crew-mode ' + mode}>${mode === 'worktree' ? 'Isolated worktrees' : 'Shared checkout'}</span>
+      ${trunk && html`<small>target <b>${trunk.target}</b> · base ${shortHash(trunk.base_commit)} · trunk ${shortHash(trunk.trunk_head)}</small>`}
+      <button class="crew-link" disabled=${busy} onClick=${() => syncCrewWorkspace(true)}>Refresh</button>
+    </div>
+    ${s.crewWorkspaceError && html`<p role="alert">Workspace status: ${s.crewWorkspaceError}</p>`}
+    ${s.crewTrunkError && html`<p role="alert">Trunk status: ${s.crewTrunkError}</p>`}
+    ${error && html`<p role="alert">${error}</p>`}
+    ${notice && html`<p class="crew-ok">${notice}</p>`}
+
+    ${mode === 'worktree' && html`<section>
+      <h4>Trunk diff to land</h4>
+      ${!trunk && !s.crewTrunkError && html`<p class="empty">Loading trunk…</p>`}
+      ${trunk && (rows.length ? html`<div class="crew-diffstat">
+        ${rows.map(row => html`<div class="crew-diffrow" key=${row.path}>
+          <span class="cut" title=${row.path}>${row.path}</span>
+          <small>${row.binary ? 'binary' : `+${row.added} −${row.deleted}`}</small>
+        </div>`)}
+      </div>` : html`<p class="empty">No unlanded changes in the Crew trunk.</p>`)}
+      ${trunk?.upstream_synced_at && html`<small>Upstream target last merged into trunk at ${stamp(trunk.upstream_synced_at)}.</small>`}
+      <div class="crew-land">
+        <select class="inp" aria-label="Land mode" value=${landMode} onChange=${e => setLandMode(e.target.value)}>
+          <option value="squash">squash — one commit</option>
+          <option value="merge">merge — keep trunk history</option>
+        </select>
+        <input class="inp" aria-label="Land message" placeholder=${`crew land: ${s.flow.name || 'team'}`} value=${landMessage}
+          onInput=${e => setLandMessage(e.target.value)} />
+        <button class="btn pri" disabled=${busy || !!blockerRows.length} title=${blockerRows.length ? 'Resolve open integration conflicts first' : 'Land trunk'}
+          onClick=${land}>Land trunk</button>
+      </div>
+    </section>`}
+
+    ${!!blockerRows.length && html`<section class="crew-conflicts">
+      <h4>Integration problems</h4>
+      ${blockerRows.map(([member, blocker]) => {
+        const wsRow = memberRows.find(row => row.id === member);
+        return html`<div class="crew-conflict" key=${member}>
+          <div class="crew-row"><b>@${member}</b><${IntegrationChip} record=${{ status: blocker.status, conflict_files: blocker.conflict_files, error: blocker.error }} />
+            <small>since ${blocker.since_invocation} · fix attempts ${blocker.fix_attempts}</small></div>
+          ${!!blocker.conflict_files?.length && html`<small>Files: ${blocker.conflict_files.join(', ')}</small>`}
+          ${blocker.error && html`<small>${blocker.error}</small>`}
+          ${blocker.status === 'conflict' && wsRow?.path && html`<small>Manual resolution: edit the open merge in <code>${wsRow.path}</code>, commit it, then message @${member}.</small>`}
+          <div class="crew-row">
+            <button class="btn" disabled=${busy} onClick=${() => retry(member)}>Retry fix</button>
+            <button class="btn stop" disabled=${busy} onClick=${() => discard(member)}>Discard + archive</button>
+          </div>
+        </div>`;
+      })}
+    </section>`}
+
+    ${mode === 'worktree' && !!memberRows.length && html`<section>
+      <h4>Member branches</h4>
+      <div class="crew-members-ws">${memberRows.map(row => html`<div class="crew-member-ws" key=${row.id}>
+        <b>@${row.id}</b><span class=${row.ahead ? 'ahead' : ''}>+${row.ahead}</span><span class=${row.behind ? 'behind' : ''}>−${row.behind}</span>
+        <small class="cut" title=${row.branch}>${row.branch}</small>
+      </div>`)}</div>
+    </section>`}
+
+    <section class="crew-migration">
+      <h4>Workspace mode</h4>
+      ${!ws && html`<p class="empty">Checking whether the Crew is idle…</p>`}
+      ${ws && html`<p>${ws.idle ? 'The Crew is idle; mode can be changed.' : 'Mode migration is available only after all queued, running and waiting invocations settle.'}
+        ${targetMode === 'worktree' && !ws.git_repo ? ' The working directory is not inside a git repository.' : ''}
+        ${targetMode === 'worktree' && dirty.length ? ` Warning: ${dirty.length} uncommitted checkout entr${dirty.length === 1 ? 'y' : 'ies'} will not be copied.` : ''}</p>`}
+      ${mode === 'worktree' && rows.length > 0 && html`<label class="crew-abandon"><input type="checkbox" checked=${abandon} onChange=${e => setAbandon(e.target.checked)} />
+        Explicitly abandon the unlanded trunk when switching to shared mode</label>`}
+      <button class="btn" disabled=${busy || !ws?.idle || !!blockerRows.length || (targetMode === 'worktree' && !ws?.git_repo) || (targetMode === 'shared' && rows.length > 0 && !abandon)}
+        onClick=${switchWorkspace}>Switch to ${targetMode}</button>
+    </section>
+  </div>`;
+}
+
 function Config({ s }) {
   const [busy, creating] = useState(false);
   const f = s.flow, locked = !!s.runId;
@@ -323,18 +474,30 @@ function Config({ s }) {
     creating(true);
     try { await createCrew(); } finally { creating(false); }
   }}>
-    <label>Team name<input class="inp" required disabled=${locked || busy} value=${f.name} placeholder="backend-squad"
+    <label>Team name<input aria-label="Team name" class="inp" required disabled=${locked || busy} value=${f.name} placeholder="backend-squad"
       onInput=${e => change({ name: e.target.value })} /></label>
-    <label>Working directory<input class="inp" required disabled=${locked || busy} value=${f.cwd || ''} autocapitalize="off" spellcheck="false"
+    <label>Working directory<input aria-label="Working directory" class="inp" required disabled=${locked || busy} value=${f.cwd || ''} autocapitalize="off" spellcheck="false"
       placeholder="/path/to/project" onInput=${e => change({ cwd: e.target.value })} /></label>
-    <label>Default agent mode<select class="inp" disabled=${locked || busy} value=${f.permission_mode || 'bypass'}
+    <label>Default agent mode<select aria-label="Default agent mode" class="inp" disabled=${locked || busy} value=${f.permission_mode || 'bypass'}
       onChange=${e => change({ permission_mode: e.target.value })}>
       ${['bypass','default','accept-edits','plan'].map(m => html`<option value=${m}>${m}</option>`)}
     </select></label>
-    <label>Max parallel<input class="inp" type="number" min="1" required disabled=${locked || busy} value=${f.crew?.max_parallel ?? f.max_parallel ?? 2}
+    <label>Workspace isolation<select aria-label="Workspace isolation" class="inp" disabled=${locked || busy} value=${locked ? (s.snap?.crew?.workspace || f.crew?.workspace || 'shared') : (f.crew?.workspace || 'auto')}
+      onChange=${e => {
+        const crew = { ...f.crew };
+        if (e.target.value === 'auto') delete crew.workspace;
+        else crew.workspace = e.target.value;
+        change({ crew });
+      }}>
+      ${locked ? ['shared','worktree'].map(m => html`<option value=${m}>${m}</option>`) : html`
+        <option value="auto">auto — worktree in git, shared outside</option>
+        <option value="worktree">worktree — isolated member branches</option>
+        <option value="shared">shared — one working directory</option>`}
+    </select></label>
+    <label>Max parallel<input aria-label="Max parallel" class="inp" type="number" min="1" required disabled=${locked || busy} value=${f.crew?.max_parallel ?? f.max_parallel ?? 2}
       onInput=${e => { const max_parallel = Number(e.target.value); change({ max_parallel, crew: { ...f.crew, max_parallel } }); }} /></label>
     ${!locked && html`<button class="btn pri" type="submit" disabled=${busy || !f.name.trim() || !f.cwd?.trim()}>Create Crew</button>`}
-    ${locked && html`<small>Team settings are fixed after creation. Edit individual members in Settings.</small>`}
+    ${locked && html`<small>Team settings are fixed after creation. Edit members in Settings; use Workspace/Trunk for mode migration.</small>`}
   </form>`;
 }
 function Pause({ s }) {
@@ -367,10 +530,12 @@ export function CrewHeader({ s }) {
       ${s.runId && s.right !== 'crew-chat' && html`<${Pause} s=${s} />`}
       ${s.runId && html`<${StopAll} s=${s} />`}
       <button class="btn" onClick=${() => s.runId ? show(true) : showCrewChat()}>Config</button>
+      ${s.runId && html`<button class="btn" onClick=${() => openCrewWorkspace(true)}>${s.snap?.crew?.workspace === 'worktree' ? 'Trunk' : 'Workspace'}</button>`}
       <button class="btn" data-panel-toggle="crew-chat" aria-pressed=${s.right === 'crew-chat'} onClick=${() => showCrewChat()}>Team Chat</button>
       <button class="ib" aria-label="Inbox" onClick=${() => set({ right: 'inbox', focusCanvas: false })}><${Icon} n="tray" />${openQuestions().length || ''}</button>
     </div>
     ${config && html`<${PhoneDrawer} title="Team configuration" close=${() => show(false)}><${Config} s=${s} /><//>`}
+    ${s.crewWorkspaceOpen && html`<${PhoneDrawer} title="Workspace and trunk" close=${() => openCrewWorkspace(false)}><${WorkspacePanel} s=${s} /><//>`}
   </header>`;
 }
 export function memberChoices(s) {
@@ -452,7 +617,7 @@ export function TeamChat({ s, phone = false, onDetails }) {
               ${crew && !members.length && html`<button class="btn" onClick=${add}>+ Add member</button>`}</div>`}
             ${rows}
             ${questions.map(({ node, q }) => html`<div key=${node.id + q.id} class="crew-question">
-              <${AskCard} n=${node} q=${q} /><${Reply} n=${node} q=${q} /></div>`)}
+              <${AskCard} n=${node} q=${q} pinned=${false} reply /></div>`)}
           </div>
           ${away && html`<button class="np-jump" onClick=${tail.jump}>↓ new messages</button>`}
         </div>

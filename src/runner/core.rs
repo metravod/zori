@@ -108,8 +108,15 @@ pub(crate) enum WorkspaceStrategy {
         deps: Vec<(String, bool)>,
         fresh_workspace: bool,
     },
-    #[allow(dead_code)]
-    CrewShared { capture_git_diff: bool },
+    CrewShared {
+        capture_git_diff: bool,
+    },
+    /// Crew worktree mode: the scheduler has already prepared/synced the
+    /// member checkout and supplies the exact cwd inside it.
+    CrewWorktree {
+        capture_git_diff: bool,
+        cwd: std::path::PathBuf,
+    },
 }
 
 /// Static token claims selected by the caller. Orchestration/DAG scope rules
@@ -156,6 +163,8 @@ pub(crate) struct TurnOutcome {
     pub captured: Option<paths::Captured>,
     #[allow(dead_code)]
     pub crew_diff: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub crew_upstream: Option<crate::crew::diff::CrewUpstreamCapture>,
     pub started_at: Option<u64>,
     pub ended_at: u64,
 }
@@ -174,6 +183,7 @@ impl TurnOutcome {
             usage: connectors::CliUsage::default(),
             captured: None,
             crew_diff: None,
+            crew_upstream: None,
             started_at: None,
             ended_at: now_secs(),
         }
@@ -886,6 +896,32 @@ impl<'a> ExecutionCore<'a> {
                 })();
                 (capture_git_diff, res.map(|ws| (ws, false)))
             }
+            WorkspaceStrategy::CrewWorktree {
+                capture_git_diff,
+                cwd: member_cwd,
+            } => {
+                let work_dir = self.art.dirs.work_dir(&task.id);
+                let res = (|| -> Result<paths::AttemptWorkspace> {
+                    std::fs::create_dir_all(&work_dir).with_context(|| {
+                        format!("creating crew task work dir {}", work_dir.display())
+                    })?;
+                    std::fs::create_dir_all(&member_cwd).with_context(|| {
+                        format!("creating crew member cwd {}", member_cwd.display())
+                    })?;
+                    let cwd = artifacts::absolute(&member_cwd);
+                    let execution_env = self.art.dirs.prepare_execution_env(&task.id, &nonce)?;
+                    Ok(paths::AttemptWorkspace {
+                        flag: Some(cwd.clone()),
+                        cwd,
+                        work: work_dir,
+                        checkout: None,
+                        fallback: None,
+                        skipped_patches: Vec::new(),
+                        execution_env,
+                    })
+                })();
+                (capture_git_diff, res.map(|ws| (ws, false)))
+            }
         };
         let (
             paths::AttemptWorkspace {
@@ -1069,6 +1105,7 @@ impl<'a> ExecutionCore<'a> {
                 usage: connectors::CliUsage::default(),
                 captured: captured?,
                 crew_diff: None,
+                crew_upstream: None,
                 started_at: Some(started_at),
                 ended_at,
             });
@@ -1160,6 +1197,7 @@ impl<'a> ExecutionCore<'a> {
                 usage: connectors::CliUsage::default(),
                 captured: None,
                 crew_diff: None,
+                crew_upstream: None,
                 started_at: None,
                 ended_at: now_secs(),
             });
@@ -1526,32 +1564,32 @@ impl<'a> ExecutionCore<'a> {
             let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
         }
         let captured = paths::capture(checkout, &attempt_dir).await;
-        let crew_diff = if let Some(pre) = pre_crew_diff {
+        let (crew_diff, crew_upstream) = if let Some(pre) = pre_crew_diff {
             let dir_c = attempt_dir.clone();
             match tokio::task::spawn_blocking(move || {
                 crate::crew::diff::capture_post_diff(&pre, &dir_c)
             })
             .await
             {
-                Ok(Ok(Some(diff))) => Some(diff.diff_path),
-                Ok(Ok(None)) => None,
+                Ok(Ok(Some(diff))) => (diff.diff_path, diff.upstream),
+                Ok(Ok(None)) => (None, None),
                 Ok(Err(e)) => {
                     eprintln!(
                         "warning: crew post-diff capture failed for '{}': {e:#}",
                         task.id
                     );
-                    None
+                    (None, None)
                 }
                 Err(e) => {
                     eprintln!(
                         "warning: crew post-diff task panicked for '{}': {e:#}",
                         task.id
                     );
-                    None
+                    (None, None)
                 }
             }
         } else {
-            None
+            (None, None)
         };
         let session = resolved_session.clone().or_else(|| {
             emitter
@@ -1638,6 +1676,7 @@ impl<'a> ExecutionCore<'a> {
             usage,
             captured: captured?,
             crew_diff,
+            crew_upstream,
             started_at: out.started_at,
             ended_at,
         })

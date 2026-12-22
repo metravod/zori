@@ -53,6 +53,9 @@ pub enum AgentScope {
     Feedback,
     /// Participate in a Crew run: inspect crew state/messages/artifacts and call `/crew/say` + `/crew/publish`.
     Crew,
+    /// Initiate participant-side Crew trunk landing (`/crew/land`) when the
+    /// member is explicitly listed in `crew.land.members`.
+    CrewLand,
 }
 
 impl AgentScope {
@@ -360,6 +363,7 @@ pub fn agent_route_allowed(method: &str, path: &str, claims: &AgentClaims) -> bo
             claims.has_scope(AgentScope::Crew)
         }
         ("POST", Some("crew/say" | "crew/publish")) => claims.has_scope(AgentScope::Crew),
+        ("POST", Some("crew/land")) => claims.has_scope(AgentScope::CrewLand),
         _ => false,
     }
 }
@@ -572,6 +576,27 @@ mod tests {
             "POST",
             "/api/runs/run-a/actions/act-1/reject",
             &spawn_claims
+        ));
+
+        // Ordinary Crew participation does not imply participant landing; the
+        // dedicated crew-land scope is issued only to members in land.members.
+        let mut crew_claims = claims.clone();
+        crew_claims.scopes.push(AgentScope::Crew);
+        assert!(agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/crew/say",
+            &crew_claims
+        ));
+        assert!(!agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/crew/land",
+            &crew_claims
+        ));
+        crew_claims.scopes.push(AgentScope::CrewLand);
+        assert!(agent_route_allowed(
+            "POST",
+            "/api/runs/run-a/crew/land",
+            &crew_claims
         ));
     }
 

@@ -483,6 +483,7 @@ fn artifact_file_kind(name: &str) -> Option<(&'static str, &'static str)> {
         "changes.diff" => Some(("diff", "diff")),
         "changes.patch" | "delta.patch" | "result.patch" => Some(("patch", "patch")),
         "diffstat.json" => Some(("diffstat", "diffstat")),
+        "upstream.json" => Some(("metadata", "upstream")),
         "meta.json" | "result.json" | "worktree.json" => Some(("metadata", "metadata")),
         _ => None,
     }

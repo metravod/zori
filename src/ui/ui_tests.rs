@@ -3,6 +3,64 @@ use crate::runner::{claim_node, rerunnable, NodeAction};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[test]
+fn new_crew_defaults_to_worktree_only_inside_git_unless_explicit() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-crew-default"));
+    let repo = dir.join("repo");
+    let plain = dir.join("plain");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {:?}", out.stderr);
+    }
+
+    let spec = |cwd: &Path| {
+        serde_json::json!({
+            "name": "default-test",
+            "cwd": cwd,
+            "tasks": [{ "id": "dev", "harness": "echo", "in": "" }]
+        })
+    };
+    let mut git_flow: crate::config::Flow = serde_json::from_value(spec(&repo)).unwrap();
+    super::crew::apply_crew_workspace_default(&mut git_flow);
+    assert_eq!(
+        git_flow.crew.unwrap().workspace,
+        Some(crate::config::CrewWorkspaceMode::Worktree)
+    );
+
+    let mut plain_flow: crate::config::Flow = serde_json::from_value(spec(&plain)).unwrap();
+    super::crew::apply_crew_workspace_default(&mut plain_flow);
+    assert!(
+        plain_flow
+            .crew
+            .as_ref()
+            .and_then(|crew| crew.workspace)
+            .is_none(),
+        "non-git directories must keep the backwards-compatible shared default"
+    );
+
+    let mut explicit: crate::config::Flow = serde_json::from_value(spec(&repo)).unwrap();
+    explicit.crew = Some(crate::config::CrewConfig {
+        workspace: Some(crate::config::CrewWorkspaceMode::Shared),
+        ..Default::default()
+    });
+    super::crew::apply_crew_workspace_default(&mut explicit);
+    assert_eq!(
+        explicit.crew.unwrap().workspace,
+        Some(crate::config::CrewWorkspaceMode::Shared)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Review (minor): a handler panicking under the registry lock used to
 // poison the shared mutex so every later `lock().unwrap()` in every
 // handler died — one run's panic shut the whole console. The registry
@@ -6359,6 +6417,15 @@ async fn crew_http_api_security_patch_update_attempt_details_and_symlink_protect
     )
     .await;
     assert_eq!(st_m, 200);
+    let (st_w, _) = get_json(
+        &base,
+        &format!("/api/runs/{run_id}/crew/workspace"),
+        Some(&tok),
+    )
+    .await;
+    assert_eq!(st_w, 403);
+    let (st_t, _) = get_json(&base, &format!("/api/runs/{run_id}/crew/trunk"), Some(&tok)).await;
+    assert_eq!(st_t, 403);
 
     // Denied operator-only & DAG routes (403).
     for (path, body) in [
@@ -6369,6 +6436,22 @@ async fn crew_http_api_security_patch_update_attempt_details_and_symlink_protect
         (
             format!("/api/runs/{run_id}/crew/pause"),
             json!({"paused": true}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/workspace"),
+            json!({"workspace": "shared"}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/conflicts/dev/retry"),
+            json!({}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/conflicts/dev/discard"),
+            json!({}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/land"),
+            json!({"mode": "squash"}),
         ),
         (
             format!("/api/runs/{run_id}/crew/chains/chain-1/stop"),

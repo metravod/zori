@@ -363,6 +363,11 @@ pub fn render_fresh_prompt(
         ResolvedCrewConfig::from_flow(flow).max_autonomous_hops,
         |c| c.autonomous_hops_limit,
     );
+    if let Some(note) = &inv.workspace_note {
+        ctx_block.push_str("\n## Workspace\n");
+        ctx_block.push_str(note);
+        ctx_block.push('\n');
+    }
     ctx_block.push_str("\n## Current request\n");
     let _ = writeln!(ctx_block, "- From: {}", format_author(&inv.initiated_by));
     let _ = writeln!(ctx_block, "- Kind: {}", inv.trigger.as_str());
@@ -462,6 +467,11 @@ pub fn render_resume_prompt(
             inv.trigger_message
         );
         let _ = writeln!(out, "Working directory: {cwd}");
+        if let Some(note) = &inv.workspace_note {
+            out.push_str("\n## Workspace\n");
+            out.push_str(note);
+            out.push('\n');
+        }
         if let Some(msg) = crew.message(&inv.trigger_message) {
             if let Some(reply_to) = &msg.reply_to {
                 if let Some(orig) = crew.message(reply_to) {

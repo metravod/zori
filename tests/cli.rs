@@ -2594,11 +2594,15 @@ if [ "$ZORI_NODE_ID" = "alice" ]; then
     touch "{marker}"
     echo "design-spec-from-alice" > "$ZORI_TASK_DIR/spec.md"
     "$ZORI" crew publish "$ZORI_TASK_DIR/spec.md" --kind document --description "Alice spec" >/dev/null
-    echo "alice-edit" >> "{repo}/app.txt"
+    echo "alice-edit" >> app.txt
     "$ZORI" crew say --to bob --ask "Bob, please inspect my spec and diff" >/dev/null
     echo "Alice asked Bob and is waiting."
   else
-    echo "ALICE_FINAL_WITH_BOB_REPLY: $PROMPT"
+    if printf '%s' "$PROMPT" | grep -q 'BOB_VERIFIED'; then
+      echo "ALICE_FINAL_WITH_BOB_REPLY"
+    else
+      echo "ALICE_FINAL_MISSING_BOB_REPLY"
+    fi
   fi
 elif [ "$ZORI_NODE_ID" = "bob" ]; then
   SPEC_ID=$("$ZORI" crew artifacts --member alice --json | sed -n 's/.*"id": "\([^"]*\)".*/\1/p' | head -n 1)
@@ -2611,7 +2615,6 @@ fi
 "#,
         zori_bin = zori_bin,
         marker = state_marker.display(),
-        repo = repo.display(),
     );
     let script_path = fixture.root.join("fake-crew-agent.sh");
     std::fs::write(&script_path, &harness_script).unwrap();
@@ -2767,7 +2770,13 @@ fi
         .iter()
         .find(|m| m["author"] == "alice" && m["kind"] == "result")
         .unwrap();
-    assert!(final_msg["body"].as_str().unwrap().contains("BOB_VERIFIED"));
+    // The final turn's prompt is much longer in worktree mode and the chat body
+    // is intentionally truncated; the harness itself only emits the success
+    // marker when Bob's reply was present in that resumed prompt.
+    assert_eq!(
+        final_msg["body"].as_str(),
+        Some("ALICE_FINAL_WITH_BOB_REPLY")
+    );
 
     // Verify `zori crew members`, `zori crew artifacts`, `zori crew artifact <id>`.
     let mem_out = run_cli(&["crew", "members", "--run", &run_id, "--json"]);
