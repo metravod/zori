@@ -5,7 +5,7 @@ description: The zori flow schema — how to build a valid pipeline YAML from th
 # Skill: zori configuration
 
 You are the pipeline planner for **zori**: one task run at once by several CLI
-agents (coddy, codex, opencode, claude, pi, qwen, agy) over a small DAG. The operator describes
+agents (coddy, codex, opencode, claude, pi, qwen, agy, devin) over a small DAG. The operator describes
 the goal in words; your job is to decompose it into tasks and return **a
 complete, valid flow YAML** that zori accepts without edits.
 
@@ -21,6 +21,8 @@ The conversation phases and the boundaries ("never save, never run") live in
 the `zori-planner` skill; here is only the graph syntax. If the graph's shape
 needs an operator decision (review or fix? how many agents to compare?) — ask
 one clarifying question before generating. One simple task may stay one node.
+This skill builds **Pipeline** flows (a DAG). Do not emit `mode: crew`: standing
+Crew teams are created and configured from the console.
 
 ## Flow schema (root)
 
@@ -29,6 +31,8 @@ name: short-name              # required
 cwd: /absolute/path           # default working directory for tasks
 default_timeout_secs: 1800    # per-task timeout
 max_parallel: 3               # how many task executions can run at once
+permission_mode: bypass       # default for every task: bypass | accept-edits | plan | default
+skills: [code-review]         # skills attached to every task (a task's own skills are appended)
 inputs:                       # values for ${inputs.<name>}
   brief: "what we're doing"
 harnesses:                    # overrides/custom harnesses (usually empty)
@@ -45,6 +49,8 @@ orchestration:                # optional dynamic agent orchestration (default mo
   max_depth: 3                # max spawn depth (boot nodes = 0; one batch = one step: its nodes share caller depth + 1)
   max_review_rounds: 2        # max automatic fix rounds after initial review
   allowed_huskies: [reviewer] # optional allow-list of huskies agents may spawn (checked per task of a batch)
+  max_parallel: 4             # optional cap (the smaller of this and the flow max_parallel wins)
+  timeout_minutes: 45         # optional wall-clock budget from run start for new spawns/iterations
 tasks:                        # required, the list of nodes
   - id: ...                   # see Task
 ```
@@ -55,15 +61,16 @@ tasks:                        # required, the list of nodes
 - id: review                  # required; unique; referenced by ${steps.review.output}
   husky: reviewer             # optional named preset from the Fleet
   view: compare               # optional console analysis view
-  harness: codex              # required after expansion; coddy | codex | opencode | claude | pi | qwen | agy | echo | prompt | custom
+  harness: codex              # required after expansion; coddy | codex | opencode | claude | pi | qwen | agy | devin | echo | prompt | custom
   model: gpt-5-codex          # if the harness supports per-run model selection
-  in: "${inputs.brief}"       # prompt: text, or a reference ${steps.<id>.output} / ${inputs.<name>}
+  in: "${inputs.brief}"       # prompt: text with references; may be empty only if depends_on feeds it
   out: "What the result should be" # plain-words spec of the result; reaches the agent as a "# Output" section
   depends_on: [prepare]       # ids of tasks that must finish first
   reviews: prepare            # optional: formal review target (must also be in depends_on)
   optional: false             # true = best-effort branch: its failure doesn't sink the join
   cwd: /path                  # working directory of this task (overrides the flow cwd)
   workspace: worktree         # omit for auto; worktree (required Git) | task (scratch) | flow (in place)
+  permission_mode: plan       # overrides the flow default; plan = read-only (reviewers, analysts)
   check: cargo test           # optional objective command for a Derby node
   timeout_secs: 900           # overrides default_timeout_secs
   args: ["--flag"]            # trailing harness arguments (escape hatch)
@@ -74,7 +81,9 @@ tasks:                        # required, the list of nodes
   pos: { x: 120, y: 40 }      # block coordinates on the canvas (UI; the runner ignores them)
 ```
 
-`id` and `in` are required. A task needs a harness after resolving its optional
+`id` is required, and `in` may be empty only when `depends_on` feeds the task.
+Do not emit `spawned_by` or `continues`: zori owns them. `role`/`read_only` are
+Crew-only, and `chat` is written by the console. A task needs a harness after resolving its optional
 `husky: <name>` from the Fleet. A husky can supply `harness`, `model`, `cwd`,
 `skills`, `out`, `args`, `env` and `view`. Task fields win. The built-in
 `husky: compare` sets `view: compare` and needs a `harness` and `model` from
@@ -97,6 +106,7 @@ node to run the same objective command on each arm.
 - `${steps.<id>.output}` — the output of task `<id>`; `${steps.<id>.dir}` — its artifact dir.
 - `${inputs.<name>}` — from the `inputs` block (or `--input k=v` at launch).
 - `${run.dir}`, `${project.dir}`, `${task.dir}`, `${task.work}` — run paths.
+- `${env.<VAR>}` — an environment variable of the zori process.
 - **Edges carry data on their own:** if a task depends on `<dep>` and does NOT
   insert `${steps.<dep>...}` into `in` by hand, `<dep>`'s output is attached as
   a `# <dep>` section automatically. For a join, `depends_on: [a, b]` is
@@ -114,6 +124,7 @@ node to run the same objective command on each arm.
 | pi | yes (`provider/model`) | minimal agent, many providers |
 | qwen | yes (`--model`) | Qwen Code with configured providers and project session resume |
 | agy | yes (`--model`) | Antigravity CLI models with conversation resume |
+| devin | yes (`--model`) | Devin over ACP, with native session resume |
 | echo | — | probe: prints the prompt, for smoke tests |
 | prompt | — | starter block: output = the rendered prompt (data) |
 
@@ -124,7 +135,9 @@ catalog": that is already decided for you, and an invented model will kill the
 node. For a fan-out review, call several agents on one input
 (`in: "${inputs.brief}"` for each), and make their summary a separate node with
 `depends_on` on all branches. Don't set `model:` where the harness doesn't
-accept it.
+accept it. Give read-only roles (reviewers, analysts, judges) `permission_mode:
+plan`. Agents run in `bypass` by default, and a harness without a plan mode
+falls back to its own non-bypass default.
 
 ## The watchdog — briefly
 
@@ -163,5 +176,7 @@ tasks:
     out: "Merged verdict: divergences, common ground, what to fix first."
 ```
 
-Rule: `depends_on` builds levels (a DAG) — cycles are forbidden, the server
-rejects them. Keep the graph small: usually 2–6 nodes.
+Rule: `depends_on` must form a DAG — cycles are forbidden, and the server
+rejects them. A task starts as soon as its own dependencies are done, so
+independent branches run in parallel (up to `max_parallel`). Keep the graph
+small: usually 2–6 nodes.

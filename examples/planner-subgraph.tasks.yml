@@ -20,7 +20,7 @@
 # node, stamped on every batch node); continues is system-owned iteration
 # metadata. Huskies may still add their own preset fields during expansion.
 #
-# Dependency semantics (see docs/guide.md#batch-spawn-delegate-a-subgraph):
+# Dependency semantics (see docs/orchestration.md#batch-spawn-delegate-a-subgraph):
 #   - No implicit dependency on the caller inside a batch. `investigate` has
 #     depends_on omitted => it is INDEPENDENT and can start the moment the
 #     batch commits, while `planner` is still running.

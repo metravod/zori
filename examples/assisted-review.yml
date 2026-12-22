@@ -19,7 +19,7 @@
 #      a verdict with `zori verdict ...`; a `request-changes` verdict can drive
 #      one bounded fix iteration within max_review_rounds.
 #
-# See docs/guide.md#dynamic-orchestration--review-loops for the full contract.
+# See docs/orchestration.md for the full contract.
 name: assisted-review
 cwd: .
 default_timeout_secs: 1200

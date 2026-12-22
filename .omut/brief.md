@@ -9,7 +9,7 @@ by: devin/swe-2-1-high
 From running agents to engineering workflows: design, execute, observe and compare AI coding workflows across local CLI agents without juggling terminals. The design grows from real tasks.
 
 ## What it is
-Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks across local CLI agents (**Codex**, **Claude Code**, **OpenCode**, **Coddy**, **pi**, **Qwen Code**, **Antigravity (`agy`)**, plus custom CLIs in `~/.zori/harnesses.yml`). Tasks run in isolated Git worktrees by default, pass outputs and patches downstream, and can be compared or blind-judged. See [README](../README.md) and [usage guide](../docs/guide.md).
+Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks across local CLI agents (**Codex**, **Claude Code**, **OpenCode**, **Coddy**, **pi**, **Qwen Code**, **Antigravity (`agy`)**, plus custom CLIs in `~/.zori/harnesses.yml`). Tasks run in isolated Git worktrees by default, pass outputs and patches downstream, and can be compared or blind-judged. See [README](../README.md) and the [docs index](../docs/README.md).
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-08
@@ -17,6 +17,8 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.2 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-22
 
 ## Now
+**Docs restructured (on `main`, no release):** `docs/guide.md` split into topic pages with an index, new getting-started, flow reference, architecture, root `CONTRIBUTING.md` and `SECURITY.md`; old guide anchors preserved by a stub; built-in `zori-config` skill re-synced with the schema. [Thread](threads/docs-restructure.md)
+
 **Latest release: v0.8.2** on `main` (`987d101`, tag `v0.8.2`): Crew per-member worktrees (ADR D19 P0–P3 — attribution, isolation/trunk, automatic `integration-fix`, participant/operator land, upstream sync, Workspace/Trunk UI and migration) plus the Polaris ASK dialogue. CI `51071250679`, Release `51071254396` (four native targets + publish) and tap update `51075154517` are green; the published body is the hand-written note, linux x86_64 checksum matches, extracted `zori 0.8.2` passed smoke echo 5/5, and formula commit `80e0586` matches all four digests. Console host deliberately remains on installed/live 0.8.1; `zori update --check` sees v0.8.2 and update/restart must happen outside the child session. [Worktrees thread](threads/crew-worktrees.md) · [ASK thread](threads/ask-dialogue.md)
 
 **Previous release: v0.8.1** on `main` (`d7fa7f5`, tag `v0.8.1`): equal `New Pipeline` / `New Crew` Polaris primary buttons in the desktop rail across expanded and 68px folded states, plus the first working hand-written-release-notes publish path. CI `50979298167`, Release `50979301497` (four native targets + publish) and tap update `50981907826` are green; the published body is the hand-written note, linux x86_64 checksum matches, extracted `zori 0.8.1` passed smoke echo 5/5, and formula commit `5d079d5` matches all four digests. [Rail buttons thread](threads/rail-create.md).

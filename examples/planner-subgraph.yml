@@ -27,7 +27,7 @@
 # `planner` is a built-in harness-less husky (like compare/derby): you supply
 # its harness and model from the Fleet. `reviewer`/`researcher`/`backend` are
 # Fleet presets; swap them for huskies you actually have (check `zori fleet`).
-# Full contract: docs/guide.md#batch-spawn-delegate-a-subgraph
+# Full contract: docs/orchestration.md#batch-spawn-delegate-a-subgraph
 name: planner-subgraph
 cwd: .
 default_timeout_secs: 1800
