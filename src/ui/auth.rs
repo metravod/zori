@@ -126,6 +126,7 @@ pub(super) async fn agent_whoami(extensions: Extensions) -> axum::response::Resp
             "node_id": claims.node_id,
             "scopes": claims.scopes,
             "depth": claims.depth,
+            "invocation_id": claims.invocation_id,
         }))
         .into_response(),
         Some(CallerIdentity::Operator) => Json(json!({

@@ -573,6 +573,8 @@ pub struct Manifest {
     pub schema: u32,
     pub run_id: String,
     pub flow_name: String,
+    #[serde(default, skip_serializing_if = "crate::state::RunKind::is_pipeline")]
+    pub kind: crate::state::RunKind,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<AttemptRuntime>,
@@ -602,6 +604,7 @@ impl Manifest {
             schema: 1,
             run_id: run_id.to_string(),
             flow_name: flow_name.to_string(),
+            kind: crate::state::RunKind::Pipeline,
             created_at: now_millis() / 1000,
             runtime: Some(AttemptRuntime::current()),
             project_dir,
@@ -937,6 +940,8 @@ pub struct AttemptMeta {
     /// The process cwd (absolute).
     pub cwd: Option<PathBuf>,
     pub prompt_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
     #[serde(flatten)]
     pub details: AttemptDetails,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1201,6 +1206,7 @@ mod tests {
             ended_at: Some(2),
             cwd: Some("/tmp".into()),
             prompt_sha256: sha256_hex(b"hi"),
+            invocation_id: None,
             details: AttemptDetails::default(),
             runtime: None,
         };

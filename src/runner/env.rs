@@ -46,7 +46,7 @@ pub(super) fn resolved_inputs(flow: &Flow, extra: &[(String, String)]) -> HashMa
     inputs
 }
 
-pub(super) fn connector_for(flow: &Flow, task: &Task) -> Result<Connector> {
+pub(crate) fn connector_for(flow: &Flow, task: &Task) -> Result<Connector> {
     let ov = flow.harnesses.get(&task.harness);
     connectors::resolve(&task.harness, ov)
 }
@@ -83,7 +83,7 @@ pub(super) fn extend_env_pairs(base: &mut Vec<(String, String)>, overlay: Vec<(S
 }
 
 /// Merge connector-level and task-level env into spawn pairs (task wins).
-pub(super) fn env_pairs(conn: &Connector, task: &Task) -> Vec<(String, String)> {
+pub(crate) fn env_pairs(conn: &Connector, task: &Task) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = conn
         .env
         .iter()

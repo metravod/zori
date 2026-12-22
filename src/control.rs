@@ -35,6 +35,7 @@ pub const CONTROL_FILE_NAME: &str = ".zori-control.json";
 /// Environment variable names used to pass runtime context to a child node.
 pub const ENV_RUN_ID: &str = "ZORI_RUN_ID";
 pub const ENV_NODE_ID: &str = "ZORI_NODE_ID";
+pub const ENV_INVOCATION_ID: &str = "ZORI_INVOCATION_ID";
 pub const ENV_ENDPOINT: &str = "ZORI_ENDPOINT";
 pub const ENV_TOKEN: &str = "ZORI_TOKEN";
 
@@ -50,12 +51,19 @@ pub enum AgentScope {
     Spawn,
     /// Submit structured feedback/verdicts on `claims.run_id`.
     Feedback,
+    /// Participate in a Crew run: inspect crew state/messages/artifacts and call `/crew/say` + `/crew/publish`.
+    Crew,
 }
 
 impl AgentScope {
     /// Default read-only scopes granted to every node in a live `zori ui` run.
     pub fn read_only() -> Vec<Self> {
         vec![Self::ReadRun, Self::ReadFleet]
+    }
+
+    /// Scopes granted to a running member inside a Crew run.
+    pub fn crew() -> Vec<Self> {
+        vec![Self::ReadRun, Self::ReadFleet, Self::Crew]
     }
 }
 
@@ -66,6 +74,7 @@ pub struct AgentClaims {
     pub node_id: String,
     pub scopes: Vec<AgentScope>,
     pub depth: u32,
+    pub invocation_id: Option<String>,
 }
 
 impl AgentClaims {
@@ -337,6 +346,20 @@ pub fn agent_route_allowed(method: &str, path: &str, claims: &AgentClaims) -> bo
         // deliberately narrow spawn/verdict mutations instead.
         ("POST", Some("spawn")) => claims.has_scope(AgentScope::Spawn),
         ("POST", Some("verdict")) => claims.has_scope(AgentScope::Feedback),
+        // Crew scoped read + say/publish endpoints (author and invocation_id
+        // always come strictly from `AgentClaims`, never from request body).
+        (m, Some("crew/state" | "crew/messages" | "crew/invocations" | "crew/artifacts"))
+            if m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD") =>
+        {
+            claims.has_scope(AgentScope::Crew)
+        }
+        (m, Some(t))
+            if (m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))
+                && single_segment_after(t, "crew/artifacts/") =>
+        {
+            claims.has_scope(AgentScope::Crew)
+        }
+        ("POST", Some("crew/say" | "crew/publish")) => claims.has_scope(AgentScope::Crew),
         _ => false,
     }
 }
@@ -399,6 +422,7 @@ mod tests {
             node_id: "worker".into(),
             scopes: AgentScope::read_only(),
             depth: 0,
+            invocation_id: None,
         };
         let issued = store.issue(claims.clone()).unwrap();
         let raw = issued.token().to_string();
@@ -419,6 +443,7 @@ mod tests {
             node_id: "backend".into(),
             scopes: AgentScope::read_only(),
             depth: 0,
+            invocation_id: None,
         };
         assert!(agent_route_allowed("GET", "/api/runs/run-a", &claims));
         assert!(agent_route_allowed("GET", "/api/runs/run-a/flow", &claims));

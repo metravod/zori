@@ -2,9 +2,11 @@
 // navigation stacks. Pure navigation/derivation helpers stay exported for the
 // Node unit suite; browser history wiring is inert outside a browser.
 import { html, useEffect, useState, useLayoutEffect, useRef } from './vendor/preact-htm.js';
-import { S, set, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus, approveAction, rejectAction,
+import { S, set, isCrew, newCrew, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus, approveAction, rejectAction,
   useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, hasPlannerNode, setOrchestration, stopRun, saveSettings, logout } from './store.js';
-import { Pipelines, Fleet, PlannerPanel, usePlannerComposer, NodePanel, RerunMenu, Reply } from './panels.js';
+import { crewBadge } from './desktop.js';
+import { TeamChat, openAttempt } from './crew.js';
+import { MemberDrawer, Pipelines, Fleet, PlannerPanel, usePlannerComposer, NodePanel, RerunMenu, Reply } from './panels.js';
 import { isBatchAction, batchActionView } from './store.js';
 import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
@@ -165,6 +167,7 @@ export function openPhoneNode(id) {
 }
 export function openPhoneRun(id) {
   openRun(id);
+  if (isCrew()) set({ crewTab: 'Chat' });
   showPhoneGraph();
 }
 export async function openPhonePipeline(path) {
@@ -199,6 +202,9 @@ function applyBack(next) {
   }
   const leavingDerby = phoneTop(S.m)?.v === 'derby' && S.derby && phoneTop(next)?.v !== 'derby';
   const judge = leavingDerby && S.derby.node;
+  if (isCrew() && phoneTop(S.m)?.v === 'node' && phoneTop(next)?.v === 'run') {
+    set({ right: 'crew-chat', crewAttempt: null, crewTab: 'Chat', sel: [] });
+  }
   set({ m: next, ...(judge && phoneTop(next)?.v === 'node' ? { sel: [judge], selEdge: null } : {}) });
   if (leavingDerby) closeDerby();
 }
@@ -251,7 +257,7 @@ function usePhoneKeyboard() {
     const root = document.documentElement;
     const update = () => {
       const el = document.activeElement;
-      const composer = el?.closest?.('.np-steer, .zb-scroll, .planner-compose, .pib-reply, .analysis-chat');
+      const composer = el?.closest?.('.np-steer, .zb-scroll, .planner-compose, .pib-reply, .analysis-chat, .crew-compose');
       const compressed = !!vv && keyboardCompressed(window.innerHeight, vv.height, vv.scale);
       const open = !!composer && (vv ? compressed : true);
       if (open && vv) {
@@ -307,7 +313,8 @@ function PhoneTabs({ s, nav, count }) {
   </nav>`;
 }
 function BackCrumb({ s, nav }) {
-  const label = crumbLabel(nav.stacks[nav.tab], nav.tab, runName(s));
+  const label = isCrew(s) && phoneTop(nav)?.v === 'node' && nav.tab === 'runs' ? 'Team Chat'
+    : crumbLabel(nav.stacks[nav.tab], nav.tab, runName(s));
   return html`<button class="phone-back phone-top" onClick=${phoneBack}><${Icon} n="chevL" s=${15} /> ${label}</button>`;
 }
 
@@ -416,8 +423,8 @@ function PhoneRuns({ s, memory }) {
   const [q, search] = useState(memory.q || '');
   const [filter, choose] = useState(memory.filter || 'all');
   const scroll = useRunScroll(memory, 'index');
-  const runs = s.runs.filter(r => !r.chat_title);
-  const showDraft = !s.runId && !!s.flow?.tasks?.length && filter === 'all' && !q;
+  const runs = s.runs.filter(r => r.kind !== 'chat' && !r.chat_title);
+  const showDraft = !s.runId && (isCrew(s) || !!s.flow?.tasks?.length) && filter === 'all' && !q;
   const items = runs.filter(r => (filter === 'all' || r.status === filter) &&
     [r.flow_name,r.run_id].join(' ').toLowerCase().includes(q.trim().toLowerCase()));
   const relative = (ts) => {
@@ -427,9 +434,10 @@ function PhoneRuns({ s, memory }) {
   };
   return html`<section class="zr-index" ref=${scroll}>
     <div class="zr-title"><h1><button type="button" class="z-lead" aria-label="Zori" aria-haspopup="dialog" onClick=${showZymi}></button>Runs</h1>
-      <button class="ib" aria-label="New canvas" onClick=${openPhoneDraft}><${Icon} n="plus" s=${23} /></button>
+      <div class="crew-row"><button class="btn" aria-label="New Pipeline" onClick=${openPhoneDraft}>+ Pipeline</button>
+      <button class="btn" aria-label="New Crew" onClick=${() => { newCrew(); showPhoneGraph(); }}>+ Crew</button></div>
     </div>
-    <label class="zr-search"><${Icon} n="search" s=${20} /><input type="search" placeholder="Search pipelines" aria-label="Search pipelines" value=${q} onInput=${e => { memory.q = e.target.value; search(memory.q); }} /></label>
+    <label class="zr-search"><${Icon} n="search" s=${20} /><input type="search" placeholder="Search runs" aria-label="Search runs" value=${q} onInput=${e => { memory.q = e.target.value; search(memory.q); }} /></label>
     <div class="zr-filters">${['all','running','completed','failed'].map(k =>
       html`<button key=${k} aria-pressed=${filter === k} onClick=${() => { memory.filter = k; choose(k); }}>${k}</button>`)}</div>
     <div class="zr-list">
@@ -439,10 +447,10 @@ function PhoneRuns({ s, memory }) {
       ${items.map(r => html`<button class="zr-row" key=${r.run_id} onClick=${() => openPhoneRun(r.run_id)}>
         <span class=${'zr-icon zr-' + r.status}><${Icon} n="workflow" s=${23} /></span>
         <span class="zr-info"><b>${r.flow_name || r.run_id}</b>
-          <small><span class=${'zr-state zr-' + r.status}>${r.status}</span> · ${r.nodes} ${r.nodes === 1 ? 'node' : 'nodes'}</small></span>
+          <small><span class=${'zr-state zr-' + r.status}>${crewBadge(r) || r.status}</span> · ${r.nodes} ${r.nodes === 1 ? 'node' : 'nodes'}</small></span>
         <small>${relative(r.activity_at ?? r.updated_at)}</small><${Icon} n="chevR" s=${16} />
       </button>`)}
-      ${!showDraft && !items.length && html`<p class="empty">${runs.length ? 'No matching pipelines' : 'No runs yet'}</p>`}
+      ${!showDraft && !items.length && html`<p class="empty">${runs.length ? 'No matching runs' : 'No runs yet'}</p>`}
     </div>
   </section>`;
 }
@@ -571,10 +579,12 @@ function PhoneScreen({ s, nav, parts }) {
   const runView = useRef({});
   if (runView.current.id !== s.runId) runView.current = { id: s.runId };
   const top = phoneTop(nav);
+  if (top?.v === 'run' && isCrew(s)) return html`<${TeamChat} key=${s.runId} s=${s} phone
+    onDetails=${(...args) => { openAttempt(...args); pushPhone({ v: 'node' }); }} />`;
   if (top?.v === 'run') return html`<${PhoneRun} key=${s.runId} s=${s} parts=${parts} memory=${runView.current} />`;
   const open = (node) => { openAnalysis(node); pushPhone({ v: 'analysis', node }); };
   const openDerbyView = (node) => { openDerby(node); pushPhone({ v: 'derby', node }); };
-  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone onOpenAnalysis=${open} onOpenDerby=${openDerbyView} /></div>`;
+  if (top?.v === 'node') return html`<div class="phone-panel phone-node-panel"><${NodePanel} s=${s} phone onCrewBack=${phoneBack} onOpenAnalysis=${open} onOpenDerby=${openDerbyView} /></div>`;
   if (top?.v === 'analysis') {
     const Analysis = parts.Analysis;
     return s.analysis?.node === top.node && html`<${Analysis} key=${top.node} s=${s} phone />`;
@@ -599,7 +609,7 @@ export function Phone({ s, parts }) {
   // Discard entries whose node no longer belongs to this run.
   useEffect(() => {
     if (phoneTop(S.m) !== top) return;
-    const gone = top?.v === 'node' ? !S.sel[0] || !nodes().some((n) => n.id === S.sel[0])
+    const gone = top?.v === 'node' ? !S.sel[0] || (!S.crewAttempt && !nodes().some((n) => n.id === S.sel[0]))
       : top?.v === 'analysis' ? S.analysis?.node !== top.node || !S.snap?.nodes?.[top.node]
       : top?.v === 'derby' ? S.derby?.node !== top.node || !S.snap?.nodes?.[top.node] : false;
     if (gone) {
@@ -615,6 +625,7 @@ export function Phone({ s, parts }) {
       <div class="phone-content"><${PhoneScreen} s=${s} nav=${nav} parts=${parts} /></div>
     </div>
     <${PhoneTabs} s=${s} nav=${nav} count=${count} />
+    ${s.crewMember && html`<${MemberDrawer} task=${s.crewMember} />`}
     ${s.toast && html`<div class=${'toast t-' + s.toast.kind} key=${s.toast.at}>${s.toast.text}</div>`}
   </div>`;
 }

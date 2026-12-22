@@ -762,6 +762,17 @@ fn inspect_run_metadata(
         evidence.push("manifest.json");
     }
 
+    let is_crew = state
+        .as_ref()
+        .is_some_and(|s| s.kind == crate::state::RunKind::Crew)
+        || manifest
+            .as_ref()
+            .is_some_and(|m| m.kind == crate::state::RunKind::Crew)
+        || (state.is_none() && flow_yaml_is_crew(path));
+    if is_crew {
+        protections.push("crew-run-protected".to_string());
+    }
+
     let lock = if probe_lock {
         probe_run_lock(path)
     } else {
@@ -771,7 +782,13 @@ fn inspect_run_metadata(
         protections.push(format!("run-lock-{lock}"));
     }
 
-    let (terminal, status) = if let Some(state) = &state {
+    let (terminal, status) = if is_crew {
+        let label = state
+            .as_ref()
+            .map(|s| run_status_label(s.status).to_string())
+            .unwrap_or_else(|| "crew".to_string());
+        (false, label)
+    } else if let Some(state) = &state {
         let nonterminal: Vec<&str> = state
             .nodes
             .values()
@@ -948,8 +965,24 @@ fn run_status_label(status: RunStatus) -> &'static str {
 }
 
 #[derive(Debug, Deserialize)]
+struct FlowModePeek {
+    #[serde(default)]
+    mode: crate::config::FlowMode,
+}
+
+fn flow_yaml_is_crew(path: &Path) -> bool {
+    let flow_path = path.join("flow.yml");
+    std::fs::read_to_string(flow_path)
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<FlowModePeek>(&text).ok())
+        .is_some_and(|peek| peek.mode == crate::config::FlowMode::Crew)
+}
+
+#[derive(Debug, Deserialize)]
 struct RunStateMeta {
     run_id: String,
+    #[serde(default)]
+    kind: crate::state::RunKind,
     status: RunStatus,
     created_at: u64,
     updated_at: u64,

@@ -1,0 +1,306 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import { readFileSync } from 'node:fs';
+import { html, render } from './vendor/preact-htm.js';
+import { S, set, applySnapshot, newCrew, newCanvas, validMemberId, toggleRecipient,
+  addNode, saveMember, syncCrew, crewAction, openQuestionCount, createCrew } from './store.js';
+import { layout, foldedGraph, STEP_X, STEP_Y } from './graph.js';
+import { filterRuns, crewBadge } from './desktop.js';
+import { Card, memberStatus, usageLabel } from './canvas.js';
+import { NodePanel } from './panels.js';
+import { TeamChat, address, mentionAt, messagePayload, replyTo, messageFiles,
+  artifactUrl, previewKind, openAttempt, attemptUrl, attemptNode } from './crew.js';
+
+const members = [{ id: 'dev', harness: 'echo', role: 'Backend' }, { id: 'qa_1', harness: 'echo' }];
+const draft = { body: 'Review this @qa', to: ['dev'], new_session: true };
+const response = data => Response.json(data);
+const runId = 'team/1';
+function start() {
+  newCrew();
+  set({ runId, flow: { ...S.flow, name: 'Test', tasks: members }, pos: layout(members, true) });
+}
+function snapshot(version, msg, inv = 0, instance = 'first') {
+  return { instance, rev: version, kind: 'crew', nodes: Object.fromEntries(members.map(n => [n.id,
+    { ...n, status: 'done', resumable: false, questions: [] }])),
+    crew: { version, last_message_seq: msg, last_invocation_seq: inv, queues: {}, active_invocations: {},
+      active_chains: [], auto_paused: false, artifacts_count: 0 } };
+}
+async function until(check) {
+  for (let i = 0; i < 150; i++) { if (check()) return; await delay(10); }
+  assert.fail('timed out waiting for ' + check);
+}
+
+test('Crew names and explicit @ completion, chip removal, Reply and UTF-8 limits', () => {
+  for (const id of ['user','operator','system','self','all','-a','_a','a.b','Dev','a'.repeat(41)]) {
+    assert.equal(validMemberId(id), false);
+  }
+  for (const bad of ['me@dev', '@-abc', '@A', '@a.b', '@aa!', '@' + 'x'.repeat(41)]) assert.equal(mentionAt(bad), null);
+  assert.deepEqual(mentionAt('hello @'), { start: 6, end: 7, query: '' });
+  const completed = address(draft, 'qa_1', mentionAt(draft.body));
+  assert.deepEqual(completed.to, ['dev', 'qa_1']);
+  assert.deepEqual(messagePayload(replyTo(completed, { author: 'dev', id: 'msg-1' }), members), {
+    body: 'Review this', new_session: true, reply_to: 'msg-1', to: ['dev','qa_1'],
+  });
+  assert.equal(messagePayload({ ...draft, body: '🌱'.repeat(4097) }, members), null);
+  assert.ok(messagePayload({ ...draft, body: '🌱'.repeat(4096) }, members));
+  assert.equal(messagePayload({ ...draft, to: [] }, members), null);
+  assert.equal(messagePayload({ ...draft, to: ['gone'] }, members), null);
+  start();
+  toggleRecipient('dev'); toggleRecipient('qa_1'); toggleRecipient('dev');
+  assert.deepEqual(S.crewCompose.to, ['qa_1']);
+  assert.equal(S.right, 'crew-chat');
+  newCanvas();
+  assert.deepEqual(S.crewCompose.to, []);
+  assert.equal(S.right, null);
+});
+
+test('Crew grid respects saved positions, bypasses DAG folding and leaves Pipeline unchanged', () => {
+  const tasks = Array.from({ length: 7 }, (_, i) => ({ id: 'm' + i }));
+  tasks[6].pos = { x: 0, y: 0 };
+  const p = layout(tasks, true);
+  assert.deepEqual(p.m0, { x: STEP_X, y: 0 });
+  assert.deepEqual(p.m2, { x: 0, y: STEP_Y });
+  assert.deepEqual(p.m6, tasks[6].pos);
+  assert.equal(new Set(Object.values(p).map(v => JSON.stringify(v))).size, 7);
+  assert.deepEqual(foldedGraph(tasks, [['m0','m1']], [{}], { isCrew: true }), { nodes: tasks, edges: [], rels: [] });
+  assert.equal(layout(tasks).m2.y, 0);
+  assert.deepEqual(filterRuns([{ kind: 'chat' }, { chat_title: 'legacy' }, { kind: 'crew' }]), [{ kind: 'crew' }]);
+  assert.match(crewBadge({ kind: 'crew', crew_paused: true }), /paused/);
+  assert.match(crewBadge({ kind: 'crew', crew_active: 2 }), /2 working/);
+});
+
+test('Crew member creation omits DAG fields and edits preserve unrelated task settings', async t => {
+  start();
+  assert.equal(S.flow.crew.max_parallel, 2);
+  addNode({ harness: 'echo', from: 'dev', x: 0, y: 0, depends_on: ['dev'] });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (!init) return response(S.flow);
+    calls.push([url, JSON.parse(init.body)]);
+    return response({ ok: true });
+  });
+  await saveMember({ ...S.crewMember, id: 'review', role: 'Reviewer', read_only: true });
+  assert.deepEqual(calls[0], ['/api/runs/team%2F1/patch', { add: [{ id:'review', harness:'echo', role:'Reviewer',
+    read_only:true, in:'', pos:{ x:0, y:STEP_Y } }] }]);
+  const task = { ...members[0], read_only: false, in: '', env: { LANG:'C' }, skills:['review'] };
+  await saveMember(task, 'dev');
+  assert.deepEqual(calls[1], ['/api/runs/team%2F1/update-node', { node: 'dev', task }]);
+  await crewAction('pause', { paused: true });
+  assert.deepEqual(calls[2], ['/api/runs/team%2F1/crew/pause', { paused: true }]);
+});
+
+test('SSE fan-out coalesces requests, drains pages and reloads after instance replacement', async t => {
+  start();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url);
+    if (urls.length === 1) await gate;
+    const after = Number(url.split('=').at(-1));
+    const seq = after + 2;
+    return response({ messages: [{ id:'msg-' + seq, seq }], artifacts: { a: { id:'a' } },
+      has_more: after === 2, next_after_seq: seq });
+  });
+  await applySnapshot(runId, snapshot(1, 2));
+  await applySnapshot(runId, snapshot(2, 4));
+  await applySnapshot(runId, snapshot(3, 6));
+  assert.deepEqual(urls, ['/api/runs/team%2F1/crew/messages?after_seq=0']);
+  release();
+  await until(() => S.crewCursor.msgSeq === 6);
+  assert.deepEqual(S.crewCursor.messages.map(m => m.seq), [2,4,6]);
+  assert.deepEqual(urls.map(url => url.split('=').at(-1)), ['0','2','4']);
+  await applySnapshot(runId, snapshot(4, 6));
+  assert.equal(urls.length, 3);
+  await applySnapshot(runId, snapshot(4, 2, 0, 'restart'));
+  await until(() => S.crewCursor.msgSeq === 2);
+  assert.equal(urls.at(-1), urls[0]);
+  assert.deepEqual(S.crewCursor.messages.map(m => m.seq), [2]);
+});
+
+test('mutable invocations settle at identical seq, errored pages retry and stale responses cannot cross runs', async t => {
+  start();
+  let state = 'running', fail = true, late;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.includes('/messages')) return new Promise(resolve => { late = resolve; });
+    if (fail) return Response.json({ error: 'recoverable' }, { status: 503 });
+    return response({ invocations: [{ id: 'inv-1', seq: 1, status: state }], next_after_seq: 1 });
+  });
+  await applySnapshot(runId, snapshot(1, 0, 1));
+  await until(() => S.crewCursor.errors.invocations);
+  fail = false;
+  await syncCrew();
+  assert.equal(S.crewCursor.invocations[0].status, 'running');
+  state = 'done';
+  await applySnapshot(runId, snapshot(2, 1, 1));
+  await until(() => S.crewCursor.invocations[0].status === 'done');
+  assert.equal(S.crewCursor.invocations.length, 1);
+  newCanvas();
+  late(response({ messages: [{ id: 'm1', seq: 1 }], next_after_seq: 1 }));
+  await delay(0);
+  assert.equal(S.crewCursor, null);
+});
+
+test('attempt isolation, explicit artifact links, queue, waiting barrier and compact usage', () => {
+  const n = { ...members[0], output:'other attempt', stderr:'old', turns:[{}], status:'done' };
+  assert.equal(attemptNode(n, { attempt:'r0' }).output, '');
+  assert.equal(attemptUrl(runId, { member:'dev', invocation:'inv-1' }), '/api/runs/team%2F1/nodes/dev/details?invocation=inv-1');
+  assert.equal(artifactUrl(runId, 'art-7'), '/api/runs/team%2F1/crew/artifacts/art-7');
+  const catalog = { a: { name:'output.md' }, b: { name:'changes.diff' } };
+  assert.deepEqual(messageFiles({ artifacts:['b'] }, catalog), [catalog.b]);
+  assert.deepEqual(messageFiles({ artifacts:['a'] }, { a:{kind:'output', name:'output.md', bytes:380} }), []);
+  assert.deepEqual(messageFiles({ artifacts:['a','b'] }, catalog).map(previewKind), ['markdown','diff']);
+  const status = memberStatus(n, { queues:{dev:['inv-2']}, waiting_replies:{dev:1} });
+  assert.equal(status.status, 'waiting');
+  assert.equal(status.queued, 1);
+  assert.equal(usageLabel({ tokens:{input:1000,output:400,cached:900}, cost_usd:0.05 }), '1.4k tok · $0.05');
+});
+
+
+// Minimal DOM adapter for the bundled Preact renderer. No external test
+// dependencies or backend are required to exercise hooks and tab switches.
+class Element {
+  constructor(localName, data) {
+    Object.assign(this, { localName, data, childNodes: [], events: {}, style: {}, attrs: {}, onclick: null });
+  }
+  get firstChild() { return this.childNodes[0]; }
+  get nextSibling() { const a = this.parentNode?.childNodes; return a?.[a.indexOf(this) + 1]; }
+  get text() { return this.data ?? this.innerHTML ?? this.childNodes.map(c => c.text).join(''); }
+  appendChild(node) { this.insertBefore(node, null); }
+  insertBefore(node, next) {
+    node.parentNode?.removeChild(node);
+    this.childNodes.splice(next ? this.childNodes.indexOf(next) : this.childNodes.length, 0, node);
+    node.parentNode = this;
+  }
+  removeChild(node) { this.childNodes.splice(this.childNodes.indexOf(node), 1); node.parentNode = null; }
+  setAttribute(k,v) { this.attrs[k] = v; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener(k,fn) { this.events[k] = fn; }
+  removeEventListener(k) { delete this.events[k]; }
+  showModal() {}
+  close() {}
+  all() { return [this, ...this.childNodes.flatMap(n => n.all())]; }
+  async click(label) {
+    const node = this.all().find(el => el.localName === 'button' && (el.text.includes(label) || el.attrs['aria-label'] === label));
+    assert.ok(node, 'Missing button ' + label);
+    node.events.click.call(node, { type:'click', stopPropagation() {} });
+    await delay(0);
+  }
+}
+function mount(t) {
+  const root = new Element('main');
+  globalThis.document = { createElement: tag => new Element(tag), createElementNS: (_,tag) => new Element(tag),
+    createTextNode: data => new Element(null, String(data)) };
+  t.after(() => { render(null, root); delete globalThis.document; });
+  return root;
+}
+
+for (const phone of [false,true]) test('render attempt, transcript channels and file previews · ' + (phone ? 'phone' : 'desktop'), async t => {
+  start();
+  await applySnapshot(runId, snapshot(1, 0));
+  const root = mount(t);
+  const artifacts = ['output.md','changes.diff'].map((name,k) => ({id:'art-' + k, member:'dev', attempt_nonce:'r0', name}));
+  const invocation = { id:'inv-1', member:'dev', attempt_nonce:'r0', status:'done' };
+  S.crewCursor.invocations = [invocation];
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url);
+    if (url.endsWith('/art-1')) return new Response('@@ hunk\n-old\n+new');
+    if (url.endsWith('/art-0')) return new Response('**report**');
+    return response({ attempt:'r0', invocation, turns:[{role:'agent', text:'Selected attempt'}],
+      tool_calls:[{title:'Read source',exit_code:0,output:'Tool output'}], thoughts:[{text:'Reasoning'}],
+      prompt:'Saved prompt',output:'Final answer',artifacts });
+  });
+  openAttempt('dev', 'inv-1', 'r0');
+  render(html`<${NodePanel} s=${S} phone=${phone} />`, root);
+  await until(() => root.text.includes('Selected attempt'));
+  assert.deepEqual(urls, ['/api/runs/team%2F1/nodes/dev/details?attempt=r0']);
+  assert.match(root.text, /Tool calls.*Read source.*exit 0.*Tool output.*Thoughts.*Reasoning/s);
+  await root.click('Output');
+  assert.match(root.text, /Saved prompt.*Final answer/s);
+  await root.click('Artifacts');
+  await root.click('changes.diff');
+  await until(() => root.text.includes('+new'));
+  assert.ok(root.all().some(n => n.attrs.class === 'plus'));
+  await root.click('Close');
+  await root.click('output.md');
+  await until(() => root.text.includes('<strong>report</strong>'));
+  assert.ok(root.all().some(n => n.attrs.href?.endsWith('art-0?download=1')));
+});
+
+test('phone Chat, Team, Files, keyboard, stateless card and ASK inbox', async t => {
+  start();
+  const frame = snapshot(1, 0);
+  frame.nodes.dev.questions.push({id:42,text:'Proceed?',options:['Yes']});
+  frame.crew.auto_paused = true;
+  await applySnapshot(runId, frame);
+  assert.equal(openQuestionCount(), 1);
+  const root = mount(t);
+  render(html`<${TeamChat} s=${S} phone />`, root);
+  assert.match(root.text, /Resume.*PAUSED.*ChatTeam \(2\)Files.*Proceed\?/s);
+  assert.ok(root.all().some(n => n.attrs['aria-label'] === 'Message to team'));
+  set({ crewTab:'Team' });
+  render(html`<${TeamChat} s=${S} phone />`, root);
+  assert.match(root.text, /@dev.*Backend.*stateless/s);
+  render(html`<${Card} n=${{...members[0],task:members[0],status:'pending',resumable:false}} />`,root);
+  assert.ok(!root.all().some(n => n.attrs.class?.startsWith('port')));
+  assert.match(root.text, /idle.*stateless/s);
+  assert.match(readFileSync(new URL('./phone.js',import.meta.url),'utf8'), /closest.*\.crew-compose/);
+  assert.match(readFileSync(new URL('./styles.css',import.meta.url),'utf8'), /\.phone\.kb-open \.crew-chat/);
+});
+
+test('create a team from drafts and open its compact event stream without launching a DAG', async t => {
+  newCrew();
+  set({ flow: { ...S.flow, name: ' backend ', cwd: '/tmp/project' } });
+  await saveMember({ id:'dev', harness:'echo', role:'Developer', read_only:true });
+  let body, stream, posted;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (init) { posted = url; body = JSON.parse(init.body); return response({ run_id:runId, kind:'crew' }); }
+    if (url === '/api/runs') return response([{run_id:runId,kind:'crew'}]);
+    assert.equal(url, '/api/runs/team%2F1/flow');
+    return response({ mode:'crew', ...body });
+  });
+  const old = globalThis.EventSource;
+  globalThis.EventSource = class {
+    constructor(url) { stream = url; }
+    addEventListener(event) { assert.equal(event, 'run'); }
+    close() {}
+  };
+  globalThis.requestAnimationFrame = () => {};
+  t.after(() => {
+    newCanvas();
+    delete globalThis.requestAnimationFrame;
+    if (old) globalThis.EventSource = old;
+    else delete globalThis.EventSource;
+  });
+  await createCrew();
+  assert.equal(posted, '/api/crews');
+  assert.equal(body.name, 'backend');
+  assert.equal(body.crew.max_parallel, 2);
+  assert.equal(body.max_parallel, 2);
+  assert.deepEqual(body.tasks, [{ id:'dev', role:'Developer', harness:'echo', in:'', read_only:true, pos:{x:0,y:0} }]);
+  assert.equal(stream, '/api/runs/team%2F1/ui-events');
+  assert.equal(S.flow.mode, 'crew');
+});
+
+test('invocation growth reads the cursor before reconciling older work and late diff publication', async t => {
+  start();
+  const urls = [];
+  const rows = [{ id:'inv-1', seq:1, member:'dev', status:'running' }];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url);
+    const after = Number(url.split('=').at(-1));
+    return response({ invocations: rows.filter(i => i.seq > after), next_after_seq:rows.length });
+  });
+  await applySnapshot(runId, snapshot(1,0,1));
+  await until(() => S.crewCursor.invSeq === 1);
+  rows[0].status = 'waiting-reply';
+  rows[0].artifacts = ['out','patch'];
+  rows.push({ id:'inv-2', seq:2, member:'qa_1', status:'running' });
+  await applySnapshot(runId, snapshot(2,0,2));
+  await until(() => S.crewCursor.invocations[0].status === 'waiting-reply');
+  assert.deepEqual(urls.map(url => url.split('=').at(-1)), ['0','1','0']);
+  const catalog = { out:{ kind:'output',name:'output.md' }, patch:{kind:'diff',name:'changes.diff'} };
+  assert.deepEqual(messageFiles({ kind:'ask' }, catalog, rows[0]), [catalog.patch]);
+});

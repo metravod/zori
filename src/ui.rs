@@ -74,6 +74,7 @@ mod catalog;
 mod chat;
 mod compare;
 mod control;
+mod crew;
 mod derby;
 mod guard;
 mod proposal;

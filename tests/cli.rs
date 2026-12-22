@@ -2528,3 +2528,336 @@ fn gc_missing_runs_root_is_a_clean_error() {
         "{stderr}"
     );
 }
+
+/// Full end-to-end Crew integration test using the real `zori` binary:
+/// 1. Starts a real `zori ui` on an ephemeral loopback port with an isolated `--runs-root`.
+/// 2. Creates a Crew with 2 scripted agents (`alice` and `bob`) sharing a real Git repo cwd.
+/// 3. Operator sends message via `zori crew send --to alice`.
+/// 4. `alice` publishes a file via `zori crew publish`, modifies a tracked file (`changes.diff`),
+///    and consults `bob` via `zori crew say --to bob --ask`.
+/// 5. `bob` receives `alice`'s artifacts, reads them via `zori crew artifact`, and replies.
+/// 6. `alice` is automatically resumed (`ask-resume`) with `bob`'s reply and publishes the final result.
+/// 7. Verifies `zori crew members`, `zori crew history`, `zori crew artifacts`, `zori crew artifact`,
+///    `zori crew pause/resume`, `zori gc` protection, and graceful shutdown + offline CLI fallback!
+#[cfg(unix)]
+#[tokio::test]
+async fn crew_cli_end_to_end_ask_reply_resume_and_restart() {
+    let fixture = RunFixture::new();
+    let runs_root = fixture.root.join("runs");
+    let flows_root = fixture.root.join("flows");
+    let home = fixture.root.join("home");
+    let repo = fixture.root.join("repo");
+    std::fs::create_dir_all(&runs_root).unwrap();
+    std::fs::create_dir_all(&flows_root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Initialize a Git repo in `repo` so `changes.diff` is captured non-invasively.
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "crew@example.com"][..],
+        &["config", "user.name", "Crew Test"][..],
+    ] {
+        let o = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+    }
+    std::fs::write(repo.join("app.txt"), "base-line\n").unwrap();
+    let o = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "."])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let o = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "-q", "-m", "init"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+
+    let zori_bin = env!("CARGO_BIN_EXE_zori");
+
+    // Scripted harness for `alice` and `bob` that executes the REAL `zori crew` CLI!
+    // Uses a counter file to distinguish alice's turn 1 (ask bob) vs turn 2 (ask-resume).
+    let state_marker = fixture.root.join("alice-turn");
+    let harness_script = format!(
+        r#"#!/bin/sh
+set -eu
+PROMPT=$(cat)
+ZORI="{zori_bin}"
+if [ "$ZORI_NODE_ID" = "alice" ]; then
+  if [ ! -f "{marker}" ]; then
+    touch "{marker}"
+    echo "design-spec-from-alice" > "$ZORI_TASK_DIR/spec.md"
+    "$ZORI" crew publish "$ZORI_TASK_DIR/spec.md" --kind document --description "Alice spec" >/dev/null
+    echo "alice-edit" >> "{repo}/app.txt"
+    "$ZORI" crew say --to bob --ask "Bob, please inspect my spec and diff" >/dev/null
+    echo "Alice asked Bob and is waiting."
+  else
+    echo "ALICE_FINAL_WITH_BOB_REPLY: $PROMPT"
+  fi
+elif [ "$ZORI_NODE_ID" = "bob" ]; then
+  SPEC_ID=$("$ZORI" crew artifacts --member alice --json | sed -n 's/.*"id": "\([^"]*\)".*/\1/p' | head -n 1)
+  SPEC_BODY=""
+  if [ -n "$SPEC_ID" ]; then
+    SPEC_BODY=$("$ZORI" crew artifact "$SPEC_ID" 2>/dev/null || true)
+  fi
+  echo "BOB_VERIFIED: $SPEC_BODY"
+fi
+"#,
+        zori_bin = zori_bin,
+        marker = state_marker.display(),
+        repo = repo.display(),
+    );
+    let script_path = fixture.root.join("fake-crew-agent.sh");
+    std::fs::write(&script_path, &harness_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Boot `zori ui --no-auth` on an ephemeral port.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_addr = probe.local_addr().unwrap();
+    drop(probe);
+    let endpoint = format!("http://{bind_addr}");
+
+    let spawn_ui = || {
+        let mut cmd = tokio::process::Command::new(zori_bin);
+        scrub_agent_runtime_env!(cmd);
+        cmd.current_dir(&fixture.root)
+            .env("HOME", &home)
+            .env_remove("ZORI_AUTH_PASSWORD")
+            .env_remove("ZORI_AUTH_TOKEN")
+            .args([
+                "ui",
+                "--no-auth",
+                "--bind",
+                &bind_addr.to_string(),
+                "--runs-root",
+                runs_root.to_str().unwrap(),
+                "--flows-root",
+                flows_root.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    let mut ui = spawn_ui();
+    let control_file = runs_root.join(".zori-control.json");
+    for _ in 0..100 {
+        if control_file.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(control_file.is_file(), "zori ui did not start in time");
+
+    // Create the Crew via HTTP POST /api/crews.
+    let create_payload = serde_json::json!({
+        "name": "cli-e2e-crew",
+        "cwd": repo,
+        "harnesses": {
+            "scripted": {
+                "command": [script_path.to_str().unwrap()],
+                "prompt_via": "stdin"
+            }
+        },
+        "tasks": [
+            {
+                "id": "alice",
+                "role": "Architect",
+                "harness": "scripted",
+                "in": ""
+            },
+            {
+                "id": "bob",
+                "role": "Reviewer",
+                "harness": "scripted",
+                "read_only": true,
+                "in": ""
+            }
+        ]
+    });
+    let agent = ureq::Agent::new_with_defaults();
+    let mut create_resp = agent
+        .post(&format!("{endpoint}/api/crews"))
+        .header("Content-Type", "application/json")
+        .send(serde_json::to_string(&create_payload).unwrap())
+        .unwrap();
+    assert_eq!(create_resp.status().as_u16(), 201);
+    let created: serde_json::Value =
+        serde_json::from_str(&create_resp.body_mut().read_to_string().unwrap()).unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_string();
+
+    let run_cli = |args: &[&str]| -> std::process::Output {
+        let mut cmd = std::process::Command::new(zori_bin);
+        scrub_agent_runtime_env!(cmd);
+        cmd.current_dir(&fixture.root)
+            .env("HOME", &home)
+            .env(artifacts::RUNS_ROOT_ENV, &runs_root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Send operator message via `zori crew send --to alice`.
+    let send_out = run_cli(&[
+        "crew",
+        "send",
+        "--run",
+        &run_id,
+        "--to",
+        "alice",
+        "--json",
+        "Design and verify feature X",
+    ]);
+    assert_cli_ok(&send_out, "zori crew send");
+
+    // 2. Wait for the full `user -> alice -> ask bob -> reply -> ask-resume alice -> result` chain!
+    let mut chain_completed = false;
+    for _ in 0..200 {
+        let hist_out = run_cli(&["crew", "history", "--run", &run_id, "--json"]);
+        if hist_out.status.success() {
+            let val: serde_json::Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+            let msgs = val["messages"].as_array().unwrap();
+            if msgs.iter().any(|m| {
+                m["author"] == "alice"
+                    && m["kind"] == "result"
+                    && m["body"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("ALICE_FINAL_WITH_BOB_REPLY")
+            }) {
+                chain_completed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        chain_completed,
+        "full user -> alice -> ask bob -> reply -> resume alice chain did not complete"
+    );
+
+    // Verify all messages and artifacts produced!
+    let hist_out = run_cli(&["crew", "history", "--run", &run_id, "--json"]);
+    assert_cli_ok(&hist_out, "zori crew history");
+    let hist: serde_json::Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+    let msgs = hist["messages"].as_array().unwrap();
+    assert!(msgs
+        .iter()
+        .any(|m| m["kind"] == "user" && m["author"] == "user"));
+    assert!(msgs
+        .iter()
+        .any(|m| m["kind"] == "ask" && m["author"] == "alice"));
+    assert!(msgs.iter().any(|m| {
+        m["kind"] == "reply"
+            && m["author"] == "bob"
+            && m["body"].as_str().unwrap_or("").contains("BOB_VERIFIED")
+    }));
+    let final_msg = msgs
+        .iter()
+        .find(|m| m["author"] == "alice" && m["kind"] == "result")
+        .unwrap();
+    assert!(final_msg["body"].as_str().unwrap().contains("BOB_VERIFIED"));
+
+    // Verify `zori crew members`, `zori crew artifacts`, `zori crew artifact <id>`.
+    let mem_out = run_cli(&["crew", "members", "--run", &run_id, "--json"]);
+    assert_cli_ok(&mem_out, "zori crew members");
+    let mem_json: serde_json::Value = serde_json::from_slice(&mem_out.stdout).unwrap();
+    assert_eq!(mem_json["members"].as_array().unwrap().len(), 2);
+
+    let arts_out = run_cli(&["crew", "artifacts", "--run", &run_id, "--json"]);
+    assert_cli_ok(&arts_out, "zori crew artifacts");
+    let arts_json: serde_json::Value = serde_json::from_slice(&arts_out.stdout).unwrap();
+    let arts = arts_json["artifacts"].as_array().unwrap();
+    assert!(arts
+        .iter()
+        .any(|a| a["name"] == "spec.md" && a["member"] == "alice"));
+    assert!(arts
+        .iter()
+        .any(|a| a["name"] == "changes.diff" && a["member"] == "alice"));
+    assert!(arts.iter().any(|a| a["name"] == "output.md"));
+
+    let diff_id = arts.iter().find(|a| a["name"] == "changes.diff").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let diff_out = run_cli(&["crew", "artifact", diff_id, "--run", &run_id]);
+    assert_cli_ok(&diff_out, "zori crew artifact changes.diff");
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_text.contains("alice-edit"), "{diff_text}");
+
+    // Verify `zori crew pause` and `zori crew resume`.
+    let pause_out = run_cli(&["crew", "pause", "--run", &run_id, "--json"]);
+    assert_cli_ok(&pause_out, "zori crew pause");
+    let pause_json: serde_json::Value = serde_json::from_slice(&pause_out.stdout).unwrap();
+    assert_eq!(pause_json["auto_paused"], true);
+
+    let resume_out = run_cli(&["crew", "resume", "--run", &run_id, "--json"]);
+    assert_cli_ok(&resume_out, "zori crew resume");
+    let resume_json: serde_json::Value = serde_json::from_slice(&resume_out.stdout).unwrap();
+    assert_eq!(resume_json["auto_paused"], false);
+
+    // Verify `zori gc` protects the Crew run!
+    let gc_out = run_cli(&[
+        "gc",
+        "--runs-root",
+        runs_root.to_str().unwrap(),
+        "--min-age-secs",
+        "0",
+        "--json",
+    ]);
+    assert_cli_ok(&gc_out, "zori gc dry-run");
+    let gc_json: serde_json::Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert_eq!(gc_json["totals"]["candidates"], 0);
+    let gc_run = gc_json["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == run_id)
+        .unwrap();
+    assert!(gc_run["protections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "crew-run-protected"));
+
+    // Gracefully stop `zori ui`, verify offline disk fallback works, then restart `zori ui` and verify history persists!
+    signal(ui.id().unwrap(), "-TERM");
+    let _ = tokio::time::timeout(Duration::from_secs(10), ui.wait()).await;
+
+    let offline_hist = run_cli(&["crew", "history", "--run", &run_id, "--json"]);
+    assert_cli_ok(&offline_hist, "offline zori crew history");
+    let off_json: serde_json::Value = serde_json::from_slice(&offline_hist.stdout).unwrap();
+    assert!(off_json["messages"].as_array().unwrap().len() >= 4);
+
+    // Restart `zori ui` on the same `--runs-root` and confirm Crew reloads live!
+    let mut ui2 = spawn_ui();
+    for _ in 0..100 {
+        if control_file.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        control_file.is_file(),
+        "restarted zori ui did not start in time"
+    );
+
+    let live_mem = run_cli(&["crew", "members", "--run", &run_id, "--json"]);
+    assert_cli_ok(&live_mem, "restarted zori crew members");
+    let live_mem_json: serde_json::Value = serde_json::from_slice(&live_mem.stdout).unwrap();
+    assert_eq!(live_mem_json["members"].as_array().unwrap().len(), 2);
+    assert!(live_mem_json["messages_count"].as_u64().unwrap() >= 4);
+
+    signal(ui2.id().unwrap(), "-TERM");
+    let _ = tokio::time::timeout(Duration::from_secs(10), ui2.wait()).await;
+}

@@ -1,6 +1,7 @@
 use super::*;
 
 /// How to drive one node: a first run (build from scratch) or a resume (steer).
+#[derive(Clone)]
 pub(super) enum ExecMode {
     /// Build from scratch with a snapshot of the task's upstream outputs.
     FirstRun {
@@ -95,7 +96,7 @@ pub(super) fn mode_nonce(mode: &ExecMode, attempt: u32) -> String {
 /// True when the session handle can carry a resume (the watchdog's nudges,
 /// answers and parks all continue the same session; an `Opaque`/absent
 /// session can only be re-run from scratch or left alone).
-pub(super) fn resumable(session: &Option<SessionRef>) -> bool {
+pub(crate) fn resumable(session: &Option<SessionRef>) -> bool {
     matches!(
         session,
         Some(

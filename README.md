@@ -16,6 +16,7 @@
   <a href="#start">Start</a> ·
   <a href="#design-the-workflow">Design</a> ·
   <a href="#execute-and-observe">Execute &amp; observe</a> ·
+  <a href="#crew-a-team-not-a-graph">Crew</a> ·
   <a href="#compare-and-judge">Compare &amp; judge</a> ·
   <a href="#from-your-phone">Phone</a> ·
   <a href="docs/guide.md">Guide</a> ·
@@ -33,6 +34,7 @@ Instead of juggling terminals and copy-pasting between tabs, wire agents into re
 - **Parallel implementation derby** — hand the same spec to several agents in isolated Git worktrees, run your test suite in each, and have a blind judge score the patches.
 - **Multi-agent research & review** — fan out an architecture question or code review across different model families and map where they agree and diverge.
 - **Staged pipelines** — chain planning, implementation, cross-family review and fixes with outputs and Git patches flowing downstream automatically.
+- **Crew** — a standing team with a shared Team Chat: address members by name, let them consult and hand off to each other through structured `zori crew` commands, and come back to the same team tomorrow.
 - **Dynamic orchestration** — let a running agent pull in its own formal reviewer and drive a bounded fix loop, or hand a slice of work to a runtime **planner** that writes a subgraph YAML file and commits it atomically with `zori spawn --file` — one Approve/Reject for the whole batch in assisted runs.
 
 ### Why not just N terminals?
@@ -71,6 +73,15 @@ zori run examples/smoke-echo.yml
 - **Per-node permission modes:** pick `bypass`, `accept-edits`, `plan` or `default` per flow or per node right in the Brief tab — for example, read-only `plan` for reviewers and `bypass` for implementers.
 
 Every run keeps its prompts, outputs, patches, diffstats and attempt metadata under `zori-runs/`.
+
+### Crew: a team, not a graph
+
+When the job is a conversation rather than a pipeline, create a **Crew**: named
+members in one working directory with one **Team Chat**. You write to `@architect`;
+she asks `@qa` through `zori crew say --ask`; answers come back as artifacts and
+messages you can open, stop or pause. Chains run on a hops budget, cycles are
+detected, edits land as `changes.diff`, and the team survives a restart.
+[Crew guide](docs/guide.md#crew-a-standing-team-with-a-team-chat)
 
 ## Compare and judge
 

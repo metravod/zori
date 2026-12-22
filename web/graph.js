@@ -22,7 +22,22 @@ export function levels(tasks) {
 
 // Positions for every task: preserves saved `pos`, and lays out unpositioned
 // tasks top-down by longest-path level with parallel branches side-by-side.
-export function layout(tasks) {
+export function layout(tasks, crew = false) {
+  if (crew) {
+    const cols = Math.min(3, Math.ceil(Math.sqrt(tasks.length)));
+    const out = Object.fromEntries(tasks.filter(t => Number.isFinite(t.pos?.x) && Number.isFinite(t.pos?.y)).map(t => [t.id, t.pos]));
+    let i = 0;
+    for (const t of tasks) {
+      if (Object.hasOwn(out, t.id)) continue;
+      let x, y;
+      do {
+        x = i % cols * STEP_X;
+        y = Math.floor(i++ / cols) * STEP_Y;
+      } while (Object.values(out).some(p => Math.abs(p.x - x) < W + 20 && Math.abs(p.y - y) < H + 16));
+      out[t.id] = { x, y };
+    }
+    return out;
+  }
   const lv = levels(tasks), out = {}, placed = [];
   const byLevel = new Map();
   for (const t of tasks) {
@@ -315,6 +330,7 @@ export function iterationChains(ns) {
 // positioned at the chain root's (x, y) so switching versions never jumps on canvas.
 export function foldedGraph(ns, es = [], rels = [], opts = {}) {
   const list = ns || [];
+  if (opts.isCrew) return { nodes: list, edges: [], rels: [] };
   const exp = opts?.expanded instanceof Set ? opts.expanded : new Set(opts?.expanded || []);
   const pick = opts?.picked || {};
   const { chains, byNode } = iterationChains(list);

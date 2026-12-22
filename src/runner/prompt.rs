@@ -3,7 +3,7 @@ use super::*;
 /// Path context available to `${...}` interpolation. A dry run has no run
 /// tree, so its ctx carries no paths and the path refs render placeholders.
 #[derive(Clone, Default)]
-pub(super) struct PromptCtx {
+pub(crate) struct PromptCtx {
     pub(super) run_dir: Option<PathBuf>,
     pub(super) task_dir: Option<PathBuf>,
     pub(super) work_dir: Option<PathBuf>,

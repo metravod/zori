@@ -76,6 +76,10 @@ pub const BUILTIN_DERBY: &str = include_str!("../skills/zori-derby.md");
 /// inside a multi-agent workflow.
 pub const BUILTIN_TEAM: &str = include_str!("../skills/zori-team.md");
 
+/// Teamwork discipline and Zori Crew runtime CLI for persistent multi-agent
+/// teams.
+pub const BUILTIN_CREW: &str = include_str!("../skills/zori-crew.md");
+
 /// Names of the built-in skills, in the order they are listed.
 pub const BUILTINS: &[&str] = &[
     "zori-config",
@@ -84,6 +88,7 @@ pub const BUILTINS: &[&str] = &[
     "zori-compare",
     "zori-derby",
     "zori-team",
+    "zori-crew",
 ];
 
 /// Where a skill came from — shown so an operator can tell a store file from
@@ -316,6 +321,11 @@ fn builtin_skill(name: &str) -> Option<Skill> {
             BUILTIN_TEAM,
             SkillSource::BuiltIn,
         )),
+        "zori-crew" => Some(from_markdown(
+            "zori-crew".to_string(),
+            BUILTIN_CREW,
+            SkillSource::BuiltIn,
+        )),
         _ => None,
     }
 }
@@ -386,6 +396,8 @@ mod tests {
 
     fn task_with(skills: &[&str]) -> Task {
         Task {
+            role: None,
+            read_only: false,
             husky: None,
             view: None,
             id: "t".into(),
@@ -415,6 +427,8 @@ mod tests {
 
     fn flow_with(skills: &[&str]) -> Flow {
         Flow {
+            mode: crate::config::FlowMode::Pipeline,
+            crew: None,
             orchestration: None,
             name: "f".into(),
             cwd: None,

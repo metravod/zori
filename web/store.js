@@ -10,7 +10,7 @@ import { CENTER_VIEWS } from './desktop.js';
 const subs = new Set();
 const blankFlow = () => ({ name: 'new-flow', tasks: [] });
 export let S = {
-  runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
+  ...clearCrew(), runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
   drafts: {}, pos: {}, spark: {}, logs: [], details: {},
   hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, fleetBusy: false, pipelines: [],
   huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null, fleetTab: 'models',
@@ -141,7 +141,7 @@ export async function logout() {
   }
   stopBackground();
   set({
-    runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
+    ...clearCrew(), right: null, runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
     drafts: {}, pos: {}, spark: {}, logs: [], details: {},
     hostLoaded: false, harnesses: [], models: {}, fleet: [], fleetDraft: null, pipelines: [],
     huskies: [], builtinHuskies: [], huskyDraft: null, huskyError: null,
@@ -463,7 +463,7 @@ export function attention() {
   const out = [];
   for (const n of Object.values(S.snap?.nodes || {})) {
     for (const q of n.questions || []) if (!q.closed && q.answer == null) out.push({ kind: 'question', node: n, q });
-    if (n.status === 'failed') out.push({ kind: 'failed', node: n });
+    if (n.status === 'failed' && !isCrew()) out.push({ kind: 'failed', node: n });
   }
   const stale = Object.values(S.snap?.nodes || {}).filter((n) => n.status === 'stale');
   if (stale.length) out.push({ kind: 'stale', nodes: stale });
@@ -536,8 +536,13 @@ export async function boot({ skipAuthCheck = false } = {}) {
   runsTimer = setInterval(refreshRuns, 5000);
   versionTimer = setInterval(watchVersion, 10 * 60 * 1000);
   const want = typeof location !== 'undefined' ? new URLSearchParams(location.hash.slice(1)).get('run') : null;
-  const runs = S.runs.filter((r) => !r.chat_title);
-  if (want) openRun(want);
+  const runs = S.runs.filter((r) => r.kind !== 'chat' && !r.chat_title);
+  if (want) {
+    openRun(want);
+    if (S.narrow && isCrew()) import('./phone.js').then(({ showPhoneGraph }) => {
+      if (S.narrow && S.runId === want) showPhoneGraph();
+    });
+  }
   else if (runs[0]?.status === 'running') openRun(runs[0].run_id);
 }
 export async function saveSettings(rawPath) {
@@ -668,6 +673,149 @@ export async function saveFleet() {
   finally { set({ fleetBusy: false }); }
 }
 
+// Crew snapshots carry high-water marks, never the transcript. One worker per
+// resource follows the newest frame. A different instance owns fresh cursors.
+export const isCrew = (s = S) => s.snap?.kind === 'crew' || s.flow?.mode === 'crew';
+export const crewLive = (inv) => ['queued', 'running', 'waiting-operator', 'waiting-reply'].includes(inv.status);
+export const crewPath = (id, path) => `/api/runs/${enc(id)}/crew/${path}`;
+function blankComposer() { return { to: [], body: '', new_session: false }; }
+function clearCrew() {
+  return { crewCursor: null, crewCompose: blankComposer(), crewTab: 'Chat', crewMember: null, crewMemberError: null, crewAttempt: null };
+}
+function crewCursor(id, instance) {
+  return { id, instance, msgSeq: 0, invSeq: 0, messages: [], invocations: [], artifacts: {},
+    loaded: {}, pending: {}, errors: {} };
+}
+
+async function followCrew(c, type) {
+  if (c.pending[type]) return;
+  c.pending[type] = true;
+  delete c.errors[type];
+  try {
+    while (S.crewCursor === c) {
+      const frame = S.snap.crew;
+      const messages = type === 'messages', files = type === 'artifacts';
+      const key = messages ? 'msgSeq' : 'invSeq';
+      const target = messages ? frame.last_message_seq : frame.last_invocation_seq;
+      const version = files ? frame.artifacts_count : frame.version;
+      if (files) {
+        if (c.loaded[type] === version || !version) break;
+        const page = await api(crewPath(c.id, type));
+        if (S.crewCursor !== c) return;
+        for (const file of page.artifacts) c.artifacts[file.id] = file;
+      } else {
+        // Invocation status and attempt nonce can change without a new seq.
+        // Refetch only the mutable suffix when the frame changes in place.
+        let after = c[key];
+        if (type === 'invocations' && c.loaded[type] !== version && after >= target) {
+          const open = c.invocations.find(crewLive);
+          if (open) after = open.seq - 1;
+        }
+        if (!target || after >= target) break;
+        const rows = new Map(c[type].map(row => [row.id, row]));
+        do {
+          const page = await api(crewPath(c.id, `${type}?after_seq=${after}`));
+          if (S.crewCursor !== c) return;
+          for (const row of page[type]) rows.set(row.id, row);
+          if (messages) Object.assign(c.artifacts, page.artifacts);
+          const next = page.next_after_seq ?? page[type].at(-1)?.seq;
+          if (!(next > after)) throw new Error('Crew history cursor did not advance');
+          after = next;
+          if (!page.has_more) break;
+        } while (true);
+        const previous = c[key];
+        c[type] = [...rows.values()];
+        c[key] = Math.max(c[key], after);
+        if (after < target) throw new Error('Crew history is incomplete');
+        // During fan-out, one invocation may finish as another is appended.
+        // Reconcile older live rows only if they disagree with this snapshot.
+        if (after > previous && !messages && c.invocations.some(i => {
+          if (!crewLive(i) || i.seq > previous) return false;
+          if (i.status === 'queued') return !frame.queues?.[i.member]?.includes(i.id);
+          if (i.status === 'waiting-reply') return !frame.waiting_replies?.[i.member];
+          const current = frame.active_invocations?.[i.member];
+          return current?.id !== i.id || current.status !== i.status || current.attempt_nonce !== i.attempt_nonce;
+        })) continue;
+      }
+      c.loaded[type] = version;
+      set({ crewCursor: c });
+    }
+  } catch (e) {
+    c.errors[type] = e.message;
+  } finally {
+    delete c.pending[type];
+    if (S.crewCursor === c) set({ crewCursor: c });
+  }
+}
+export function syncCrew() {
+  const c = S.crewCursor;
+  if (!c || !S.snap?.crew) return;
+  return Promise.all(['messages', 'invocations', 'artifacts'].map(type => followCrew(c, type)));
+}
+
+export function newCrew() {
+  newCanvas();
+  set({ flow: { name: '', mode: 'crew', cwd: S.settings?.default_cwd || '', tasks: [],
+    permission_mode: 'bypass', max_parallel: 2, crew: { max_parallel: 2, max_autonomous_hops: 12, max_ask_depth: 6,
+      max_queue_per_member: 32, history_window: 5, skill: true } },
+    right: 'crew-chat', centerView: 'graph', focusCanvas: false });
+}
+export async function createCrew() {
+  const flow = S.flow;
+  const tasks = flow.tasks.map(t => serverTask({ ...t, ...S.pos[t.id] }));
+  try {
+    const { run_id } = await api('/api/crews', { name: flow.name.trim(), cwd: flow.cwd.trim(),
+      permission_mode: flow.permission_mode, max_parallel: flow.max_parallel, crew: flow.crew, tasks });
+    if (S.flow === flow) await openRun(run_id);
+    refreshRuns();
+  } catch (e) { fail(e); }
+}
+export async function crewAction(path, body = {}) {
+  try { return await api(crewPath(S.runId, path), body); }
+  catch (e) { fail(e); return null; }
+}
+export function toggleRecipient(id) {
+  const { to } = S.crewCompose;
+  set({ right: 'crew-chat', focusCanvas: false, crewTab: 'Chat',
+    crewCompose: { ...S.crewCompose, to: to.includes(id) ? to.filter(x => x !== id) : [...to, id] } });
+}
+export function showCrewChat(tab = 'Chat') {
+  set({ right: 'crew-chat', focusCanvas: false, crewTab: tab, crewAttempt: null, sel: [] });
+}
+export function validMemberId(id) {
+  return typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(id) && !['user','system','operator','self','all'].includes(id);
+}
+export async function saveMember(task, original) {
+  const id = S.runId;
+  if (!validMemberId(task.id) || (task.id !== original && S.flow.tasks.some(t => t.id === task.id))) {
+    toast('Choose a unique lowercase name starting with a letter or digit', 'error');
+    return false;
+  }
+  const saved = serverTask(task);
+  if (!id) {
+    remember();
+    const pos = { ...S.pos };
+    if (original && original !== saved.id) {
+      pos[saved.id] = pos[original];
+      delete pos[original];
+    }
+    const tasks = original ? S.flow.tasks.map(t => t.id === original ? saved : t) : [...S.flow.tasks, saved];
+    set({ flow: { ...S.flow, tasks }, pos: layout(tasks.map(t => ({ ...t, pos: pos[t.id] || t.pos })), true) });
+  } else if (original) {
+    if (!await updatePendingNode(original, saved)) return false;
+  } else {
+    const error = await patch({ add: [saved] });
+    if (error) {
+      if (S.runId === id) set({ crewMemberError: error });
+      return false;
+    }
+  }
+  if (id !== S.runId) return false;
+  set({ crewMember: null, crewMemberError: null });
+  if (!original && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => import('./canvas.js').then(c => c.fitView()));
+  return true;
+}
+
 // ── opening runs and flows ─────────────────────────────────────────────────
 // /flow reads are independent fetches, but mutations are ordered on the
 // server. When two reads are in flight, only the latest-started read for a run
@@ -681,7 +829,7 @@ const flowFetchTokens = new Map();
 // live dragged positions overlaid, so whichever read wins the token race must
 // leave the canvas positioned. A flow-only apply after openRun cleared S.pos
 // otherwise strands every card at (0,0).
-const applyFlowLayout = (flow) => set({ flow, pos: { ...layout(flow.tasks), ...S.pos } });
+const applyFlowLayout = (flow) => set({ flow, pos: { ...layout(flow.tasks, flow.mode === 'crew'), ...S.pos } });
 async function fetchRunFlow(runId, apply = applyFlowLayout) {
   const token = (flowFetchTokens.get(runId) || 0) + 1;
   flowFetchTokens.set(runId, token);
@@ -703,10 +851,13 @@ export async function openRun(id) {
   // The same run (drafts just launched into it) keeps its snapshot, selection
   // and positions; a new run from the draft canvas keeps its cards and
   // positions, so the canvas is not torn down and rebuilt around the launch.
-  const same = S.runId === id, compose = !same && S.runId == null;
+  const crew = S.runs.some(r => r.run_id === id && r.kind === 'crew');
+  const same = S.runId === id, compose = !same && S.runId == null && !isCrew() && !crew;
+  if (!same) undo.length = 0;
   set({
+    ...(!same && { ...clearCrew(), ...(isCrew() && { right: null }), ...(crew && { right: 'crew-chat', centerView: 'graph', focusCanvas: false }) }),
     runId: id, snap: same ? S.snap : null,
-    ...(compose ? {} : { flow: blankFlow(), pos: {} }),
+    ...(compose ? {} : { flow: crew ? { ...blankFlow(), mode: 'crew' } : blankFlow(), pos: {} }),
     drafts: {}, details: same ? S.details : {},
     sel: same ? S.sel : [], selEdge: null, nodeTabRequest: same ? S.nodeTabRequest : null,
     analysis: null, analysisData: null, analysisError: null,
@@ -750,7 +901,7 @@ export async function openRun(id) {
 
   try {
     await fetchRunFlow(id, (flow) => {
-      set({ flow, pos: { ...layout(flow.tasks), ...(same || compose ? S.pos : {}) } });
+      set({ flow, pos: { ...layout(flow.tasks, flow.mode === 'crew'), ...(same || compose ? S.pos : {}) } });
     });
     if (generation !== openGeneration || S.runId !== id) return;
     flowReady = true;
@@ -769,7 +920,10 @@ const FRAME_MS = 150;
 let pendingSnap = null, pendingT = null, pendingId = null;
 async function onSnapshot(id, snap) {
   if (S.runId !== id) return;
-  if (snap.rev != null && snap.rev === S.snap?.rev) return;
+  if (snap.rev != null && snap.rev === S.snap?.rev && snap.instance === S.snap?.instance && snap.crew?.version === S.snap?.crew?.version) {
+    if (snap.crew && Object.keys(S.crewCursor?.errors || {}).length) syncCrew();
+    return;
+  }
   pendingSnap = snap;
   pendingId = id;
   if (pendingT == null) pendingT = setTimeout(() => {
@@ -815,16 +969,25 @@ export async function applySnapshot(id, snap) {
   const changed = Object.keys(snap.nodes).some((k) => !known.has(k))
     || (prev != null && (Object.keys(afterDeps).length !== Object.keys(beforeDeps).length
       || Object.entries(afterDeps).some(([id, deps]) => beforeDeps[id] != null && beforeDeps[id] !== deps)));
-  set({ snap, logs: logs.slice(-500), spark });
-  if (S.sel[0]) ensureNodeDetail(id, S.sel[0]);
+  const crew = snap.kind === 'crew' && snap.crew;
+  const fresh = crew && (S.crewCursor?.id !== id || S.crewCursor.instance !== snap.instance);
+  set({ snap, logs: logs.slice(-500), spark,
+    ...(fresh && { crewCursor: crewCursor(id, snap.instance) }),
+    ...(crew && !prev && { right: 'crew-chat', centerView: 'graph', focusCanvas: false }),
+    ...(crew && { crewCompose: { ...S.crewCompose, to: S.crewCompose.to.filter(m => Object.hasOwn(snap.nodes, m)) } }),
+  });
+  if (crew && (fresh || prev?.crew?.version !== crew.version)) syncCrew();
+  if (S.sel[0] && !S.crewAttempt) ensureNodeDetail(id, S.sel[0]);
   if (S.analysis?.node) ensureNodeDetail(id, S.analysis.node);
   if (S.derby?.node) ensureNodeDetail(id, S.derby.node);
   if (changed) {
-    await fetchRunFlow(id, (flow) => set({ flow, pos: { ...layout(flow.tasks), ...S.pos } })).catch(() => null);
+    await fetchRunFlow(id).catch(() => null);
   }
 }
 export function newCanvas() {
+  undo.length = 0;
   closeStream();
+  set({ ...clearCrew(), ...(isCrew() && { right: null }) });
   writeHash('');
   set({ runId: null, snap: null, flow: blankFlow(), drafts: {}, details: {}, pos: {}, sel: [], selEdge: null, nodeTabRequest: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, logs: [], conn: 'idle' });
 }
@@ -833,7 +996,8 @@ export async function openPipeline(path) {
     const { flow } = await api(`/api/flows/open?path=${enc(path)}`);
     closeStream();
     writeHash('');
-    set({ runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, details: {}, pos: layout(flow.tasks), sel: [], selEdge: null, nodeTabRequest: null, logs: [], conn: 'idle', pipelinePath: path });
+    undo.length = 0;
+    set({ ...clearCrew(), ...(isCrew() && { right: null }), runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, details: {}, pos: layout(flow.tasks, flow.mode === 'crew'), sel: [], selEdge: null, nodeTabRequest: null, logs: [], conn: 'idle', pipelinePath: path });
     requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
   } catch (e) { fail(e); }
 }
@@ -948,6 +1112,7 @@ export function toggleRail(next) {
   set({ railCollapsed: typeof next === 'boolean' ? next : !S.railCollapsed });
 }
 export function select(id, additive = false) {
+  if (S.crewAttempt) set({ crewAttempt: null });
   if (!id) return set({ sel: [], nodeTabRequest: null });
   const sel = additive ? (S.sel.includes(id) ? S.sel.filter((s) => s !== id) : [...S.sel, id]) : [id];
   set({ sel, selEdge: null, nodeTabRequest: null });
@@ -967,6 +1132,12 @@ export function undoLast() {
   const prev = undo.pop();
   if (!prev) return toast('Nothing to undo');
   const p = JSON.parse(prev);
+  if (S.runId && isCrew()) {
+    const pos = Object.fromEntries(Object.entries(p.pos).filter(([id]) => S.snap?.nodes?.[id]));
+    set({ pos: { ...S.pos, ...pos } });
+    settleMove(Object.keys(pos));
+    return;
+  }
   set(S.runId ? { drafts: p.drafts, pos: { ...S.pos, ...p.pos } } : p);
 }
 // In compose mode the flow's own tasks are drafts too.
@@ -1012,10 +1183,22 @@ export function setOrchestration(patch = {}) {
 const isLocal = (id) => !!S.drafts[id] || !S.runId;
 
 export function addNode({ harness, model, husky, x, y, from, depends_on, id }) {
-  remember();
   const all = nodes();
   const short = model ? model.split('/').pop().split(/[-:]/)[0] : '';
   const base = husky?.name || (short ? `${harness}-${short}` : harness);
+  if (isCrew()) {
+    if (husky?.view) return toast('Compare and Derby require a pipeline', 'warn');
+    const slug = (base || 'member').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 35);
+    const name = uniqueId(validMemberId(slug) ? slug : 'member', new Set(all.map(n => n.id)));
+    const fields = { id: name, harness, model, in: '', role: husky?.description || '', read_only: false };
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      x = Math.round(x / 10) * 10;
+      fields.pos = { x, y: freeSpot(all, x, Math.round(y / 10) * 10) };
+    }
+    set({ crewMemberError: null, crewMember: husky ? applyHusky(fields, husky) : fields });
+    return;
+  }
+  remember();
   const nid = id || uniqueId(base, new Set(all.map((n) => n.id)));
   y = freeSpot(all, x, y);
   const fields = { id: nid, harness, model: model || null, in: '', depends_on: depends_on ?? (from ? [from] : []), x, y, born: Date.now() };
@@ -1059,9 +1242,17 @@ export function settleMove(ids) {
   }
   set({ pos, drafts });
   const remote = ids.filter((id) => S.runId && !S.drafts[id]);
+  if (remote.length && isCrew()) {
+    // A subsequent drag on another member must not cancel this position.
+    patch({ pos: Object.fromEntries(remote.map(id => [id, pos[id]])) }).then(error => {
+      if (error) toast(error, 'error');
+    });
+    return;
+  }
   if (remote.length) {
     clearTimeout(posT);
-    posT = setTimeout(() => patch({ pos: Object.fromEntries(remote.map((id) => [id, S.pos[id]])) }, true), 400);
+    const run = S.runId;
+    posT = setTimeout(() => S.runId === run && patch({ pos: Object.fromEntries(remote.map((id) => [id, S.pos[id]])) }, true), 400);
   }
 }
 export async function removeSelected() {
@@ -1076,6 +1267,7 @@ export async function removeSelected() {
     set(S.runId ? { drafts } : { drafts, flow: { ...S.flow, tasks: S.flow.tasks.filter((t) => !local.includes(t.id)).map(drop) } });
   }
   set({ sel: [] });
+  if (isCrew()) showCrewChat();
   if (remote.length) {
     const err = await patch({ remove: remote });
     if (err) return toast(err, 'error');
@@ -1108,6 +1300,7 @@ async function patch(body, quiet) {
 }
 // Launch the drafts: into the open run, or as a new run (compose mode).
 export async function runDrafts(only) {
+  if (isCrew()) return;
   if (!S.runId) return bootCompose(only);
   const ids = only ? [only] : Object.keys(S.drafts);
   if (!ids.length) return;
@@ -1166,7 +1359,7 @@ export async function updatePendingNode(id, task) {
   try {
     await runAction(runId, 'update-node', { node: id, task: serverTask(task) });
     await fetchRunFlow(runId);
-    toast(`${id}: pending changes applied`);
+    toast(isCrew() ? `@${id} updated` : `${id}: pending changes applied`);
     return true;
   } catch (e) { fail(e); return false; }
 }
@@ -1215,16 +1408,16 @@ export async function retryOn(id, harness, model, mode = 'restart') {
 
 // ── planner (chat with the supermodel) ─────────────────────────────────────
 let chatEs = null;
-const canvasGraph = () => ({ ...S.flow, tasks: nodes().map((n) => serverTask({ ...n.task, x: n.x, y: n.y })) });
+const canvasGraph = () => isCrew() ? blankFlow() : ({ ...S.flow, tasks: nodes().map((n) => serverTask({ ...n.task, x: n.x, y: n.y })) });
 export async function plannerSend(text, harness, model) {
   try {
     if (!S.chat) {
-      const { run_id } = await api('/api/chats', { harness, model, prompt: text, graph: canvasGraph(), attached_run: S.runId || undefined });
+      const { run_id } = await api('/api/chats', { harness, model, prompt: text, graph: canvasGraph(), attached_run: isCrew() ? undefined : S.runId || undefined });
       openChat(run_id);
     } else {
       const chat = plannerNode();
       const action = chat?.status === 'waiting' ? 'answer' : 'steer';
-      await api(`/api/runs/${enc(S.chat)}/${action}`, { node: 'chat', text, graph: canvasGraph(), attached_run: S.runId || undefined });
+      await api(`/api/runs/${enc(S.chat)}/${action}`, { node: 'chat', text, graph: canvasGraph(), attached_run: isCrew() ? undefined : S.runId || undefined });
     }
     return true;
   } catch (e) { fail(e); return false; }
@@ -1245,7 +1438,7 @@ export function openChat(id) {
   if (chatEs) chatEs.close();
   chatEs = null;
   const generation = ++chatGeneration;
-  set({ chat: id, chatSnap: null, proposalEdits: null, right: 'planner' });
+  set({ chat: id, chatSnap: null, proposalEdits: null, right: isCrew() ? 'crew-chat' : 'planner' });
   if (!id) return;
   const stream = new EventSource(`/api/runs/${enc(id)}/ui-events`);
   chatEs = stream;
@@ -1355,6 +1548,7 @@ export function applyProposal(p) {
   const resolved = effectiveProposal(p);
   const spec = resolved?.spec;
   if (!spec?.tasks) return;
+  if (isCrew()) newCanvas();
   remember();
   const existing = Object.fromEntries(nodes().map((n) => [n.id, n]));
   const have = new Set(Object.keys(existing));

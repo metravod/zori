@@ -105,9 +105,14 @@ pub(super) fn validate_task_edit(
             ));
         }
     }
-    // Empty `in` is allowed when deps feed the prompt (edge-carried data);
-    // an edit must still keep the node able to produce a prompt at all.
-    if incoming.in_field.trim().is_empty() && incoming.depends_on.is_empty() {
+    // Empty `in` is allowed in Crew mode (role + chat messages suffice) and
+    // when deps feed the prompt in Pipeline mode.
+    if flow.mode == crate::config::FlowMode::Crew {
+        let crew_errors = crate::config::validate_crew_task(incoming);
+        if !crew_errors.is_empty() {
+            return Err(crew_errors.join("; "));
+        }
+    } else if incoming.in_field.trim().is_empty() && incoming.depends_on.is_empty() {
         return Err(format!(
             "task '{node}': prompt (in) is empty (and no dependencies feed it)"
         ));
@@ -273,6 +278,7 @@ pub(super) async fn steer(
     let driver = RunHandle {
         emitter: m.emitter.clone(),
         tracked: m.tracked.clone(),
+        crew: m.crew.clone(),
     };
     state.spawn_driver(async move {
         if let Err(e) = driver
@@ -427,6 +433,7 @@ pub(super) async fn rerun(
     let driver = RunHandle {
         emitter: m.emitter.clone(),
         tracked: m.tracked.clone(),
+        crew: m.crew.clone(),
     };
     state.spawn_driver(async move {
         let result = match (req.mode, prior) {
@@ -682,6 +689,8 @@ impl BatchTaskReq {
     fn into_task(self) -> Task {
         Task {
             id: self.id,
+            role: None,
+            read_only: false,
             harness: self.harness.unwrap_or_default(),
             husky: self.husky,
             model: self.model,
@@ -781,9 +790,27 @@ pub(super) async fn stop(
     let m = lookup(&state, &id)?;
     match req.node {
         None => {
-            let _admission = m.tracked.lock_graph();
-            m.tracked.stop_run();
-            cancel_pending_actions(&m.emitter, "run stopped");
+            if let Some(coord) = &m.crew {
+                let active_chains: Vec<String> = m.emitter.read(|st| {
+                    st.crew
+                        .as_ref()
+                        .map(|c| {
+                            c.chains
+                                .values()
+                                .filter(|ch| ch.status == crate::crew::model::ChainStatus::Active)
+                                .map(|ch| ch.id.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                for cid in active_chains {
+                    let _ = coord.stop_chain(&cid);
+                }
+            } else {
+                let _admission = m.tracked.lock_graph();
+                m.tracked.stop_run();
+                cancel_pending_actions(&m.emitter, "run stopped");
+            }
         }
         Some(node) => {
             let status = m
@@ -820,10 +847,17 @@ pub(super) async fn patch_graph(
     Json(mut patch): Json<crate::runner::GraphPatch>,
 ) -> Result<Json<RunState>, ApiError> {
     let m = lookup(&state, &id)?;
-    if m.emitter.persistence_snapshot().is_chat {
+    let kind = m.emitter.persistence_snapshot().kind;
+    if kind == crate::state::RunKind::Chat {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "a planner chat has no editable graph".into(),
+        ));
+    }
+    if kind == crate::state::RunKind::Crew && (!patch.wire.is_empty() || !patch.unwire.is_empty()) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "crew mode has no DAG edges".into(),
         ));
     }
     crate::husky::expand_tasks(&mut patch.add)
@@ -839,7 +873,13 @@ pub(super) async fn patch_graph(
     if !patch.is_empty() {
         persist_run_flow(&m);
     }
-    launch_added_nodes(&state, &m, epoch, added);
+    if kind == crate::state::RunKind::Crew {
+        if let Some(coord) = &m.crew {
+            coord.wake();
+        }
+    } else {
+        launch_added_nodes(&state, &m, epoch, added);
+    }
     Ok(Json(legacy_mutation_snapshot(&m)?))
 }
 
@@ -855,10 +895,14 @@ pub(super) async fn spawn_node(
 ) -> Result<axum::response::Response, ApiError> {
     let m = lookup(&state, &id)?;
     let snap = m.emitter.persistence_snapshot();
-    if snap.is_chat {
+    if snap.is_chat || snap.kind == crate::state::RunKind::Crew {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "a planner chat has no orchestration graph".into(),
+            if snap.kind == crate::state::RunKind::Crew {
+                "crew mode does not support DAG spawn".into()
+            } else {
+                "a planner chat has no orchestration graph".into()
+            },
         ));
     }
     let claims = caller_agent(&extensions).cloned();
@@ -932,6 +976,12 @@ pub(super) async fn submit_verdict(
     Json(req): Json<VerdictReq>,
 ) -> Result<axum::response::Response, ApiError> {
     let m = lookup(&state, &id)?;
+    if m.emitter.persistence_snapshot().kind == crate::state::RunKind::Crew {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "crew mode does not support DAG verdict".into(),
+        ));
+    }
     let Some(claims) = caller_agent(&extensions).cloned() else {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -1351,6 +1401,9 @@ pub(super) async fn boot_flow(
         "console is shutting down; not booting a new run"
     );
     let mut flow: Flow = serde_yaml::from_str(flow_text).context("parsing flow YAML")?;
+    if flow.mode == crate::config::FlowMode::Crew {
+        return super::crew::boot_crew_flow(state, flow, extra_inputs).await;
+    }
     crate::husky::expand(&mut flow).map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
     validate_harness_presence(&flow)?;
     let full_plan = plan(&flow)?;
@@ -1474,6 +1527,11 @@ pub(super) async fn boot_flow(
     }
     run_state.orchestration = flow.orchestration.clone();
     run_state.is_chat = is_chat;
+    run_state.kind = if is_chat {
+        crate::state::RunKind::Chat
+    } else {
+        crate::state::RunKind::Pipeline
+    };
     let emitter = Emitter::new(run_state);
     if is_chat {
         emitter.append_turn(
@@ -1501,6 +1559,7 @@ pub(super) async fn boot_flow(
             emitter: emitter.clone(),
             tracked: tracked.clone(),
             persister,
+            crew: None,
         },
     );
     // Close the boot/shutdown race: a boot already in flight when the signal

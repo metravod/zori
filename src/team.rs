@@ -444,6 +444,153 @@ impl TeamContext {
         for act in &self.available_actions {
             out.push_str(&format!("- `{act}` (supports `--json`)\n"));
         }
+        // Crew context block is provided alongside TeamContext (see ADR §4.5).
+        out
+    }
+}
+
+/// Structured Crew situational context built from `RunState` + `Flow` (§4.5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrewMemberInfo {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub harness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub status: String,
+    pub queue_len: usize,
+    pub read_only: bool,
+}
+
+/// Structured `# Zori crew context` view for one member invocation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrewContext {
+    pub run_id: String,
+    pub crew_name: String,
+    pub member: CrewMemberInfo,
+    pub cwd: String,
+    pub session_mode: String,
+    pub colleagues: Vec<CrewMemberInfo>,
+}
+
+/// Build [`CrewContext`] for `member_id` from `state` and `flow`.
+pub fn build_crew_context(
+    state: &RunState,
+    flow: &Flow,
+    member_id: &str,
+    cwd: &str,
+    session_mode: &str,
+    read_only_for: impl Fn(&Task) -> bool,
+) -> Option<CrewContext> {
+    let tasks_by_id: BTreeMap<&str, &Task> =
+        flow.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let self_node = state.nodes.get(member_id)?;
+    let self_task = tasks_by_id.get(member_id).copied();
+    let queue_len = |id: &str| {
+        state
+            .crew
+            .as_ref()
+            .and_then(|c| c.queues.get(id))
+            .map_or(0, Vec::len)
+    };
+    let member = CrewMemberInfo {
+        id: member_id.to_string(),
+        role: self_task
+            .and_then(|t| t.role.clone())
+            .or_else(|| self_node.role.clone()),
+        harness: self_node.harness.clone(),
+        model: self_node.model.clone(),
+        status: self_node.status.label().to_string(),
+        queue_len: queue_len(member_id),
+        read_only: self_task.is_some_and(&read_only_for),
+    };
+    let mut colleagues = Vec::new();
+    for (id, node) in &state.nodes {
+        if id == member_id {
+            continue;
+        }
+        let task = tasks_by_id.get(id.as_str()).copied();
+        colleagues.push(CrewMemberInfo {
+            id: id.clone(),
+            role: task
+                .and_then(|t| t.role.clone())
+                .or_else(|| node.role.clone()),
+            harness: node.harness.clone(),
+            model: node.model.clone(),
+            status: node.status.label().to_string(),
+            queue_len: queue_len(id),
+            read_only: task.is_some_and(&read_only_for),
+        });
+    }
+    Some(CrewContext {
+        run_id: state.run_id.clone(),
+        crew_name: state.flow_name.clone(),
+        member,
+        cwd: cwd.to_string(),
+        session_mode: session_mode.to_string(),
+        colleagues,
+    })
+}
+
+impl CrewContext {
+    /// Render the identity + roster header of `# Zori crew context` (§4.5,
+    /// bounded to <= 4 KiB for the team roster section).
+    pub fn render_header_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Zori crew context\n");
+        let role_part = self
+            .member
+            .role
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let model_part = self
+            .member
+            .model
+            .as_deref()
+            .map(|m| format!("/{m}"))
+            .unwrap_or_default();
+        let access = if self.member.read_only {
+            "read-only"
+        } else {
+            "read-write"
+        };
+        out.push_str(&format!(
+            "You are `@{}`{role_part} in Crew `{}` (run `{}`).\n",
+            self.member.id, self.crew_name, self.run_id
+        ));
+        out.push_str(&format!(
+            "Harness: `{}{model_part}` | Working directory: `{}` | Access: `{access}` | Session: `{}`\n",
+            self.member.harness, self.cwd, self.session_mode
+        ));
+        if !self.colleagues.is_empty() {
+            out.push_str("\n## Teammates\n");
+            let mut roster_bytes = 0usize;
+            for c in &self.colleagues {
+                let role = c
+                    .role
+                    .as_deref()
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or("specialist");
+                let model = c
+                    .model
+                    .as_deref()
+                    .map(|m| format!("/{m}"))
+                    .unwrap_or_default();
+                let line = format!(
+                    "- `@{}` — {role} [{}{model}, {}, queue={}]\n",
+                    c.id, c.harness, c.status, c.queue_len
+                );
+                if roster_bytes + line.len() > 4096 {
+                    out.push_str("- … (use `zori crew members` for full roster)\n");
+                    break;
+                }
+                roster_bytes += line.len();
+                out.push_str(&line);
+            }
+        }
         out
     }
 }

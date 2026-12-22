@@ -2530,3 +2530,110 @@ dialog.zymi button:hover { background: #ffffff29; }
 }
 .desktop .z-toolbar .z-polaris,
 .phone .z-toolbar .z-polaris { width: 30px; height: 30px; }
+
+/* Crew shares the Polaris inspector, transcript stream and keyboard layout. */
+.crew-new, .crew-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.crew-row { flex-wrap: wrap; }
+.crew-new .d-create { flex: 1; width: auto; padding-inline: 8px; }
+.is-folded .crew-new { flex-direction: column; gap: 0; }
+.is-folded .crew-new .d-create { flex: none; width: 100%; }
+.desktop .d-inspector.crew-modal { display: contents; }
+.crew-label, .d-run-row small.crew-label {
+  display: block; color: var(--accent, #b592ff); font-size: 11px; letter-spacing: .35px; font-weight: 600;
+}
+.d-run-row:has(.crew-label) { height: 49px; }
+.d-head.crew-header { flex-wrap: wrap; }
+.crew-header .d-head-info { min-width: 155px; }
+.crew-header .d-title b { font-size: 18px; }
+.crew-header .crew-label { padding: 3px 6px; border-radius: 7px; background: #b592ff17; }
+.crew-card .crew-at, .crew-chip {
+  background: #ba9afd1c; border: 1px solid #b592ff40; border-radius: 9px; color: #cfbdff;
+  font: 550 12px/1.35 var(--font-sans); padding: 4px 8px; max-width: 100%; overflow-wrap: anywhere;
+}
+.crew-card .crew-at { padding: 2px 6px; flex: none; }
+.crew-card .crew-at[aria-pressed=true], .crew-chip:hover { background: #b592ff; color: #211830; }
+.canvas .crew-card .card-sub { height: 19px; margin-top: 3px; }
+.crew-card .crew-role { font: 500 12.5px/18px var(--font-sans); color: #e2e2ed; margin-top: 2px; }
+.canvas .crew-card .card-act { display: flex; height: 18px; flex: none; margin-top: 2px; }
+.crew-card .crew-stateless { margin-left: auto; font-size: 11px; color: #c3b6f4; }
+.canvas .crew-card .card-metrics { display: block; font-size: 11.5px; line-height: 18px; margin-top: 1px; }
+.crew-chat, .crew-inspector { min-width: 0; flex: 1; overflow: hidden; }
+.crew-chat .np-body, .crew-inspector .np-body { min-height: 0; min-width: 0; overflow-wrap: anywhere; }
+.crew-chat .np-body > *, .crew-inspector .np-body > * { min-width: 0; flex-shrink: 0; }
+.crew-head { padding: 13px 16px 8px; flex: none; }
+.crew-head strong, .crew-head b { flex: 1; font-size: 16px; }
+.crew-head .btn { font-size: 12px; }
+.crew-auto { padding: 0 16px 9px; font: 550 12px/1.5 var(--font-sans); color: #94dab9; }
+.crew-auto.paused { color: #ffbf4d; }
+.crew-auto small { display: block; font-weight: 400; }
+.crew-working { flex: none; max-height: 115px; overflow: auto; background: #ffbf4d09; padding: 4px 15px; }
+.crew-work { font-size: 12px; color: #ffbf4d; }
+.crew-work .crew-link { color: inherit; }
+.crew-chat small, .crew-route, .crew-quote { color: var(--dim); font: 12px/1.4 var(--font-sans); }
+.crew-message { padding: 12px 0 9px; border-bottom: 1px solid var(--line); }
+.crew-message .turn-role, .crew-message .role-name { min-width: 0; text-transform: none; overflow-wrap: anywhere; }
+.crew-message .turn-role { flex: 1; }
+.crew-message.mine .crew-route, .crew-message.mine .crew-quote { text-align: right; }
+.crew-route, .crew-foot, .crew-question, .crew-channels, .crew-message .crew-quote { padding: 0 18px; }
+.crew-route { color: #c5b6fa; }
+.crew-message.system .turn-body { color: var(--dim); font-style: italic; }
+.crew-row:empty, .crew-foot:empty { display: none; }
+.crew-link, .crew-stop { font-weight: 550; font-size: 12px; color: #c3b6ff; min-height: 27px; overflow-wrap: anywhere; }
+.crew-link:hover, .crew-stop:hover { text-decoration: underline; }
+.crew-link:disabled { cursor: default; }
+.crew-stop { color: #ff879c; }
+.crew-foot .crew-row small { margin-right: auto; }
+.crew-foot > .crew-row + .crew-row { margin-top: 4px; }
+.crew-compose { position: relative; flex: none; padding: 10px 14px 14px; }
+.crew-compose .np-compose { margin-top: 8px; }
+.crew-compose .crew-quote { width: 100%; text-align: left; margin-bottom: 6px; }
+.crew-to { max-height: 96px; overflow: auto; color: var(--dim); font-size: 12px; }
+.crew-to label { margin-left: auto; display: flex; align-items: center; gap: 5px; }
+.crew-menu { position: absolute; z-index: 4; bottom: 100%; left: 12px; right: 12px; padding: 6px;
+  max-height: min(28vh, 200px); overflow: auto; background: #252530; border: 1px solid #49465b; border-radius: 14px; box-shadow: 0 10px 32px #0006; }
+.crew-menu button, .crew-options button { display: block; padding: 10px; border-radius: 9px; text-align: left; width: 100%; overflow-wrap: anywhere; }
+.crew-menu button:hover, .crew-options button:hover, .crew-options button[aria-pressed=true],
+.crew-menu button[aria-selected=true] { background: #b592ff24; color: #d5c8ff; }
+.crew-options small { display: block; margin-top: 3px; color: var(--dim); }
+.crew-options .ic { vertical-align: middle; color: #baaeed; }
+.crew-config, .crew-config label { display: flex; flex-direction: column; gap: 8px; }
+.crew-config { padding: 14px; gap: 16px; }
+.crew-config label { font-weight: 550; }
+.crew-editor .zb { height: min(66dvh, 710px); }
+.crew-fields [role=alert], .crew-compose [role=alert] { color: #ff879c; }
+.crew-inspector .crew-attempt { flex: none; margin: 4px 14px 9px; width: calc(100% - 28px); }
+.crew-inspector details { padding: 9px; background: #ffffff06; border-radius: 9px; margin-block: 5px; }
+.crew-inspector summary { cursor: pointer; color: #c5b6fa; }
+.crew-inspector pre, .z-detail .crew-diff { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.crew-diff .plus { color: #45f6aa; }
+.crew-diff .minus { color: #ff607d; }
+.crew-diff .hunk { color: #b592ff; }
+.phone .crew-chat .crew-log { gap: 0; padding: 0; }
+.phone .crew-chat .crew-head, .phone .crew-inspector .crew-head { padding-block: 4px; }
+.phone .crew-chat .crew-link, .phone .crew-stop, .phone .crew-inspector .crew-link, .phone .crew-to label, .phone .crew-chip,
+.phone .crew-options button, .phone .crew-card .crew-at { min-height: 40px; font-size: 14px; }
+.phone .crew-chat .crew-row { gap: 9px; }
+.phone .crew-chat .crew-working { display: flex; gap: 18px; max-height: 89px; }
+.phone .crew-working .crew-work { flex: none; max-width: 100%; gap: 0 10px; }
+.phone .crew-working small { display: none; }
+.phone .crew-chat .crew-team { padding: 0; }
+.phone .crew-card .card-pair, .phone .crew-card .card-title { min-width: 0; flex: 1; }
+.phone .crew-card .card-act { display: flex; gap: 8px; }
+.phone .crew-at { min-width: 40px; }
+.phone .crew-chat .np-compose { margin-top: 5px; }
+.phone .crew-compose { padding: 7px 12px; }
+.phone .crew-chat .crew-config .inp, .phone .crew-inspector .inp, .phone .crew-editor .inp { font-size: 16px; }
+.phone.kb-open .crew-chat :is(.crew-working, .crew-head, .tabs, .crew-auto:not(.paused)) { display: none; }
+.phone.kb-open .crew-auto small { display: none; }
+.phone.kb-open .crew-to { max-height: 52px; }
+
+.crew-new .d-create.btn { height: 40px; border-radius: 11px; }
+.phone .card.flow.crew-card .card-act { display: flex; align-items: center; }
+.crew-message .z-drawer, .crew-options .z-drawer { text-align: left; }
+.crew-options .z-sheet > header strong, .crew-message .z-sheet > header strong { min-width: 0; overflow-wrap: anywhere; }
+.phone .crew-options .z-sheet > header button, .desktop .crew-options .z-sheet > header button { width: auto; flex: none; padding: 0; }
+.crew-chat .tabs button.on { border-color: var(--accent); }
+.phone:has(.crew-inspector, .crew-chat) .toast {
+  top: calc(8px + env(safe-area-inset-top, 0px)); bottom: auto; pointer-events: none;
+  width: max-content; overflow-wrap: anywhere;
+}

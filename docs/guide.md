@@ -567,6 +567,89 @@ Both endpoints validate harness/model support and unresolved `${inputs…}`
 references, persist the effective flow for restart recovery, and return the
 current run snapshot.
 
+## Crew: a standing team with a Team Chat
+
+A Pipeline is a DAG: edges carry data, the run ends, and the graph is done. A
+**Crew** is the other shape — a standing team of named members that share one
+working directory and one **Team Chat**. Nothing is wired in advance: you
+address members by name (`@architect`, `@qa`), they address each other the same
+way, and the team stays on its canvas between requests so you can come back
+tomorrow and pick the conversation up.
+
+Create one from the console (**New ▸ New Crew**, then **+ Add member**) or open
+a flow file marked `mode: crew`; a Crew is driven from the live console, not
+from headless `zori run`.
+
+```yaml
+name: backend-squad
+mode: crew                      # omitted (or pipeline) keeps every existing flow unchanged
+cwd: /srv/dev/my-project       # one shared working directory for the whole team
+crew:                           # all optional
+  max_parallel: 2               # members running at once (Crew default: 2)
+  max_autonomous_hops: 12       # ask + handoff + reply budget per conversation chain
+  max_ask_depth: 6
+  max_queue_per_member: 32
+  history_window: 5
+tasks:
+  - id: architect
+    role: System design and API contracts
+    harness: codex
+    read_only: true             # shares the cwd lock with other readers, writes no changes.diff
+    in: Keep interfaces minimal and composable.   # permanent instructions; optional in Crew
+  - id: backend
+    role: Rust implementation
+    harness: claude
+    permission_mode: accept-edits
+```
+
+Member ids are lowercase (`^[a-z0-9][a-z0-9_-]{0,39}$`) and become the `@name`.
+Pipeline-only fields (`depends_on`, `${steps.*}` references, `reviews`,
+`continues`, `view: compare|derby`, non-manual `orchestration`) are rejected in
+Crew flows.
+
+### Talking to the team
+
+- **You → team.** Open **Team Chat**, pick recipients (**To:** chips, `@` in
+  the composer with autocomplete, **Reply** on a message, or a card's `@`), and
+  send. Every message starts a *chain* with a hops budget, so a question cannot
+  turn into an endless agent loop. **New session** makes the targets start a
+  fresh session instead of resuming.
+- **Team ↔ team.** Members use the `zori crew` CLI, never prose: `zori crew
+  say --to qa --ask "…"` (bare member ids) consults and resumes when the answers arrive;
+  `--handoff` passes the task on; `zori crew say --reply "…"` publishes a short
+  summary. `zori crew publish <file>` shares a file as an artifact. Zori takes
+  the author from the member's scoped token, so a member cannot post as you or
+  as another member, and the text of messages is never parsed for `@mentions`.
+- **Full output vs. chat.** Each turn's complete stdout is always saved as
+  `output.md`; the chat gets the short summary, and the `output.md` chip is
+  attached only when the output was cut (longer than ~1500 characters). Edits
+  made in the shared directory during a turn are captured as `changes.diff`
+  without touching your real Git index — including in a dirty tree.
+
+### Steering and safety
+
+- **Pause / Resume** freezes autonomous traffic (asks, handoffs, replies)
+  while you keep talking; **Stop** ends one invocation, **Stop chain** the whole
+  chain, **Stop all** everything queued or active.
+- **Details** on any message opens the exact attempt that produced it
+  (transcript, output, artifacts).
+- **Restart.** History and the team survive a Zori restart. If chains or queues
+  were unfinished, the crew comes back **paused** with a system notice — press
+  Resume or write a new message.
+- **Limits.** Cycles (`@a` asks `@b` asks `@a`), ask depth, queue length and the
+  hops budget are enforced server-side and surface in chat as `system`
+  messages. Crew runs are exempt from [retention GC](#retention-and-garbage-collection).
+- **Phone.** Team Chat is the primary screen with Chat / Team / Files tabs;
+  Pause, per-message Stop and Details work there too.
+
+Operator commands mirror the UI: `zori crew send --to architect "…" --run <id>`,
+`zori crew pause|resume --run <id>`,
+`zori crew stop --invocation <inv-id>|--chain <chain-id> --run <id>`;
+`zori crew members|history|artifacts|artifact <id> [--run <id>]` read the team
+from either a live console or the run directory on disk. Crew runs need the
+live console (`zori ui`); the agent commands are listed under
+[Agent commands & scoped tokens](#agent-commands--scoped-tokens).
+
 ## Model selection differs per CLI — read this
 
 | harness | per-run model | how |

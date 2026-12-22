@@ -1,9 +1,10 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
+import { TeamChat, CrewHeader, memberChoices } from './crew.js';
 import { Login, authGateState } from './auth.js';
 import { Analysis } from './compare.js';
 import { Derby } from './derby.js';
 import {
-  S, set, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, select,
+  S, set, isCrew, newCrew, showCrewChat, useNow, closeAnalysis, closeDerby, useStore, boot, logout, toggle, select,
   setCenterView, setFocusCanvas, toggleRail, attention, urgent,
   activePlannerProposal, proposalStatus, draftCount, hasPlannerNode, setOrchestration,
   runDrafts, rerunStale, rerun, stopRun, openAnalysis, openDerby, showPlanner,
@@ -12,14 +13,14 @@ import {
 import { effectiveHuskies } from './husky.js';
 import { Canvas, activityOf, canvasApi, fitView, toWorld, zoomBy, W, H } from './canvas.js';
 import { compactModelName } from './graph.js';
-import { Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, addCentered, usePlannerComposer } from './panels.js';
+import { MemberDrawer, Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, addCentered, usePlannerComposer } from './panels.js';
 import { Icon, STATUS, clock, dur, size, liveNode, nonBypassMode, nowSecs, runSecs, MODE_BADGE } from './icons.js';
 import { Phone, initPhoneMode, phoneBack, phoneTop, runMeta, runStatus } from './phone.js';
 import { Version } from './version.js';
 import { showZymi } from './zymi.js';
 import {
   DESKTOP_RAIL_RANGE, DESKTOP_INSPECTOR_RANGE,
-  clampPaneWidth, desktopLayoutMode, runConfigSummary, filterRuns, specialViewNodes,
+  crewBadge, clampPaneWidth, desktopLayoutMode, runConfigSummary, filterRuns, specialViewNodes,
 } from './desktop.js';
 
 const TOOLS = {
@@ -28,7 +29,7 @@ const TOOLS = {
   right: [['node', 'Node', 7], ['planner', 'Planner (supermodel)', 8], ['inbox', 'Attention inbox', 9]],
 };
 const ALL = Object.entries(TOOLS).flatMap(([side, t]) => t.map(([id, title, k]) => ({ side, id, title, k })));
-const PANELS = { runs: Runs, pipelines: Pipelines, fleet: Fleet, artifacts: Artifacts, timeline: Timeline, logs: Logs, node: NodePanel, planner: Planner, inbox: Inbox };
+const PANELS = { 'crew-chat': TeamChat, runs: Runs, pipelines: Pipelines, fleet: Fleet, artifacts: Artifacts, timeline: Timeline, logs: Logs, node: NodePanel, planner: Planner, inbox: Inbox };
 
 const SIZE_STORAGE_KEY = 'zori-desktop-size';
 function persistSizes() {
@@ -291,6 +292,7 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
   const leftTool = ['fleet', 'pipelines', 'artifacts'].includes(s.left) ? s.left : 'runs';
 
   const openLeft = (id) => {
+    if (isCrew(s) && id === 'artifacts') return showCrewChat('Files');
     if (id === 'runs') {
       set({ left: 'runs', railCollapsed: false, focusCanvas: false });
       return;
@@ -312,10 +314,13 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
         onClick=${() => toggleRail(!folded)}><${Icon} n="pane" s=${18} /></button>
     </div>
 
-    <button type="button" class="d-primary d-create" title="New run (draft canvas)"
-      onClick=${() => { newCanvas(); setCenterView('graph'); }}>
-      <${Icon} n="plus" s=${17} w=${2.2} /><span>New run</span>
-    </button>
+    <div class="crew-new" role="group" aria-label="New run">
+      <button type="button" class=${isCrew(s) ? 'd-create btn' : 'd-primary d-create'} title="New Pipeline" aria-label="New Pipeline"
+        onClick=${() => { newCanvas(); setCenterView('graph'); }}>
+        <${Icon} n="plus" s=${17} w=${2.2} /><span>Pipeline</span>
+      </button>
+      <button class=${isCrew(s) ? 'd-primary d-create' : 'd-create btn'} title="New Crew" aria-label="New Crew" onClick=${newCrew}><${Icon} n="fleet" /><span>Crew</span></button>
+    </div>
 
     <nav class="d-nav" aria-label="Primary navigation">
       <button type="button" title="Runs  ⌥1" class=${leftTool === 'runs' ? 'active' : ''}
@@ -358,7 +363,7 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
           title=${`${r.flow_name} · ${r.status} · ${r.nodes} nodes`}
           onClick=${() => openRun(r.run_id)}>
           <i class=${'dot st-' + runSt(r.status)} />
-          <span class="cut">${r.flow_name}</span>
+          <span class="cut">${r.flow_name}${r.kind === 'crew' && html`<small class="crew-label">${crewBadge(r)}</small>`}</span>
           <small>${shortAgo(r.activity_at ?? r.updated_at)}</small>
         </button>`)}
         ${!runs.length && html`<div class="empty sm">${query ? 'No matching runs' : 'No runs yet'}</div>`}
@@ -552,20 +557,20 @@ function CenterStage({ s }) {
       x = Math.round(w.x - W / 2);
       y = Math.round(w.y - H / 2);
     }
-    set({ quick: { x, y, cx, cy, from: s.sel.length === 1 ? s.sel[0] : null } });
+    set({ quick: { x, y, cx, cy, from: !isCrew(s) && s.sel.length === 1 ? s.sel[0] : null } });
   };
   return html`<div class="stage" ref=${stageRef}>
     <div class="d-tools">
-      <div class="d-switcher" role="group" aria-label="Workspace view">
+      ${isCrew(s) ? html`<button class="btn" onClick=${openQuickAdd}><${Icon} n="plus" /> Add member</button>` : html`<div class="d-switcher" role="group" aria-label="Workspace view">
         ${[['graph', 'Graph', 'steps'], ['list', 'List', 'list'], ['timeline', 'Timeline', 'timebar']].map(([id, label, ic]) => html`
           <button type="button" aria-pressed=${s.centerView === id} onClick=${() => setCenterView(id)}>
             <${Icon} n=${ic} s=${15} /><span>${label}</span>
           </button>`)}
-      </div>
+      </div>`}
       <div class="d-tool-actions">
-        <button type="button" class="d-icon" title="Add node" aria-label="Add node" onClick=${openQuickAdd}>
+        ${!isCrew(s) && html`<button type="button" class="d-icon" title="Add node" aria-label="Add node" onClick=${openQuickAdd}>
           <${Icon} n="plus" s=${16} />
-        </button>
+        </button>`}
         ${s.centerView === 'graph' && html`<button type="button" class="d-icon" title="Fit graph (F)" aria-label="Fit graph" onClick=${fitView}>
           <${Icon} n="fit" s=${15} />
         </button>`}
@@ -625,13 +630,16 @@ function Palette({ s, folded }) {
   const ns = nodes();
   const special = specialViewNodes(ns);
   const items = [
-    { label: `Run new nodes (${draftCount()})`, icon: 'play', run: () => runDrafts() },
-    { label: 'New run (draft canvas)', icon: 'plus', run: () => { newCanvas(); setCenterView('graph'); } },
-    { label: 'Save canvas as pipeline', icon: 'artifacts', run: savePipeline },
-    { label: 'Rerun stale', icon: 'refresh', run: rerunStale },
-    { label: 'View: Graph', icon: 'steps', run: () => setCenterView('graph') },
-    { label: 'View: List', icon: 'list', run: () => setCenterView('list') },
-    { label: 'View: Timeline', icon: 'timebar', hint: '⌥5', run: () => setCenterView('timeline') },
+    { label: 'New Crew', icon: 'fleet', run: newCrew },
+    { label: 'New Pipeline', icon: 'plus', run: () => { newCanvas(); setCenterView('graph'); } },
+    ...(isCrew(s) ? [{ label: 'Team Chat', icon: 'message', run: () => showCrewChat() }] : [
+      { label: `Run new nodes (${draftCount()})`, icon: 'play', run: () => runDrafts() },
+      { label: 'Save canvas as pipeline', icon: 'artifacts', run: savePipeline },
+      { label: 'Rerun stale', icon: 'refresh', run: rerunStale },
+      { label: 'View: Graph', icon: 'steps', run: () => setCenterView('graph') },
+      { label: 'View: List', icon: 'list', run: () => setCenterView('list') },
+      { label: 'View: Timeline', icon: 'timebar', hint: '⌥5', run: () => setCenterView('timeline') },
+    ]),
     { label: s.focusCanvas ? 'Restore workspace panels' : 'Focus canvas', icon: 'expand', run: () => setFocusCanvas(!S.focusCanvas) },
     { label: folded ? 'Show sidebar' : 'Collapse sidebar', icon: 'pane', run: () => toggleRail(!folded) },
     { label: 'Fit graph to view', icon: 'fit', hint: 'F', run: fitView },
@@ -639,14 +647,14 @@ function Palette({ s, folded }) {
     ...special.compare.map((n) => ({ label: `Open Compare: ${n.id}`, icon: 'compare', run: () => openAnalysis(n.id) })),
     ...special.derby.map((n) => ({ label: `Open Derby: ${n.id}`, icon: 'derby', run: () => openDerby(n.id) })),
     ...(s.auth?.enabled && s.auth.authenticated ? [{ label: 'Sign out', icon: 'logout', run: logout }] : []),
-    ...ALL.map((t) => ({
+    ...ALL.filter(t => !isCrew(s) || !['planner','timeline'].includes(t.id)).map((t) => ({
       label: `Toggle ${t.title}`,
       icon: t.id,
       hint: `⌥${t.k}`,
-      run: () => (t.id === 'timeline' ? setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline') : toggle(t.side, t.id)),
+      run: () => (isCrew(s) && t.id === 'artifacts' ? showCrewChat('Files') : t.id === 'timeline' ? setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline') : toggle(t.side, t.id)),
     })),
     ...ns.map((n) => ({ label: `Go to node: ${n.id}`, icon: 'node', run: () => focusNode(n.id) })),
-    ...filterRuns(s.runs).slice(0, 20).map((r) => ({ label: `Open run: ${r.flow_name} (${r.status})`, icon: 'runs', run: () => openRun(r.run_id) })),
+    ...filterRuns(s.runs).slice(0, 20).map((r) => ({ label: `Open run: ${r.flow_name} (${crewBadge(r) || r.status})`, icon: 'runs', run: () => openRun(r.run_id) })),
     ...fleetItems().map((f) => ({ ...f, label: `Add node: ${f.label}`, run: () => addCentered(f.h, f.m) })),
   ];
   return html`<div class="scrim" onPointerDown=${() => set({ palette: null })}><${Picker} cls="palette" title="Type a command, node, run or model…" items=${items}
@@ -654,9 +662,13 @@ function Palette({ s, folded }) {
 }
 
 function QuickAdd({ q }) {
-  return html`<div class="scrim clear" onPointerDown=${() => set({ quick: null })}><${Picker} cls="quick" title=${q.from ? `new node fed by ${q.from}…` : 'add node: harness or model…'}
-    items=${fleetItems()} style=${{ left: Math.max(16, Math.min(q.cx, innerWidth - 300)), top: Math.max(16, Math.min(q.cy, innerHeight - 360)) }}
-    onPick=${(f) => { set({ quick: null }); addNode({ harness: f.h, model: f.m, x: Math.round(q.x / 10) * 10, y: Math.round(q.y / 10) * 10, from: q.from }); }}
+  return html`<div class="scrim clear" onPointerDown=${() => set({ quick: null })}><${Picker} cls="quick" title=${isCrew() ? "Add member…" : q.from ? `new node fed by ${q.from}…` : 'add node: harness or model…'}
+    items=${isCrew() ? memberChoices(S) : fleetItems()} style=${{ left: Math.max(16, Math.min(q.cx, innerWidth - 300)), top: Math.max(16, Math.min(q.cy, innerHeight - 360)) }}
+    onPick=${(f) => {
+      set({ quick: null });
+      const spec = isCrew() ? f.data : { harness: f.h, model: f.m, from: q.from };
+      addNode({ ...spec, x: Math.round(q.x / 10) * 10, y: Math.round(q.y / 10) * 10 });
+    }}
     onClose=${() => set({ quick: null })} /></div>`;
 }
 
@@ -739,7 +751,7 @@ function App() {
   return html`<div class=${'app desktop' + (s.drag ? ' dragging' : '') + (layout.folded ? ' folded' : '') + (s.focusCanvas ? ' d-focus' : '')} style=${desktopStyle}>
     ${!s.focusCanvas && html`<${DesktopRail} s=${s} folded=${layout.folded} onOpenFolder=${() => setFolderPickerOpen(true)} inert=${inspectorOverlay} />`}
     <main class="d-main" inert=${inspectorOverlay}>
-      <${RunHeader} s=${s} onOpenFolder=${() => setFolderPickerOpen(true)} />
+      ${isCrew(s) ? html`<${CrewHeader} key=${s.runId} s=${s} />` : html`<${RunHeader} s=${s} onOpenFolder=${() => setFolderPickerOpen(true)} />`}
       <div class="center">
         <${CenterStage} s=${s} />
         ${!s.focusCanvas && s.bottom && html`<${BottomPanel} s=${s} />`}
@@ -750,15 +762,16 @@ function App() {
       <aside ref=${inspectorRef} tabIndex="-1"
         role=${layout.inspectorOverlay ? 'dialog' : undefined}
         aria-modal=${layout.inspectorOverlay ? 'true' : undefined}
-        aria-label=${`${TOOLS.right.find(([id]) => id === s.right)?.[1] || 'Inspector'} panel`}
+        aria-label=${s.right === 'crew-chat' ? 'Team Chat' : `${TOOLS.right.find(([id]) => id === s.right)?.[1] || 'Inspector'} panel`}
         class=${'panel p-right d-inspector' + (layout.inspectorOverlay ? ' is-overlay' : '')} key=${s.right}>
         <${Resizer} side="right" />
-        <${RightPanel} s=${s} composer=${plannerComposer} />
+        <${RightPanel} key=${s.runId && isCrew(s) ? s.runId : undefined} s=${s} composer=${plannerComposer} />
       </aside>`}
     ${s.derby && html`<${Derby} key=${s.derby.node} s=${s} />`}
     ${s.analysis && html`<${Analysis} key=${s.analysis.node} s=${s} />`}
     <${DragGhost} d=${s.drag} k=${s.view.k} />
     ${s.palette != null && html`<${Palette} s=${s} folded=${layout.folded} />`}
+    ${s.crewMember && html`<div class="d-inspector crew-modal"><${MemberDrawer} task=${s.crewMember} /></div>`}
     ${s.quick && html`<${QuickAdd} q=${s.quick} />`}
     ${s.toast && html`<div class=${'toast t-' + s.toast.kind} key=${s.toast.at}>${s.toast.text}</div>`}
     ${folderPickerOpen && html`<${FolderPicker} cwd=${s.settings?.default_cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setFolderPickerOpen(false)} />`}
@@ -812,6 +825,9 @@ addEventListener('keydown', (e) => {
     const t = ALL.find((x) => x.k === +e.code.slice(5));
     e.preventDefault();
     if (overlayInspector && t?.side !== 'right') return;
+    if (isCrew() && t.id === 'planner') return showCrewChat();
+    if (isCrew() && t.id === 'artifacts') return showCrewChat('Files');
+    if (isCrew() && t.id === 'timeline') return;
     if (t.id === 'timeline') return setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline');
     if (t.id === 'runs') return set({ left: 'runs', railCollapsed: false, focusCanvas: false });
     return toggle(t.side, t.id);

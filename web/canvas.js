@@ -2,7 +2,7 @@
 // drag cards, pull a wire from a card's ● output onto another card, drop a
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
-import { S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun, showPlanner } from './store.js';
+import { isCrew, toggleRecipient, S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun, showPlanner } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
 import {
   W, H, relationEdges, foldedGraph, graphOrientation, portOut, portIn,
@@ -121,6 +121,43 @@ export function activityOf(n) {
   return n.status;
 }
 
+export function usageLabel(metrics) {
+  const tokens = metrics?.tokens;
+  const count = tokens && (tokens.input || 0) + (tokens.output || 0);
+  const cost = metrics?.cost_usd;
+  return [tokens && `${count >= 1000 ? (count / 1000).toFixed(1) + 'k' : count} tok`,
+    cost != null && '$' + cost.toFixed(cost > 0 && cost < .01 ? 4 : 2)].filter(Boolean).join(' · ');
+}
+export function memberStatus(n, crew) {
+  const queued = crew?.queues?.[n.id]?.length || 0;
+  const waiting = crew?.waiting_replies?.[n.id];
+  const status = waiting ? 'waiting' : n.status === 'pending' ? (queued ? 'queued' : 'idle') : n.status;
+  const activity = waiting ? `Waiting for ${waiting} ${waiting === 1 ? 'reply' : 'replies'}`
+    : status === 'idle' ? 'Ready for a message' : status === 'queued' ? 'In queue' : n.draft ? 'Ready to join' : activityOf(n);
+  return { status, activity, queued };
+}
+function MemberCard({ n, sel, flow, evs, spark, nowSec, onSettings }) {
+  const { status, activity, queued } = memberStatus(n, S.snap?.crew);
+  const role = n.role || n.task.role;
+  const selected = S.crewCompose.to.includes(n.id);
+  const metrics = [dur(runSecs(n, nowSec)), (n.turns_count ?? n.turns?.length ?? 0) + ' turns',
+    usageLabel(n.metrics), size(n.progress?.bytes || n.output_len)].filter(Boolean).join(' · ');
+  return html`<div class=${'card crew-card st-' + (status === 'idle' ? 'pending' : status) + (sel || selected ? ' sel' : '') + (flow ? ' flow' : '')} ...${evs}>
+    <div class="card-top"><b class="card-title cut" title=${n.id}>@${n.id}</b>
+      <span class="badge">${status}${queued > 0 && (status === 'queued' ? ' (' + queued + ')' : ' · +' + queued)}</span>
+      ${!n.draft && html`<button class="crew-at" title="Toggle chat recipient" aria-label=${'Address @' + n.id}
+        aria-pressed=${selected} onPointerDown=${e => e.stopPropagation()} onDblClick=${e => e.stopPropagation()}
+        onClick=${e => { e.stopPropagation(); toggleRecipient(n.id); }}>@</button>`}</div>
+    <div class="card-sub"><span class="card-pair cut" title=${n.model}><b class=${'hz-name hz-' + n.harness}>${n.harness}</b> / ${compactModelName(n.model)}</span>
+      ${!flow && html`<button class="card-mode" aria-label=${'Settings for ' + n.id} onClick=${onSettings}><${Icon} n="sliders" s=${12} />${n.task.read_only ? 'read only' : n.permission_mode || 'settings'}</button>`}</div>
+    <div class="crew-role cut" title=${role}>${role || 'No role set'}</div>
+    <div class="card-act" title=${activity}><span class="cut">${activity}</span>
+      ${n.resumable === false && html`<small class="crew-stateless" title="Stateless (rolling context)">stateless</small>`}</div>
+    <div class="card-metrics cut" title=${metrics}>${metrics}</div>
+    <${Spark} v=${spark || []} st=${n.status} />
+  </div>`;
+}
+
 // `flow` renders the card statically in a phone level row: no position, drag,
 // ports or tool bar; a tap calls `onTap`. Desktop callers leave it off.
 export function Card({ n, sel, single, target, spark, onDown, onPort, flow = false, onTap, onPickVersion, onToggleChain }) {
@@ -166,6 +203,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
   const evs = flow
     ? { role: 'button', tabIndex: 0, onClick: () => onTap?.(n), onKeyDown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onTap?.(n)) }
     : { style: { left: n.x, top: n.y, width: W, height: H }, onPointerDown: (e) => onDown(e, n), onDblClick: (e) => { e.stopPropagation(); focusNode(n.id); } };
+  if (isCrew()) return html`<${MemberCard} n=${n} sel=${sel} flow=${flow} evs=${evs} spark=${spark} nowSec=${nowSec} onSettings=${openSettings} />`;
   return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}${ask ? ' has-ask' : ''}${flow ? ' flow' : ''}`} ...${evs}>
     ${single && !flow && html`<div class="card-tools" onPointerDown=${stopEv}>
       ${!n.draft && liveNode(n.status) && html`<button type="button" class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
@@ -266,8 +304,9 @@ export function Canvas({ s }) {
     };
   }, []);
 
-  const rawNs = nodes(s), rawEs = edges(rawNs), rawRels = relationEdges(rawNs);
-  const { nodes: ns, edges: es, rels } = foldedGraph(rawNs, rawEs, rawRels, { expanded, picked });
+  const crew = isCrew(s);
+  const rawNs = nodes(s), rawEs = crew ? [] : edges(rawNs), rawRels = crew ? [] : relationEdges(rawNs);
+  const { nodes: ns, edges: es, rels } = foldedGraph(rawNs, rawEs, rawRels, { expanded, picked, isCrew: crew });
   const orient = graphOrientation(ns, es);
   canvasApi.nodes = ns;
   canvasApi.orient = orient;
@@ -324,6 +363,7 @@ export function Canvas({ s }) {
     }, () => {
       setMoving(false);
       if (moved) settleMove(ids);
+      else if (crew && e.shiftKey && !n.draft) toggleRecipient(n.id);
       else if (add) select(n.id, true);
       else focusNode(n.id);
     });
@@ -358,7 +398,7 @@ export function Canvas({ s }) {
   return html`<div class=${`canvas orient-${orient === 'horizontal' ? 'h' : 'v'}` + (link ? ' linking' : '') + (s.drag?.over ? ' dropping' : '')} ref=${ref} onPointerDown=${bgDown} onDblClick=${bgDbl}
       style=${{ backgroundPosition: `${v.x}px ${v.y}px`, backgroundSize: `${20 * v.k}px ${20 * v.k}px` }}>
     <div class=${'world' + (s.glide ? ' glide' : '')} style=${{ transform: `translate(${v.x}px,${v.y}px) scale(${v.k})` }}>
-      <svg class="edges" width="1" height="1">
+      ${!crew && html`<svg class="edges" width="1" height="1">
         <defs>${['done', 'running', 'failed', 'stale', 'waiting', 'queued', 'supervising', 'pending', 'draft', 'skipped', 'stopped', 'review', 'sel'].map((k) => html`
           <marker id=${'ar-' + k} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0,1 L9,5 L0,9 z" class=${'ah st-' + k} /></marker>`)}</defs>
@@ -387,18 +427,20 @@ export function Canvas({ s }) {
         })}
         ${link && byId[link.from] && html`<path class=${'edge live' + (link.target ? ' ok' : '')} d=${liveEdgePath(portOut(byId[link.from], orient), link.target && byId[link.target] ? portIn(byId[link.target], orient) : [link.x, link.y], orient)} />`}
         ${snap && html`<path class="edge live ok" d=${liveEdgePath(portOut(snap, orient), snapTargetPt, orient)} />`}
-      </svg>
+      </svg>`}
       ${ns.map((n) => html`<${Card} key=${n.id} n=${n} sel=${s.sel.includes(n.id)} single=${single === n.id} spark=${s.spark[n.id]}
-          target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${portDown}
+          target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${crew ? null : portDown}
           onPickVersion=${pickVersion} onToggleChain=${toggleChain} />`)}
     </div>
-    ${!empty && html`<div class="cv-head cv-ui">
+    ${!crew && !empty && html`<div class="cv-head cv-ui">
       <span>${s.runId ? 'RUN' : 'DRAFT'}</span><span>·</span><span>${ns.length} nodes</span>
       ${s.snap?.orchestration?.mode && s.snap.orchestration.mode !== 'manual' && html`<span class=${'orch-badge m-' + s.snap.orchestration.mode}>${s.snap.orchestration.mode === 'assisted' ? 'ASSISTED' : 'AUTO'}</span>`}<span>·</span>
       ${Object.entries(counts).map(([k, c]) => html`<span class=${'cnt st-' + k}><i />${c} ${STATUS[k]?.label || k}</span>`)}
       ${s.runId && rawNs.some((n) => liveNode(n.status)) && html`<button type="button" class="btn stop cv-stop" title="Stop the run — kills in-flight agents, pending nodes settle stopped" onClick=${() => stopRun()}><${Icon} n="stop" s=${11} /> Stop</button>`}
     </div>`}
-    ${empty && html`<div class="cv-empty cv-ui"><div class="ce-t">An empty canvas</div>
+    ${crew && empty && html`<div class="cv-empty cv-ui"><div class="ce-t">Build your crew</div>
+      <div>Add a member or drag a model from Fleet.</div></div>`}
+    ${!crew && empty && html`<div class="cv-empty cv-ui"><div class="ce-t">An empty canvas</div>
       <div>Drag a model from <b>Fleet</b> (⌥3) and write its brief — or describe the job to the <b>Planner</b> (⌥8).</div>
       <div class="ce-b"><button type="button" class="btn" onClick=${() => set({ left: 'fleet', railCollapsed: false })}><${Icon} n="fleet" s=${13} /> Open Fleet</button>
         <button type="button" class="btn" onClick=${showPlanner}><${Icon} n="planner" s=${13} /> Ask the Planner</button></div></div>`}
@@ -409,7 +451,7 @@ export function Canvas({ s }) {
       <button type="button" title="Fit (F)" aria-label="Fit graph" onClick=${fitView}><${Icon} n="fit" s=${12} /></button>
     </div>
     <${Minimap} ns=${ns} es=${es} byId=${byId} sel=${s.sel} orient=${orient} />
-    <div class="cv-hint cv-ui">${s.drag?.over
+    <div class="cv-hint cv-ui">${crew ? 'Shift-click to address · Double-click empty space to add' : s.drag?.over
       ? (snap ? html`release → new node fed by <b>${snap.id}</b>` : 'release to drop · near a card’s output to auto-wire')
       : link ? (link.target ? html`release → <b>${link.from}</b> feeds <b>${link.target}</b>` : 'drop on a card to connect · on empty space to add a node')
       : html`drag a model from <b>Fleet</b> · pull <b>●</b> to wire · double-click to add · <b>⌘K</b> commands`}</div>

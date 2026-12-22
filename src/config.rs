@@ -10,7 +10,230 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// A whole flow: a named set of tasks wired into a DAG.
+/// Execution mode of a flow. Defaults to `Pipeline` for full backward
+/// compatibility with existing `flow.yml` files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FlowMode {
+    #[default]
+    Pipeline,
+    Crew,
+}
+
+impl FlowMode {
+    pub fn is_pipeline(&self) -> bool {
+        *self == Self::Pipeline
+    }
+
+    pub fn is_crew(&self) -> bool {
+        *self == Self::Crew
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pipeline => "pipeline",
+            Self::Crew => "crew",
+        }
+    }
+}
+
+pub const DEFAULT_CREW_MAX_PARALLEL: usize = 2;
+pub const DEFAULT_CREW_MAX_AUTONOMOUS_HOPS: u32 = 12;
+pub const DEFAULT_CREW_MAX_ASK_DEPTH: u32 = 6;
+pub const DEFAULT_CREW_MAX_QUEUE_PER_MEMBER: usize = 32;
+pub const DEFAULT_CREW_HISTORY_WINDOW: usize = 5;
+
+/// Scheduler and budget configuration for a Crew-mode flow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CrewConfig {
+    /// Maximum concurrently executing member invocations in this Crew.
+    /// Defaults to 2 (Crew never inherits Pipeline's unbounded default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
+    /// Maximum autonomous hops (`ask`, `handoff`, `ask-resume`) per user chain.
+    /// Defaults to 12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_autonomous_hops: Option<u32>,
+    /// Maximum depth of nested `ask` consultations. Defaults to 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ask_depth: Option<u32>,
+    /// Maximum queued invocations per member. Defaults to 32.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue_per_member: Option<usize>,
+    /// How many recent own invocations to include on fresh/stateless sessions.
+    /// Defaults to 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_window: Option<usize>,
+    /// Automatically attach the built-in `zori-crew` skill (defaults to true;
+    /// `Some(false)` disables auto-attachment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<bool>,
+    /// Whether autonomous inter-agent execution starts paused.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_paused: bool,
+}
+
+/// Crew configuration with all defaults resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ResolvedCrewConfig {
+    pub max_parallel: usize,
+    pub max_autonomous_hops: u32,
+    pub max_ask_depth: u32,
+    pub max_queue_per_member: usize,
+    pub history_window: usize,
+    pub skill: bool,
+}
+
+impl Default for ResolvedCrewConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel: DEFAULT_CREW_MAX_PARALLEL,
+            max_autonomous_hops: DEFAULT_CREW_MAX_AUTONOMOUS_HOPS,
+            max_ask_depth: DEFAULT_CREW_MAX_ASK_DEPTH,
+            max_queue_per_member: DEFAULT_CREW_MAX_QUEUE_PER_MEMBER,
+            history_window: DEFAULT_CREW_HISTORY_WINDOW,
+            skill: true,
+        }
+    }
+}
+
+impl ResolvedCrewConfig {
+    pub fn from_flow(flow: &Flow) -> Self {
+        let crew = flow.crew.as_ref();
+        Self {
+            max_parallel: crew
+                .and_then(|c| c.max_parallel)
+                .or(flow.max_parallel)
+                .unwrap_or(DEFAULT_CREW_MAX_PARALLEL)
+                .max(1),
+            max_autonomous_hops: crew
+                .and_then(|c| c.max_autonomous_hops)
+                .unwrap_or(DEFAULT_CREW_MAX_AUTONOMOUS_HOPS)
+                .max(1),
+            max_ask_depth: crew
+                .and_then(|c| c.max_ask_depth)
+                .unwrap_or(DEFAULT_CREW_MAX_ASK_DEPTH)
+                .max(1),
+            max_queue_per_member: crew
+                .and_then(|c| c.max_queue_per_member)
+                .unwrap_or(DEFAULT_CREW_MAX_QUEUE_PER_MEMBER)
+                .max(1),
+            history_window: crew
+                .and_then(|c| c.history_window)
+                .unwrap_or(DEFAULT_CREW_HISTORY_WINDOW),
+            skill: crew.and_then(|c| c.skill).unwrap_or(true),
+        }
+    }
+}
+
+pub const RESERVED_CREW_IDS: &[&str] = &["user", "operator", "system", "all", "self"];
+
+/// Check whether `id` is a valid canonical Crew member `@mention` identifier:
+/// `^[a-z0-9][a-z0-9_-]{0,39}$` and not in [`RESERVED_CREW_IDS`].
+pub fn valid_crew_member_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=40).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        && !RESERVED_CREW_IDS.contains(&id)
+}
+
+/// Validate a single task under Crew rules (does not check harness resolution).
+pub fn validate_crew_task(task: &Task) -> Vec<String> {
+    let mut errors = Vec::new();
+    let id = task.id.as_str();
+    if !valid_crew_member_id(id) {
+        errors.push(format!(
+            "crew member id '{id}' must match ^[a-z0-9][a-z0-9_-]{{0,39}}$ and must not be reserved ({})",
+            RESERVED_CREW_IDS.join(", ")
+        ));
+    }
+    if !task.depends_on.is_empty() {
+        errors.push(format!(
+            "crew member '{id}': depends_on is not allowed in crew mode"
+        ));
+    }
+    if !step_refs(&task.in_field).is_empty()
+        || task
+            .out
+            .as_deref()
+            .is_some_and(|out| !step_refs(out).is_empty())
+    {
+        errors.push(format!(
+            "crew member '{id}': ${{steps.*}} references are not allowed in crew mode"
+        ));
+    }
+    if task.reviews.is_some() {
+        errors.push(format!(
+            "crew member '{id}': reviews is not allowed in crew mode"
+        ));
+    }
+    if task.continues.is_some() {
+        errors.push(format!(
+            "crew member '{id}': continues is not allowed in crew mode"
+        ));
+    }
+    if task.spawned_by.is_some() {
+        errors.push(format!(
+            "crew member '{id}': spawned_by is not allowed in crew mode"
+        ));
+    }
+    if matches!(task.view.as_deref(), Some("compare" | "derby")) {
+        errors.push(format!(
+            "crew member '{id}': view '{}' is not allowed in crew mode",
+            task.view.as_deref().unwrap_or_default()
+        ));
+    }
+    if let Some(role) = &task.role {
+        if role.chars().count() > 500 {
+            errors.push(format!(
+                "crew member '{id}': role must be at most 500 characters"
+            ));
+        }
+    }
+    errors
+}
+
+/// Validate Crew-specific flow settings and every member task.
+pub fn validate_crew_flow(flow: &Flow) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Some(crew) = &flow.crew {
+        if crew.max_parallel == Some(0) {
+            errors.push("crew.max_parallel must be >= 1".to_string());
+        }
+        if crew.max_autonomous_hops == Some(0) {
+            errors.push("crew.max_autonomous_hops must be >= 1".to_string());
+        }
+        if crew.max_ask_depth == Some(0) {
+            errors.push("crew.max_ask_depth must be >= 1".to_string());
+        }
+        if crew.max_queue_per_member == Some(0) {
+            errors.push("crew.max_queue_per_member must be >= 1".to_string());
+        }
+    }
+    if flow
+        .orchestration
+        .as_ref()
+        .is_some_and(|o| o.mode != OrchestrationMode::Manual)
+    {
+        errors.push(
+            "crew mode cannot enable dynamic DAG orchestration (mode must be manual or unset)"
+                .to_string(),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for task in &flow.tasks {
+        if !seen.insert(task.id.as_str()) {
+            errors.push(format!("duplicate crew member id '{}'", task.id));
+        }
+        errors.extend(validate_crew_task(task));
+    }
+    errors
+}
+
+/// A whole flow: a named set of tasks wired into a DAG (or a standing Crew).
 ///
 /// `Serialize` exists so the `zori ui` flow builder can round-trip a flow:
 /// the browser edits a JSON spec, the server parses it as `Flow` (validation),
@@ -20,6 +243,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Flow {
     pub name: String,
+    /// Execution mode (`pipeline` by default, or `crew`).
+    #[serde(default, skip_serializing_if = "FlowMode::is_pipeline")]
+    pub mode: FlowMode,
+    /// Crew-mode scheduler and budget settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew: Option<CrewConfig>,
     /// Default working directory for tasks that do not set their own `cwd`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
@@ -214,8 +443,15 @@ pub(crate) fn step_refs(text: &str) -> Vec<String> {
 /// One node in the DAG: one prompt to one harness+model.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Task {
-    /// Unique id; referenced as `${steps.<id>.output}` and in `depends_on`.
+    /// Unique id; referenced as `${steps.<id>.output}` and in `depends_on`
+    /// (and canonical `@<id>` mention in Crew mode).
     pub id: String,
+    /// Short description of this participant's role and competencies (Crew).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Explicit read-only marker for Crew cwd locking and diff capture.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
     /// Which CLI agent runs this task: a harness id (built-in or user-defined).
     #[serde(default)]
     pub harness: String,
@@ -233,7 +469,7 @@ pub struct Task {
     /// output (`${steps.<id>.output}`) or an input (`${inputs.<name>}`).
     /// The owner's brief calls this "in": the user prompt or a task's output.
     /// Rust forbids `in` as a field name, so it is renamed for serde.
-    #[serde(rename = "in")]
+    #[serde(rename = "in", default)]
     pub in_field: String,
     /// Plain-language description of what the agent should produce. Appended
     /// to the prompt as an "# Output" section — "out, in plain words, part of
@@ -633,6 +869,8 @@ mod tests {
 
         // A flow with no skills writes no `skills:`/`skills_dirs:` line at all.
         let bare = Flow {
+            mode: crate::config::FlowMode::Pipeline,
+            crew: None,
             orchestration: None,
             name: "g".into(),
             cwd: None,

@@ -105,7 +105,7 @@ export function runConfigSummary(s) {
 export function filterRuns(runs, query = '') {
   const needle = String(query || '').trim().toLowerCase();
   return (runs || []).filter((r) => {
-    if (!r || r.chat_title) return false;
+    if (!r || r.kind === 'chat' || r.chat_title) return false;
     if (!needle) return true;
     const hay = `${r.flow_name || ''} ${r.run_id || ''} ${r.status || ''}`.toLowerCase();
     return hay.includes(needle);
@@ -119,4 +119,8 @@ export function specialViewNodes(ns) {
     compare: list.filter((n) => !n.draft && n.task?.view === 'compare'),
     derby: list.filter((n) => !n.draft && n.task?.view === 'derby'),
   };
+}
+
+export function crewBadge(run) {
+  return run.kind === 'crew' ? 'CREW · ' + (run.crew_paused ? 'paused' : (run.crew_active || 0) + ' working') : '';
 }

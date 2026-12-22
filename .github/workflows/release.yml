@@ -70,5 +70,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum *.tar.gz > SHA256SUMS
+          # A hand-written note ships as docs/release-notes/<tag>.md; otherwise
+          # GitHub generates the changelog.
+          notes="../docs/release-notes/$GITHUB_REF_NAME.md"
+          notes_args=--generate-notes
+          if [ -f "$notes" ]; then notes_args="--notes-file $notes"; fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Zori $GITHUB_REF_NAME" --generate-notes *.tar.gz SHA256SUMS
+            --title "Zori $GITHUB_REF_NAME" "$notes_args" *.tar.gz SHA256SUMS

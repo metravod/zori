@@ -59,20 +59,27 @@ pub(super) fn validate_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, St
 pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<String>> {
     use crate::connectors;
     let mut errors: Vec<String> = Vec::new();
+    let is_crew = flow.mode == crate::config::FlowMode::Crew;
     if flow.name.trim().is_empty() {
         errors.push("flow needs a name".into());
     }
-    if flow.tasks.is_empty() {
+    if !is_crew && flow.tasks.is_empty() {
         errors.push("flow needs at least one task".into());
     }
-    errors.extend(crate::config::validate_orchestration(flow));
-    errors.extend(crate::config::validate_relations(&flow.tasks));
+    if is_crew {
+        errors.extend(crate::config::validate_crew_flow(flow));
+    } else {
+        errors.extend(crate::config::validate_orchestration(flow));
+        errors.extend(crate::config::validate_relations(&flow.tasks));
+    }
     for t in &flow.tasks {
         if t.id.trim().is_empty() {
-            errors.push("every task needs an id".into());
+            if !is_crew {
+                errors.push("every task needs an id".into());
+            }
             continue;
         }
-        if t.in_field.trim().is_empty() && t.depends_on.is_empty() {
+        if !is_crew && t.in_field.trim().is_empty() && t.depends_on.is_empty() {
             errors.push(format!(
                 "task '{}': prompt (in) is empty (and no dependencies feed it)",
                 t.id
@@ -101,6 +108,9 @@ pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<
     }
     if !errors.is_empty() {
         return Err(errors);
+    }
+    if is_crew {
+        return crate::runner::plan(flow).map_err(|e| vec![format!("{e:#}")]);
     }
     let mut normalized = flow.clone();
     merge_ref_deps(&mut normalized);

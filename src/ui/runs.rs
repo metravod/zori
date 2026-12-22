@@ -6,11 +6,16 @@ pub(super) struct RunSummary {
     launched_run: Option<String>,
     run_id: String,
     flow_name: String,
+    kind: crate::state::RunKind,
     status: String,
     updated_at: u64,
     created_at: u64,
     activity_at: u64,
     nodes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crew_active: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crew_paused: Option<bool>,
 }
 
 pub(super) async fn list_runs(
@@ -55,11 +60,16 @@ pub(super) async fn list_runs(
                         }),
                         run_id: s.run_id.clone(),
                         flow_name: s.flow_name.clone(),
+                        kind: s.kind,
                         status: format!("{:?}", s.status).to_lowercase(),
                         updated_at: s.updated_at,
                         created_at: s.created_at,
                         activity_at: emitter.effective_activity_at(s),
                         nodes: s.nodes.len(),
+                        crew_active: (s.kind == crate::state::RunKind::Crew)
+                            .then(|| s.crew.as_ref().map_or(0, |c| c.active_invocation_count())),
+                        crew_paused: (s.kind == crate::state::RunKind::Crew)
+                            .then(|| s.crew.as_ref().is_some_and(|c| c.auto_paused)),
                     },
                 )
             })
@@ -316,6 +326,12 @@ pub(super) struct NodeDetailsQuery {
     stderr: Option<usize>,
     /// Detail reset epoch from the compact frame/previous detail response.
     epoch: Option<u64>,
+    /// Specific attempt nonce to slice (`r0`, `t179...`).
+    #[serde(default)]
+    attempt: Option<String>,
+    /// Specific Crew invocation id (resolved to its `attempt_nonce`).
+    #[serde(default)]
+    invocation: Option<String>,
 }
 
 fn suffix_from(text: &str, offset: usize) -> Option<&str> {
@@ -462,7 +478,9 @@ enum PreparedNodeDetails {
 fn artifact_file_kind(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "out.txt" => Some(("stdout", "stdout")),
+        "output.md" => Some(("output", "output")),
         "err.txt" => Some(("stderr", "stderr")),
+        "changes.diff" => Some(("diff", "diff")),
         "changes.patch" | "delta.patch" | "result.patch" => Some(("patch", "patch")),
         "diffstat.json" => Some(("diffstat", "diffstat")),
         "meta.json" | "result.json" | "worktree.json" => Some(("metadata", "metadata")),
@@ -671,6 +689,10 @@ fn artifact_content_type(name: &str, prefix: &[u8]) -> &'static str {
         "application/octet-stream"
     } else if name.ends_with(".json") {
         "application/json; charset=utf-8"
+    } else if name.ends_with(".md") {
+        "text/markdown; charset=utf-8"
+    } else if name.ends_with(".diff") || name.ends_with(".patch") {
+        "text/x-diff; charset=utf-8"
     } else {
         "text/plain; charset=utf-8"
     }
@@ -782,6 +804,11 @@ pub(super) async fn node_details(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let m = lookup(&state, &id)?;
     let instance = m.emitter.stream_instance();
+
+    if query.attempt.is_some() || query.invocation.is_some() {
+        return node_attempt_details(&m, &node, instance, &query).await;
+    }
+
     let prepared = m.emitter.read(|st| {
         let n = st.nodes.get(&node)?;
         let compact = crate::state::compact_node_json(st, n);
@@ -878,6 +905,213 @@ pub(super) async fn node_details(
         }
     };
     Ok(Json(body))
+}
+
+fn slice_bounds<T>(items: &[T], start: Option<usize>, end: Option<usize>) -> &[T] {
+    let s = start.unwrap_or(0).min(items.len());
+    let e = end.unwrap_or(items.len()).min(items.len()).max(s);
+    &items[s..e]
+}
+
+async fn node_attempt_details(
+    m: &RunHandle,
+    node: &str,
+    instance: u64,
+    query: &NodeDetailsQuery,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    struct AttemptSlicePrep {
+        shell: Box<crate::state::TaskNode>,
+        offloaded: bool,
+        run_dir: Option<PathBuf>,
+        rev: u64,
+        versions: LazyDetailVersions,
+        nonce: String,
+        span: crate::state::AttemptSpan,
+        invocation: Option<crate::crew::model::CrewInvocation>,
+        artifacts: Vec<crate::crew::model::CrewArtifact>,
+        messages: Vec<crate::state::AgentMessage>,
+    }
+
+    let prep: Result<AttemptSlicePrep, ApiError> = m.emitter.read(|st| {
+        let n = st
+            .nodes
+            .get(node)
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{node}'")))?;
+        let inv = if let Some(ref inv_id) = query.invocation {
+            st.crew.as_ref().and_then(|c| c.invocation(inv_id)).cloned()
+        } else if let Some(ref attempt) = query.attempt {
+            st.crew.as_ref().and_then(|c| {
+                c.invocations
+                    .iter()
+                    .find(|i| {
+                        i.member == node && i.attempt_nonce.as_deref() == Some(attempt.as_str())
+                    })
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        let resolved_nonce = query
+            .attempt
+            .clone()
+            .or_else(|| inv.as_ref().and_then(|i| i.attempt_nonce.clone()))
+            .or_else(|| {
+                query.invocation.as_deref().and_then(|inv_id| {
+                    n.attempts
+                        .iter()
+                        .find(|a| a.invocation_id.as_deref() == Some(inv_id))
+                        .and_then(|a| a.nonce.clone())
+                })
+            })
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "requested attempt or invocation not found".to_string(),
+                )
+            })?;
+        let span = n
+            .attempts
+            .iter()
+            .find(|a| a.nonce.as_deref() == Some(resolved_nonce.as_str()))
+            .or_else(|| {
+                query.invocation.as_deref().and_then(|inv_id| {
+                    n.attempts
+                        .iter()
+                        .find(|a| a.invocation_id.as_deref() == Some(inv_id))
+                })
+            })
+            .cloned()
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("attempt '{resolved_nonce}' not found on node '{node}'"),
+                )
+            })?;
+        let compact = crate::state::compact_node_json(st, n);
+        let versions = LazyDetailVersions {
+            detail: compact["detail_version"].clone(),
+            transcript: compact["transcript_version"].clone(),
+            output: compact["output_version"].clone(),
+            stderr: compact["stderr_version"].clone(),
+        };
+        let mut artifacts: Vec<crate::crew::model::CrewArtifact> = st
+            .crew
+            .as_ref()
+            .map(|c| {
+                c.artifacts
+                    .values()
+                    .filter(|a| a.member == node && a.attempt_nonce == resolved_nonce)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        artifacts.sort_by(|a, b| a.id.cmp(&b.id));
+        let messages: Vec<_> = st
+            .messages
+            .iter()
+            .filter(|message| message.from == node || message.to == node)
+            .cloned()
+            .collect();
+        Ok(AttemptSlicePrep {
+            shell: Box::new(n.clone()),
+            offloaded: crate::state::detail_is_offloaded(n),
+            run_dir: st.out_dir.clone(),
+            rev: st.rev,
+            versions,
+            nonce: resolved_nonce,
+            span,
+            invocation: inv,
+            artifacts,
+            messages,
+        })
+    });
+    let prep = prep?;
+
+    let (all_turns, all_thoughts, all_tools) = if prep.offloaded {
+        if let Some(ref run_dir) = prep.run_dir {
+            let detail = crate::state::read_detail_journal_channels(
+                run_dir,
+                &prep.shell,
+                crate::state::DetailChannels::ALL,
+            )
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("loading detail journal for '{node}': {e}"),
+                )
+            })?;
+            (detail.turns, detail.thoughts, detail.tool_calls)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        }
+    } else {
+        (
+            prep.shell.turns.clone(),
+            prep.shell.thoughts.clone(),
+            prep.shell.tool_calls.clone(),
+        )
+    };
+
+    let turns = slice_bounds(&all_turns, prep.span.turn_start, prep.span.turn_end);
+    let thoughts = slice_bounds(
+        &all_thoughts,
+        prep.span.thought_start,
+        prep.span.thought_end,
+    );
+    let tool_calls = slice_bounds(&all_tools, prep.span.tool_start, prep.span.tool_end);
+
+    let attempt_dir = prep
+        .run_dir
+        .as_ref()
+        .map(|d| crate::artifacts::RunDirs::open(d.clone()).attempt_dir(node, &prep.nonce));
+    let read_opt = |name: &str| -> Option<String> {
+        let dir = attempt_dir.as_ref()?;
+        std::fs::read_to_string(dir.join(name)).ok()
+    };
+    let output_text = read_opt("out.txt").unwrap_or_default();
+    let output_md = read_opt("output.md");
+    let stderr_text = read_opt("err.txt").unwrap_or_default();
+    let prompt_text = read_opt("prompt.txt").unwrap_or_default();
+    let changes_diff = read_opt("changes.diff");
+
+    Ok(Json(json!({
+        "node": node,
+        "attempt": prep.nonce,
+        "span": prep.span,
+        "invocation": prep.invocation,
+        "rev": prep.rev,
+        "instance": instance,
+        "harness": prep.shell.harness,
+        "model": prep.shell.model,
+        "status": prep.shell.status,
+        "session": prep.shell.session,
+        "proposal": prep.shell.proposal,
+        "detail_epoch": prep.shell.detail_epoch,
+        "detail_version": prep.versions.detail,
+        "transcript_version": prep.versions.transcript,
+        "output_version": prep.versions.output,
+        "stderr_version": prep.versions.stderr,
+        "turn_count": turns.len(),
+        "turn_lens": turns.iter().map(|t| t.text.len()).collect::<Vec<_>>(),
+        "output_len": output_text.len(),
+        "stderr_len": stderr_text.len(),
+        "reset": true,
+        "turns_from": 0,
+        "turns": turns,
+        "thoughts": thoughts,
+        "tool_calls": tool_calls,
+        "tail_turn": serde_json::Value::Null,
+        "output_from": 0,
+        "output": output_text,
+        "output_md": output_md,
+        "stderr_from": 0,
+        "stderr": stderr_text,
+        "prompt": prompt_text,
+        "changes_diff": changes_diff,
+        "has_changes_diff": changes_diff.as_ref().is_some_and(|d| !d.is_empty()),
+        "artifacts": prep.artifacts,
+        "messages": prep.messages,
+    })))
 }
 
 pub(super) async fn transcript(
@@ -1101,92 +1335,92 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     validate_harness_presence(&flow)?;
     let plan = plan(&flow)?;
 
-    // No scheduler survives a restart. Queued nodes also need a manual
-    // retry, or they would forever block their failed ancestors from rerunning.
-    // Directly editing the loaded snapshot bypasses the Emitter's transition
-    // hooks, so close their open attempt spans and finish timestamps here —
-    // otherwise a crashed server reloads into a terminal-looking node whose
-    // timeline still contains a zombie open attempt.
-    let mut interrupted = false;
-    let recovered_at = epoch_secs();
-    for n in snap.nodes.values_mut() {
-        if !n.status.is_terminal() {
-            interrupted = true;
-            let hydration_failed = match crate::state::hydrate_node_detail(&opened_dir, n) {
-                Ok(_) => false,
-                Err(e) => {
-                    eprintln!(
-                        "warning: hydrating interrupted node '{}' during recovery: {e}",
-                        n.id
-                    );
-                    true
-                }
-            };
-            n.status = TaskStatus::Stale;
-            n.ask = None;
-            if !hydration_failed {
-                let reason = "interrupted by zori shutdown or restart; marked stale on reload";
-                n.replace_stderr(if n.stderr.is_empty() {
-                    reason.to_owned()
-                } else {
-                    format!("{reason}\n{}", n.stderr)
-                });
-                crate::state::mark_detail_unsynced(n);
-            }
-            // On a read error the compact metadata remains the last trustworthy
-            // link to the journal. Do not replace that link with an inline stub
-            // containing only this recovery sentence; a later retry can hydrate
-            // the original bytes once the journal is readable again.
-            n.recovered_at = Some(recovered_at);
-            n.finished_at = Some(recovered_at);
-            for a in n.attempts.iter_mut().filter(|a| a.ended_at.is_none()) {
-                a.ended_at = Some(recovered_at);
-                a.status = Some(TaskStatus::Stale.label().to_string());
-            }
-            for q in &mut n.questions {
-                q.closed = true;
-            }
-        }
-    }
-    // A pending action whose requesting node was interrupted can no longer
-    // be treated as that node's live proposal. Actions requested by already
-    // terminal (normally Done) nodes survive restart for the operator to decide.
+    // Reload recovery differs between Pipeline/Chat and Crew (§6.6):
+    // Crew preserves idle members' statuses/sessions without Stale, settles
+    // crashed active invocations as Stopped, and enables auto_paused when
+    // unfinished queues/chains remain.
     let now = epoch_secs();
-    let mut cancelled = std::collections::HashSet::new();
-    for action in &mut snap.pending_actions {
-        if !action.is_pending() {
-            continue;
-        }
-        let requester_stale = snap
-            .nodes
-            .get(&action.requested_by)
-            .is_none_or(|n| n.status == crate::state::TaskStatus::Stale);
-        if requester_stale {
-            action.status = crate::state::PendingActionStatus::Cancelled;
-            action.resolved_at = Some(now);
-            action.resolution = Some("requester interrupted by restart".to_string());
-            cancelled.insert(action.id.clone());
-        }
-    }
-    // A cancelled iteration leaves its recorded verdict in place as evidence;
-    // drop the pointer so nothing reads the closed action as still open.
-    for node in snap.nodes.values_mut() {
-        if let Some(verdict) = node.review_verdict.as_mut() {
-            if verdict
-                .pending_action_id
-                .as_ref()
-                .is_some_and(|id| cancelled.contains(id))
-            {
-                verdict.pending_action_id = None;
+    let recovered_at = now;
+    if snap.kind == crate::state::RunKind::Crew {
+        let changed = crate::crew::scheduler::recover_crew_on_load(&mut snap, &flow, now);
+        if changed {
+            snap.updated_at = now;
+            snap.activity_at = Some(now);
+            if let Err(e) = write_state_snapshot(&dir.join("state.json"), &snap).await {
+                eprintln!("warning: persisting recovered crew '{}': {e}", snap.run_id);
             }
         }
-    }
-    snap.recompute_status();
-    if interrupted || !cancelled.is_empty() {
-        snap.updated_at = now;
-        snap.activity_at = Some(now);
-        if let Err(e) = write_state_snapshot(&dir.join("state.json"), &snap).await {
-            eprintln!("warning: persisting recovered run '{}': {e}", snap.run_id);
+    } else {
+        let mut interrupted = false;
+        for n in snap.nodes.values_mut() {
+            if !n.status.is_terminal() {
+                interrupted = true;
+                let hydration_failed = match crate::state::hydrate_node_detail(&opened_dir, n) {
+                    Ok(_) => false,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: hydrating interrupted node '{}' during recovery: {e}",
+                            n.id
+                        );
+                        true
+                    }
+                };
+                n.status = TaskStatus::Stale;
+                n.ask = None;
+                if !hydration_failed {
+                    let reason = "interrupted by zori shutdown or restart; marked stale on reload";
+                    n.replace_stderr(if n.stderr.is_empty() {
+                        reason.to_owned()
+                    } else {
+                        format!("{reason}\n{}", n.stderr)
+                    });
+                    crate::state::mark_detail_unsynced(n);
+                }
+                n.recovered_at = Some(recovered_at);
+                n.finished_at = Some(recovered_at);
+                for a in n.attempts.iter_mut().filter(|a| a.ended_at.is_none()) {
+                    a.ended_at = Some(recovered_at);
+                    a.status = Some(TaskStatus::Stale.label().to_string());
+                }
+                for q in &mut n.questions {
+                    q.closed = true;
+                }
+            }
+        }
+        let mut cancelled = std::collections::HashSet::new();
+        for action in &mut snap.pending_actions {
+            if !action.is_pending() {
+                continue;
+            }
+            let requester_stale = snap
+                .nodes
+                .get(&action.requested_by)
+                .is_none_or(|n| n.status == crate::state::TaskStatus::Stale);
+            if requester_stale {
+                action.status = crate::state::PendingActionStatus::Cancelled;
+                action.resolved_at = Some(now);
+                action.resolution = Some("requester interrupted by restart".to_string());
+                cancelled.insert(action.id.clone());
+            }
+        }
+        for node in snap.nodes.values_mut() {
+            if let Some(verdict) = node.review_verdict.as_mut() {
+                if verdict
+                    .pending_action_id
+                    .as_ref()
+                    .is_some_and(|id| cancelled.contains(id))
+                {
+                    verdict.pending_action_id = None;
+                }
+            }
+        }
+        snap.recompute_status();
+        if interrupted || !cancelled.is_empty() {
+            snap.updated_at = now;
+            snap.activity_at = Some(now);
+            if let Err(e) = write_state_snapshot(&dir.join("state.json"), &snap).await {
+                eprintln!("warning: persisting recovered run '{}': {e}", snap.run_id);
+            }
         }
     }
 
@@ -1203,7 +1437,10 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     .with_external_shutdown()
     .with_control(state.run_control());
 
-    tracked.restore_transcript_chats(&mut snap);
+    let is_crew = snap.kind == crate::state::RunKind::Crew;
+    if !is_crew {
+        tracked.restore_transcript_chats(&mut snap);
+    }
     let emitter = Emitter::new(snap);
     let id = emitter.read(|snap| snap.run_id.clone());
     if emitter.detail_migration_dirty() {
@@ -1213,12 +1450,23 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
         }
     }
     let persister = spawn_persister(emitter.clone(), dir.to_owned(), ownership);
+    let crew_coord = if is_crew {
+        let coord = crate::crew::CrewCoordinator::new(emitter.clone(), tracked.clone());
+        let coord_bg = coord.clone();
+        state.spawn_driver(async move {
+            coord_bg.run_loop().await;
+        });
+        Some(coord)
+    } else {
+        None
+    };
     runs_guard(&state.runs).insert(
         id.clone(),
         ManagedRun {
             emitter: emitter.clone(),
             tracked,
             persister,
+            crew: crew_coord,
         },
     );
 

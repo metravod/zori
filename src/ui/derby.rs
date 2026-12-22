@@ -119,6 +119,8 @@ mod tests {
 
     fn task(id: &str, harness: &str, deps: &[&str], view: Option<&str>) -> Task {
         Task {
+            role: None,
+            read_only: false,
             check: None,
             skills: vec![],
             watchdog: None,
@@ -149,6 +151,8 @@ mod tests {
     async fn fixture(view: Option<&str>) -> (std::sync::Arc<AppState>, String, PathBuf) {
         let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("derby-api"));
         let flow = Flow {
+            mode: crate::config::FlowMode::Pipeline,
+            crew: None,
             orchestration: None,
             skills: vec![],
             skills_dirs: vec![],

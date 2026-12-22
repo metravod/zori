@@ -727,6 +727,7 @@ fn insert_legacy_run(
     runs_guard(&state.runs).insert(
         run_id.clone(),
         ManagedRun {
+            crew: None,
             emitter,
             tracked,
             persister,
@@ -2511,6 +2512,7 @@ tasks:
         // The child was never observed to exit before the crash.
         execution_ended_at: None,
         waiting_ended_at: None,
+        ..Default::default()
     });
     let b = snapshot.nodes.get_mut("b").unwrap();
     b.stderr = "earlier diagnostic".into();
@@ -3483,6 +3485,7 @@ fn orchestration_test_state(dir: &std::path::Path) -> Arc<AppState> {
 
 fn orchestration_claims(run_id: &str, node_id: &str, depth: u32) -> crate::control::AgentClaims {
     crate::control::AgentClaims {
+        invocation_id: None,
         run_id: run_id.into(),
         node_id: node_id.into(),
         scopes: vec![
@@ -4426,6 +4429,7 @@ tasks:
     let issued = state
         .agent_tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: run.clone(),
             node_id: "a".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -4436,6 +4440,7 @@ tasks:
     let other = state
         .agent_tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: "other-run".into(),
             node_id: "a".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -4772,6 +4777,7 @@ tasks:
     let revoked = state
         .agent_tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: run.clone(),
             node_id: "a".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -5305,6 +5311,7 @@ async fn agent_token_enforces_run_scope_and_revokes_on_drop() {
 
     let issued = tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: run_a.clone(),
             node_id: "a".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -5479,6 +5486,7 @@ async fn agent_token_enforces_run_scope_and_revokes_on_drop() {
     // legacy CLI stream; admission once is not a license to keep receiving.
     let issued_compact = tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: run_a.clone(),
             node_id: "a".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -5722,6 +5730,7 @@ tasks:
     let alpha_tok = state
         .agent_tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: run.clone(),
             node_id: "alpha".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -5731,6 +5740,7 @@ tasks:
     let beta_tok = state
         .agent_tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: run.clone(),
             node_id: "beta".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -5740,6 +5750,7 @@ tasks:
     let other_run_tok = state
         .agent_tokens
         .issue(crate::control::AgentClaims {
+            invocation_id: None,
             run_id: "other-run".into(),
             node_id: "alpha".into(),
             scopes: crate::control::AgentScope::read_only(),
@@ -6086,5 +6097,446 @@ async fn router_serves_polaris_brand_assets_manifest_and_public_routes() {
     .await
     .unwrap();
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crew_http_api_security_patch_update_attempt_details_and_symlink_protection() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("zori-ui-crew-api"));
+    let runs_root = dir.join("runs");
+    let flows_root = dir.join("flows");
+    let work_dir = dir.join("project");
+    std::fs::create_dir_all(&runs_root).unwrap();
+    std::fs::create_dir_all(&flows_root).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Bind a real ephemeral port so `local_endpoint` is live for agent tokens.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: runs_root.clone(),
+        flows_root: flows_root.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind(addr),
+        auth: crate::auth::RuntimeAuth::disabled(),
+        agent_tokens: Default::default(),
+        local_endpoint: base.clone(),
+        update: Default::default(),
+    });
+    let app = super::router::build_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 1. Create Crew via POST /api/crews (201 Created).
+    let (status, created) = post_json(
+        &base,
+        "/api/crews",
+        None,
+        json!({
+            "name": "squad-alpha",
+            "cwd": work_dir,
+            "tasks": [
+                {
+                    "id": "architect",
+                    "role": "System architecture",
+                    "harness": "echo",
+                    "read_only": true,
+                    "in": ""
+                },
+                {
+                    "id": "dev",
+                    "role": "Backend Rust",
+                    "harness": "echo",
+                    "in": ""
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["kind"], "crew");
+    let run_id = created["run_id"].as_str().unwrap().to_string();
+
+    // 2. GET /api/runs lists `kind: "crew"`, `crew_active`, `crew_paused`.
+    let (status, runs) = get_json(&base, "/api/runs", None).await;
+    assert_eq!(status, 200, "{runs}");
+    let row = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == run_id)
+        .expect("crew in /api/runs");
+    assert_eq!(row["kind"], "crew");
+    assert_eq!(row["crew_active"], 0);
+    assert_eq!(row["crew_paused"], false);
+
+    // 3. GET /api/runs/:id/ui-state returns compact SSE contract (§4.3).
+    let (status, ui_st) = get_json(&base, &format!("/api/runs/{run_id}/ui-state"), None).await;
+    assert_eq!(status, 200, "{ui_st}");
+    assert_eq!(ui_st["kind"], "crew");
+    assert!(ui_st["crew"]["version"].is_u64());
+    assert_eq!(ui_st["nodes"]["architect"]["role"], "System architecture");
+    assert_eq!(ui_st["nodes"]["architect"]["resumable"], true);
+    assert_eq!(ui_st["nodes"]["architect"]["has_session"], false);
+
+    // 4. PATCH /api/runs/:id/patch: wire/unwire -> 400; add -> adds Pending without auto-launching!
+    let (status, wire_err) = post_json(
+        &base,
+        &format!("/api/runs/{run_id}/patch"),
+        None,
+        json!({ "wire": [["architect", "dev"]] }),
+    )
+    .await;
+    assert_eq!(status, 400, "{wire_err}");
+
+    let (status, patched) = post_json(
+        &base,
+        &format!("/api/runs/{run_id}/patch"),
+        None,
+        json!({
+            "add": [{
+                "id": "qa",
+                "role": "Quality assurance",
+                "harness": "echo",
+                "read_only": true,
+                "in": ""
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{patched}");
+    assert_eq!(patched["nodes"]["qa"]["status"], "pending");
+    assert_eq!(patched["nodes"]["qa"]["role"], "Quality assurance");
+
+    // 5. Send 2 sequential user messages to `architect` to test per-attempt details slice.
+    let (status, sent1) = post_json(
+        &base,
+        &format!("/api/runs/{run_id}/crew/messages"),
+        None,
+        json!({ "to": ["architect"], "body": "first turn prompt" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{sent1}");
+    let inv1_id = sent1["invocations"][0]["id"].as_str().unwrap().to_string();
+
+    for _ in 0..100 {
+        let (_, invs) =
+            get_json(&base, &format!("/api/runs/{run_id}/crew/invocations"), None).await;
+        if invs["invocations"][0]["status"] == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (status, sent2) = post_json(
+        &base,
+        &format!("/api/runs/{run_id}/crew/messages"),
+        None,
+        json!({ "to": ["architect"], "body": "second turn prompt" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{sent2}");
+    let inv2_id = sent2["invocations"][0]["id"].as_str().unwrap().to_string();
+
+    for _ in 0..100 {
+        let (_, invs) =
+            get_json(&base, &format!("/api/runs/{run_id}/crew/invocations"), None).await;
+        if invs["invocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["status"] == "done")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify GET /nodes/architect/details?invocation=... returns strictly each attempt's slice!
+    let (s1, d1) = get_json(
+        &base,
+        &format!("/api/runs/{run_id}/nodes/architect/details?invocation={inv1_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s1, 200, "{d1}");
+    let nonce1 = d1["attempt"].as_str().unwrap().to_string();
+    assert_eq!(d1["turns"].as_array().unwrap().len(), 1);
+    assert!(d1["output"].as_str().unwrap().contains("first turn prompt"));
+    assert!(d1["output_md"]
+        .as_str()
+        .unwrap()
+        .contains("first turn prompt"));
+
+    let (s2, d2) = get_json(
+        &base,
+        &format!("/api/runs/{run_id}/nodes/architect/details?invocation={inv2_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s2, 200, "{d2}");
+    let nonce2 = d2["attempt"].as_str().unwrap().to_string();
+    assert_ne!(nonce1, nonce2);
+    assert_eq!(d2["turns"].as_array().unwrap().len(), 1);
+    assert!(d2["output"]
+        .as_str()
+        .unwrap()
+        .contains("second turn prompt"));
+    assert!(!d2["output"].as_str().unwrap().contains("first turn prompt"));
+
+    // Verify `output.md` is allowed by existing `/nodes/:node/artifact?path=...` whitelist.
+    let rel_output_md = format!("tasks/architect/{nonce1}/output.md");
+    let art_status = tokio::task::spawn_blocking({
+        let url = format!("{base}/api/runs/{run_id}/nodes/architect/artifact?path={rel_output_md}");
+        move || {
+            test_http_agent()
+                .get(&url)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(art_status, 200);
+
+    // 6. Edit idle `Done` member via POST /api/runs/:id/update-node -> updates role & resets session on harness change.
+    let (status, updated) = post_json(
+        &base,
+        &format!("/api/runs/{run_id}/update-node"),
+        None,
+        json!({
+            "node": "architect",
+            "task": {
+                "id": "architect",
+                "role": "Lead Architect v2",
+                "read_only": true,
+                "harness": "prompt",
+                "in": ""
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["nodes"]["architect"]["role"], "Lead Architect v2");
+    assert!(
+        updated["nodes"]["architect"]["session"].is_null(),
+        "changing harness must clear session"
+    );
+    assert_eq!(updated["nodes"]["architect"]["resumable"], false);
+
+    // 7. Security & anti-spoofing: AgentScope::Crew token matrix.
+    let crew_tok = state
+        .agent_tokens
+        .issue(crate::control::AgentClaims {
+            run_id: run_id.clone(),
+            node_id: "dev".into(),
+            scopes: crate::control::AgentScope::crew(),
+            depth: 0,
+            invocation_id: Some("inv-nonexistent".into()),
+        })
+        .unwrap();
+    let tok = crew_tok.token().to_string();
+
+    // Allowed read routes.
+    let (st_r, _) = get_json(&base, &format!("/api/runs/{run_id}/crew/state"), Some(&tok)).await;
+    assert_eq!(st_r, 200);
+    let (st_m, _) = get_json(
+        &base,
+        &format!("/api/runs/{run_id}/crew/messages"),
+        Some(&tok),
+    )
+    .await;
+    assert_eq!(st_m, 200);
+
+    // Denied operator-only & DAG routes (403).
+    for (path, body) in [
+        (
+            format!("/api/runs/{run_id}/crew/messages"),
+            json!({"to": ["qa"], "body": "spoof"}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/pause"),
+            json!({"paused": true}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/chains/chain-1/stop"),
+            json!({}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/invocations/{inv1_id}/stop"),
+            json!({}),
+        ),
+        (
+            format!("/api/runs/{run_id}/crew/members/qa/reset-session"),
+            json!({}),
+        ),
+        (format!("/api/runs/{run_id}/patch"), json!({})),
+        (format!("/api/runs/{run_id}/spawn"), json!({})),
+        (format!("/api/runs/{run_id}/verdict"), json!({})),
+        (
+            "/api/crews".to_string(),
+            json!({"name": "evil", "tasks": []}),
+        ),
+        ("/api/runs/other-run-999/crew/state".to_string(), json!({})),
+    ] {
+        let (code, resp) = if path.ends_with("/crew/state") {
+            get_json(&base, &path, Some(&tok)).await
+        } else {
+            post_json(&base, &path, Some(&tok), body).await
+        };
+        assert_eq!(code, 403, "expected 403 for {path}, got {code}: {resp}");
+    }
+
+    // Spoofed/inactive invocation_id in /crew/say -> 403!
+    let (code, resp) = post_json(
+        &base,
+        &format!("/api/runs/{run_id}/crew/say"),
+        Some(&tok),
+        json!({
+            "to": ["qa"],
+            "kind": "ask",
+            "body": "spoofed",
+            "author": "architect",
+            "invocation_id": inv1_id
+        }),
+    )
+    .await;
+    assert_eq!(code, 403, "{resp}");
+
+    // Revoked token -> 401!
+    drop(crew_tok);
+    let (code, _) = get_json(&base, &format!("/api/runs/{run_id}/crew/state"), Some(&tok)).await;
+    assert_eq!(code, 401);
+
+    // 8. Symlink traversal protection on /crew/artifacts/:id.
+    #[cfg(unix)]
+    {
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let link_path = runs_root
+            .join(&run_id)
+            .join("tasks/architect")
+            .join(&nonce1)
+            .join("escape.txt");
+        std::os::unix::fs::symlink(&secret, &link_path).unwrap();
+        let m = lookup(&state, &run_id).unwrap();
+        m.emitter.mutate_control(|st| {
+            let crew = st.crew.as_mut().unwrap();
+            crew.artifacts.insert(
+                "art-symlink".into(),
+                crate::crew::model::CrewArtifact {
+                    id: "art-symlink".into(),
+                    name: "escape.txt".into(),
+                    path: format!("tasks/architect/{nonce1}/escape.txt"),
+                    kind: "file".into(),
+                    mime: "text/plain; charset=utf-8".into(),
+                    bytes: 10,
+                    sha256: "0".into(),
+                    member: "architect".into(),
+                    invocation_id: inv1_id.clone(),
+                    attempt_nonce: nonce1.clone(),
+                    description: None,
+                    created_at: 1,
+                },
+            );
+        });
+        let sym_status = tokio::task::spawn_blocking({
+            let url = format!("{base}/api/runs/{run_id}/crew/artifacts/art-symlink");
+            move || {
+                test_http_agent()
+                    .get(&url)
+                    .call()
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sym_status, 400, "symlink artifact must be rejected");
+    }
+
+    // 9. Graceful shutdown + reload via load_run preserves team, sessions, messages, artifacts!
+    super::router::interrupt_runs(&state);
+    super::router::settle_shutdown(&state).await;
+
+    let state2 = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: runs_root.clone(),
+        flows_root: flows_root.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind(addr),
+        auth: crate::auth::RuntimeAuth::disabled(),
+        agent_tokens: Default::default(),
+        local_endpoint: base.clone(),
+        update: Default::default(),
+    });
+    let reloaded_id = load_run(state2.clone(), &runs_root.join(&run_id))
+        .await
+        .unwrap();
+    assert_eq!(reloaded_id, run_id);
+    let m2 = lookup(&state2, &run_id).unwrap();
+    assert!(
+        m2.crew.is_some(),
+        "reloaded Crew must have a live CrewCoordinator"
+    );
+    m2.emitter.read(|st| {
+        assert_eq!(st.kind, crate::state::RunKind::Crew);
+        assert_eq!(st.nodes["architect"].status, TaskStatus::Done);
+        assert_eq!(
+            st.nodes["architect"].role.as_deref(),
+            Some("Lead Architect v2")
+        );
+        assert!(st.nodes.contains_key("qa"));
+        let crew = st.crew.as_ref().unwrap();
+        assert!(crew.messages.len() >= 4);
+        assert!(crew.invocations.len() >= 2);
+    });
+    // Sending a new user message after restart works seamlessly!
+    let (_m3, _c3, invs3) = m2
+        .crew
+        .as_ref()
+        .unwrap()
+        .send_user_message(vec!["qa".into()], "post-restart check".into(), None, false)
+        .unwrap();
+    for _ in 0..100 {
+        let done = m2.emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&invs3[0].id))
+                .is_some_and(|i| i.status == crate::crew::model::InvocationStatus::Done)
+        });
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    m2.emitter.read(|st| {
+        assert_eq!(
+            st.crew
+                .as_ref()
+                .unwrap()
+                .invocation(&invs3[0].id)
+                .unwrap()
+                .status,
+            crate::crew::model::InvocationStatus::Done
+        );
+    });
+    super::router::interrupt_runs(&state2);
+    super::router::settle_shutdown(&state2).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

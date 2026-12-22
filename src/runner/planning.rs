@@ -24,8 +24,30 @@ pub(super) const LIVE_SECS: u64 = 3;
 
 /// Build the execution plan for a flow, surfacing DAG errors as `anyhow`.
 pub fn plan(flow: &Flow) -> Result<ExecutionPlan> {
+    if flow.mode == crate::config::FlowMode::Crew {
+        let crew_errors = crate::config::validate_crew_flow(flow);
+        anyhow::ensure!(
+            crew_errors.is_empty(),
+            "flow '{}': {}",
+            flow.name,
+            crew_errors.join("; ")
+        );
+        let mut ids: Vec<String> = flow.tasks.iter().map(|t| t.id.clone()).collect();
+        ids.sort();
+        let levels = if ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![ids]
+        };
+        return Ok(ExecutionPlan { levels });
+    }
     for task in &flow.tasks {
         crate::config::validate_check(task)?;
+        anyhow::ensure!(
+            !(task.in_field.trim().is_empty() && task.depends_on.is_empty()),
+            "task '{}': prompt (in) is empty (and no dependencies feed it)",
+            task.id
+        );
     }
     let relation_errors = crate::config::validate_orchestration(flow)
         .into_iter()
@@ -147,7 +169,7 @@ pub fn dry_run(
     Ok(())
 }
 
-pub(super) fn supervision_settings(flow: &Flow, task: &Task, unattended: bool) -> Settings {
+pub(crate) fn supervision_settings(flow: &Flow, task: &Task, unattended: bool) -> Settings {
     let mut settings = Settings::for_task(flow, task);
     settings.unattended |= unattended && settings.ask;
     settings

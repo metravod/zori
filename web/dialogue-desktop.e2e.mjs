@@ -60,6 +60,19 @@ async function staticPage(context) {
   return page;
 }
 
+// The sheet installs its Escape handler in an effect after first paint; a
+// keypress that lands before that is dropped. Keyboard dismissal is promised
+// together with initial focus, so wait for focus to reach the sheet.
+// Effects (key handlers, focus restore) run after paint; give them a frame
+// before driving the keyboard, so a slow headless frame cannot drop a key.
+async function settleFrames(page) {
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+}
+
+async function sheetOwnsKeyboard(page) {
+  await page.waitForFunction(() => !!document.activeElement?.closest?.('.node-sheet'));
+}
+
 async function installNodeHarness(page) {
   await page.evaluate(async () => {
     const [{ html, render }, panels, store] = await Promise.all([
@@ -366,6 +379,7 @@ try {
       });
     });
     await page.locator('.np-more').click();
+    await sheetOwnsKeyboard(page);
     assert.equal(await page.locator('.node-sheet .btn').first().isEnabled(), true);
     await page.keyboard.press('Escape');
     await page.evaluate(() => {
@@ -378,6 +392,7 @@ try {
       });
     });
     await page.locator('.np-more').click();
+    await sheetOwnsKeyboard(page);
     assert.equal(await page.locator('.node-sheet .btn').first().isEnabled(), false);
     assert.ok((await page.locator('.node-sheet').innerText()).includes('unlock'));
 
@@ -436,16 +451,19 @@ try {
     await page.getByText('conversation.md').click();
     assert.ok((await page.locator('.z-drawer').innerText()).includes('Ответ агента'));
     await page.locator('.za-download').click();
-    await page.waitForTimeout(1100);
+    await page.waitForFunction(() => window.revokedUrls.length === 1);
     const blobText = await page.evaluate(() => window.createdBlobs[0].text());
     assert.ok(blobText.includes('Проверь кириллицу'));
     assert.ok(blobText.includes('Ответ агента'));
     assert.deepEqual(await page.evaluate(() => window.revokedUrls), ['blob:fixture-1']);
 
     // Changing nodes closes the selected file and an empty node explains itself.
+    // Escape closes the native dialog on its own `cancel` event: let that
+    // land before the selection change, or the two updates interleave.
     await page.keyboard.press('Escape');
+    await page.locator('.z-drawer').waitFor({ state: 'detached' });
     await page.evaluate(() => window.store.set({ sel: ['empty'] }));
-    await page.waitForTimeout(160);
+    await page.waitForFunction(() => !document.querySelector('.z-drawer'));
     assert.equal(await page.locator('.z-drawer').count(), 0);
     await page.getByRole('button', { name: 'Artifacts' }).click();
     await page.waitForSelector('.za-files');
@@ -548,6 +566,7 @@ try {
       const lr = list.getBoundingClientRect(), ar = active.getBoundingClientRect();
       return active.id === 'planner-model-opt-0' && list.scrollTop < 20 && ar.top >= lr.top - 1 && ar.bottom <= lr.bottom + 1;
     });
+    await settleFrames(page);
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');
     await listbox.waitFor({ state: 'detached' });
@@ -557,13 +576,16 @@ try {
     await page.locator('.planner-compose textarea').fill('new-chat draft');
     await modelBtn.click();
     await listbox.waitFor();
+    await settleFrames(page);
     await page.keyboard.press('Tab');
     await listbox.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.classList.contains('planner-send'));
     assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('planner-send')), true);
     await page.getByLabel('Chat history').click();
     assert.ok((await page.locator('.z-drawer').innerText()).includes('Old planning chat'));
 
     // Modal Tab remains inside while open, Escape closes it and focus is usable again.
+    await page.waitForFunction(() => !!document.querySelector('.z-drawer')?.contains(document.activeElement));
     for (let i = 0; i < 5; i++) await page.keyboard.press('Tab');
     assert.equal(await page.evaluate(() => !!document.querySelector('.z-drawer')?.contains(document.activeElement)), true);
     await page.keyboard.press('Escape');

@@ -400,7 +400,7 @@ pub struct FlowProposal {
 
 /// One executed turn, from a successful spawn (or built-in execution)
 /// through the supervisor's decision. A parked question can extend beyond it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AttemptSpan {
     pub started_at: u64,
     pub ended_at: Option<u64>,
@@ -414,6 +414,36 @@ pub struct AttemptSpan {
     pub execution_ended_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_ended_at: Option<u64>,
+    /// Attempt artifact nonce (`r0`, `t…`) for modes that keep per-attempt history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    /// Crew invocation correlation id; absent on Pipeline attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    /// Half-open transcript slice `[turn_start, turn_end)` belonging to this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end: Option<usize>,
+    /// Half-open thought slice `[thought_start, thought_end)` belonging to this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_end: Option<usize>,
+    /// Half-open tool-call slice `[tool_start, tool_end)` belonging to this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_end: Option<usize>,
+}
+
+/// Metadata attached to a newly opened execution span. Pipeline passes the
+/// default (and therefore keeps the legacy `state.json` shape byte-stable);
+/// Crew passes its nonce/invocation so the detail journal can be sliced per attempt.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AttemptStart {
+    pub nonce: Option<String>,
+    pub invocation_id: Option<String>,
 }
 
 /// The compare gate's durable summary: how many repair rounds were sent,
@@ -909,12 +939,50 @@ impl NodeDetailMeta {
     }
 }
 
+/// Run mode generalizing the historical `is_chat: bool` flag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunKind {
+    #[default]
+    Pipeline,
+    Chat,
+    Crew,
+}
+
+impl RunKind {
+    pub fn is_pipeline(&self) -> bool {
+        *self == Self::Pipeline
+    }
+
+    pub fn is_chat(&self) -> bool {
+        *self == Self::Chat
+    }
+
+    pub fn is_crew(&self) -> bool {
+        *self == Self::Crew
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pipeline => "pipeline",
+            Self::Chat => "chat",
+            Self::Crew => "crew",
+        }
+    }
+}
+
 /// One DAG node: its identity, status, session handle, transcript and result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskNode {
     pub id: String,
     pub harness: String,
     pub model: Option<String>,
+    /// Short description of this participant's role (Crew).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Whether this participant's harness supports native session resume (Crew).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumable: Option<bool>,
     pub optional: bool,
     /// Effective or task-level permission mode (D15), omitted when unset/bypass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1029,6 +1097,8 @@ impl TaskNode {
             id: id.to_string(),
             harness: harness.to_string(),
             model,
+            role: None,
+            resumable: None,
             optional,
             permission_mode: None,
             depends_on,
@@ -1204,10 +1274,13 @@ pub struct AgentMessage {
 
 /// The whole run: metadata, the level plan, and a node per task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RunStateWire")]
 pub struct RunState {
     /// Stable id: `<flow>-<timestamp>` (also the `zori-runs/` dir name).
     pub run_id: String,
     pub flow_name: String,
+    #[serde(default, skip_serializing_if = "RunKind::is_pipeline")]
+    pub kind: RunKind,
     #[serde(default)]
     pub is_chat: bool,
     pub flow_path: PathBuf,
@@ -1226,6 +1299,9 @@ pub struct RunState {
     /// Lightweight inter-agent messages addressed to nodes in this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<AgentMessage>,
+    /// Crew-mode state (messages, invocations, artifacts, chains, queues, ask_waits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew: Option<crate::crew::model::CrewState>,
     /// Latest cumulative USD cost reported by an ACP session, keyed first by
     /// harness and then by session id. Agents such as OpenCode report a
     /// session total rather than a per-turn amount; keeping the baseline here
@@ -1241,6 +1317,62 @@ pub struct RunState {
     /// legacy API representation; every mutation increments it under the state lock.
     #[serde(skip)]
     pub rev: u64,
+}
+
+#[derive(Deserialize)]
+struct RunStateWire {
+    run_id: String,
+    flow_name: String,
+    #[serde(default)]
+    kind: RunKind,
+    #[serde(default)]
+    is_chat: bool,
+    flow_path: PathBuf,
+    out_dir: Option<PathBuf>,
+    status: RunStatus,
+    levels: Vec<Vec<String>>,
+    nodes: BTreeMap<String, TaskNode>,
+    #[serde(default)]
+    orchestration: Option<crate::config::Orchestration>,
+    #[serde(default)]
+    pending_actions: Vec<PendingAction>,
+    #[serde(default)]
+    messages: Vec<AgentMessage>,
+    #[serde(default)]
+    crew: Option<crate::crew::model::CrewState>,
+    #[serde(default)]
+    acp_session_costs: BTreeMap<String, BTreeMap<String, f64>>,
+    created_at: u64,
+    updated_at: u64,
+    #[serde(default)]
+    activity_at: Option<u64>,
+}
+
+impl From<RunStateWire> for RunState {
+    fn from(raw: RunStateWire) -> Self {
+        let mut st = RunState {
+            run_id: raw.run_id,
+            flow_name: raw.flow_name,
+            kind: raw.kind,
+            is_chat: raw.is_chat,
+            flow_path: raw.flow_path,
+            out_dir: raw.out_dir,
+            status: raw.status,
+            levels: raw.levels,
+            nodes: raw.nodes,
+            orchestration: raw.orchestration,
+            pending_actions: raw.pending_actions,
+            messages: raw.messages,
+            crew: raw.crew,
+            acp_session_costs: raw.acp_session_costs,
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+            activity_at: raw.activity_at,
+            rev: 0,
+        };
+        st.normalize_kind();
+        st
+    }
 }
 
 /// One flow task's metadata as passed to [`RunState::new`]:
@@ -1261,6 +1393,23 @@ fn run_id_numeric_suffix(run_id: &str) -> u64 {
 }
 
 impl RunState {
+    /// Reconcile `kind` and legacy `is_chat` after deserialization or mutation.
+    pub fn normalize_kind(&mut self) {
+        if self.kind == RunKind::Pipeline && self.is_chat {
+            self.kind = RunKind::Chat;
+        }
+        match self.kind {
+            RunKind::Chat => {
+                self.is_chat = true;
+            }
+            RunKind::Crew => {
+                self.is_chat = false;
+                self.crew.get_or_insert_with(Default::default);
+            }
+            RunKind::Pipeline => {}
+        }
+    }
+
     fn inferred_activity_at(&self) -> u64 {
         let mut activity = self.created_at;
         for action in &self.pending_actions {
@@ -1270,6 +1419,16 @@ impl RunState {
         for message in &self.messages {
             activity = activity.max(message.created_at);
             max_opt(&mut activity, message.read_at);
+        }
+        if let Some(crew) = &self.crew {
+            for msg in &crew.messages {
+                activity = activity.max(msg.created_at);
+            }
+            for inv in &crew.invocations {
+                activity = activity.max(inv.queued_at);
+                max_opt(&mut activity, inv.started_at);
+                max_opt(&mut activity, inv.ended_at);
+            }
         }
         for node in self.nodes.values() {
             if let Some(meta) = &node.detail {
@@ -1354,6 +1513,7 @@ impl RunState {
         RunState {
             run_id,
             flow_name,
+            kind: RunKind::Pipeline,
             is_chat: false,
             flow_path,
             out_dir,
@@ -1363,6 +1523,7 @@ impl RunState {
             orchestration: None,
             pending_actions: Vec::new(),
             messages: Vec::new(),
+            crew: None,
             acp_session_costs: BTreeMap::new(),
             created_at: now,
             updated_at: now,
@@ -1375,7 +1536,29 @@ impl RunState {
     /// only when every node is terminal and no *strict* (non-optional) node
     /// failed or was skipped-by-failure. Optional failures are degraded.
     /// A `Waiting` node keeps the run `Running` while it awaits an answer.
+    ///
+    /// In Crew mode, status reflects live activity (`Running` while any member
+    /// is active or dispatchable work is queued; `Completed` once any work has
+    /// occurred and the team is idle; `Created` before any work). One failed
+    /// invocation never kills the Crew run.
     pub fn recompute_status(&mut self) {
+        if self.kind == RunKind::Crew {
+            let any_alive = self.nodes.values().any(|n| n.status.is_active())
+                || self.pending_actions.iter().any(PendingAction::is_pending)
+                || self.crew.as_ref().is_some_and(|c| c.has_live_work());
+            if any_alive {
+                self.status = RunStatus::Running;
+            } else if self
+                .crew
+                .as_ref()
+                .is_some_and(|c| !c.invocations.is_empty() || !c.messages.is_empty())
+            {
+                self.status = RunStatus::Completed;
+            } else {
+                self.status = RunStatus::Created;
+            }
+            return;
+        }
         let any_alive = self.nodes.values().any(|n| n.status.is_active());
         if any_alive {
             self.status = RunStatus::Running;
@@ -2484,6 +2667,14 @@ impl DetailChannels {
     fn selects_all(&self) -> bool {
         self.turns && self.thoughts && self.tool_calls && self.output && self.stderr
     }
+
+    pub(crate) const ALL: Self = Self {
+        turns: true,
+        thoughts: true,
+        tool_calls: true,
+        output: true,
+        stderr: true,
+    };
 
     pub(crate) const UI_DETAIL: Self = Self {
         turns: true,
@@ -3912,6 +4103,15 @@ pub(crate) fn compact_node_json(state: &RunState, node: &TaskNode) -> serde_json
     put(&mut obj, "id", &node.id);
     put(&mut obj, "harness", &node.harness);
     put(&mut obj, "model", &node.model);
+    if node.role.is_some() || state.kind == RunKind::Crew {
+        put(&mut obj, "role", &node.role);
+    }
+    put(&mut obj, "has_session", &node.session.is_some());
+    if let Some(resumable) = node.resumable {
+        put(&mut obj, "resumable", &resumable);
+    } else if state.kind == RunKind::Crew {
+        put(&mut obj, "resumable", &true);
+    }
     put(&mut obj, "optional", &node.optional);
     put(&mut obj, "permission_mode", &node.permission_mode);
     put(&mut obj, "depends_on", &node.depends_on);
@@ -3989,23 +4189,54 @@ pub(crate) fn compact_node_json(state: &RunState, node: &TaskNode) -> serde_json
 /// authoritative state revision; per-node versions identify lazily loaded
 /// detail payloads.
 pub(crate) fn compact_state_json(state: &RunState, instance: u64) -> serde_json::Value {
-    serde_json::json!({
-        "v": 1,
-        "rev": state.rev,
-        "instance": instance,
-        "run_id": state.run_id,
-        "flow_name": state.flow_name,
-        "is_chat": state.is_chat,
-        "out_dir": state.out_dir,
-        "status": state.status,
-        "levels": state.levels,
-        "nodes": state.nodes.values().map(|n| (n.id.clone(), compact_node_json(state, n))).collect::<serde_json::Map<String, serde_json::Value>>(),
-        "orchestration": state.orchestration,
-        "pending_actions": state.pending_actions.iter().map(compact_action_json).collect::<Vec<_>>(),
-        "messages_count": state.messages.len(),
-        "created_at": state.created_at,
-        "updated_at": state.updated_at,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("v".into(), serde_json::json!(1));
+    obj.insert("rev".into(), serde_json::json!(state.rev));
+    obj.insert("instance".into(), serde_json::json!(instance));
+    obj.insert("run_id".into(), serde_json::json!(state.run_id));
+    obj.insert("flow_name".into(), serde_json::json!(state.flow_name));
+    obj.insert("kind".into(), serde_json::json!(state.kind));
+    obj.insert("is_chat".into(), serde_json::json!(state.is_chat));
+    obj.insert("out_dir".into(), serde_json::json!(state.out_dir));
+    obj.insert("status".into(), serde_json::json!(state.status));
+    obj.insert("levels".into(), serde_json::json!(state.levels));
+    obj.insert(
+        "nodes".into(),
+        serde_json::Value::Object(
+            state
+                .nodes
+                .values()
+                .map(|n| (n.id.clone(), compact_node_json(state, n)))
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "orchestration".into(),
+        serde_json::json!(state.orchestration),
+    );
+    obj.insert(
+        "pending_actions".into(),
+        serde_json::json!(state
+            .pending_actions
+            .iter()
+            .map(compact_action_json)
+            .collect::<Vec<_>>()),
+    );
+    obj.insert(
+        "messages_count".into(),
+        serde_json::json!(state.messages.len()),
+    );
+    if state.kind == RunKind::Crew {
+        if let Some(crew) = &state.crew {
+            obj.insert(
+                "crew".into(),
+                serde_json::to_value(crew.compact_summary()).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
+    obj.insert("created_at".into(), serde_json::json!(state.created_at));
+    obj.insert("updated_at".into(), serde_json::json!(state.updated_at));
+    serde_json::Value::Object(obj)
 }
 
 /// Compact stream instance identifier. `rev` restarts whenever a run state is
@@ -4050,6 +4281,7 @@ struct SemanticSignature {
     flow_path: PathBuf,
     nodes: Vec<NodeSignature>,
     actions: Vec<(String, PendingActionStatus)>,
+    crew_version: Option<u64>,
 }
 
 fn semantic_signature(state: &RunState) -> SemanticSignature {
@@ -4080,6 +4312,7 @@ fn semantic_signature(state: &RunState) -> SemanticSignature {
             .iter()
             .map(|a| (a.id.clone(), a.status))
             .collect(),
+        crew_version: state.crew.as_ref().map(|c| c.version),
     }
 }
 
@@ -4962,10 +5195,24 @@ impl Emitter {
     }
 
     pub(crate) fn start_execution(&self, id: &str, started_at: u64) {
+        self.start_execution_attempt(id, started_at, &AttemptStart::default());
+    }
+
+    /// Open an execution span, optionally tagging it with the attempt/invocation
+    /// identity and recording the current detail-history offsets. The offsets are
+    /// only populated when an identity is present, so legacy Pipeline spans keep
+    /// their exact serialized shape.
+    pub(crate) fn start_execution_attempt(
+        &self,
+        id: &str,
+        started_at: u64,
+        attempt: &AttemptStart,
+    ) {
         let harness = self.mutate_control(|st| {
             let n = st.nodes.get_mut(id).expect("claimed node");
             n.status = TaskStatus::Running;
             n.started_at = Some(started_at);
+            let bounded = attempt.nonce.is_some() || attempt.invocation_id.is_some();
             n.attempts.push(AttemptSpan {
                 started_at,
                 ended_at: None,
@@ -4974,6 +5221,14 @@ impl Emitter {
                 queued_at: n.queued_at,
                 execution_ended_at: None,
                 waiting_ended_at: None,
+                nonce: attempt.nonce.clone(),
+                invocation_id: attempt.invocation_id.clone(),
+                turn_start: bounded.then_some(n.turns_count()),
+                turn_end: None,
+                thought_start: bounded.then_some(n.thoughts_count()),
+                thought_end: None,
+                tool_start: bounded.then_some(n.tool_calls_count()),
+                tool_end: None,
             });
             n.harness.clone()
         });
@@ -5056,6 +5311,7 @@ mod tests {
             queued_at: Some(700),
             execution_ended_at: Some(990),
             waiting_ended_at: None,
+            ..Default::default()
         });
         st.messages.push(AgentMessage {
             id: "msg-1".into(),
@@ -6589,6 +6845,8 @@ mod tests {
             resolution: None,
             payload: PendingActionKind::Spawn {
                 task: Box::new(crate::config::Task {
+                    role: None,
+                    read_only: false,
                     id: "reviewer".into(),
                     harness: "echo".into(),
                     model: None,

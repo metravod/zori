@@ -339,6 +339,13 @@ enum Command {
         #[arg(long = "run")]
         run_ids: Vec<String>,
     },
+    /// Interact with a persistent Zori Crew team (agent & operator CLI).
+    Crew {
+        #[command(flatten)]
+        conn: ConnArgs,
+        #[command(subcommand)]
+        action: CrewCommand,
+    },
     /// List inter-agent messages in the current run (uses ZORI_RUN_ID / ZORI_NODE_ID).
     Messages {
         #[command(flatten)]
@@ -534,6 +541,144 @@ enum NodeCommand {
         /// Expected deliverable description (`out`).
         #[arg(long)]
         out: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CrewCommand {
+    /// Structured inter-agent routing (`--ask`, `--handoff`, or `--reply`/`--result`).
+    Say {
+        /// Target teammate id(s) (repeatable; required for --ask and --handoff).
+        #[arg(long = "to")]
+        to: Vec<String>,
+        /// Consult teammate(s) and resume once they reply.
+        #[arg(long, conflicts_with_all = ["handoff", "reply", "result"])]
+        ask: bool,
+        /// Hand off the task to teammate(s) and finish.
+        #[arg(long, conflicts_with_all = ["ask", "reply", "result"])]
+        handoff: bool,
+        /// Publish an explicit concise summary message for Team Chat.
+        #[arg(long, conflicts_with_all = ["ask", "handoff", "result"])]
+        reply: bool,
+        /// Alias for --reply.
+        #[arg(long, conflicts_with_all = ["ask", "handoff", "reply"])]
+        result: bool,
+        /// File path(s) (auto-published) or existing artifact id(s) to attach (repeatable).
+        #[arg(long = "artifact")]
+        artifacts: Vec<String>,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+        /// Message body text.
+        text: String,
+    },
+    /// Publish a local file as a Crew artifact attached to the current invocation.
+    Publish {
+        /// Local file path to publish.
+        file: PathBuf,
+        /// Optional alias filename (defaults to file basename).
+        #[arg(long)]
+        name: Option<String>,
+        /// Artifact kind: document, log, diff, or file.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Short human-readable description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// Show Crew roster, roles, statuses, and queues.
+    Members {
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// Read recent Team Chat messages.
+    History {
+        /// Maximum number of messages to return.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Filter messages involving this member.
+        #[arg(long)]
+        member: Option<String>,
+        /// Filter messages by chain id.
+        #[arg(long)]
+        chain: Option<String>,
+        /// Return messages strictly after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        after_seq: u64,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// List artifacts produced in this Crew.
+    Artifacts {
+        /// Filter by producing member id.
+        #[arg(long)]
+        member: Option<String>,
+        /// Filter by invocation id.
+        #[arg(long)]
+        invocation: Option<String>,
+        /// Filter by chain id.
+        #[arg(long)]
+        chain: Option<String>,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// Read or save one Crew artifact by id.
+    Artifact {
+        /// Artifact id (`art-...`).
+        artifact_id: String,
+        /// Optional output path (writes to stdout if omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// Send an operator message to one or more Crew members.
+    Send {
+        /// Target member id(s) (repeatable).
+        #[arg(long = "to", required = true)]
+        to: Vec<String>,
+        /// Optional message id this replies to.
+        #[arg(long = "reply-to")]
+        reply_to: Option<String>,
+        /// Start fresh sessions for target member(s).
+        #[arg(long = "new-session")]
+        new_session: bool,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+        /// Message text.
+        text: String,
+    },
+    /// Pause autonomous inter-agent communication.
+    Pause {
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// Resume autonomous inter-agent communication.
+    Resume {
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
+    },
+    /// Stop one invocation or an entire chain.
+    Stop {
+        /// Invocation id (`inv-...`) to stop.
+        #[arg(long, conflicts_with = "chain")]
+        invocation: Option<String>,
+        /// Chain id (`chain-...`) to stop.
+        #[arg(long, conflicts_with = "invocation")]
+        chain: Option<String>,
+        /// Override ZORI_RUN_ID.
+        #[arg(long = "run")]
+        run_id: Option<String>,
     },
 }
 
@@ -1158,6 +1303,117 @@ async fn real() -> Result<()> {
                 std::process::exit(1);
             }
             Ok(())
+        }
+        Command::Crew { conn, action } => {
+            let opts: RuntimeOpts = conn.into();
+            match action {
+                CrewCommand::Say {
+                    to,
+                    ask,
+                    handoff,
+                    reply,
+                    result,
+                    artifacts,
+                    run_id,
+                    text,
+                } => {
+                    let kind = if ask {
+                        "ask"
+                    } else if handoff {
+                        "handoff"
+                    } else if reply {
+                        "reply"
+                    } else if result {
+                        "result"
+                    } else {
+                        anyhow::bail!("specify one of --ask, --handoff, --reply, or --result");
+                    };
+                    cli_runtime::cmd_crew_say(&opts, to, kind, artifacts, &text, run_id.as_deref())
+                }
+                CrewCommand::Publish {
+                    file,
+                    name,
+                    kind,
+                    description,
+                    run_id,
+                } => cli_runtime::cmd_crew_publish(
+                    &opts,
+                    &file,
+                    name.as_deref(),
+                    kind.as_deref(),
+                    description.as_deref(),
+                    run_id.as_deref(),
+                ),
+                CrewCommand::Members { run_id } => {
+                    cli_runtime::cmd_crew_members(&opts, run_id.as_deref())
+                }
+                CrewCommand::History {
+                    limit,
+                    member,
+                    chain,
+                    after_seq,
+                    run_id,
+                } => cli_runtime::cmd_crew_history(
+                    &opts,
+                    limit,
+                    member.as_deref(),
+                    chain.as_deref(),
+                    after_seq,
+                    run_id.as_deref(),
+                ),
+                CrewCommand::Artifacts {
+                    member,
+                    invocation,
+                    chain,
+                    run_id,
+                } => cli_runtime::cmd_crew_artifacts(
+                    &opts,
+                    member.as_deref(),
+                    invocation.as_deref(),
+                    chain.as_deref(),
+                    run_id.as_deref(),
+                ),
+                CrewCommand::Artifact {
+                    artifact_id,
+                    out,
+                    run_id,
+                } => cli_runtime::cmd_crew_artifact(
+                    &opts,
+                    &artifact_id,
+                    out.as_deref(),
+                    run_id.as_deref(),
+                ),
+                CrewCommand::Send {
+                    to,
+                    reply_to,
+                    new_session,
+                    run_id,
+                    text,
+                } => cli_runtime::cmd_crew_send(
+                    &opts,
+                    to,
+                    reply_to.as_deref(),
+                    new_session,
+                    &text,
+                    run_id.as_deref(),
+                ),
+                CrewCommand::Pause { run_id } => {
+                    cli_runtime::cmd_crew_pause(&opts, true, run_id.as_deref())
+                }
+                CrewCommand::Resume { run_id } => {
+                    cli_runtime::cmd_crew_pause(&opts, false, run_id.as_deref())
+                }
+                CrewCommand::Stop {
+                    invocation,
+                    chain,
+                    run_id,
+                } => cli_runtime::cmd_crew_stop(
+                    &opts,
+                    invocation.as_deref(),
+                    chain.as_deref(),
+                    run_id.as_deref(),
+                ),
+            }
         }
         Command::Messages {
             conn,

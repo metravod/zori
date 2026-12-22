@@ -10,6 +10,7 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("auth.js", include_str!("../../web/auth.js")),
     ("canvas.js", include_str!("../../web/canvas.js")),
     ("compare.js", include_str!("../../web/compare.js")),
+    ("crew.js", include_str!("../../web/crew.js")),
     ("derby.js", include_str!("../../web/derby.js")),
     ("desktop.js", include_str!("../../web/desktop.js")),
     ("graph.js", include_str!("../../web/graph.js")),
@@ -305,8 +306,46 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/version", get(version_get))
         .route("/api/update", post(version_post))
         .route("/api/chats", post(start_chat))
+        .route("/api/crews", post(super::crew::create_crew))
         .route("/api/runs", get(list_runs).post(boot))
         .route("/api/runs/:id", get(get_run))
+        .route("/api/runs/:id/crew/state", get(super::crew::crew_state))
+        .route(
+            "/api/runs/:id/crew/messages",
+            get(super::crew::crew_messages).post(super::crew::crew_send_message),
+        )
+        .route("/api/runs/:id/crew/say", post(super::crew::crew_say))
+        .route(
+            "/api/runs/:id/crew/publish",
+            post(super::crew::crew_publish).layer(axum::extract::DefaultBodyLimit::max(
+                crate::crew::scheduler::MAX_CREW_ARTIFACT_BYTES + 4096,
+            )),
+        )
+        .route(
+            "/api/runs/:id/crew/invocations",
+            get(super::crew::crew_invocations),
+        )
+        .route(
+            "/api/runs/:id/crew/artifacts",
+            get(super::crew::crew_artifacts),
+        )
+        .route(
+            "/api/runs/:id/crew/artifacts/:artifact_id",
+            get(super::crew::crew_artifact_content),
+        )
+        .route("/api/runs/:id/crew/pause", post(super::crew::crew_pause))
+        .route(
+            "/api/runs/:id/crew/invocations/:inv_id/stop",
+            post(super::crew::crew_stop_invocation),
+        )
+        .route(
+            "/api/runs/:id/crew/chains/:chain_id/stop",
+            post(super::crew::crew_stop_chain),
+        )
+        .route(
+            "/api/runs/:id/crew/members/:member/reset-session",
+            post(super::crew::crew_reset_session),
+        )
         .route("/api/runs/:id/events", get(events))
         .route("/api/runs/:id/ui-events", get(ui_events))
         .route("/api/runs/:id/ui-state", get(ui_state))
@@ -451,7 +490,7 @@ async fn web_file(AxPath(file): AxPath<String>) -> axum::response::Response {
     serve_web_asset(&file)
 }
 
-fn interrupt_runs(state: &AppState) {
+pub(super) fn interrupt_runs(state: &AppState) {
     state.shutdown.fire();
     let tracked: Vec<TrackedRun> = runs_guard(&state.runs)
         .values()
@@ -489,6 +528,10 @@ pub(super) async fn settle_shutdown(state: &std::sync::Arc<AppState>) {
     }
     let now = epoch_secs();
     for (emitter, _) in &runs {
+        if emitter.read(|st| st.kind == crate::state::RunKind::Crew) {
+            crate::crew::scheduler::settle_crew_shutdown(emitter, now);
+            continue;
+        }
         super::control::cancel_pending_actions(emitter, "run interrupted by shutdown");
         let interrupted: Vec<String> = emitter.read(|st| {
             st.nodes

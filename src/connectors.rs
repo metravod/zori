@@ -2322,6 +2322,8 @@ mod resume_tests {
     /// helper lives in the other test module).
     fn plain_task(id: &str, harness: &str) -> crate::config::Task {
         crate::config::Task {
+            role: None,
+            read_only: false,
             husky: None,
             view: None,
             skills: vec![],
@@ -3502,6 +3504,8 @@ mod tests {
 
     fn task(id: &str, harness: &str, args: &[&str]) -> Task {
         Task {
+            role: None,
+            read_only: false,
             husky: None,
             view: None,
             skills: vec![],

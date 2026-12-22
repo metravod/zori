@@ -2,6 +2,7 @@ use super::*;
 
 #[path = "worktree.rs"]
 mod worktree;
+pub(crate) use worktree::capture_exclude_pathspecs;
 pub(super) use worktree::PatchConflict;
 use worktree::{Checkout, Repo, Worktrees};
 
@@ -49,13 +50,16 @@ impl RunArtifacts {
     ) -> Result<ManifestStore> {
         let inputs_btree: BTreeMap<String, String> =
             inputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let m = artifacts::Manifest::new(
+        let mut m = artifacts::Manifest::new(
             run_id,
             &flow.name,
             flow.cwd.as_deref().map(artifacts::absolute),
             &inputs_btree,
             &plan.levels,
         );
+        if flow.mode == crate::config::FlowMode::Crew {
+            m.kind = crate::state::RunKind::Crew;
+        }
         // Fresh runs rewrite; reloaded runs keep what previous attempts wrote.
         if dirs.manifest_path().is_file() {
             ManifestStore::load_or_init(dirs, m)
@@ -107,7 +111,7 @@ pub(super) struct AttemptWorkspace {
     pub execution_env: artifacts::ExecutionEnv,
 }
 
-pub(super) struct Captured {
+pub(crate) struct Captured {
     checkout: Checkout,
     attempt_dir: PathBuf,
 }

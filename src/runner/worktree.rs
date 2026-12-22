@@ -70,7 +70,7 @@ fn generated_capture_rule(path: &str) -> Option<CaptureGeneratedRule> {
         })
 }
 
-fn capture_exclude_pathspecs() -> Vec<String> {
+pub(crate) fn capture_exclude_pathspecs() -> Vec<String> {
     CAPTURE_GENERATED_RULES
         .iter()
         .map(|rule| format!(":(exclude,glob)**/{}/**", rule.component))

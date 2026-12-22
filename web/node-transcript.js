@@ -255,7 +255,7 @@ export function TurnBlock({ row, n, compact = false, onEditTask }) {
       onClick=${folded ? () => setOpen(true) : undefined}>
     <div class="turn-head">
       <div class="turn-role"><span class="role-glyph" aria-hidden="true">${GLYPH[row.role]}</span>
-        <span class=${'role-name' + (row.role === 'agent' && n.harness ? ' hz-' + n.harness : '')}>${NAME[row.role] || n.harness || 'agent'}</span>
+        <span class=${'role-name' + (row.role === 'agent' && n.harness ? ' hz-' + n.harness : '')}>${row.author || NAME[row.role] || n.harness || 'agent'}</span>
         ${row.tag && html`<span class="turn-tag">${row.tag}</span>`}
         ${row.meta && html`<span class="turn-tag model-tag">${row.meta}</span>`}</div>
       <div class="turn-right">
@@ -377,4 +377,63 @@ export function Transcript({ n, planner = false, failActions = null, compact = f
       : html`<${TurnBlock} key=${row.k} row=${row} n=${n} compact=${compact} />`)}
     ${n.status === 'failed' && html`<${FailureCard} key="fail" n=${n}>${failActions}<//>`}
     ${live}`;
+}
+
+export function PhoneDrawer({ title, children, close }) {
+  const ref = useRef();
+  useEffect(() => {
+    const el = ref.current;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  return html`<dialog ref=${ref} class="z-drawer" aria-label=${title} onClose=${close}
+    onClick=${(e) => { if (e.target === ref.current) close(); }}>
+    <div class="z-sheet"><header><strong>${title}</strong><button class="ib" aria-label="Close" onClick=${close}><${Icon} n="x" s=${20} /></button></header>
+      <div class="z-detail">${children}</div>
+    </div>
+  </dialog>`;
+}
+
+export function Reply({ n, q }) {
+  const [v, setV] = useState('');
+  return html`<div class="row-in"><input class="inp" placeholder="reply…" value=${v} onClick=${(e) => e.stopPropagation()} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && v && answer(n.id, v, q.id)} />
+    <button class="ib" onClick=${(e) => { e.stopPropagation(); v && answer(n.id, v, q.id); }}><${Icon} n="send" /></button></div>`;
+}
+export const ARTIFACT_PREVIEW_LIMIT = 1024 * 1024;
+export function ServerArtifactPreview({ file, renderText }) {
+  const [tick, setTick] = useState(0);
+  const [state, setState] = useState({ url: file.url, loading: true, error: null, text: '' });
+  useEffect(() => {
+    if (file.bytes > ARTIFACT_PREVIEW_LIMIT) return;
+    let stale = false;
+    setState({ url: file.url, loading: true, error: null, text: '' });
+    fetch(file.url, { cache: 'no-store' }).then(async (r) => {
+      const text = await r.text();
+      if (!r.ok) throw new Error(text || `${r.status} ${r.statusText}`);
+      if (!stale) setState({ url: file.url, loading: false, error: null, text });
+    }).catch((e) => {
+      if (!stale) setState({ url: file.url, loading: false, error: e?.message || String(e), text: '' });
+    });
+    return () => { stale = true; };
+  }, [file.url, tick]);
+  if ((file.bytes || 0) > ARTIFACT_PREVIEW_LIMIT) return html`<div class="empty">Large run file (${size(file.bytes)}) — download it to inspect the contents.</div>`;
+  if (state.loading) return html`<${TranscriptSkeleton} label="Loading run file…" />`;
+  if (state.error) return html`<${DetailLoadError} label="run file" error=${state.error} onRetry=${() => setTick((x) => x + 1)} />`;
+  return renderText ? renderText(state.text) : html`<pre>${state.text}</pre>`;
+}
+
+export function DialogueComposer({ planner, input, value, onText, send, disabled, onKey, children }) {
+  const label = planner ? 'Send planner message' : 'Send team message';
+  return html`<div class=${'row-in np-compose' + (planner ? ' planner-compose-row' : '')}>
+    <textarea class="inp ta" ref=${input} rows="1" aria-label=${planner ? 'Message to planner' : 'Message to team'}
+      placeholder=${planner ? 'Message Planner' : 'Message the team…'} value=${value}
+      onInput=${e => onText(e.target.value, e.target.selectionStart)}
+      onKeyDown=${e => {
+        if (e.isComposing) return;
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (!disabled) send(); }
+        else onKey?.(e);
+      }} />
+    ${children}
+    <button class=${'btn pri send-round' + (planner ? ' planner-send' : '')} title=${label + ' (⌘↵)'} aria-label=${label} disabled=${disabled} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
+  </div>`;
 }

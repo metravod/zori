@@ -20,13 +20,16 @@ use crate::artifacts::{self, AttemptMeta, AttemptRecord, ManifestStore, OutFile,
 use crate::config::{Flow, PromptVia, Task, Workspace};
 use crate::connectors::{self, Connector};
 use crate::dag::{build_plan, ExecutionPlan};
-use crate::state::{Emitter, FlowProposal, ProposalStatus, Role, RunEvent, SessionRef, TaskStatus};
+use crate::state::{
+    AttemptStart, Emitter, FlowProposal, ProposalStatus, Role, RunEvent, SessionRef, TaskStatus,
+};
 use crate::watchdog::activity::{Activity, ObservedOutput, SessionLive, EXTENSION};
 use crate::watchdog::{Attempt, Settings, Verdict};
 
 pub mod acp;
 mod acp_exec;
 mod capture;
+pub(crate) mod core;
 mod derby_check;
 pub(crate) use derby_check::run_check_command;
 mod env;
@@ -44,15 +47,16 @@ mod run;
 mod util;
 
 use capture::{first_line, spawn_captured};
+pub(crate) use env::connector_for;
 pub(crate) use env::effective_permission_mode;
-use env::{connector_for, env_keys, env_pairs, resolved_inputs};
-use exec::{
-    attempt_verdict, mode_nonce, resumable, verdict_failure, verdict_label, ExecMode,
-    TrackedOutcome,
-};
+pub(crate) use env::env_pairs;
+use env::{env_keys, resolved_inputs};
+pub(crate) use exec::resumable;
+use exec::{attempt_verdict, mode_nonce, verdict_failure, verdict_label, ExecMode, TrackedOutcome};
 pub use graph::GraphPatch;
 pub use groups::shutdown_signal;
 use groups::{install_death_handlers, GroupRegistration};
+pub(crate) use paths::capture_exclude_pathspecs;
 #[cfg(test)]
 use paths::dry_preview;
 #[cfg(test)]
@@ -60,12 +64,11 @@ pub(crate) use paths::effective_cwd;
 #[cfg(test)]
 use paths::project_dir_of;
 use paths::{preview_paths, RunArtifacts};
+pub(crate) use planning::supervision_settings;
 #[cfg(test)]
 use planning::DEFAULT_TIMEOUT_SECS;
 pub use planning::{dry_run, plan};
-use planning::{
-    flow_default_timeout, render_argv, supervision_settings, timeout_for, HEARTBEAT_SECS, LIVE_SECS,
-};
+use planning::{flow_default_timeout, render_argv, timeout_for, HEARTBEAT_SECS, LIVE_SECS};
 pub(crate) use prompt::canvas_prompt;
 #[cfg(test)]
 use prompt::interpolate;

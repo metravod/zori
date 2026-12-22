@@ -147,20 +147,48 @@ impl TrackedRun {
         let Some(node) = snap.nodes.get(&task.id) else {
             return Err(format!("no node '{}'", task.id));
         };
-        if node.status != TaskStatus::Pending {
+        let is_crew = snap.kind == crate::state::RunKind::Crew;
+        if is_crew {
+            if node.status.is_active() {
+                return Err(format!(
+                    "member '{}' is {} — wait for it or stop it before editing",
+                    task.id,
+                    node.status.label()
+                ));
+            }
+        } else if node.status != TaskStatus::Pending {
             return Err(format!(
                 "node '{}' is {}, not pending — only pending nodes can be edited in place",
                 task.id,
                 node.status.label()
             ));
         }
+        let resumable_flag = is_crew.then(|| {
+            connectors::resolve(&task.harness, self.flow.harnesses.get(&task.harness))
+                .map(|c| crate::crew::context::is_connector_resumable(&c))
+                .unwrap_or(true)
+        });
         self.override_task(task.clone());
         emitter.mutate_control(|st| {
             if let Some(node) = st.nodes.get_mut(&task.id) {
+                let model_or_harness_changed =
+                    node.harness != task.harness || node.model != task.model;
                 node.harness = task.harness.clone();
                 node.model = task.model.clone();
                 node.optional = task.optional;
                 node.permission_mode = task.permission_mode.or(flow_default_permission);
+                if is_crew {
+                    node.role = task.role.clone();
+                    node.resumable = resumable_flag;
+                    if model_or_harness_changed {
+                        node.session = None;
+                    }
+                }
+            }
+            if is_crew {
+                if let Some(crew) = st.crew.as_mut() {
+                    crew.bump_version();
+                }
             }
         });
         Ok(())
@@ -217,6 +245,10 @@ impl TrackedRun {
     ) -> std::result::Result<Vec<String>, String> {
         let _admission = self.lock_graph();
         let snap = emitter.persistence_snapshot();
+        let is_crew = snap.kind == crate::state::RunKind::Crew;
+        if is_crew && (!patch.wire.is_empty() || !patch.unwire.is_empty()) {
+            return Err("crew mode has no DAG edges".to_string());
+        }
         let status = |id: &str| snap.nodes.get(id).map(|n| n.status);
         let mut graph: BTreeMap<String, Task> = self
             .tasks()
@@ -240,7 +272,14 @@ impl TrackedRun {
         }
         for t in &patch.add {
             let id = t.id.trim();
-            if !valid_id(id) {
+            if is_crew {
+                let mut trimmed = t.clone();
+                trimmed.id = id.to_string();
+                let errs = crate::config::validate_crew_task(&trimmed);
+                if !errs.is_empty() {
+                    return Err(errs.join("; "));
+                }
+            } else if !valid_id(id) {
                 return Err(format!(
                     "node id '{}' must be letters, digits, '-', '_' or '.'",
                     t.id
@@ -301,11 +340,20 @@ impl TrackedRun {
                 ));
             }
         }
-        let pairs: Vec<(String, Vec<String>)> = graph
-            .values()
-            .map(|t| (t.id.clone(), t.depends_on.clone()))
-            .collect();
-        let levels = build_plan(&pairs).map_err(|e| format!("{e}"))?.levels;
+        let levels = if is_crew {
+            let ids: Vec<String> = graph.keys().cloned().collect();
+            if ids.is_empty() {
+                Vec::new()
+            } else {
+                vec![ids]
+            }
+        } else {
+            let pairs: Vec<(String, Vec<String>)> = graph
+                .values()
+                .map(|t| (t.id.clone(), t.depends_on.clone()))
+                .collect();
+            build_plan(&pairs).map_err(|e| format!("{e}"))?.levels
+        };
         for (id, p) in &patch.pos {
             if let Some(t) = graph.get_mut(id) {
                 t.pos = Some(*p);
@@ -316,6 +364,7 @@ impl TrackedRun {
             return Ok(Vec::new());
         }
         let added = added_ids;
+        let removed_for_crew = patch.remove.clone();
         let rewired = self.commit_graph_changes(
             emitter,
             &before,
@@ -324,7 +373,29 @@ impl TrackedRun {
             &patch.remove,
             levels,
             &HashMap::new(),
-            |_| {},
+            |st| {
+                if is_crew {
+                    for id in &added {
+                        if let (Some(t), Some(n)) = (graph.get(id), st.nodes.get_mut(id)) {
+                            n.role = t.role.clone();
+                            n.resumable = Some(
+                                connectors::resolve(
+                                    &t.harness,
+                                    self.flow.harnesses.get(&t.harness),
+                                )
+                                .map(|c| crate::crew::context::is_connector_resumable(&c))
+                                .unwrap_or(true),
+                            );
+                        }
+                    }
+                    if !removed_for_crew.is_empty() {
+                        crate::crew::scheduler::handle_members_removed(self, st, &removed_for_crew);
+                    }
+                    if let Some(crew) = st.crew.as_mut() {
+                        crew.bump_version();
+                    }
+                }
+            },
         );
         for id in &rewired {
             self.mark_downstream_stale(emitter, id);

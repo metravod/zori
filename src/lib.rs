@@ -21,6 +21,7 @@ pub mod compare;
 pub mod config;
 pub mod connectors;
 pub mod control;
+pub mod crew;
 pub mod dag;
 pub mod derby;
 pub mod fleet;

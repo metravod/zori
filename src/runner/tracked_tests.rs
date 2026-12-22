@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 fn echo_task(id: &str, deps: &[&str]) -> Task {
     Task {
+        role: None,
+        read_only: false,
         husky: None,
         view: None,
         skills: vec![],
@@ -34,6 +36,8 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
 
 fn codex_task(id: &str, in_field: &str) -> Task {
     Task {
+        role: None,
+        read_only: false,
         husky: None,
         view: None,
         skills: vec![],
@@ -63,6 +67,8 @@ fn codex_task(id: &str, in_field: &str) -> Task {
 
 fn preview_flow(task: Task) -> Flow {
     Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -143,6 +149,8 @@ fn project_dir_falls_back_to_zoris_own_dir() {
 /// A two-level echo flow: a → b. Build TrackedRun + initial RunState.
 async fn tracked_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -358,6 +366,8 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
             stream.into(),
         ];
         let flow = Flow {
+            mode: crate::config::FlowMode::Pipeline,
+            crew: None,
             orchestration: None,
             skills: vec![],
             skills_dirs: vec![],
@@ -1761,6 +1771,8 @@ echo '{"type":"turn.completed"}'
         ..Default::default()
     };
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -1830,6 +1842,8 @@ echo '{"type":"turn.completed"}'
 async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
     let dir = std::env::temp_dir().join(artifacts::new_run_id("zori-park-two"));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -1885,6 +1899,8 @@ async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
 async fn watchdog_nudges_a_clipped_reply() {
     let dir = std::env::temp_dir().join(format!("zori-wd-clip-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -1952,6 +1968,8 @@ async fn watchdog_nudges_a_clipped_reply() {
 async fn watchdog_parks_ask_and_answer_resumes() {
     let dir = std::env::temp_dir().join(format!("zori-wd-ask-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2036,6 +2054,8 @@ async fn watchdog_parks_ask_and_answer_resumes() {
 async fn watchdog_unattended_auto_answers() {
     let dir = std::env::temp_dir().join(format!("zori-wd-night-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2269,6 +2289,8 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2434,6 +2456,8 @@ async fn tracked_failed_attempt_records_the_reason() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2499,6 +2523,8 @@ async fn tracked_timeout_records_the_reason() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2563,6 +2589,8 @@ async fn tracked_timeout_records_the_reason() {
 async fn watchdog_ask_timeout_fails_the_node() {
     let dir = std::env::temp_dir().join(format!("zori-wd-tmo-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2618,6 +2646,8 @@ async fn watchdog_ask_timeout_fails_the_node() {
 async fn prompt_block_runs_scripted_and_feeds_dependents() {
     let dir = std::env::temp_dir().join(format!("zori-trk-prompt-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2725,6 +2755,8 @@ async fn sleeper_fixture(
         })
         .collect();
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -2973,6 +3005,8 @@ async fn rerun_refuses_unfinished_deps_before_wiping_the_node() {
     // captured output first and only then died on the dep error.
     let dir = std::env::temp_dir().join(format!("zori-trk-rdep-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -3042,6 +3076,8 @@ async fn rerun_stale_holds_back_nodes_with_unfinished_deps() {
     // it with a broken prompt or silently doing nothing.
     let dir = std::env::temp_dir().join(format!("zori-trk-sdep-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -3099,6 +3135,8 @@ async fn optional_failed_dep_does_not_block_join() {
     // pre-marking a as Failed and checking b still runs.
     let dir = std::env::temp_dir().join(format!("zori-trk-opt-{}", now_secs()));
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -3192,6 +3230,8 @@ async fn chat_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter, Task)
         ..echo_task("chat", &[])
     };
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -3464,6 +3504,8 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -3667,6 +3709,8 @@ async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -3843,6 +3887,8 @@ async fn stop_node_settles_node_and_skips_dependents() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -3957,6 +4003,8 @@ async fn compare_gate_fixture(
     compare.in_field = "compare these".into();
     compare.view = Some("compare".into());
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -4152,6 +4200,8 @@ exit 1
     compare.in_field = "compare these".into();
     compare.view = Some("compare".into());
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -4260,6 +4310,8 @@ esac
     compare.in_field = "compare these".into();
     compare.view = Some("compare".into());
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -4378,6 +4430,8 @@ esac
     compare.in_field = "compare these".into();
     compare.view = Some("compare".into());
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -4559,6 +4613,8 @@ async fn derby_gate_fixture_mode(
     derby.in_field = "judge these".into();
     derby.view = Some("derby".into());
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -4602,6 +4658,8 @@ async fn derby_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
     derby.in_field = "judge these".into();
     derby.view = Some("derby".into());
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -4864,6 +4922,8 @@ async fn rerun_of_a_derby_node_resets_the_fix_budget_and_transcript() {
 
 fn orchestrated_echo_flow(mode: crate::config::OrchestrationMode) -> Flow {
     let mut flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: Some(crate::config::Orchestration {
             mode,
             max_nodes: Some(12),

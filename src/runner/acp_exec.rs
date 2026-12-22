@@ -33,7 +33,8 @@ use crate::artifacts;
 use crate::config::PermissionMode;
 use crate::connectors::CliUsage;
 use crate::state::{
-    Emitter, OperatorQuestion, Role, RunEvent, SessionRef, TaskStatus, TokenUsage, ToolCallNode,
+    AttemptStart, Emitter, OperatorQuestion, Role, RunEvent, SessionRef, TaskStatus, TokenUsage,
+    ToolCallNode,
 };
 use crate::watchdog::activity::{Activity, ObservedOutput, EXTENSION};
 
@@ -86,6 +87,8 @@ pub(super) struct AcpOutcome {
     pub streamed_turn: bool,
     /// Number of permission requests auto-rejected in unattended non-bypass mode.
     pub unattended_asks: u32,
+    /// A requested `session/load` fell back to a fresh session.
+    pub session_recreated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -906,6 +909,7 @@ pub(super) async fn spawn_acp(
     timeout: Duration,
     node_id: &str,
     emitter: &Emitter,
+    attempt_start: &AttemptStart,
     mut activity: Option<Activity>,
     resume_session_id: Option<&str>,
     model: Option<&str>,
@@ -920,6 +924,7 @@ pub(super) async fn spawn_acp(
     cmd.args(&argv[1..]); // argv[0] is the program
     cmd.current_dir(cwd);
     cmd.env_remove(crate::control::ENV_TOKEN);
+    cmd.env_remove(crate::control::ENV_INVOCATION_ID);
     cmd.env_remove(crate::control::ENV_ENDPOINT);
     for (k, v) in env {
         cmd.env(k, v);
@@ -956,12 +961,13 @@ pub(super) async fn spawn_acp(
             stream_error: None,
             streamed_turn: false,
             unattended_asks: 0,
+            session_recreated: false,
         });
     };
 
     let group = GroupRegistration::register(child.id());
     let started_at = now_secs();
-    emitter.start_execution(node_id, started_at);
+    emitter.start_execution_attempt(node_id, started_at, attempt_start);
 
     let stdin = child
         .stdin
@@ -1014,6 +1020,7 @@ pub(super) async fn spawn_acp(
     let mut prompt_result: Option<std::result::Result<PromptResult, AcpError>> = None;
     let mut handshake_error: Option<AcpError> = None;
     let mut unattended_asks: u32 = 0;
+    let mut session_recreated = false;
 
     // 1. Handshake: initialize → session/new or session/load (with fallback) →
     // harness-specific mode/config selection. Every setter finishes before prompt.
@@ -1048,6 +1055,7 @@ pub(super) async fn spawn_acp(
                 );
                 emitter.emit(RunEvent::Notice(node_id, &note));
                 need_new_session = true;
+                session_recreated = true;
             } else {
                 let load_res = tokio::select! {
                     biased;
@@ -1079,6 +1087,7 @@ pub(super) async fn spawn_acp(
                         );
                         emitter.emit(RunEvent::Notice(node_id, &note));
                         need_new_session = true;
+                        session_recreated = true;
                     }
                     Some(Err(e)) => handshake_error = Some(e),
                     None => {}
@@ -1502,6 +1511,7 @@ pub(super) async fn spawn_acp(
         stream_error,
         streamed_turn: stream_state.stream_turn_idx.is_some(),
         unattended_asks,
+        session_recreated,
     })
 }
 

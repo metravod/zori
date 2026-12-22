@@ -64,6 +64,8 @@ async fn run_fixture_with_inputs(
 /// A minimal Task shell for unit tests; fields get filled per test.
 fn plain_task(id: &str) -> Task {
     Task {
+        role: None,
+        read_only: false,
         husky: None,
         view: None,
         skills: vec![],
@@ -130,6 +132,8 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
         },
     );
     Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -143,6 +147,8 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![Task {
+            role: None,
+            read_only: false,
             husky: None,
             view: None,
             skills: vec![],
@@ -694,6 +700,8 @@ async fn prompt_block_feeds_a_child_process() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -763,6 +771,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
         );
     }
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -777,6 +787,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
         harnesses,
         tasks: vec![
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -803,6 +815,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 team_context: None,
             },
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -891,6 +905,8 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
         },
     );
     Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -907,6 +923,8 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
         inputs: BTreeMap::new(),
         harnesses,
         tasks: vec![Task {
+            role: None,
+            read_only: false,
             husky: None,
             view: None,
             skills: vec![],
@@ -1091,6 +1109,7 @@ sleep 5
             Duration::from_secs(25),
             "live",
             &emitter,
+            &crate::state::AttemptStart::default(),
             Some(Activity::new(Some(&session))),
             None,
             &stop,
@@ -1297,6 +1316,8 @@ async fn happy_path_captures_output_for_downstream() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -1311,6 +1332,8 @@ async fn happy_path_captures_output_for_downstream() {
         harnesses,
         tasks: vec![
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -1337,6 +1360,8 @@ async fn happy_path_captures_output_for_downstream() {
                 team_context: None,
             },
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -1408,6 +1433,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -1422,6 +1449,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
         harnesses,
         tasks: vec![
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -1448,6 +1477,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 team_context: None,
             },
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -1555,6 +1586,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
         },
     );
     let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
         orchestration: None,
         skills: vec![],
         skills_dirs: vec![],
@@ -1569,6 +1602,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
         harnesses,
         tasks: vec![
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -1595,6 +1630,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 team_context: None,
             },
             Task {
+                role: None,
+                read_only: false,
                 husky: None,
                 view: None,
                 skills: vec![],
@@ -2374,4 +2411,43 @@ tasks:
     assert!(out.contains("- reviewer: pending, downstream"), "{out}");
     assert!(out.contains("# Skill: zori-team"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_rejects_pipeline_task_without_prompt() {
+    let root: Flow = serde_yaml::from_str(
+        r#"
+name: prompt-gate
+tasks:
+  - id: root
+    harness: echo
+    workspace: task
+"#,
+    )
+    .unwrap();
+    let err = plan(&root).unwrap_err().to_string();
+    assert!(
+        err.contains("task 'root': prompt (in) is empty"),
+        "a missing `in` must fail like it did before `in` gained a serde default: {err}"
+    );
+
+    let fed: Flow = serde_yaml::from_str(
+        r#"
+name: prompt-gate
+tasks:
+  - id: root
+    harness: echo
+    workspace: task
+    in: Decide
+  - id: child
+    harness: echo
+    workspace: task
+    depends_on: [root]
+"#,
+    )
+    .unwrap();
+    assert!(
+        plan(&fed).is_ok(),
+        "a task fed by dependencies needs no `in`"
+    );
 }

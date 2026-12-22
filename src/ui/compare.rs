@@ -114,6 +114,8 @@ mod tests {
 
     fn task(id: &str, harness: &str, deps: &[&str], view: Option<&str>) -> Task {
         Task {
+            role: None,
+            read_only: false,
             skills: vec![],
             watchdog: None,
             id: id.into(),
@@ -144,6 +146,8 @@ mod tests {
     async fn fixture(view: Option<&str>) -> (std::sync::Arc<AppState>, String, PathBuf) {
         let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("compare-api"));
         let flow = Flow {
+            mode: crate::config::FlowMode::Pipeline,
+            crew: None,
             orchestration: None,
             skills: vec![],
             skills_dirs: vec![],
@@ -261,6 +265,8 @@ REPLY
         let mut compare = task("compare", "comparecli", &["a", "b"], Some("compare"));
         compare.in_field = "compare these".into();
         Flow {
+            mode: crate::config::FlowMode::Pipeline,
+            crew: None,
             orchestration: None,
             skills: vec![],
             skills_dirs: vec![],

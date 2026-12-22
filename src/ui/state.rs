@@ -5,6 +5,7 @@ pub(super) struct ManagedRun {
     pub(super) emitter: Emitter,
     pub(super) tracked: TrackedRun,
     pub(super) persister: PersisterHandle,
+    pub(super) crew: Option<std::sync::Arc<crate::crew::CrewCoordinator>>,
 }
 
 /// A flush request to a run's persistence writer. The writer drains every
@@ -152,6 +153,7 @@ pub(super) fn lookup(state: &AppState, id: &str) -> Result<RunHandle, ApiError> 
     Ok(RunHandle {
         emitter: m.emitter.clone(),
         tracked: m.tracked.clone(),
+        crew: m.crew.clone(),
     })
 }
 
@@ -160,6 +162,7 @@ pub(super) fn lookup(state: &AppState, id: &str) -> Result<RunHandle, ApiError> 
 pub(super) struct RunHandle {
     pub(super) emitter: Emitter,
     pub(super) tracked: TrackedRun,
+    pub(super) crew: Option<std::sync::Arc<crate::crew::CrewCoordinator>>,
 }
 
 /// An HTTP error with an explicit status code and a message body.

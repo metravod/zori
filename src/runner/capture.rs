@@ -86,6 +86,7 @@ pub(super) async fn spawn_captured(
     timeout: Duration,
     node_id: &str,
     emitter: &Emitter,
+    attempt_start: &AttemptStart,
     mut activity: Option<Activity>,
     question_harness: Option<String>,
     stop: &StopSet,
@@ -98,6 +99,7 @@ pub(super) async fn spawn_captured(
     // Clear any outer zori agent-session credentials before applying this
     // node's own env so a nested run never inherits its parent's token.
     cmd.env_remove(crate::control::ENV_TOKEN);
+    cmd.env_remove(crate::control::ENV_INVOCATION_ID);
     cmd.env_remove(crate::control::ENV_ENDPOINT);
     for (k, v) in env {
         cmd.env(k, v);
@@ -130,7 +132,7 @@ pub(super) async fn spawn_captured(
     };
     let group = GroupRegistration::register(child.id());
     let started_at = now_secs();
-    emitter.start_execution(node_id, started_at);
+    emitter.start_execution_attempt(node_id, started_at, attempt_start);
 
     let stdout = child
         .stdout

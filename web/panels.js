@@ -6,7 +6,9 @@ import { isBatchAction, batchActionView } from './store.js';
 import { nearestOut, freeSpot, STEP_X, STEP_Y } from './graph.js';
 import { effectiveHuskies, HarnessSheet, validateHuskyDraft } from './husky.js';
 import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, runSecs, firstLine } from './icons.js';
-import { Transcript, Report, AskCard, TurnBlock, TranscriptSkeleton, DetailLoadError, useFollowTail, useSheetFocus, nodeMetrics, attemptNote, composerState, FOLD_CHARS, pad } from './node-transcript.js';
+import { CrewInspector } from './crew.js';
+import { isCrew, saveMember, validMemberId, crewAction, removeSelected, showCrewChat } from './store.js';
+import { PhoneDrawer, Reply, ServerArtifactPreview, DialogueComposer, Transcript, Report, AskCard, TurnBlock, TranscriptSkeleton, DetailLoadError, useFollowTail, useSheetFocus, nodeMetrics, attemptNote, composerState, FOLD_CHARS, pad } from './node-transcript.js';
 import { resolveNodeTab } from './desktop.js';
 import { showZymi } from './zymi.js';
 
@@ -20,7 +22,7 @@ const ago = (t) => { const s = nowSecs() - t; return s < 60 ? 'now' : s < 3600 ?
 // ── left: Runs ─────────────────────────────────────────────────────────────
 export function Runs({ s, onOpenRun = openRun, onNewCanvas = newCanvas }) {
   const [q, setQ] = useState('');
-  const runs = s.runs.filter((r) => !r.chat_title && `${r.flow_name} ${r.run_id}`.includes(q));
+  const runs = s.runs.filter((r) => r.kind !== 'chat' && !r.chat_title && `${r.flow_name} ${r.run_id}`.includes(q));
   return html`<${Head} title="Runs"><button title="New canvas" class="ib" onClick=${onNewCanvas}><${Icon} n="plus" /></button><//>
     <div class="pad"><input class="inp" placeholder="filter runs…" value=${q} onInput=${(e) => setQ(e.target.value)} /></div>
     <div class="list">
@@ -64,7 +66,7 @@ function trackFleet(e, label, onTap, onDrop) {
       const w = toWorld(ev.clientX, ev.clientY);
       wx = Math.round((w.x - W / 2) / 10) * 10; wy = Math.round((w.y - H / 2) / 10) * 10;
       const orient = canvasApi.orient || 'vertical';
-      snap = nearestOut(nodes(), orient === 'horizontal' ? wx : wx + W / 2, orient === 'horizontal' ? wy + H / 2 : wy, orient)?.id || null;
+      if (!isCrew()) snap = nearestOut(nodes(), orient === 'horizontal' ? wx : wx + W / 2, orient === 'horizontal' ? wy + H / 2 : wy, orient)?.id || null;
     }
     set({ drag: { ...label, cx: ev.clientX, cy: ev.clientY, over, wx, wy, snap } });
   }, () => {
@@ -213,7 +215,7 @@ function chosenDrop(husky, drop) {
 }
 function materializeHusky(husky, drop, pair = {}) {
   const id = addNode({ ...drop, ...pair, husky });
-  if (S.narrow) import('./phone.js').then(({ openPhoneNode }) => openPhoneNode(id));
+  if (S.narrow && id) import('./phone.js').then(({ openPhoneNode }) => openPhoneNode(id));
 }
 
 function FleetHuskies({ s, tabs }) {
@@ -395,14 +397,14 @@ function Elapsed({ n }) {
 // ── right: Node (inspector + chat with the node's agent) ───────────────────
 // The transcript itself (turn blocks, report and failure cards, the pinned
 // question) lives in node-transcript.js.
-function ModelPicker({ harness, model, onPick }) {
+function ModelPicker({ harness, model, onPick, member = false }) {
   const s = S, h = s.harnesses.find((x) => x.id === harness);
   useEffect(() => { if (h?.supports_model) loadModels(harness); }, [harness]);
   const models = s.models[harness]?.models || [];
   return html`<div class="row-in">
     <select class="inp" aria-label="Harness" value=${harness || ''} onChange=${(e) => onPick(e.target.value, null)}>
       ${!harness && html`<option value="" disabled selected>Choose a harness</option>`}
-      ${s.harnesses.filter((x) => x.is_agent || x.id === harness).map((x) => html`<option value=${x.id} selected=${x.id === harness}>${x.id}</option>`)}</select>
+      ${s.harnesses.filter((x) => member || x.is_agent || x.id === harness).map((x) => html`<option value=${x.id} selected=${x.id === harness}>${x.id}</option>`)}</select>
     ${h?.supports_model && html`<input class="inp" aria-label="Model" list=${'models-' + harness} value=${model || ''} placeholder="default model" onInput=${(e) => onPick(harness, e.target.value || null)} />
       <datalist id=${'models-' + harness}>${models.map((m) => html`<option value=${m} />`)}</datalist>`}</div>`;
 }
@@ -417,13 +419,16 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
   const [sheet, setSheet] = useState(null);
   const [busy, setBusy] = useState(false);
   const scroll = useRef();
-  const writing = editing || n.draft;
+  const member = n.member;
+  const writing = member ? n.draft || ['pending','done','stopped','failed'].includes(n.status) : editing || n.draft;
+  const nameError = member && (!validMemberId(t.id) || ((n.adding || t.id !== n.id) && S.flow.tasks.some(task => task.id === t.id)));
+  const [skills, setSkills] = useState(() => (t.skills || []).join(', '));
   const pending = n.status === 'pending';
   const canChange = pending || canRerun;
   const spaces = { flow: 'In place', task: 'Scratch', worktree: 'Require Git worktree' };
   const dirChanged = ['workspace', 'cwd'].some(k => (t[k] || '') !== (n.task[k] || ''));
   const dirty = !!edit && Object.keys(edit).some(k => t[k] !== n.task[k]);
-  const missingHarness = !!t.husky && !t.harness;
+  const missingHarness = (!!t.husky || !!member) && !t.harness;
   const changeMode = (next) => {
     setSheet(null);
     setEditing(next);
@@ -435,7 +440,12 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
     if (busy || missingHarness || (mode === 'continue' && dirChanged)) return;
     setBusy(true);
     try {
-      if (n.draft) await runDrafts(n.id);
+      if (member) {
+        if (await saveMember(t, n.adding ? null : n.id)) {
+          setEdit(null);
+          if (!n.adding && n.draft) showCrewChat();
+        }
+      } else if (n.draft) await runDrafts(n.id);
       else if (pending || canRerun) {
         const ok = pending ? await updatePendingNode(n.id, t) : await rerun(n.id, t, mode);
         if (ok) changeMode(false);
@@ -449,20 +459,36 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
     ...(modes.length || t.permission_mode ? [['Agent mode', modeName]] : []),
     ['Directory', t.cwd || 'Project default'], ['Workspace', spaces[t.workspace] || 'Automatic'],
     ...(t.view === 'derby' ? [['Objective check', t.check || 'None']] : []),
-    ['Optional', t.optional ? 'Yes' : 'No']
+    ...(member ? [] : [['Optional', t.optional ? 'Yes' : 'No']])
   ];
   return html`<div class="zb">
     <div class="zb-scroll" ref=${scroll}>
-      ${n.draft && html`<section class="zb-task">
-        <div class="zb-line"><h3><${Icon} n="task" s=${19} />Task</h3><small>Required before run</small></div>
-        <textarea class="inp" aria-label="Task" rows="5" value=${t.in || ''} placeholder="What should this agent do?" onInput=${e => up({ in: e.target.value })} />
+      ${member && html`<section class="zb-fields crew-fields">
+        <label>Name<input class="inp" autocapitalize="off" spellcheck="false" maxlength="40" disabled=${!n.draft}
+          value=${t.id} onInput=${e => up({ id: e.target.value })} /></label>
+        ${nameError && html`<small role="alert">Use a unique, non-reserved name with 1–40 lowercase letters, digits, _ or -. Start with a letter or digit.</small>`}
+        <label>Role<textarea class="inp" disabled=${!writing} rows="2" maxlength="500" value=${t.role || ''} placeholder="Responsibilities and expertise" onInput=${e => up({ role: e.target.value })} /></label>
+        <label class="zb-optional"><span>Read only<small>Shares the folder lock and skips diff capture. Set permissions separately.</small></span>
+          <input type="checkbox" disabled=${!writing} checked=${!!t.read_only} onChange=${e => up({ read_only: e.target.checked })} /></label>
+        ${modes.length > 0 && (t.permission_mode || flowMode) === 'plan' && html`<small>Plan mode also uses a read-only lock.</small>`}
+        <label>Skills<input class="inp" disabled=${!writing} value=${skills} placeholder="Comma-separated skills"
+          onInput=${e => { setSkills(e.target.value); up({ skills: e.target.value.split(',').map(v => v.trim()).filter(Boolean) }); }} /></label>
+        ${!n.draft && html`<div class="crew-row">
+          ${n.resumable === false ? html`<small>Stateless (rolling context)</small>` : html`<button class="btn" disabled=${busy || !writing || !n.has_session}
+            onClick=${async () => { setBusy(true); if (await crewAction('members/' + encodeURIComponent(n.id) + '/reset-session')) toast('Next message starts a new session'); setBusy(false); }}>New session</button>`}
+          <button class="btn stop" disabled=${busy || !writing} onClick=${() => { if (confirm('Remove @' + n.id + ' and cancel queued work?')) removeSelected(); }}>Remove</button></div>`}
+        ${!writing && html`<small>Settings unlock when this member is idle.</small>`}
+      </section>`}
+      ${(n.draft || member) && html`<section class="zb-task">
+        <div class="zb-line"><h3><${Icon} n="task" s=${19} />Task</h3><small>${member ? 'Optional instructions' : 'Required before run'}</small></div>
+        <textarea class="inp" aria-label="Task" disabled=${!writing} rows=${member ? 3 : 5} value=${t.in || ''} placeholder="What should this agent do?" onInput=${e => up({ in: e.target.value })} />
       </section>`}
       ${(writing || t.out) && html`<section>
         <div class="zb-line"><h3><${Icon} n="target" cls="zb-target" s=${19} />Expected output</h3>${writing && html`<small>Optional</small>`}</div>
         ${writing ? html`<textarea class="inp" aria-label="Expected output" rows="3" value=${t.out || ''} placeholder="Format, files or acceptance criteria" onInput=${e => up({ out: e.target.value || undefined })} />`
           : html`<p>${t.out}</p>`}
       </section>`}
-      ${(!!n.depends_on.length || writing) && html`<section class="zb-inputs">
+      ${!member && (!!n.depends_on.length || writing) && html`<section class="zb-inputs">
         <div class="zb-line"><h3><${Icon} n="branch" s=${19} />Inputs</h3><small>${n.depends_on.length}</small></div>
         ${n.depends_on.map(id => html`<div class="zb-input" key=${id}>
           <${Icon} n="link" s=${17} /><span>${id}</span>
@@ -475,9 +501,9 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
         ${!writing ? html`<dl>${settings.map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>`
         : html`<div class="zb-fields">
           ${t.husky && html`<div class="zb-line"><span>Husky · ${t.husky}</span><button class="btn" onClick=${() => up({ husky: null })}>Detach</button></div>`}
-          ${missingHarness && html`<small role="alert">Choose a harness for this husky.</small>`}
+          ${missingHarness && html`<small role="alert">${member ? 'Choose a harness.' : 'Choose a harness for this husky.'}</small>`}
           <strong>Harness and model</strong>
-          <${ModelPicker} harness=${t.harness} model=${t.model} onPick=${pickHarness} />
+          <${ModelPicker} member=${member} harness=${t.harness} model=${t.model} onPick=${pickHarness} />
           ${modes.length > 0 && html`<label>Agent mode
             <select class="inp" value=${selectedMode} onChange=${e => up({ permission_mode: e.target.value || undefined })}>
               <option value="">Flow default (${flowMode || 'bypass'})</option>
@@ -490,12 +516,15 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
             ${Object.entries(spaces).map(([id,label]) => html`<option value=${id}>${label}</option>`)}
           </select></label>
           ${t.view === 'derby' && html`<label>Objective check<input class="inp" value=${t.check || ''} maxlength="2000" placeholder="cargo test" onInput=${e => up({ check: e.target.value || undefined })} /></label>`}
-          <label class="zb-optional"><span>Optional node<small>Failure won’t fail the run.</small></span>
-            <input type="checkbox" checked=${!!t.optional} onChange=${() => up({ optional: !t.optional })} /></label>
+          ${!member && html`<label class="zb-optional"><span>Optional node<small>Failure won’t fail the run.</small></span>
+            <input type="checkbox" checked=${!!t.optional} onChange=${() => up({ optional: !t.optional })} /></label>`}
         </div>`}
       </details>
     </div>
-    ${(writing || canChange) && html`<div class="zb-tools">
+    ${member && writing && html`<div class="zb-tools"><button class="zb-primary"
+      disabled=${busy || missingHarness || nameError || (!dirty && !n.adding && !n.draft)} onClick=${() => apply()}>
+      ${busy ? 'Saving…' : n.adding ? 'Add member' : 'Save changes'}</button></div>`}
+    ${!member && (writing || canChange) && html`<div class="zb-tools">
       ${!writing ? html`<button onClick=${() => changeMode(true)}><${Icon} n="compose" s=${18} /> Edit settings</button>`
         : html`${!n.draft && html`<button class="zb-discard" disabled=${busy} onClick=${() => changeMode(false)}>${dirty ? 'Discard' : 'Cancel'}</button>`}
           <button class="zb-primary" disabled=${busy || missingHarness || (!n.draft && (!canChange || !dirty))}
@@ -516,8 +545,9 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
 
 function Brief({ n, phone = false, keep }) {
   const [edit, setEdit] = useState(null);
-  const t = n.draft ? n.task : { ...n.task, ...(edit || {}) };
-  const up = (patch) => (n.draft ? updateDraft(n.id, patch) : setEdit({ ...(edit || {}), ...patch }));
+  const local = n.draft && !n.member;
+  const t = local ? n.task : { ...n.task, ...(edit || {}) };
+  const up = (patch) => (local ? updateDraft(n.id, patch) : setEdit({ ...(edit || {}), ...patch }));
   const hInfo = S.harnesses.find((x) => x.id === t.harness);
   const modes = hInfo?.permission_modes || [];
   const flowMode = S.flow?.permission_mode || null;
@@ -677,23 +707,6 @@ function NodeContext({ n, messages }) {
     ${!!mail.length && html`<${NodeMessages} n=${n} messages=${mail} collapsible />`}
   </div>`;
 }
-// A native dialog keeps long handoffs out of the fixed part of the phone
-// layout. It owns its scroll, focus trap and Escape / back dismissal.
-function PhoneDrawer({ title, children, close }) {
-  const ref = useRef();
-  useEffect(() => {
-    const el = ref.current;
-    el.showModal();
-    return () => el.close();
-  }, []);
-  return html`<dialog ref=${ref} class="z-drawer" aria-label=${title} onClose=${close}
-    onClick=${(e) => { if (e.target === ref.current) close(); }}>
-    <div class="z-sheet"><header><strong>${title}</strong><button class="ib" aria-label="Close" onClick=${close}><${Icon} n="x" s=${20} /></button></header>
-      <div class="z-detail">${children}</div>
-    </div>
-  </dialog>`;
-}
-
 function PhoneContext({ n, messages }) {
   const [open, show] = useState(null);
   const mail = (messages || []).filter((m) => m.to === n.id || m.from === n.id);
@@ -789,27 +802,7 @@ function useRunArtifactFiles(runId, nodeId, enabled, signature) {
   }, [key, enabled, signature, tick]);
   return { ...state, retry: () => setTick((x) => x + 1) };
 }
-export const ARTIFACT_PREVIEW_LIMIT = 1024 * 1024;
-function ServerArtifactPreview({ file }) {
-  const [tick, setTick] = useState(0);
-  const [state, setState] = useState({ url: file.url, loading: true, error: null, text: '' });
-  useEffect(() => {
-    let stale = false;
-    setState({ url: file.url, loading: true, error: null, text: '' });
-    fetch(file.url, { cache: 'no-store' }).then(async (r) => {
-      const text = await r.text();
-      if (!r.ok) throw new Error(text || `${r.status} ${r.statusText}`);
-      if (!stale) setState({ url: file.url, loading: false, error: null, text });
-    }).catch((e) => {
-      if (!stale) setState({ url: file.url, loading: false, error: e?.message || String(e), text: '' });
-    });
-    return () => { stale = true; };
-  }, [file.url, tick]);
-  if ((file.bytes || 0) > ARTIFACT_PREVIEW_LIMIT) return html`<div class="empty">Large run file (${size(file.bytes)}) — download it to inspect the contents.</div>`;
-  if (state.loading) return html`<${TranscriptSkeleton} label="Loading run file…" />`;
-  if (state.error) return html`<${DetailLoadError} label="run file" error=${state.error} onRetry=${() => setTick((x) => x + 1)} />`;
-  return html`<pre>${state.text}</pre>`;
-}
+export { ARTIFACT_PREVIEW_LIMIT } from './node-transcript.js';
 function artifactKey(f) {
   return `${f.source || 'export'}:${f.path || f.name}`;
 }
@@ -878,7 +871,20 @@ function TaskEditor({ n, close }) {
   <//>`;
 }
 
-export function NodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onOpenDerby = openDerby }) {
+export function MemberDrawer({ task }) {
+  return html`<${PhoneDrawer} title="Add member" close=${() => set({ crewMember: null })}>
+    ${S.crewMemberError && html`<div class="husky-error" role="alert">${S.crewMemberError}</div>`}
+    <div class="crew-editor"><${Brief} n=${{ id: task.id, member: true, adding: true, draft: true, task, depends_on: [] }} /></div>
+  <//>`;
+}
+
+export function NodePanel(props) {
+  return isCrew(props.s)
+    ? html`<${CrewInspector} ...${props} key=${props.s.runId + ':' + props.s.sel[0]} Editor=${Brief} />`
+    : html`<${PipelineNodePanel} ...${props} />`;
+}
+
+function PipelineNodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, onOpenDerby = openDerby }) {
   const id = s.sel[0], n = nodes(s).find((x) => x.id === id);
   const request = phone ? null : s.nodeTabRequest;
   const initialTab = () => resolveNodeTab({ phone, runId: s.runId, node: n, request });
@@ -1631,7 +1637,7 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
   });
   const [history, showHistory] = useState(false);
   const input = useRef();
-  const chats = s.runs.filter((r) => r.chat_title);
+  const chats = s.runs.filter((r) => r.kind === 'chat' || r.chat_title);
   const agents = s.harnesses.filter((h) => h.is_agent && h.supports_model && h.supports_resume);
   const picks = s.fleet.filter((f) => f.model && agents.some((a) => a.id === f.harness));
   const pick = picks.find((f) => f.harness === s.plannerPick?.harness && f.model === s.plannerPick?.model) || picks[0];
@@ -1732,10 +1738,7 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
       ${away && html`<button class="np-jump planner-jump" onClick=${tail.jump}>↓ new planner output</button>`}
     </div>
     <div class="steer planner-compose">
-      <div class="row-in np-compose planner-compose-row">
-        <textarea class="inp ta" ref=${input} rows="1" aria-label="Message to planner"
-          placeholder="Message Planner" value=${v} onInput=${(e) => setText(e.target.value)}
-          onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } }} />
+      <${DialogueComposer} planner input=${input} value=${v} onText=${setText} send=${send} disabled=${!canSend}>
         <div class="z-model">
           ${s.chat ? html`<span class="z-model-label" title=${node?.model}>${node ? node.harness + ' · ' + (node.model || 'default model') : 'Loading…'}</span>`
           : phone ? html`<label class="z-model-pick">
@@ -1746,18 +1749,13 @@ export function PlannerPanel({ s, composer, phoneInfo, onPlaceProposal = applyPr
             </select></label>`
           : html`<${PlannerModelSelect} picks=${picks} pick=${pick} disabled=${sending} onPick=${(f) => set({ plannerPick: f })} />`}
         </div>
-        <button class="btn pri send-round planner-send" title="Send planner message (⌘↵)" aria-label="Send planner message" disabled=${!canSend} onClick=${send}><${Icon} n="arrowUp" s=${18} w=${2.2} /></button>
-      </div>
+      <//>
     </div>
   </div>`;
 }
 
 // ── right / dropdown: Attention inbox ──────────────────────────────────────
-export function Reply({ n, q }) {
-  const [v, setV] = useState('');
-  return html`<div class="row-in"><input class="inp" placeholder="reply…" value=${v} onClick=${(e) => e.stopPropagation()} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && v && answer(n.id, v, q.id)} />
-    <button class="ib" onClick=${(e) => { e.stopPropagation(); v && answer(n.id, v, q.id); }}><${Icon} n="send" /></button></div>`;
-}
+export { Reply };
 function actionTitle(action) {
   if (isBatchAction(action)) return `${batchActionView(action).requester} proposes a subgraph of ${batchActionView(action).count} node${batchActionView(action).count === 1 ? '' : 's'}`;
   if (action.kind === 'spawn') return `${action.requested_by} proposes spawning ${action.task?.id || 'a node'}`;

@@ -172,6 +172,48 @@ impl RuntimeClient {
         serde_json::from_str(&text).with_context(|| format!("parsing JSON from POST {url}"))
     }
 
+    fn post_bytes(&self, path: &str, bytes: &[u8]) -> Result<serde_json::Value> {
+        let base = self.require_endpoint()?;
+        let url = format!("{base}{path}");
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/octet-stream");
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let mut resp = req.send(bytes).with_context(|| format!("POST {url}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .with_context(|| format!("reading response from POST {url}"))?;
+        if !(200..300).contains(&status) {
+            return Err(http_status_error(status, &text));
+        }
+        serde_json::from_str(&text).with_context(|| format!("parsing JSON from POST {url}"))
+    }
+
+    fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let base = self.require_endpoint()?;
+        let url = format!("{base}{path}");
+        let mut req = self.agent.get(&url);
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+        let status = resp.status().as_u16();
+        let bytes = resp
+            .body_mut()
+            .read_to_vec()
+            .with_context(|| format!("reading bytes from GET {url}"))?;
+        if !(200..300).contains(&status) {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(http_status_error(status, &text));
+        }
+        Ok(bytes)
+    }
+
     /// List runs: prefers live server, falls back to scanning `runs_root/*/state.json`.
     pub fn list_runs(&self) -> Result<Vec<RunListItem>> {
         if self.endpoint.is_some() {
@@ -559,6 +601,9 @@ fn http_error_status(err: &anyhow::Error) -> Option<u16> {
 fn format_http_error(status: u16, body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(msg) = val.get("error").and_then(|e| e.as_str()) {
+            if let Some(code) = val.get("code").and_then(|c| c.as_str()) {
+                return format!("HTTP {status} [{code}]: {msg}");
+            }
             return format!("HTTP {status}: {msg}");
         }
     }
@@ -711,6 +756,7 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
     let mut state = RunState {
         run_id: m.run_id.clone(),
         flow_name: m.flow_name.clone(),
+        kind: m.kind,
         flow_path: dir.join("flow.yml"),
         out_dir: Some(dir.to_path_buf()),
         status: RunStatus::Running,
@@ -720,6 +766,7 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
         orchestration: None,
         pending_actions: Vec::new(),
         messages: Vec::new(),
+        crew: None,
         acp_session_costs: BTreeMap::new(),
         created_at: 0,
         updated_at: 0,
@@ -2068,6 +2115,8 @@ pub fn cmd_context(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&st
         None => {
             let mut flow = client.get_flow(&run_id, &state).unwrap_or_else(|| Flow {
                 name: state.flow_name.clone(),
+                mode: crate::config::FlowMode::Pipeline,
+                crew: None,
                 cwd: None,
                 permission_mode: None,
                 default_timeout_secs: None,
@@ -2200,6 +2249,618 @@ pub fn cmd_messages(
         println!("[{}] {} -> {} ({}): {}", m.id, m.from, m.to, status, m.body);
     }
     Ok(())
+}
+
+// --------------------------------------------------------------------------
+// Zori Crew CLI (`zori crew ...`, §4.4)
+// --------------------------------------------------------------------------
+
+fn url_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+pub fn cmd_crew_publish(
+    opts: &RuntimeOpts,
+    file: &Path,
+    name: Option<&str>,
+    kind: Option<&str>,
+    description: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let data =
+        std::fs::read(file).with_context(|| format!("reading artifact file {}", file.display()))?;
+    let artifact_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| file.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .ok_or_else(|| anyhow!("cannot determine artifact name from {}", file.display()))?;
+    let mut qs = format!("name={}", url_encode_query(&artifact_name));
+    if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push_str(&format!("&kind={}", url_encode_query(k)));
+    }
+    if let Some(d) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push_str(&format!("&description={}", url_encode_query(d)));
+    }
+    let client = RuntimeClient::new(opts);
+    let resp = client.post_bytes(&format!("/api/runs/{run_id}/crew/publish?{qs}"), &data)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else if let Some(art) = resp.get("artifact") {
+        let id = art.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+        let fname = art
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&artifact_name);
+        let bytes = art.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        println!("published {id} ({fname}, {bytes} B)");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_crew_say(
+    opts: &RuntimeOpts,
+    to: Vec<String>,
+    kind: &str,
+    artifacts: Vec<String>,
+    text: &str,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let mut artifact_ids = Vec::new();
+    for item in artifacts {
+        let path = Path::new(&item);
+        if path.is_file() {
+            let data = std::fs::read(path)
+                .with_context(|| format!("reading artifact file {}", path.display()))?;
+            let fname = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .ok_or_else(|| anyhow!("invalid artifact file path '{}'", path.display()))?;
+            let qs = format!("name={}&kind=document", url_encode_query(&fname));
+            let resp =
+                client.post_bytes(&format!("/api/runs/{run_id}/crew/publish?{qs}"), &data)?;
+            let aid = resp
+                .get("artifact")
+                .and_then(|a| a.get("id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("server did not return artifact id for '{fname}'"))?;
+            artifact_ids.push(aid.to_string());
+        } else if item.starts_with("art-") {
+            artifact_ids.push(item);
+        } else {
+            bail!("artifact file not found: {item}");
+        }
+    }
+    let body = json!({
+        "to": to,
+        "kind": kind,
+        "body": text,
+        "artifacts": artifact_ids,
+    });
+    let resp: serde_json::Value =
+        client.post_json(&format!("/api/runs/{run_id}/crew/say"), &body)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        let msg_id = resp
+            .get("message")
+            .and_then(|m| m.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        let hops_used = resp
+            .get("chain_hops_used")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let hops_limit = resp
+            .get("chain_hops_limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("sent {kind} {msg_id} (hops: {hops_used}/{hops_limit})");
+    }
+    Ok(())
+}
+
+pub fn cmd_crew_members(opts: &RuntimeOpts, run_id: Option<&str>) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let val = if client.endpoint().is_some() {
+        match client.get_json::<serde_json::Value>(&format!("/api/runs/{run_id}/crew/state")) {
+            Ok(v) => v,
+            Err(e) if client.explicit_endpoint_error(&e) => return Err(e),
+            Err(_) => offline_crew_state(&opts.runs_root(), &run_id)?,
+        }
+    } else {
+        offline_crew_state(&opts.runs_root(), &run_id)?
+    };
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+    println!(
+        "{:<18} {:<10} {:<16} {:<6} ROLE",
+        "MEMBER", "STATUS", "HARNESS", "QUEUE"
+    );
+    if let Some(members) = val.get("members").and_then(|m| m.as_array()) {
+        for m in members {
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+            let st = m.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+            let harness = m.get("harness").and_then(|v| v.as_str()).unwrap_or("-");
+            let model = m
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|s| format!("/{s}"))
+                .unwrap_or_default();
+            let qlen = m.get("queue_len").and_then(|v| v.as_u64()).unwrap_or(0);
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            println!(
+                "@{:<17} {:<10} {:<16} {:<6} {role}",
+                id,
+                st,
+                format!("{harness}{model}"),
+                qlen
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_crew_history(
+    opts: &RuntimeOpts,
+    limit: usize,
+    member: Option<&str>,
+    chain_id: Option<&str>,
+    after_seq: u64,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let mut qs = format!("after_seq={after_seq}&limit={limit}");
+    if let Some(m) = member {
+        qs.push_str(&format!("&member={}", url_encode_query(m)));
+    }
+    if let Some(c) = chain_id {
+        qs.push_str(&format!("&chain_id={}", url_encode_query(c)));
+    }
+    let val = if client.endpoint().is_some() {
+        match client
+            .get_json::<serde_json::Value>(&format!("/api/runs/{run_id}/crew/messages?{qs}"))
+        {
+            Ok(v) => v,
+            Err(e) if client.explicit_endpoint_error(&e) => return Err(e),
+            Err(_) => offline_crew_messages(
+                &opts.runs_root(),
+                &run_id,
+                after_seq,
+                limit,
+                member,
+                chain_id,
+            )?,
+        }
+    } else {
+        offline_crew_messages(
+            &opts.runs_root(),
+            &run_id,
+            after_seq,
+            limit,
+            member,
+            chain_id,
+        )?
+    };
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+    let msgs = val
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        println!("no messages");
+        return Ok(());
+    }
+    for m in msgs {
+        let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+        let author = m.get("author").and_then(|v| v.as_str()).unwrap_or("-");
+        let kind = m.get("kind").and_then(|v| v.as_str()).unwrap_or("-");
+        let body = m.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let to: Vec<&str> = m
+            .get("to")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let to_s = if to.is_empty() {
+            String::new()
+        } else {
+            format!(" -> {}", to.join(","))
+        };
+        let arts: Vec<&str> = m
+            .get("artifacts")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let art_s = if arts.is_empty() {
+            String::new()
+        } else {
+            format!(" [artifacts: {}]", arts.join(", "))
+        };
+        println!("[{id}] {author} ({kind}{to_s}): {body}{art_s}");
+    }
+    Ok(())
+}
+
+pub fn cmd_crew_artifacts(
+    opts: &RuntimeOpts,
+    member: Option<&str>,
+    invocation: Option<&str>,
+    chain_id: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let mut parts = Vec::new();
+    if let Some(m) = member {
+        parts.push(format!("member={}", url_encode_query(m)));
+    }
+    if let Some(i) = invocation {
+        parts.push(format!("invocation={}", url_encode_query(i)));
+    }
+    if let Some(c) = chain_id {
+        parts.push(format!("chain_id={}", url_encode_query(c)));
+    }
+    let path = if parts.is_empty() {
+        format!("/api/runs/{run_id}/crew/artifacts")
+    } else {
+        format!("/api/runs/{run_id}/crew/artifacts?{}", parts.join("&"))
+    };
+    let val = if client.endpoint().is_some() {
+        match client.get_json::<serde_json::Value>(&path) {
+            Ok(v) => v,
+            Err(e) if client.explicit_endpoint_error(&e) => return Err(e),
+            Err(_) => {
+                offline_crew_artifacts(&opts.runs_root(), &run_id, member, invocation, chain_id)?
+            }
+        }
+    } else {
+        offline_crew_artifacts(&opts.runs_root(), &run_id, member, invocation, chain_id)?
+    };
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+    let arts = val
+        .get("artifacts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if arts.is_empty() {
+        println!("no artifacts");
+        return Ok(());
+    }
+    println!(
+        "{:<10} {:<16} {:<10} {:<10} NAME",
+        "ID", "MEMBER", "KIND", "BYTES"
+    );
+    for a in arts {
+        let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+        let mem = a.get("member").and_then(|v| v.as_str()).unwrap_or("-");
+        let kind = a.get("kind").and_then(|v| v.as_str()).unwrap_or("-");
+        let bytes = a.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+        println!("{:<10} @{:<15} {:<10} {:<10} {name}", id, mem, kind, bytes);
+    }
+    Ok(())
+}
+
+pub fn cmd_crew_artifact(
+    opts: &RuntimeOpts,
+    artifact_id: &str,
+    out: Option<&Path>,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    validate_path_segment("artifact id", artifact_id)?;
+    let client = RuntimeClient::new(opts);
+    let bytes = if client.endpoint().is_some() {
+        match client.get_bytes(&format!("/api/runs/{run_id}/crew/artifacts/{artifact_id}")) {
+            Ok(b) => b,
+            Err(e) if client.explicit_endpoint_error(&e) => return Err(e),
+            Err(_) => offline_crew_artifact_bytes(&opts.runs_root(), &run_id, artifact_id)?,
+        }
+    } else {
+        offline_crew_artifact_bytes(&opts.runs_root(), &run_id, artifact_id)?
+    };
+    if let Some(dest) = out {
+        std::fs::write(dest, &bytes)
+            .with_context(|| format!("writing artifact to {}", dest.display()))?;
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "artifact_id": artifact_id,
+                    "out": dest.display().to_string(),
+                    "bytes": bytes.len(),
+                }))?
+            );
+        } else {
+            println!(
+                "saved {artifact_id} ({} B) to {}",
+                bytes.len(),
+                dest.display()
+            );
+        }
+    } else if opts.json {
+        let text = String::from_utf8_lossy(&bytes);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "artifact_id": artifact_id,
+                "bytes": bytes.len(),
+                "content": text,
+            }))?
+        );
+    } else {
+        use std::io::Write as _;
+        std::io::stdout().write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+pub fn cmd_crew_send(
+    opts: &RuntimeOpts,
+    to: Vec<String>,
+    reply_to: Option<&str>,
+    new_session: bool,
+    text: &str,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let body = json!({
+        "to": to,
+        "body": text,
+        "reply_to": reply_to,
+        "new_session": new_session,
+    });
+    let resp: serde_json::Value =
+        client.post_json(&format!("/api/runs/{run_id}/crew/messages"), &body)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        let msg_id = resp
+            .get("message")
+            .and_then(|m| m.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        let chain_id = resp
+            .get("chain")
+            .and_then(|c| c.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        println!("sent {msg_id} (chain: {chain_id})");
+    }
+    Ok(())
+}
+
+pub fn cmd_crew_pause(opts: &RuntimeOpts, paused: bool, run_id: Option<&str>) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let resp: serde_json::Value = client.post_json(
+        &format!("/api/runs/{run_id}/crew/pause"),
+        &json!({ "paused": paused }),
+    )?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else if paused {
+        println!("crew '{run_id}' auto-communication paused");
+    } else {
+        let resumed = resp
+            .get("resumed_invocations")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("crew '{run_id}' auto-communication resumed ({resumed} invocation(s) unpaused)");
+    }
+    Ok(())
+}
+
+pub fn cmd_crew_stop(
+    opts: &RuntimeOpts,
+    invocation: Option<&str>,
+    chain: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let run_id = resolve_agent_run_id(run_id)?;
+    validate_path_segment("run id", &run_id)?;
+    let client = RuntimeClient::new(opts);
+    let resp: serde_json::Value = match (invocation, chain) {
+        (Some(inv), None) => {
+            validate_path_segment("invocation id", inv)?;
+            client.post_json(
+                &format!("/api/runs/{run_id}/crew/invocations/{inv}/stop"),
+                &json!({}),
+            )?
+        }
+        (None, Some(ch)) => {
+            validate_path_segment("chain id", ch)?;
+            client.post_json(
+                &format!("/api/runs/{run_id}/crew/chains/{ch}/stop"),
+                &json!({}),
+            )?
+        }
+        _ => bail!("specify exactly one of --invocation <id> or --chain <id>"),
+    };
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else if let Some(inv) = invocation {
+        println!("stopped invocation {inv}");
+    } else if let Some(ch) = chain {
+        println!("stopped chain {ch}");
+    }
+    Ok(())
+}
+
+fn offline_crew_state(runs_root: &Path, run_id: &str) -> Result<serde_json::Value> {
+    let state = load_run_from_disk(runs_root, run_id)?;
+    let crew = state
+        .crew
+        .as_ref()
+        .ok_or_else(|| anyhow!("run '{run_id}' is not a Crew run"))?;
+    let members: Vec<serde_json::Value> = state
+        .nodes
+        .values()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "role": n.role,
+                "harness": n.harness,
+                "model": n.model,
+                "permission_mode": n.permission_mode,
+                "status": n.status,
+                "resumable": n.resumable.unwrap_or(true),
+                "has_session": n.session.is_some(),
+                "active_invocation": crew.active_invocation_for(&n.id).map(|i| i.id.clone()),
+                "queue_len": crew.queues.get(&n.id).map_or(0, Vec::len),
+                "waiting_replies": crew.waiting_replies_for(&n.id),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "run_id": state.run_id,
+        "version": crew.version,
+        "auto_paused": crew.auto_paused,
+        "config": crew.config,
+        "members": members,
+        "chains": crew.chains,
+        "queues": crew.queues,
+        "ask_waits": crew.ask_waits.values().collect::<Vec<_>>(),
+        "messages_count": crew.messages.len(),
+        "invocations_count": crew.invocations.len(),
+        "artifacts_count": crew.artifacts.len(),
+    }))
+}
+
+fn offline_crew_messages(
+    runs_root: &Path,
+    run_id: &str,
+    after_seq: u64,
+    limit: usize,
+    member: Option<&str>,
+    chain_id: Option<&str>,
+) -> Result<serde_json::Value> {
+    let state = load_run_from_disk(runs_root, run_id)?;
+    let crew = state
+        .crew
+        .as_ref()
+        .ok_or_else(|| anyhow!("run '{run_id}' is not a Crew run"))?;
+    let limit = limit.clamp(1, 500);
+    let filtered: Vec<_> = crew
+        .messages
+        .iter()
+        .filter(|m| m.seq > after_seq)
+        .filter(|m| chain_id.is_none_or(|cid| m.chain_id == cid))
+        .filter(|m| member.is_none_or(|mem| m.author == mem || m.to.iter().any(|t| t == mem)))
+        .collect();
+    let has_more = filtered.len() > limit;
+    let page: Vec<_> = filtered.into_iter().take(limit).cloned().collect();
+    let next_after_seq = page.last().map_or(after_seq, |m| m.seq);
+    Ok(json!({
+        "version": crew.version,
+        "messages": page,
+        "has_more": has_more,
+        "next_after_seq": next_after_seq,
+    }))
+}
+
+fn offline_crew_artifacts(
+    runs_root: &Path,
+    run_id: &str,
+    member: Option<&str>,
+    invocation: Option<&str>,
+    chain_id: Option<&str>,
+) -> Result<serde_json::Value> {
+    let state = load_run_from_disk(runs_root, run_id)?;
+    let crew = state
+        .crew
+        .as_ref()
+        .ok_or_else(|| anyhow!("run '{run_id}' is not a Crew run"))?;
+    let chain_invs: Option<std::collections::HashSet<&str>> = chain_id.map(|cid| {
+        crew.invocations
+            .iter()
+            .filter(|i| i.chain_id == cid)
+            .map(|i| i.id.as_str())
+            .collect()
+    });
+    let mut arts: Vec<_> = crew
+        .artifacts
+        .values()
+        .filter(|a| member.is_none_or(|m| a.member == m))
+        .filter(|a| invocation.is_none_or(|i| a.invocation_id == i))
+        .filter(|a| {
+            chain_invs
+                .as_ref()
+                .is_none_or(|s| s.contains(a.invocation_id.as_str()))
+        })
+        .cloned()
+        .collect();
+    arts.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(json!({ "artifacts": arts }))
+}
+
+fn offline_crew_artifact_bytes(
+    runs_root: &Path,
+    run_id: &str,
+    artifact_id: &str,
+) -> Result<Vec<u8>> {
+    let state = load_run_from_disk(runs_root, run_id)?;
+    let crew = state
+        .crew
+        .as_ref()
+        .ok_or_else(|| anyhow!("run '{run_id}' is not a Crew run"))?;
+    let art = crew
+        .artifacts
+        .get(artifact_id)
+        .ok_or_else(|| anyhow!("no artifact '{artifact_id}' in crew '{run_id}'"))?;
+    let run_dir = runs_root.join(run_id);
+    let canonical_root = std::fs::canonicalize(&run_dir)
+        .with_context(|| format!("resolving run dir {}", run_dir.display()))?;
+    let target = run_dir.join(&art.path);
+    let canonical = std::fs::canonicalize(&target)
+        .with_context(|| format!("resolving artifact {}", target.display()))?;
+    anyhow::ensure!(
+        canonical.starts_with(&canonical_root),
+        "artifact path escapes run directory"
+    );
+    std::fs::read(&canonical).with_context(|| format!("reading artifact {}", canonical.display()))
 }
 
 // --------------------------------------------------------------------------

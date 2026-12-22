@@ -370,13 +370,19 @@ impl TrackedRun {
             .as_ref()
             .filter(|o| o.mode != crate::config::OrchestrationMode::Manual)
             .and_then(|o| o.max_parallel);
-        let parallelism = match (flow.max_parallel, orchestration_parallel) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => Semaphore::MAX_PERMITS,
-        }
-        .clamp(1, Semaphore::MAX_PERMITS);
+        let parallelism = if flow.mode == crate::config::FlowMode::Crew {
+            crate::config::ResolvedCrewConfig::from_flow(&flow)
+                .max_parallel
+                .clamp(1, Semaphore::MAX_PERMITS)
+        } else {
+            match (flow.max_parallel, orchestration_parallel) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => Semaphore::MAX_PERMITS,
+            }
+            .clamp(1, Semaphore::MAX_PERMITS)
+        };
         Ok(TrackedRun {
             admission: Default::default(),
             stops_changed: Default::default(),
@@ -527,19 +533,36 @@ impl TrackedRun {
 
     /// Retire the stop flag before publishing the node's terminal state, so
     /// a subsequent claim always starts with a clean flag.
-    fn disarm(&self, id: &str) {
+    pub(crate) fn disarm(&self, id: &str) {
         self.stop_nodes.lock().expect("stop flags").remove(id);
+    }
+
+    /// Construct a fresh [`StopSet`] for one Crew member invocation, clearing
+    /// any previously consumed per-node stop flag first.
+    pub(crate) fn crew_stop_set(&self, member: &str) -> StopSet {
+        let mut map = self.stop_nodes.lock().expect("stop flags");
+        let node = StopFlag::default();
+        map.insert(member.to_string(), node.clone());
+        StopSet {
+            node,
+            epoch: self.epoch(),
+            stop_epoch: self.stop_epoch.clone(),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+
+    pub(crate) fn shutdown_flag(&self) -> StopFlag {
+        self.shutdown.clone()
+    }
+
+    pub(crate) fn is_unattended(&self) -> bool {
+        self.unattended
     }
 
     /// Manifest reason for an attempt that was stopped before it started:
     /// a supervisor shutdown is accounted separately from the operator's stop.
     fn stopped_before_execution(&self) -> String {
-        let reason = self.stop_reason();
-        if self.shutdown_in_progress() {
-            format!("{reason} before the attempt started")
-        } else {
-            "stopped: stopped by operator before the attempt started".to_string()
-        }
+        core::stopped_before_execution(self.shutdown_in_progress())
     }
 
     /// The task as it should run *now*: the operator's edit if one was
@@ -1172,27 +1195,6 @@ impl TrackedRun {
     /// Drop the previous session and results for a from-scratch attempt.
     ///
     /// The compare mark always goes: its `fix_rounds` is the per-attempt fix
-    /// budget, and carrying an exhausted one into the new attempt would pin
-    /// `prior_fix` at the cap, so the gate would nudge the fresh block not at
-    /// all. (It is `None` on every non-compare node anyway.)
-    ///
-    /// A compare node's `turns` go too: `build_report` and the gate scan them
-    /// from the end, so the prior attempt's block would be served as the fresh
-    /// report. Ordinary nodes keep their transcript — a watchdog auto-retry
-    /// boots through the same path and its earlier notes ("exit 1") must stay.
-    fn reset_node(&self, emitter: &Emitter, id: &str) {
-        let view = self.task(id).and_then(|t| t.view);
-        let transcript_reset = matches!(view.as_deref(), Some("compare") | Some("derby"));
-        let _ = emitter.mutate_node_detail(id, |n| {
-            n.session = None;
-            n.compare = None;
-            n.derby = None;
-            n.clear_details(transcript_reset);
-            n.exit_code = None;
-            n.progress = Default::default();
-        });
-    }
-
     /// Refresh stale nodes whose inputs are ready. A stale dependency selected
     /// by this sweep can finish first while unrelated branches keep running.
     pub async fn rerun_stale(&self, emitter: &Emitter) {
@@ -1335,7 +1337,7 @@ impl TrackedRun {
                             workspace_fallback.as_deref(),
                         ));
                         let metrics = n.metrics_mut();
-                        metrics.verdict = Some(workspace_error_verdict(error).into());
+                        metrics.verdict = Some(core::workspace_error_verdict(error).into());
                     } else if status == TaskStatus::Stopped {
                         // Name the real cause — an operator stop or a supervisor
                         // shutdown — and keep whatever the child already printed.
@@ -1421,28 +1423,7 @@ impl TrackedRun {
         status: TaskStatus,
         reason: &str,
     ) {
-        self.art.manifest.record_attempt(
-            &task.id,
-            &task.harness,
-            task.model.clone(),
-            task.optional,
-            &task.depends_on,
-            status.label(),
-            AttemptRecord {
-                status: status.label().to_string(),
-                error: Some(reason.into()),
-                exit_code: None,
-                started_at: None,
-                ended_at: Some(now_secs()),
-                cwd: None,
-                session: None,
-                out: None,
-                details: artifacts::AttemptDetails {
-                    queued_at: emitter.persistence_snapshot().nodes[&task.id].queued_at,
-                    ..Default::default()
-                },
-            },
-        );
+        core::record_no_execution(&self.art, emitter, task, status, reason);
     }
 
     /// Execute one node, supervised: after every attempt the watchdog
@@ -2404,7 +2385,7 @@ impl TrackedRun {
         Ok(s)
     }
 
-    async fn wait_for_answers(
+    pub(crate) async fn wait_for_answers(
         &self,
         emitter: &Emitter,
         id: &str,
@@ -2541,9 +2522,225 @@ impl TrackedRun {
         Ok(())
     }
 
-    /// Execute ONE attempt in either mode, writing
-    /// status/transcript/output/artifacts and returning the recorded verdict. An `Err` is a
-    /// driver-level failure (bad argv, unresolvable prompt).
+    pub(crate) fn execution_core<'a>(&'a self, emitter: &'a Emitter) -> core::ExecutionCore<'a> {
+        core::ExecutionCore::new(
+            emitter,
+            &self.art,
+            self.flow.cwd.clone(),
+            &self.sessions_dir,
+            &self.permits,
+            &self.answers,
+            self.control.as_ref(),
+            self.default_timeout,
+            #[cfg(test)]
+            self.pre_spawn_probe.clone(),
+        )
+    }
+
+    /// Scopes for the child token. DAG orchestration rules stay in this
+    /// adapter; the core only issues the claims it is given.
+    fn pipeline_token_grant(&self, emitter: &Emitter, task: &Task) -> core::TokenGrant {
+        let Some(ctrl) = &self.control else {
+            return core::TokenGrant::default();
+        };
+        let snap = emitter.persistence_snapshot();
+        let depth = snap.nodes.get(&task.id).map(|n| n.depth).unwrap_or(0);
+        let orch = crate::config::ResolvedOrchestration::from_flow(&self.flow);
+        let mut scopes = ctrl.scopes.clone();
+        if orch.mode != crate::config::OrchestrationMode::Manual
+            && !snap.is_chat
+            && task.view.as_deref() != Some("derby")
+        {
+            if depth < orch.max_depth && !scopes.contains(&crate::control::AgentScope::Spawn) {
+                scopes.push(crate::control::AgentScope::Spawn);
+            }
+            if !scopes.contains(&crate::control::AgentScope::Feedback) {
+                scopes.push(crate::control::AgentScope::Feedback);
+            }
+        }
+        core::TokenGrant {
+            scopes,
+            depth,
+            invocation_id: None,
+        }
+    }
+
+    /// Freeze or reuse the blind derby dossier for a judge attempt. This is
+    /// DAG/Derby evidence assembly and therefore stays outside the core.
+    async fn prepare_derby_dossier(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        mode: &ExecMode,
+        task_dir: &Path,
+        stop: &StopSet,
+    ) -> Result<Option<crate::derby::Dossier>> {
+        if task.view.as_deref() != Some("derby")
+            || !matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Handoff { .. })
+        {
+            return Ok(None);
+        }
+        let dossier_path = task_dir.join("derby-dossier.json");
+        let scan_ids = Self::detail_scan_ids(task);
+        let snap = emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str))?;
+        let cached = if matches!(mode, ExecMode::Handoff { .. }) {
+            std::fs::read_to_string(&dossier_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<crate::derby::Dossier>(&text).ok())
+                // The freeze is evidence-shaped: once a participant is rerun
+                // (new patch or new output) or the judge's own rubric/check
+                // settings change, the old dossier judges a superseded attempt
+                // and must be rebuilt, not reused.
+                .filter(|dossier| {
+                    crate::derby::frozen_dossier_current(dossier, self.art.dirs.root(), &snap, task)
+                })
+        } else {
+            None
+        };
+        let dossier = match cached {
+            Some(dossier) => dossier,
+            None => {
+                let arm_tasks = self.derby_arm_tasks(task);
+                crate::derby::prepare_dossier(
+                    stop,
+                    self.art.dirs.root(),
+                    &snap.run_id,
+                    &task.id,
+                    task,
+                    &self.flow,
+                    &snap,
+                    &arm_tasks,
+                    now_secs(),
+                )
+                .await?
+            }
+        };
+        // The dossier is frozen for the whole attempt: repair resumes in later
+        // t* attempt directories must judge the same evidence rather than
+        // re-running checks or re-reading a moving arm artifact.
+        artifacts::write_atomic(
+            &task_dir.join("derby-dossier.json"),
+            &serde_json::to_vec_pretty(&dossier)?,
+        )?;
+        Ok(Some(dossier))
+    }
+
+    /// Render the DAG-facing prompt or follow-up after the core has prepared
+    /// the workspace. This is the thin adapter's template hook: dependency
+    /// outputs, patch notes, team context, skills and Derby evidence never
+    /// enter the generic process engine.
+    #[allow(clippy::too_many_arguments)]
+    async fn render_pipeline_prompt(
+        &self,
+        emitter: &Emitter,
+        task: &Task,
+        mode: &ExecMode,
+        conn: &Connector,
+        supervision: Option<&Settings>,
+        stop: &StopSet,
+        workspace: core::PromptContext,
+    ) -> Result<String> {
+        let mode_with_notes = pipeline_mode_with_patch_notes(mode, &workspace.skipped_patches);
+        let mode = mode_with_notes.as_ref().unwrap_or(mode);
+        let scripted = conn.id == "echo" || conn.id == "prompt";
+        if !scripted {
+            if let ExecMode::Resume(_, human) = mode {
+                return Ok(human.clone());
+            }
+        }
+        let derby_dossier = self
+            .prepare_derby_dossier(emitter, task, mode, &workspace.task_dir, stop)
+            .await?;
+        let skills = self.team_context_and_skills(
+            emitter,
+            task,
+            workspace.has_checkout,
+            &conn.id,
+            derby_dossier.is_some(),
+        )?;
+        let ctx = workspace.prompt_ctx();
+        match mode {
+            ExecMode::FirstRun {
+                outputs,
+                operator_context,
+            }
+            | ExecMode::Handoff {
+                outputs,
+                operator_context,
+            } => {
+                let preamble = if !scripted && crate::watchdog::preamble_applies(conn) {
+                    supervision.and_then(crate::watchdog::preamble)
+                } else {
+                    None
+                };
+                // Clarifications belong in the reconstructed brief itself; the
+                // ask protocol still closes the prompt when it applies.
+                let extra = match (operator_context.as_deref(), preamble.as_deref()) {
+                    (Some(context), Some(protocol)) => Some(format!(
+                        "{context}
+
+{protocol}"
+                    )),
+                    (Some(context), None) => Some(context.to_string()),
+                    (None, Some(protocol)) => Some(protocol.to_string()),
+                    (None, None) => None,
+                };
+                match &derby_dossier {
+                    Some(dossier) => self.render_derby_prompt(
+                        task,
+                        outputs,
+                        &ctx,
+                        extra.as_deref(),
+                        skills.as_deref(),
+                        dossier,
+                    ),
+                    None => render_prompt(
+                        task,
+                        &self.inputs,
+                        outputs,
+                        &ctx,
+                        extra.as_deref(),
+                        skills.as_deref(),
+                    ),
+                }
+            }
+            ExecMode::Continue {
+                outputs,
+                operator_context,
+                ..
+            } => self.continuation_message(
+                task,
+                outputs,
+                &ctx,
+                operator_context.as_deref(),
+                skills.as_deref(),
+                &workspace.cwd,
+            ),
+            ExecMode::Resume(_, human) => Ok(human.clone()),
+            ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pipeline_prompt_factory<'a>(
+        &'a self,
+        emitter: &'a Emitter,
+        task: &'a Task,
+        mode: &'a ExecMode,
+        conn: &'a Connector,
+        supervision: Option<&'a Settings>,
+        stop: &'a StopSet,
+    ) -> core::PromptFactory<'a> {
+        Box::new(move |workspace| {
+            self.render_pipeline_prompt(emitter, task, mode, conn, supervision, stop, workspace)
+                .boxed()
+        })
+    }
+
+    /// Execute ONE attempt in either mode. This is now only the DAG adapter:
+    /// it collects patch dependencies, chooses the Pipeline lifecycle policy,
+    /// supplies the DAG prompt factory/token scopes, and maps the structured
+    /// core outcome back to the historical tuple used by the supervised driver.
     #[allow(clippy::too_many_arguments)]
     async fn exec_once(
         &self,
@@ -2555,34 +2752,7 @@ impl TrackedRun {
         supervise_failures: bool,
         stop: &StopSet,
     ) -> Result<(Verdict, TaskStatus, Option<paths::Captured>)> {
-        let permit = tokio::select! {
-            biased;
-            _ = stop.fired() => None,
-            permit = self.permits.acquire() => Some(permit.expect("semaphore closed")),
-        };
-        let Some(permit) = permit.filter(|_| !stop.is_fired()) else {
-            let reason = self.stopped_before_execution();
-            self.record_no_execution(emitter, task, TaskStatus::Stopped, &reason);
-            return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
-        };
         let conn = connector_for(&self.flow, task)?;
-        let timeout = timeout_for(task, self.default_timeout);
-        let queued_at = emitter.persistence_snapshot().nodes[&task.id].queued_at;
-
-        // The task's subtree + isolated work dir + attempt dir (r0/r1/… for
-        // fresh attempts, t<secs> per steer/watchdog resume — the old flat
-        // nonce-suffixed names, now one directory per attempt).
-        let task_dir = self.art.dirs.ensure_task(&task.id)?;
-        let journal = self.art.manifest.snapshot();
-        let (attempt_dir, attempt_nonce) =
-            self.art.dirs.claim_attempt(&task.id, nonce, |nonce| {
-                journal
-                    .tasks
-                    .get(&task.id)
-                    .is_some_and(|entry| entry.attempts.contains_key(nonce))
-            })?;
-        let is_retry = nonce.starts_with('r') && nonce != "r0";
-        let nonce = attempt_nonce;
         // Continue iterations start in a fresh workspace (the next review
         // round applies upstream patches cleanly). Handoff continuations are
         // the opposite: they retain the prior node's workspace so a restarted
@@ -2604,1295 +2774,119 @@ impl TrackedRun {
         } else {
             Vec::new()
         };
-        let workspace = self
-            .art
-            .prepare_workspace(
-                self.flow.cwd.clone(),
-                task.clone(),
-                deps,
-                fresh_workspace,
-                attempt_dir.clone(),
-            )
-            .await;
-        let paths::AttemptWorkspace {
-            cwd,
-            flag: flag_cwd,
-            work: work_dir,
-            checkout,
-            fallback,
-            skipped_patches,
-            execution_env,
-        } = match workspace {
-            Ok(workspace) => workspace,
-            Err(error) => {
-                if fresh_workspace {
-                    emitter.mutate_control(|st| {
-                        st.nodes
-                            .get_mut(&task.id)
-                            .expect("claimed node")
-                            .metrics_mut()
-                            .workspace_fallback = None;
-                    });
-                }
-                tokio::fs::write(attempt_dir.join("err.txt"), format!("{error:#}")).await?;
-                self.art.manifest.record_attempt(
-                    &task.id,
-                    &task.harness,
-                    task.model.clone(),
-                    task.optional,
-                    &task.depends_on,
-                    &nonce,
-                    AttemptRecord {
-                        status: "failed".into(),
-                        error: Some(format!("{error:#}")),
-                        exit_code: None,
-                        started_at: None,
-                        ended_at: Some(now_secs()),
-                        cwd: None,
-                        session: None,
-                        out: None,
-                        details: artifacts::AttemptDetails {
-                            queued_at,
-                            verdict: Some(workspace_error_verdict(&error).into()),
-                            process: None,
-                            ..Default::default()
-                        },
-                    },
-                );
-                return Err(error);
-            }
-        };
-        emitter.mutate_control(|st| {
-            let node = st.nodes.get_mut(&task.id).expect("claimed node");
-            node.metrics_mut().workspace_fallback = fallback.clone();
-        });
-        let ctx = PromptCtx {
-            run_dir: Some(self.art.dirs.root().to_path_buf()),
-            task_dir: Some(task_dir.clone()),
-            work_dir: Some(work_dir.clone()),
-            project_dir: self.art.project_dir.clone(),
-        };
-        let mode_with_patch_notes =
-            match mode {
-                ExecMode::FirstRun {
-                    outputs,
-                    operator_context,
-                } if !skipped_patches.is_empty() => {
-                    let mut outputs = outputs.clone();
-                    for id in skipped_patches {
-                        outputs.entry(id).or_default().push_str(
-                            "\n\n[Zori: this optional dependency's patch did not apply.]",
-                        );
-                    }
-                    Some(ExecMode::FirstRun {
-                        outputs,
-                        operator_context: operator_context.clone(),
-                    })
-                }
-                ExecMode::Continue {
-                    source_node,
-                    session,
-                    outputs,
-                    operator_context,
-                } if !skipped_patches.is_empty() => {
-                    let mut outputs = outputs.clone();
-                    for id in skipped_patches {
-                        outputs.entry(id).or_default().push_str(
-                            "\n\n[Zori: this optional dependency's patch did not apply.]",
-                        );
-                    }
-                    Some(ExecMode::Continue {
-                        source_node: source_node.clone(),
-                        session: session.clone(),
-                        outputs,
-                        operator_context: operator_context.clone(),
-                    })
-                }
-                _ => None,
-            };
-        let mode = mode_with_patch_notes.as_ref().unwrap_or(mode);
-        if let Some(reason) = &fallback {
-            emitter.emit(RunEvent::Notice(
-                &task.id,
-                &format!("Git worktree unavailable, using scratch: {reason}"),
-            ));
-        }
-
-        // A derby judge never sees the standard dependency sections. Before
-        // its first spawn zori runs the objective check in every arm worktree
-        // and freezes the blind dossier; repair turns reuse the same session
-        // and therefore the same frozen evidence. A handoff continuation is a
-        // fresh session, so it must be primed with that dossier too: reuse the
-        // frozen copy when the earlier attempt left one, and only build a new
-        // one when the judge never got far enough to create it.
-        let derby_dossier = if task.view.as_deref() == Some("derby")
-            && matches!(mode, ExecMode::FirstRun { .. } | ExecMode::Handoff { .. })
-        {
-            let dossier_path = task_dir.join("derby-dossier.json");
-            let scan_ids = Self::detail_scan_ids(task);
-            let snap = emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str))?;
-            let cached = if matches!(mode, ExecMode::Handoff { .. }) {
-                std::fs::read_to_string(&dossier_path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<crate::derby::Dossier>(&text).ok())
-                    // The freeze is evidence-shaped: once a participant is
-                    // rerun (new patch or new output) or the judge's own
-                    // rubric/check settings change, the old dossier judges a
-                    // superseded attempt and must be rebuilt, not reused.
-                    .filter(|dossier| {
-                        crate::derby::frozen_dossier_current(
-                            dossier,
-                            self.art.dirs.root(),
-                            &snap,
-                            task,
-                        )
-                    })
-            } else {
-                None
-            };
-            match cached {
-                Some(dossier) => Some(dossier),
-                None => {
-                    let arm_tasks = self.derby_arm_tasks(task);
-                    Some(
-                        crate::derby::prepare_dossier(
-                            stop,
-                            self.art.dirs.root(),
-                            &snap.run_id,
-                            &task.id,
-                            task,
-                            &self.flow,
-                            &snap,
-                            &arm_tasks,
-                            now_secs(),
-                        )
-                        .await?,
-                    )
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(dossier) = &derby_dossier {
-            // The dossier is frozen for the whole attempt: repair resumes in
-            // later t* attempt directories must judge the same evidence rather
-            // than re-running checks or re-reading a moving arm artifact.
-            artifacts::write_atomic(
-                &task_dir.join("derby-dossier.json"),
-                &serde_json::to_vec_pretty(dossier)?,
-            )?;
-        }
-
-        // The scripted harnesses — `echo` (test probe) and `prompt` (the
-        // starting block) — run no process; `prompt` shares the path because
-        // its output is likewise just the rendered prompt. The whole steer
-        // path stays exercisable in tests without a model, and the scripted
-        // reply is recorded like any harness's attempt. Neither gets the
-        // ask-protocol preamble: echo's reply is the prompt verbatim (and
-        // tests assert byte-exact outputs), the prompt block is data.
-        if conn.id == "echo" || conn.id == "prompt" {
-            let started_at = now_secs();
-            if fresh_execution {
-                self.reset_node(emitter, &task.id);
-            }
-            emitter.start_execution(&task.id, started_at);
-            // Skills DO ride the echo/prompt path (unlike the preamble): a
-            // `prompt` node is the rendered prompt as data, so an attached
-            // skill is exactly what should materialise there. No-skill tasks
-            // render None, so echo's byte-exact test outputs are unaffected.
-            let skills = self.team_context_and_skills(
-                emitter,
-                task,
-                checkout.is_some(),
-                &conn.id,
-                derby_dossier.is_some(),
-            )?;
-            let reply = match mode {
-                ExecMode::FirstRun {
-                    outputs,
-                    operator_context,
-                }
-                | ExecMode::Handoff {
-                    outputs,
-                    operator_context,
-                } => match &derby_dossier {
-                    Some(dossier) => self.render_derby_prompt(
-                        task,
-                        outputs,
-                        &ctx,
-                        operator_context.as_deref(),
-                        skills.as_deref(),
-                        dossier,
-                    )?,
-                    None => render_prompt(
-                        task,
-                        &self.inputs,
-                        outputs,
-                        &ctx,
-                        operator_context.as_deref(),
-                        skills.as_deref(),
-                    )?,
-                },
-                ExecMode::Continue {
-                    outputs,
-                    operator_context,
-                    ..
-                } => self.continuation_message(
-                    task,
-                    outputs,
-                    &ctx,
-                    operator_context.as_deref(),
-                    skills.as_deref(),
-                    &cwd,
-                )?,
-                ExecMode::Resume(_, human) => human.clone(),
-                ExecMode::CoddySummary { .. } => unreachable!("summary belongs to a Coddy task"),
-            };
-            emitter.end_execution(&task.id, now_secs());
-            drop(permit);
-            if supervision.is_some_and(|s| s.ask && !s.unattended) {
-                publish_questions(emitter, &task.id, &reply, &mut None);
-            }
-            let verdict = attempt_verdict(
-                &Attempt {
-                    reply: &reply,
-                    success: true,
-                    timed_out: false,
-                    exit_code: Some(0),
-                },
-                supervision.filter(|_| supervise_failures),
-                true,
-            );
-            let verdict = question_verdict(
-                emitter,
-                &task.id,
-                verdict,
-                true,
-                supervision.is_some_and(|s| s.unattended),
-            );
-            let error = verdict_failure(&verdict);
-            let status = attempt_status(&verdict, error.is_some(), supervision);
-            let _ = tokio::fs::write(attempt_dir.join("prompt.txt"), &reply).await;
-            let _ = tokio::fs::write(attempt_dir.join("out.txt"), &reply).await;
-            let stderr =
-                paths::workspace_stderr(error.clone().unwrap_or_default(), fallback.as_deref());
-            let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr).await;
-            let captured = paths::capture(checkout, &attempt_dir).await;
-            let unattended_asks = unattended_asks(supervision, &verdict, &reply);
-            let ended_at = now_secs();
-            let session = Some(SessionRef::Echo);
-            self.persist_attempt(
-                task,
-                &nonce,
-                &attempt_dir,
-                AttemptMeta {
-                    harness: conn.id.clone(),
-                    model: task.model.clone(),
-                    argv: vec![],
-                    env_keys: env_keys(&conn, task),
-                    status: status.label().to_string(),
-                    exit_code: None,
-                    started_at: Some(started_at),
-                    ended_at: Some(ended_at),
-                    cwd: Some(cwd.clone()),
-                    prompt_sha256: artifacts::sha256_hex(reply.as_bytes()),
-                    details: artifacts::AttemptDetails {
-                        queued_at,
-                        verdict: Some(verdict_label(&verdict).into()),
-                        process: None,
-                        ..Default::default()
-                    },
-                    runtime: Some(artifacts::AttemptRuntime::current()),
-                },
-                error.clone(),
-                Some(&reply),
-                session.clone(),
-            );
-            let _ = emitter.mutate_node_detail(&task.id, |n| {
-                n.session = session;
-                n.push_turn(Role::Agent, reply.clone());
-                n.replace_output(reply.clone());
-                n.replace_stderr(stderr);
-                let metrics = n.metrics_mut();
-                metrics.retries += u32::from(is_retry);
-                metrics.asks = metrics.asks.saturating_add(unattended_asks);
-                commit_attempt(n, status, &verdict, ended_at);
-            });
-            return Ok((verdict, status, captured?));
-        }
-
-        // Build the argv: first-run via plan()+track_args, resume via resume_plan.
-        // The ask-protocol preamble rides on first-run prompts of real agents
-        // only (echo/prompt are handled above).
-        // Legacy one-shot OpenCode flows may still carry `args: [--auto]` or
-        // `--auto=false`. On the ACP transport those booleans are approval
-        // policy, not argv: an explicit task `permission_mode` wins, then the
-        // task's legacy args, then the flow default.
-        let effective_mode = effective_permission_mode(&self.flow, task);
-        let (mut sp, harness_session, prompt) = match &mode {
-            ExecMode::FirstRun {
-                outputs,
-                operator_context,
-            }
-            | ExecMode::Handoff {
-                outputs,
-                operator_context,
-            } => {
-                let preamble = if crate::watchdog::preamble_applies(&conn) {
-                    supervision.and_then(crate::watchdog::preamble)
-                } else {
-                    None
-                };
-                // Clarifications belong in the reconstructed brief itself;
-                // the ask protocol still closes the prompt when it applies.
-                let extra = match (operator_context.as_deref(), preamble.as_deref()) {
-                    (Some(context), Some(protocol)) => Some(format!("{context}\n\n{protocol}")),
-                    (Some(context), None) => Some(context.to_string()),
-                    (None, Some(protocol)) => Some(protocol.to_string()),
-                    (None, None) => None,
-                };
-                let skills = self.team_context_and_skills(
-                    emitter,
-                    task,
-                    checkout.is_some(),
-                    &conn.id,
-                    derby_dossier.is_some(),
-                )?;
-                let prompt = match &derby_dossier {
-                    Some(dossier) => self.render_derby_prompt(
-                        task,
-                        outputs,
-                        &ctx,
-                        extra.as_deref(),
-                        skills.as_deref(),
-                        dossier,
-                    )?,
-                    None => render_prompt(
-                        task,
-                        &self.inputs,
-                        outputs,
-                        &ctx,
-                        extra.as_deref(),
-                        skills.as_deref(),
-                    )?,
-                };
-                let mut sp = connectors::plan_with_mode(
-                    &conn,
-                    task,
-                    &prompt,
-                    flag_cwd.as_deref(),
-                    effective_mode,
-                )?;
-                // Coddy: mint a fixed session id and isolate it so a sibling
-                // task in the same cwd can never be the "most recent".
-                // Review M5: merged at the `--` terminator, not appended —
-                // a dash-first prompt makes `plan()` close options early, and
-                // a blind extend would bury these very flags among positional
-                // text (JSON-streaming harnesses would never emit their session
-                // key, silently killing tracked capture).
-                let session = if conn.id == "coddy" {
-                    let sid =
-                        new_coddy_session_id(&emitter.persistence_snapshot().run_id, &task.id);
-                    connectors::insert_track_args(
-                        &mut sp.argv,
-                        connectors::track_args(&conn, &sid, &self.sessions_dir),
-                    );
-                    Some(SessionRef::Coddy {
-                        sessions_dir: self.sessions_dir.clone(),
-                        session_id: sid,
-                    })
-                } else if conn.id == "pi" {
-                    // pi embeds the id in its filename alongside a timestamp.
-                    // The run already has its own directory, so a per-attempt
-                    // nonce suffices even for long flow and node names.
-                    let sid = format!("pi_{}", artifacts::next_millis());
-                    connectors::insert_track_args(
-                        &mut sp.argv,
-                        connectors::track_args(&conn, &sid, &self.sessions_dir),
-                    );
-                    Some(SessionRef::Pi {
-                        sessions_dir: self.sessions_dir.clone(),
-                        session_id: sid,
-                    })
-                } else if conn.transcript_chat {
-                    Some(SessionRef::Transcript {
-                        attempt: nonce.clone(),
-                    })
-                } else {
-                    // Request the stream format for the reply and session key.
-                    connectors::insert_track_args(
-                        &mut sp.argv,
-                        connectors::track_args(&conn, "", &self.sessions_dir),
-                    );
-                    None
-                };
-                (sp, session, prompt)
-            }
+        let input = match mode {
+            ExecMode::FirstRun { .. } | ExecMode::Handoff { .. } => core::TurnInput::Fresh {
+                prompt: self.pipeline_prompt_factory(emitter, task, mode, &conn, supervision, stop),
+                reset_policy: core::ResetPolicy::PipelineFull,
+            },
             ExecMode::Continue {
                 source_node,
                 session,
-                outputs,
-                operator_context,
-            } => {
-                let skills = self.team_context_and_skills(
+                ..
+            } => core::TurnInput::Resume {
+                session: session.clone(),
+                message: self.pipeline_prompt_factory(
                     emitter,
                     task,
-                    checkout.is_some(),
-                    &conn.id,
-                    derby_dossier.is_some(),
-                )?;
-                let follow = self.continuation_message(
-                    task,
-                    outputs,
-                    &ctx,
-                    operator_context.as_deref(),
-                    skills.as_deref(),
-                    &cwd,
-                )?;
-                if let SessionRef::Transcript { attempt } = session {
-                    anyhow::ensure!(
-                        conn.transcript_chat,
-                        "transcript chat disabled for {}",
-                        conn.id
-                    );
-                    anyhow::ensure!(
-                        Path::new(attempt).file_name() == Some(attempt.as_ref()),
-                        "invalid attempt id"
-                    );
-                    // Transcript-backed harnesses have no server-side session:
-                    // the previous iteration therefore has to be reconstructed
-                    // from the SOURCE node's attempt directory. Reading
-                    // task.id here would either miss or accidentally reuse the
-                    // new iteration's own empty attempt.
-                    let previous = self.art.dirs.attempt_dir(source_node, attempt);
-                    let prior_prompt = tokio::fs::read_to_string(previous.join("prompt.txt"))
-                        .await
-                        .context("reading the previous iteration conversation prompt")?;
-                    let reply = tokio::fs::read_to_string(previous.join("out.txt"))
-                        .await
-                        .context("reading the previous iteration agent reply")?;
-                    let protocol = if prior_prompt.contains("# Operator communication protocol") {
-                        None
-                    } else {
-                        supervision.and_then(crate::watchdog::preamble)
-                    };
-                    let prompt = format!(
-                        "{prior_prompt}
-{}
-# Previous assistant reply
-{reply}
-
-# Follow-up message
-{follow}
-
-Continue the task from this exchange and the work already in this directory.",
-                        protocol.as_deref().unwrap_or("")
-                    );
-                    let mut continued = conn.clone();
-                    if continued.prompt_file_flag.is_some()
-                        && continued.prompt_via == PromptVia::Arg
-                    {
-                        continued.prompt_via = PromptVia::File;
-                    }
-                    let sp = connectors::plan_with_mode(
-                        &continued,
-                        task,
-                        &prompt,
-                        flag_cwd.as_deref(),
-                        effective_mode,
-                    )?;
-                    (
-                        sp,
-                        Some(SessionRef::Transcript {
-                            attempt: nonce.clone(),
-                        }),
-                        prompt,
-                    )
-                } else {
-                    let sp = connectors::resume_plan_with_options(
-                        &conn,
-                        session,
-                        &follow,
-                        Some(&cwd),
-                        &task.args,
-                        task.model.as_deref(),
-                        effective_mode,
-                    )?;
-                    // Keep the original session handle: subsequent steers and
-                    // watchdog turns belong to the same continued conversation.
-                    (sp, Some(session.clone()), follow)
-                }
-            }
-            ExecMode::Resume(SessionRef::Transcript { attempt }, human) => {
-                anyhow::ensure!(
-                    conn.transcript_chat,
-                    "transcript chat disabled for {}",
-                    conn.id
-                );
-                anyhow::ensure!(
-                    Path::new(attempt).file_name() == Some(attempt.as_ref()),
-                    "invalid attempt id"
-                );
-                let previous = self.art.dirs.attempt_dir(&task.id, attempt);
-                let prior_prompt = tokio::fs::read_to_string(previous.join("prompt.txt"))
-                    .await
-                    .context("reading the previous conversation prompt")?;
-                let reply = tokio::fs::read_to_string(previous.join("out.txt"))
-                    .await
-                    .context("reading the previous agent reply")?;
-                let protocol = if prior_prompt.contains("# Operator communication protocol") {
-                    None
-                } else {
-                    supervision.and_then(crate::watchdog::preamble)
-                };
-                let prompt = format!("{prior_prompt}\n{}\n# Previous assistant reply\n{reply}\n\n# Follow-up message\n{human}\n\nContinue the task from this exchange and the work already in this directory.", protocol.as_deref().unwrap_or(""));
-                let mut continued = conn.clone();
-                if continued.prompt_file_flag.is_some() && continued.prompt_via == PromptVia::Arg {
-                    continued.prompt_via = PromptVia::File;
-                }
-                let sp = connectors::plan_with_mode(
-                    &continued,
-                    task,
-                    &prompt,
-                    flag_cwd.as_deref(),
-                    effective_mode,
-                )?;
-                (
-                    sp,
-                    Some(SessionRef::Transcript {
-                        attempt: nonce.clone(),
-                    }),
-                    prompt,
-                )
-            }
-            ExecMode::Resume(session, human) => {
-                let sp = connectors::resume_plan_with_options(
+                    mode,
                     &conn,
-                    session,
-                    human,
-                    Some(&cwd),
-                    &task.args,
-                    task.model.as_deref(),
-                    effective_mode,
-                )?;
-                // Reuse the stored session handle (context must persist).
-                (sp, Some(session.clone()), human.clone())
-            }
+                    supervision,
+                    stop,
+                ),
+                transcript_source_node: Some(source_node.clone()),
+                allow_transcript_replay: true,
+                reset_policy: core::ResetPolicy::PipelineFull,
+                fresh_execution: true,
+            },
+            ExecMode::Resume(session, _) => core::TurnInput::Resume {
+                session: session.clone(),
+                message: self.pipeline_prompt_factory(
+                    emitter,
+                    task,
+                    mode,
+                    &conn,
+                    supervision,
+                    stop,
+                ),
+                transcript_source_node: None,
+                allow_transcript_replay: true,
+                reset_policy: core::ResetPolicy::PipelineFull,
+                fresh_execution: false,
+            },
             ExecMode::CoddySummary {
                 sessions_dir,
                 session_id,
-            } => {
-                let prompt = crate::watchdog::CODDY_SUMMARY;
-                let mut sp = connectors::plan_with_mode(
-                    &conn,
-                    task,
-                    prompt,
-                    flag_cwd.as_deref(),
-                    effective_mode,
-                )?;
-                connectors::insert_track_args(
-                    &mut sp.argv,
-                    connectors::track_args(&conn, session_id, sessions_dir),
-                );
-                let session = SessionRef::Coddy {
-                    sessions_dir: sessions_dir.clone(),
-                    session_id: session_id.clone(),
-                };
-                (sp, Some(session), prompt.to_owned())
-            }
+            } => core::TurnInput::CoddySummary {
+                sessions_dir: sessions_dir.clone(),
+                session_id: session_id.clone(),
+            },
         };
-
-        // The attempt's prompt: the rendered prompt on a first run, the human
-        // message on a steer. Kept forever (provenance); File-mode harnesses
-        // get its path substituted into argv, replacing the deleted temp file.
-        tokio::fs::write(attempt_dir.join("prompt.txt"), &prompt)
-            .await
-            .with_context(|| "writing prompt file")?;
-        if sp.file_prompt.is_some() {
-            // The runs root is often relative (`zori-runs`) and the child
-            // resolves argv paths against ITS cwd (the task work dir), so the
-            // prompt-file path must be absolute — a relative one exits the CLI
-            // before it ever reads the prompt.
-            let prompt_path = artifacts::absolute(&attempt_dir.join("prompt.txt"));
-            for tok in sp.argv.iter_mut() {
-                if tok == "__ZORI_PROMPT_FILE__" {
-                    *tok = prompt_path.display().to_string();
-                }
-            }
-        }
-
-        if stop.is_fired() {
-            let reason = self.stopped_before_execution();
-            let _ = tokio::fs::write(attempt_dir.join("err.txt"), &reason).await;
-            self.persist_attempt(
+        let outcome = self
+            .execution_core(emitter)
+            .execute_turn(core::TurnRequest {
                 task,
-                &nonce,
-                &attempt_dir,
-                AttemptMeta {
-                    harness: conn.id.clone(),
-                    model: task.model.clone(),
-                    argv: sp.argv,
-                    env_keys: env_keys(&conn, task),
-                    status: "stopped".into(),
-                    exit_code: None,
-                    started_at: None,
-                    ended_at: Some(now_secs()),
-                    cwd: Some(cwd),
-                    prompt_sha256: artifacts::sha256_hex(prompt.as_bytes()),
-                    details: artifacts::AttemptDetails {
-                        queued_at,
-                        verdict: Some("stopped".into()),
-                        process: None,
-                        ..Default::default()
-                    },
-                    runtime: Some(artifacts::AttemptRuntime::current()),
+                conn: &conn,
+                input,
+                nonce_hint: nonce,
+                workspace: core::WorkspaceStrategy::Pipeline {
+                    deps,
+                    fresh_workspace,
                 },
-                Some(reason),
-                None,
-                None,
-            );
-            return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
-        }
-        if fresh_execution {
-            self.reset_node(emitter, &task.id);
-        }
-
-        // Record the session handle before spawning, so even a crash keeps the
-        // id (the transcript still shows captured stdout; the id survives).
-        if let Some(sess) = &harness_session {
-            emitter.mutate_control(|st| {
-                if let Some(n) = st.nodes.get_mut(&task.id) {
-                    n.session = Some(sess.clone());
-                }
-            });
-        }
-
-        // ZORI_* context first, connector/task env can override, then runtime
-        // identity/control vars (which belong to zori and cannot be spoofed by
-        // task env).
-        let run_id = emitter.persistence_snapshot().run_id.clone();
-        let mut env = artifacts::task_env(
-            self.art.dirs.root(),
-            &task_dir,
-            &work_dir,
-            self.art.project_dir.as_deref(),
-        );
-        crate::runner::env::extend_env_pairs(&mut env, execution_env.pairs());
-        crate::runner::env::extend_env_pairs(&mut env, env_pairs(&conn, task));
-        env.retain(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                crate::control::ENV_RUN_ID
-                    | crate::control::ENV_NODE_ID
-                    | crate::control::ENV_ENDPOINT
-                    | crate::control::ENV_TOKEN
-            )
-        });
-        env.push((crate::control::ENV_RUN_ID.into(), run_id.clone()));
-        env.push((crate::control::ENV_NODE_ID.into(), task.id.clone()));
-        let agent_token = if let Some(ctrl) = &self.control {
-            let snap = emitter.persistence_snapshot();
-            let depth = snap.nodes.get(&task.id).map(|n| n.depth).unwrap_or(0);
-            let orch = crate::config::ResolvedOrchestration::from_flow(&self.flow);
-            let mut scopes = ctrl.scopes.clone();
-            if orch.mode != crate::config::OrchestrationMode::Manual
-                && !snap.is_chat
-                && task.view.as_deref() != Some("derby")
-            {
-                if depth < orch.max_depth && !scopes.contains(&crate::control::AgentScope::Spawn) {
-                    scopes.push(crate::control::AgentScope::Spawn);
-                }
-                if !scopes.contains(&crate::control::AgentScope::Feedback) {
-                    scopes.push(crate::control::AgentScope::Feedback);
-                }
-            }
-            let issued = ctrl.tokens.issue(crate::control::AgentClaims {
-                run_id,
-                node_id: task.id.clone(),
-                scopes,
-                depth,
-            })?;
-            env.push((crate::control::ENV_ENDPOINT.into(), ctrl.endpoint.clone()));
-            env.push((crate::control::ENV_TOKEN.into(), issued.token().to_string()));
-            Some(issued)
-        } else {
-            None
-        };
-
-        let summarizing = matches!(mode, ExecMode::CoddySummary { .. });
-        // Print-mode activity feeds the card independently of deadline policy.
-        let coddy_live = matches!(harness_session.as_ref(), Some(SessionRef::Coddy { .. }));
-        let extend = supervision.is_some_and(|s| s.extend_on_progress && conn.is_agent);
-        let activity = Activity::new(harness_session.as_ref()).extend(extend);
-        #[cfg(test)]
-        if let Some(probe) = &self.pre_spawn_probe {
-            probe(&task.id);
-        }
-        let ask_enabled = supervision.is_some_and(|s| {
-            !summarizing && s.ask && !s.unattended && crate::watchdog::preamble_applies(&conn)
-        });
-        let ask_timeout_secs = supervision.map_or(0, |s| s.ask_timeout_secs);
-        let (out_res, acp_result) = if conn.acp {
-            let resume_sid = match &harness_session {
-                Some(SessionRef::Acp { harness, id }) if harness == &conn.id => Some(id.as_str()),
-                _ => None,
-            };
-            let cost_baseline = match &harness_session {
-                Some(SessionRef::Acp { harness, id }) if harness == &conn.id => emitter
-                    .persistence_snapshot()
-                    .acp_session_costs
-                    .get(&conn.id)
-                    .and_then(|by_session| by_session.get(id))
-                    .copied(),
-                _ => None,
-            };
-            let acp_spec =
-                acp_exec::AcpHarnessSpec::new(&conn.id, conn.model_flag.is_none(), cost_baseline);
-            match acp_exec::spawn_acp(
-                &sp.program,
-                &sp.argv,
-                &prompt,
-                &cwd,
-                &env,
-                acp_spec,
-                timeout,
-                &task.id,
-                emitter,
-                extend.then_some(activity),
-                resume_sid,
-                task.model.as_deref(),
-                effective_mode,
-                ask_enabled,
-                ask_timeout_secs,
-                &self.answers,
+                token_grant: self.pipeline_token_grant(emitter, task),
+                extra_env: env_pairs(&conn, task),
+                permission_mode: effective_permission_mode(&self.flow, task),
+                supervision,
+                supervise_failures,
                 stop,
-            )
-            .await
-            {
-                Ok(acp_out) => (
-                    Ok(acp_out.tracked),
-                    Some((
-                        acp_out.reply,
-                        acp_out.session_id,
-                        acp_out.usage,
-                        acp_out.stream_error,
-                        acp_out.streamed_turn,
-                        acp_out.unattended_asks,
-                    )),
-                ),
-                Err(e) => (Err(e), None),
-            }
-        } else {
-            let out = spawn_captured(
-                &sp.program,
-                &sp.argv,
-                conn.prompt_via,
-                sp.stdin_prompt.as_deref(),
-                Some(&cwd),
-                &env,
-                timeout,
-                &task.id,
-                emitter,
-                (coddy_live || extend).then_some(activity),
-                ask_enabled.then(|| conn.id.clone()),
-                stop,
-            )
-            .await;
-            (out, None)
-        };
+                invocation_id: None,
+                write_output_md: false,
+            })
+            .await?;
+        Ok((outcome.verdict, outcome.status, outcome.captured))
+    }
+}
 
-        drop(agent_token);
-        drop(permit);
-
-        let env_keys = env_keys(&conn, task);
-        let mut out = match out_res {
-            Ok(out) => out,
-            Err(e) => {
-                let reason = format!("{e:#}");
-                let _ = tokio::fs::write(attempt_dir.join("err.txt"), &reason).await;
-                self.persist_attempt(
-                    task,
-                    &nonce,
-                    &attempt_dir,
-                    AttemptMeta {
-                        harness: conn.id.clone(),
-                        model: task.model.clone(),
-                        argv: sp.argv,
-                        env_keys,
-                        status: "failed".into(),
-                        exit_code: None,
-                        started_at: emitter.persistence_snapshot().nodes[&task.id].started_at,
-                        ended_at: Some(now_secs()),
-                        cwd: Some(cwd),
-                        prompt_sha256: artifacts::sha256_hex(prompt.as_bytes()),
-                        details: artifacts::AttemptDetails {
-                            queued_at,
-                            verdict: Some("driver-error".into()),
-                            process: None,
-                            ..Default::default()
-                        },
-                        runtime: Some(artifacts::AttemptRuntime::current()),
-                    },
-                    Some(reason),
-                    None,
-                    None,
-                );
-                return Err(e);
+fn pipeline_mode_with_patch_notes(mode: &ExecMode, skipped_patches: &[String]) -> Option<ExecMode> {
+    if skipped_patches.is_empty() {
+        return None;
+    }
+    match mode {
+        ExecMode::FirstRun {
+            outputs,
+            operator_context,
+        } => {
+            let mut outputs = outputs.clone();
+            for id in skipped_patches {
+                outputs
+                    .entry(id.clone())
+                    .or_default()
+                    .push_str("\n\n[Zori: this optional dependency's patch did not apply.]");
             }
-        };
-        // The spawn gate refused this attempt after admission: no child ever
-        // started, so there is no execution span to close and no output to
-        // judge. Account it like any other stop that landed before execution.
-        if out.started_at.is_none() {
-            let reason = self.stopped_before_execution();
-            self.record_no_execution(emitter, task, TaskStatus::Stopped, &reason);
-            return Ok((Verdict::Stopped, TaskStatus::Stopped, None));
+            Some(ExecMode::FirstRun {
+                outputs,
+                operator_context: operator_context.clone(),
+            })
         }
-
-        // Turn the raw capture into (a) what flows downstream and (b) the
-        // transcript line. Only assistant text from JSONL goes downstream.
-        let mut accepted_warning = None;
-        let mut usage = connectors::CliUsage::default();
-        let mut streamed_turn = false;
-        let mut acp_unattended_asks: u32 = 0;
-        let (agent_reply, final_reply, resolved_session, stream_error) =
-            if let Some((reply, acp_sid, acp_usage, acp_err, did_stream, perm_asks)) = acp_result {
-                usage = acp_usage;
-                streamed_turn = did_stream;
-                acp_unattended_asks = perm_asks;
-                let sess = acp_sid.map(|id| SessionRef::Acp {
-                    harness: conn.id.clone(),
-                    id,
-                });
-                (reply, None, sess.or(harness_session), acp_err)
-            } else {
-                match conn.id.as_str() {
-                    "codex" => {
-                        let mut ev = connectors::parse_codex_jsonl(&out.stdout);
-                        usage = std::mem::take(&mut ev.usage);
-                        let error = ev.error.or_else(|| {
-                            (!ev.turn_completed && !ev.agent_messages.is_empty())
-                                .then(|| "Codex stream ended before turn.completed".to_owned())
-                        });
-                        let sess = ev
-                            .thread_id
-                            .map(|thread_id| SessionRef::Codex { thread_id });
-                        (
-                            ev.agent_messages.join("\n\n"),
-                            ev.agent_messages.pop(),
-                            sess.or(harness_session),
-                            error,
-                        )
-                    }
-                    "opencode" => {
-                        let mut ev = connectors::parse_opencode_jsonl(&out.stdout);
-                        usage = std::mem::take(&mut ev.usage);
-                        let final_reply = ev.agent_texts[ev.final_step_start..].join("\n\n");
-                        let facts = Attempt {
-                            reply: &final_reply,
-                            success: out.success,
-                            timed_out: out.timed_out,
-                            exit_code: out.exit_code,
-                        };
-                        let accept = supervision
-                            .is_some_and(|s| s.ask || s.retry > 0 || s.nudges > 0)
-                            && crate::watchdog::accept_opencode_report(&facts, &ev);
-                        let sess = ev.session_id.map(|session_id| SessionRef::Acp {
-                            harness: "opencode".into(),
-                            id: session_id,
-                        });
-                        if accept {
-                            accepted_warning = ev.late_input_error;
-                            (
-                                final_reply.clone(),
-                                Some(final_reply),
-                                sess.or(harness_session),
-                                None,
-                            )
-                        } else {
-                            let error = ev.error.or(ev.late_input_error).or_else(|| {
-                                ev.step_open
-                                    .then(|| "OpenCode stream ended before step_finish".to_owned())
-                            });
-                            (
-                                ev.agent_texts.join("\n\n"),
-                                Some(final_reply),
-                                sess.or(harness_session),
-                                error,
-                            )
-                        }
-                    }
-                    "claude" => {
-                        let mut ev = connectors::parse_claude_jsonl(&out.stdout);
-                        usage = std::mem::take(&mut ev.usage);
-                        let error = ev.error.or_else(|| {
-                            ((out.success || !ev.agent_texts.is_empty()) && ev.result.is_none())
-                                .then(|| "Claude Code stream ended before result".to_owned())
-                        });
-                        let session = ev
-                            .session_id
-                            .map(|session_id| SessionRef::Claude { session_id });
-                        let reply = ev
-                            .result
-                            .filter(|text| !text.trim().is_empty())
-                            .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
-                        (reply, None, session.or(harness_session), error)
-                    }
-                    "pi" => {
-                        let mut ev = connectors::parse_pi_jsonl(&out.stdout);
-                        usage = std::mem::take(&mut ev.usage);
-                        let error = ev.error.or_else(|| {
-                            if !out.success {
-                                return None; // Preserve pi startup errors and the exit status.
-                            }
-                            if !ev.completed {
-                                return Some("pi stream ended before agent_settled".to_owned());
-                            }
-                            let expected = match &harness_session {
-                                Some(SessionRef::Pi { session_id, .. }) => {
-                                    Some(session_id.as_str())
-                                }
-                                _ => None,
-                            };
-                            if ev.session_id.is_none() || ev.session_id.as_deref() != expected {
-                                return Some(
-                                    "pi stream did not confirm the requested session id".to_owned(),
-                                );
-                            }
-                            ev.final_text
-                                .is_none()
-                                .then(|| "pi stream has no final assistant message".to_owned())
-                        });
-                        let reply = if error.is_some() || !out.success {
-                            ev.agent_texts.join("\n\n")
-                        } else {
-                            ev.final_text.clone().unwrap_or_default()
-                        };
-                        (reply, ev.final_text, harness_session, error)
-                    }
-                    "qwen" => {
-                        let mut ev = connectors::parse_qwen_jsonl(&out.stdout);
-                        usage = std::mem::take(&mut ev.usage);
-                        let error = ev.error.or_else(|| {
-                            (!ev.result_received && out.success)
-                                .then(|| "Qwen Code stream ended before its result".to_owned())
-                        });
-                        let sess = ev
-                            .session_id
-                            .map(|session_id| SessionRef::Qwen { session_id });
-                        if ev.agent_texts.is_empty() {
-                            ev.agent_texts.extend(ev.result_text);
-                        }
-                        let final_reply = ev.agent_texts[ev.final_message_start..].join("\n\n");
-                        (
-                            ev.agent_texts.join("\n\n"),
-                            Some(final_reply),
-                            sess.or(harness_session),
-                            error,
-                        )
-                    }
-                    "agy" => {
-                        let mut ev = connectors::parse_agy_jsonl(&out.stdout);
-                        usage = std::mem::take(&mut ev.usage);
-                        let error = ev.error.or_else(|| {
-                            ((out.success || !ev.agent_texts.is_empty()) && !ev.result_received)
-                                .then(|| "Antigravity stream ended before result".to_owned())
-                        });
-                        let sess = ev
-                            .session_id
-                            .map(|conversation_id| SessionRef::Agy { conversation_id });
-                        let reply = ev
-                            .result
-                            .filter(|text| !text.trim().is_empty())
-                            .unwrap_or_else(|| ev.agent_texts.join("\n\n"));
-                        (reply, None, sess.or(harness_session), error)
-                    }
-                    _ => (out.stdout.clone(), None, harness_session, None),
-                }
-            };
-        let facts = Attempt {
-            reply: final_reply.as_deref().unwrap_or(&agent_reply),
-            success: (out.success || accepted_warning.is_some()) && !out.timed_out,
-            timed_out: out.timed_out,
-            exit_code: out.exit_code,
-        };
-        // Arbitrary command harnesses can legitimately produce files and no stdout.
-        let supervision = supervision.filter(|_| crate::watchdog::preamble_applies(&conn));
-        let harness_verdict = match conn.id.as_str() {
-            "coddy" => crate::watchdog::coddy_verdict(&facts, &out.stderr, summarizing),
-            _ if !out.timed_out => stream_error.clone().map(Verdict::Retry),
-            _ => None,
-        };
-        let verdict = harness_verdict.unwrap_or_else(|| {
-            attempt_verdict(
-                &facts,
-                supervision.filter(|_| supervise_failures),
-                resumable(&resolved_session),
-            )
-        });
-        let verdict = question_verdict(
-            emitter,
-            &task.id,
-            verdict,
-            resumable(&resolved_session),
-            supervision.is_some_and(|s| s.unattended),
-        );
-        // The operator's stop overrides whatever the truncated stream looked
-        // like — a stopped attempt is never a failure and never retried.
-        let verdict = if out.stopped {
-            Verdict::Stopped
-        } else {
-            verdict
-        };
-        // Review (minor): when the JSONL stream also broke at the moment the
-        // timeout fired, only the timeout reached the operator — the truncated
-        // stream was visible nowhere but in stdout.log. Keep the timeout as the
-        // head (its exact prefix is a stable contract: watchdog retries grep
-        // it) and append the stream reason, so the attempt names both causes.
-        let fail_reason = if out.stopped {
-            Some(
-                if out.shutdown {
-                    "interrupted by zori shutdown"
-                } else {
-                    "stopped by operator"
-                }
-                .to_string(),
-            )
-        } else if out.timed_out {
-            let mut reason = format!(
-                "TIMED OUT after {}s (killed with its process group)",
-                out.timeout.as_secs()
-            );
-            if let Some(se) = &stream_error {
-                reason.push_str(&format!("; stream also failed: {se}"));
-            }
-            Some(reason)
-        } else if !facts.success && stream_error.is_none() {
-            Some(
-                out.exit_code
-                    .map(|c| format!("exited with code {c}"))
-                    .unwrap_or_else(|| "killed by signal (no exit code)".into()),
-            )
-        } else {
-            verdict_failure(&verdict)
-        };
-        // The verdict is known: release the leader's pid, and end any helper
-        // that a failed or stopped attempt would otherwise leave running.
-        out.finish_group(stop.is_fired() || fail_reason.is_some())
-            .context("reaping the exited harness")?;
-        let status = attempt_status(&verdict, fail_reason.is_some(), supervision);
-        let stderr_final = if out.timed_out {
-            let mut head = format!("TIMED OUT after {}s", out.timeout.as_secs());
-            if let Some(se) = &stream_error {
-                head.push_str(&format!(" (stream also failed: {se})"));
-            }
-            format!("{head}\n{}", out.stderr)
-        } else if let Some(reason) = &fail_reason {
-            format!("{reason}\n{}", out.stderr)
-        } else if let Some(warning) = &accepted_warning {
-            format!("{warning}\n{}", out.stderr)
-        } else {
-            out.stderr.clone()
-        };
-
-        let stderr_final = paths::workspace_stderr(stderr_final, fallback.as_deref());
-        let unattended_asks =
-            unattended_asks(supervision, &verdict, facts.reply).saturating_add(acp_unattended_asks);
-        // Persist the full captured text, including on timeout:
-        // one directory per attempt under the task's subtree, plus the
-        // manifest record with the session handle a fork would need to resume.
-        // Artifacts go down BEFORE the terminal status flips: a node reporting
-        // Done/Failed while its meta.json is still missing lets a consumer that
-        // wakes on the status read a half-written attempt dir (caught as a
-        // rare flake on the macos-15-intel release runner, where the rerun
-        // test's meta read raced the atomic rename).
-        let _ = tokio::fs::write(attempt_dir.join("out.txt"), &agent_reply).await;
-        let _ = tokio::fs::write(attempt_dir.join("err.txt"), &stderr_final).await;
-        if (fail_reason.is_some() || accepted_warning.is_some())
-            && matches!(
-                conn.id.as_str(),
-                "codex" | "opencode" | "claude" | "pi" | "qwen" | "agy"
-            )
-        {
-            let _ = tokio::fs::write(attempt_dir.join("stdout.log"), &out.stdout).await;
-        }
-        let captured = paths::capture(checkout, &attempt_dir).await;
-        let session = resolved_session.clone().or_else(|| {
-            emitter
-                .persistence_snapshot()
-                .nodes
-                .get(&task.id)
-                .and_then(|n| n.session.clone())
-        });
-        let ended_at = now_secs();
-        self.persist_attempt(
-            task,
-            &nonce,
-            &attempt_dir,
-            AttemptMeta {
-                harness: conn.id.clone(),
-                model: task.model.clone(),
-                argv: sp.argv,
-                env_keys,
-                status: status.label().to_string(),
-                exit_code: out.exit_code,
-                started_at: out.started_at,
-                ended_at: Some(ended_at),
-                cwd: Some(cwd),
-                prompt_sha256: artifacts::sha256_hex(prompt.as_bytes()),
-                details: artifacts::AttemptDetails {
-                    queued_at,
-                    verdict: Some(verdict_label(&verdict).into()),
-                    process: out.process,
-                    ..Default::default()
-                },
-                runtime: Some(artifacts::AttemptRuntime::current()),
-            },
-            fail_reason,
-            Some(&agent_reply),
+        ExecMode::Continue {
+            source_node,
             session,
-        );
-        let _ = emitter.mutate_node_detail(&task.id, |n| {
-            if resolved_session.is_some() {
-                n.session = resolved_session.clone();
+            outputs,
+            operator_context,
+        } => {
+            let mut outputs = outputs.clone();
+            for id in skipped_patches {
+                outputs
+                    .entry(id.clone())
+                    .or_default()
+                    .push_str("\n\n[Zori: this optional dependency's patch did not apply.]");
             }
-            if streamed_turn {
-                n.replace_last_agent_turn(agent_reply.clone());
-            } else {
-                n.push_turn(Role::Agent, agent_reply.clone());
-            }
-            if let Some(warning) = &accepted_warning {
-                n.push_turn(
-                    Role::System,
-                    format!("[watchdog] Final answer accepted. OpenCode reported after the step finished: {warning}"),
-                );
-            }
-            n.replace_output(agent_reply.clone());
-            n.replace_stderr(stderr_final.clone());
-            n.exit_code = out.exit_code;
-            let metrics = n.metrics_mut();
-            metrics.retries += u32::from(is_retry);
-            metrics.asks = metrics.asks.saturating_add(unattended_asks);
-            metrics.timeouts += u32::from(out.timed_out);
-            metrics.record_usage(
-                if conn.acp {
-                    "acp"
-                } else if conn.id == "codex" {
-                    "codex"
-                } else {
-                    "best-effort"
-                },
-                usage.tokens,
-                usage.cost_usd,
-            );
-            commit_attempt(n, status, &verdict, ended_at);
-            n.progress.bytes = out.stdout.len();
-            n.progress.activity_events = None;
-        });
-        Ok((verdict, status, captured?))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn persist_attempt(
-        &self,
-        task: &Task,
-        nonce: &str,
-        attempt_dir: &Path,
-        meta: AttemptMeta,
-        error: Option<String>,
-        reply: Option<&str>,
-        session: Option<SessionRef>,
-    ) {
-        if let Err(e) = artifacts::write_meta(attempt_dir, &meta) {
-            eprintln!(
-                "warning: writing attempt metadata at {}: {e:#}",
-                attempt_dir.display()
-            );
+            Some(ExecMode::Continue {
+                source_node: source_node.clone(),
+                session: session.clone(),
+                outputs,
+                operator_context: operator_context.clone(),
+            })
         }
-        self.art.manifest.record_attempt(
-            &task.id,
-            &meta.harness,
-            task.model.clone(),
-            task.optional,
-            &task.depends_on,
-            nonce,
-            AttemptRecord {
-                status: meta.status,
-                error,
-                exit_code: meta.exit_code,
-                started_at: meta.started_at,
-                ended_at: meta.ended_at,
-                cwd: meta.cwd,
-                session,
-                out: reply.map(|text| OutFile {
-                    path: self.art.dirs.relative(&attempt_dir.join("out.txt")),
-                    sha256: artifacts::sha256_hex(text.as_bytes()),
-                    bytes: text.len(),
-                }),
-                details: meta.details,
-            },
-        );
-    }
-}
-
-fn workspace_error_verdict(error: &anyhow::Error) -> &'static str {
-    if error.is::<paths::PatchConflict>() {
-        "patch-conflict"
-    } else {
-        "driver-error"
-    }
-}
-
-fn unattended_asks(supervision: Option<&Settings>, verdict: &Verdict, reply: &str) -> u32 {
-    if !supervision.is_some_and(|settings| settings.ask && settings.unattended) {
-        return 0;
-    }
-    let mut fence = None;
-    let count = reply
-        .lines()
-        .filter_map(|line| crate::watchdog::protocol_line(line, &mut fence))
-        .filter_map(crate::watchdog::question_line)
-        .count();
-    u32::try_from(count)
-        .unwrap_or(u32::MAX)
-        .max(u32::from(matches!(verdict, Verdict::Ask(_))))
-}
-
-fn attempt_status(verdict: &Verdict, failed: bool, settings: Option<&Settings>) -> TaskStatus {
-    match verdict {
-        Verdict::Stopped => TaskStatus::Stopped,
-        Verdict::Ask(_) if settings.is_some_and(|s| !s.unattended) => TaskStatus::Waiting,
-        _ if failed => TaskStatus::Failed,
-        _ => TaskStatus::Done,
-    }
-}
-
-fn commit_attempt(
-    node: &mut crate::state::TaskNode,
-    status: TaskStatus,
-    verdict: &Verdict,
-    ended_at: u64,
-) {
-    node.metrics_mut().verdict = Some(verdict_label(verdict).into());
-    let attempt = node.attempts.last_mut().expect("started attempt");
-    attempt.ended_at = Some(ended_at);
-    attempt.status = Some(status.label().to_string());
-    attempt.verdict = Some(verdict_label(verdict).into());
-    if status == TaskStatus::Waiting {
-        node.ask = node
-            .questions
-            .iter()
-            .find(|q| !q.closed && q.answer.is_none())
-            .map(|q| format!("ASK: {}", q.text));
-        if node.ask.is_some() {
-            node.status = TaskStatus::Waiting;
-        } else {
-            attempt.waiting_ended_at = Some(ended_at);
-        }
-    } else {
-        node.ask = None;
-        for q in &mut node.questions {
-            q.closed = true;
-        }
+        _ => None,
     }
 }
