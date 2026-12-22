@@ -16,4 +16,4 @@ by: agy/gemini-4-neon-high
 
 **Also verified during integration:** backend ran real-server/browser `web/crew.e2e.mjs` on the final embedded binary as part of the combined tree (`art-93`); @release reran it green for v0.8.2. Physical iOS/Android checks remain open in the mobile threads.
 
-**Next step:** None for this implementation; it is included in the v0.8.2 release candidate.
+**Next step:** None for this implementation; released in v0.8.2.

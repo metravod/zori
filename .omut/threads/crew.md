@@ -2,7 +2,7 @@
 status: active
 created: 2026-12-22
 updated: 2026-12-22
-by: opencode/glm-5.4
+by: devin/swe-2-1-high
 ---
 # Zori Crew (standing teams with Team Chat)
 
@@ -84,9 +84,17 @@ patch.
 - Push CI `50963819881` green; linux x86_64 archive checksum matches `SHA256SUMS`, binary reports `zori 0.8.0`; tap update `50967378685` regenerated the formula.
 - The release body first came out auto-generated: the `publish` job had no checkout, so `docs/release-notes/<tag>.md` was never found. Fixed in the follow-up commit (checkout + `$GITHUB_WORKSPACE` path); v0.8.0's body was edited by hand to the written note. First release that exercises the fix: the next one.
 
+## Follow-up release v0.8.2
+
+- Per-member isolated Git worktrees, trunk integration, automatic conflict
+  recovery, upstream sync and explicit landing shipped in v0.8.2; see
+  [crew-worktrees](crew-worktrees.md) and ADR `docs/design/crew-worktrees.md`.
+- The Polaris ASK dialogue rework also shipped in v0.8.2; see
+  [ask-dialogue](ask-dialogue.md).
+
 ## Open / unfinished
 
-- `zori update` on the console host was not run (the task rules kept the live console untouched).
+- `zori update`/restart of the console host onto v0.8.2 was not run (the task rules keep the live child-session console untouched); installed/live `zori` is still 0.8.1 while `zori update --check` sees v0.8.2.
 - Physical iOS/Android check of the Crew phone layout (only headless Chromium at 390×844 was run).
 - The Crew flow example has no file under `examples/`; the guide documents the YAML inline.
 - `dialogue-desktop.e2e.mjs` is still sensitive to headless frame timing in this environment (7–8 of 8 runs before the final hardening; 2/2 full rounds after); worth a follow-up to drive sheets through their focus contract everywhere.
@@ -98,6 +106,7 @@ patch.
 - Animated communication lines between member cards on the canvas.
 - UI graph of the actual execution chain (data is already stored in `CrewInvocation`).
 - Converting a Crew chain into a saved Pipeline (`flow.yml`).
-- Per-member isolated Git worktrees and automatic patch merge between members.
 - Archiving/deleting a Crew from the UI and rotating `crew.messages` into a JSONL journal.
 - Voice input / push notifications on mobile.
+
+**Next step:** update/restart the console host outside the child session, then observe the first real default-worktree Crew and run the physical-device/docs-only pilots listed above.

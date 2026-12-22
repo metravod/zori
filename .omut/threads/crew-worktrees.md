@@ -1,8 +1,8 @@
 ---
-status: active
+status: done
 created: 2026-12-22
 updated: 2026-12-22
-by: devin/claude-opus-5-5-high
+by: devin/swe-2-1-high
 ---
 # Crew: isolated per-member worktrees and patch exchange
 
@@ -118,6 +118,13 @@ Operator accepted all six recommendations of ADR §12; D19 is accepted.
   hunk-split boundaries were no longer needed. Release gates are green; publication
   verification is in progress.
 
-## Next step
-Finish v0.8.2 release verification and publication, then observe the first real
-Crew using the default worktree mode and file any operational follow-ups.
+- 2026-12-22 · @release published and verified v0.8.2: CI `51071250679` and
+  Release `51071254396` green on all four native targets plus publish; the
+  hand-written release body was used, all four archives and SHA256SUMS were
+  uploaded, linux x86_64 checksum matched, the extracted binary reported
+  `zori 0.8.2` and passed smoke echo 5/5, and tap update `51075154517` wrote
+  formula commit `80e0586` with matching digests. Console host update/restart
+  remains outside the child session.
+
+**Next step:** None — released in v0.8.2. Operational observation of the first
+real default-worktree Crew is tracked from the brief and the main Crew thread.
