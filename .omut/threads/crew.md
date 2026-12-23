@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-23
 by: devin/swe-2-1-high
 ---
 # Zori Crew (standing teams with Team Chat)
@@ -92,13 +92,13 @@ patch.
 - The Polaris ASK dialogue rework also shipped in v0.8.2; see
   [ask-dialogue](ask-dialogue.md).
 
-## Follow-up release v0.8.3 candidate
+## Follow-up release v0.8.3
 
-- Animated communication lines between member cards are implemented as temporary Crew message links with Team Chat history preview; see [crew-message-links](crew-message-links.md).
+- Animated communication lines between member cards shipped as temporary Crew message links with Team Chat history preview; see [crew-message-links](crew-message-links.md).
 
 ## Open / unfinished
 
-- `zori update`/restart of the console host onto v0.8.2 was not run (the task rules keep the live child-session console untouched); installed/live `zori` is still 0.8.1 while `zori update --check` sees v0.8.2.
+- `zori update`/restart of the console service onto v0.8.3 was not run (the task rules keep the live child-session console untouched); the installed host binary reports `zori 0.8.2` while `zori update --check` sees v0.8.3.
 - Physical iOS/Android check of the Crew phone layout (only headless Chromium at 390×844 was run).
 - The Crew flow example has no file under `examples/`; the guide documents the YAML inline.
 - `dialogue-desktop.e2e.mjs` is still sensitive to headless frame timing in this environment (7–8 of 8 runs before the final hardening; 2/2 full rounds after); worth a follow-up to drive sheets through their focus contract everywhere.

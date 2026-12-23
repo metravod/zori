@@ -7,7 +7,7 @@ by: agy/gemini-4-neon-high
 
 **Goal:** Show who sent each Crew message to whom with a short-lived arrow and highlight the same route from chat history.
 
-**Where we got:** Implemented [UI proposal](../../docs/design/crew-message-links.md) across `web/graph.js`, `web/store.js`, `web/canvas.js`, `web/crew.js`, and `web/styles.css`, with unit and E2E regressions in `web/graph.test.mjs`, `web/crew.test.mjs`, and `web/crew.e2e.mjs`; committed as `557e1c4` for v0.8.3:
+**Where we got:** Implemented [UI proposal](../../docs/design/crew-message-links.md) across `web/graph.js`, `web/store.js`, `web/canvas.js`, `web/crew.js`, and `web/styles.css`, with unit and E2E regressions in `web/graph.test.mjs`, `web/crew.test.mjs`, and `web/crew.e2e.mjs`; committed as `557e1c4` and shipped in v0.8.3 (`41e0c05`):
 - Click-through `<svg class="crew-links">` rendered under Crew cards inside `.world` (preserves `svg.edges` count = 0 for Crew) following card drag, zoom, and pan.
 - `crewLinkPath` anchors on card perimeters and separates opposing `A→B` / `B→A` links along symmetric arcs.
 - Live links driven by new `CrewMessage.seq` (450ms traveling dot, 4000ms lifetime with final 350ms fade-out, one arrow per directed pair with timer/dot refresh, initial history load without replay, stale post-reconnect messages skipped, invocation updates ignored, run switch resets state, `prefers-reduced-motion` static display on same 4s timer).

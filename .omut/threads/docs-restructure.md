@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-23
 by: devin/claude-opus-5-5-high
 ---
 # Docs restructure
@@ -22,7 +22,7 @@ against `src/config.rs` and `docs/flows.md` (added devin, flow/task
 `permission_mode`, flow `skills`, orchestration `max_parallel`/`timeout_minutes`,
 `${env.VAR}`, the empty-`in` rule, system-owned fields, Pipeline-only scope,
 per-node readiness instead of "levels"); `SECURITY.md` added with the
-operator's reporting address. Pushed to `main` without a release; first packaged in the v0.8.3 release candidate.
+operator's reporting address. Pushed to `main` without a release; first packaged in v0.8.3.
 
 ## Open
 - `docs/img/console.png` — the operator replaces it himself.
