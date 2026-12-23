@@ -170,6 +170,8 @@ const ENV_BIN: &[(&str, &str)] = &[
 ];
 const CODDY_PERMISSION_FLAGS: &[&str] = &["--permission-mode", "-permission-mode"];
 const CODDY_EXECUTION_MODE_FLAGS: &[&str] = &["--mode", "-mode"];
+const CODEX_SANDBOX_FLAGS: &[&str] = &["-s", "--sandbox"];
+const CODEX_APPROVAL_NEVER_CONFIG: &str = "approval_policy=\"never\"";
 
 const QWEN_APPROVAL_FLAGS: &[&str] = &["--approval-mode", "--yolo", "-y"];
 const QWEN_OUTPUT_FLAGS: &[&str] = &["--output-format", "-o"];
@@ -350,13 +352,21 @@ fn builtin(id: &str) -> Option<Connector> {
             prompt_file_flag: Some("-".into()),
             prompt_file_args: vec![],
             supports_model: true,
-            // Non-interactive exec needs a sandbox policy to be predictable.
-            // `workspace-write` keeps `.git` read-only and the network off, so a
-            // headless agent could neither fetch nor commit and fell back to a
-            // /tmp clone that a later task deleted. Full access, like Devin's
-            // `--permission-mode dangerous`; a reviewer narrows it with
-            // args: ["-s", "read-only"].
-            extra_args: vec!["-s".into(), "danger-full-access".into()],
+            // Non-interactive exec can never answer an approval prompt. Pin
+            // `approval_policy="never"` so tool execution is governed by the
+            // sandbox alone instead of being auto-rejected (or printing the
+            // resume warning) when the thread inherited Codex's default
+            // interactive approval policy. `workspace-write` keeps `.git`
+            // read-only and the network off, so a headless agent could neither
+            // fetch nor commit and fell back to a /tmp clone that a later task
+            // deleted. Full access, like Devin's `--permission-mode dangerous`;
+            // a reviewer narrows it with args: ["-s", "read-only"].
+            extra_args: vec![
+                "--config".into(),
+                CODEX_APPROVAL_NEVER_CONFIG.into(),
+                "-s".into(),
+                "danger-full-access".into(),
+            ],
             // A task that passes its own sandbox policy replaces the built-in
             // `-s danger-full-access` rather than emitting a second `-s`.
             replaceable_flags: vec!["-s".into(), "--sandbox".into()],
@@ -1258,6 +1268,59 @@ fn last_value_flag<'a>(args: &'a [String], group: &[&str]) -> Option<&'a [String
     Some(&args[index..(index + len).min(args.len())])
 }
 
+/// Return the value of the last occurrence of a single-value flag as an owned
+/// string, accepting both `--flag value` and `--flag=value` spellings.
+fn last_flag_value_string(args: &[String], group: &[&str]) -> Option<String> {
+    let occurrence = last_value_flag(args, group)?;
+    if occurrence.len() == 1 {
+        occurrence[0]
+            .split_once('=')
+            .map(|(_, value)| value.to_string())
+    } else {
+        Some(occurrence[1].clone())
+    }
+}
+
+fn codex_config_assignment(key: &str, value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{key}=\"{escaped}\"")
+}
+
+/// Config overrides that keep a resumed Codex thread non-interactive while
+/// preserving the turn's sandbox contract. `codex exec resume` intentionally
+/// rejects `-s`, but accepts repeatable `--config key=value` overrides and
+/// persists them on the thread. Passing both values on every resume also
+/// repairs sessions created before zori pinned `approval_policy="never"`.
+fn codex_resume_policy_args(
+    conn: &Connector,
+    task_args: &[String],
+    permission_mode: Option<PermissionMode>,
+) -> Vec<String> {
+    let explicit_dangerous_bypass = task_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox");
+    let explicit_sandbox = if explicit_dangerous_bypass {
+        None
+    } else {
+        last_flag_value_string(task_args, CODEX_SANDBOX_FLAGS)
+    };
+    let mode_sandbox = permission_mode
+        .and_then(|mode| conn.permission_mode_args(mode))
+        .and_then(|args| last_flag_value_string(args, CODEX_SANDBOX_FLAGS));
+    let default_sandbox = last_flag_value_string(&conn.extra_args, CODEX_SANDBOX_FLAGS);
+    let sandbox = explicit_sandbox.or(mode_sandbox).or(default_sandbox);
+
+    let mut out = vec!["--config".into(), CODEX_APPROVAL_NEVER_CONFIG.into()];
+    if explicit_dangerous_bypass {
+        out.push("--dangerously-bypass-approvals-and-sandbox".into());
+    } else if let Some(sandbox) = sandbox.filter(|value| !value.trim().is_empty()) {
+        out.push("--config".into());
+        out.push(codex_config_assignment("sandbox_mode", &sandbox));
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Tracked / resumable planning (the `zori ui` steering path).
 //
@@ -1271,7 +1334,8 @@ fn last_value_flag<'a>(args: &'a [String], group: &[&str]) -> Option<&'a [String
 // `-session-id` under an isolated `-sessions-dir` (deterministic id, no `-c`
 // race, zero cross-talk between two tasks sharing a cwd); codex `exec --json`
 // emits `thread.started` and `codex exec resume --json <id>` continues it with
-// context (resume rejects the `-s` sandbox flag, so it is omitted here).
+// context (resume rejects the `-s` sandbox flag, so zori carries the same
+// policy through repeatable `--config` overrides instead).
 // ---------------------------------------------------------------------------
 
 /// Extra argv that makes a tracked *first* run resumable, per harness family.
@@ -1448,8 +1512,11 @@ pub(crate) fn resume_plan_with_options(
                 bail!("codex thread id is blank; this session cannot be resumed");
             }
             // `codex exec resume --json [--skip-git-repo-check] <id> <prompt>`.
-            // No `-s`/`-m` (the session already has its policy and model, and
-            // `resume` rejects `-s`). Derive from conn.command = ["codex","exec"].
+            // Resume rejects `-s`, so the sandbox half of the permission mode
+            // is carried as `sandbox_mode` config; `approval_policy="never"`
+            // keeps the non-interactive thread from emitting/rejecting human
+            // approval prompts. The session already has its model, so no `-m`.
+            // Derive from conn.command = ["codex","exec"].
             let mut full = conn.command.clone();
             // conn.command may already be ["codex","exec"]; ensure "resume".
             if !full.iter().any(|a| a == "resume") {
@@ -1457,6 +1524,7 @@ pub(crate) fn resume_plan_with_options(
             }
             full.push("--json".into());
             full.push("--skip-git-repo-check".into());
+            full.extend(codex_resume_policy_args(conn, task_args, permission_mode));
             full.push(thread_id.clone());
             // Resume takes the prompt as a trailing positional argument.
             full.push(prompt.to_string());
@@ -2318,6 +2386,10 @@ mod resume_tests {
         p.argv.join(" ")
     }
 
+    fn args(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|token| (*token).to_string()).collect()
+    }
+
     /// Minimal task builder for the opencode plan test (the richer `task`
     /// helper lives in the other test module).
     fn plain_task(id: &str, harness: &str) -> crate::config::Task {
@@ -2821,26 +2893,111 @@ warning
     }
 
     #[test]
-    fn codex_resume_is_by_id_without_sandbox_or_model() {
+    fn codex_resume_is_by_id_with_headless_policy_and_without_model() {
         let conn = builtin("codex").unwrap();
         let sess = SessionRef::Codex {
             thread_id: "tid-123".into(),
         };
         let p = resume_plan(&conn, &sess, "clarify please", None, &[]).unwrap();
-        let a = argv_str(&p);
-        assert!(a.contains("exec resume"), "{a}");
-        assert!(a.contains("--json"), "{a}");
-        assert!(a.contains("--skip-git-repo-check"), "{a}");
-        assert!(a.contains("tid-123"), "{a}");
-        assert!(a.ends_with("clarify please"), "{a}");
-        // The two footguns proven by the spike: resume must NOT carry -s or -m.
-        assert!(!a.contains(" -s "), "resume must not carry -s: {a}");
-        assert!(
-            !a.contains("danger-full-access"),
-            "no default sandbox on resume: {a}"
+        assert_eq!(
+            p.argv,
+            args(&[
+                "codex",
+                "exec",
+                "resume",
+                "--json",
+                "--skip-git-repo-check",
+                "--config",
+                "approval_policy=\"never\"",
+                "--config",
+                "sandbox_mode=\"danger-full-access\"",
+                "tid-123",
+                "clarify please",
+            ])
         );
-        assert!(!a.contains(" -m "), "no model flag on resume: {a}");
         assert_eq!(p.program, "codex");
+    }
+
+    #[test]
+    fn codex_resume_carries_permission_mode_and_explicit_sandbox() {
+        let conn = builtin("codex").unwrap();
+        let sess = SessionRef::Codex {
+            thread_id: "tid-123".into(),
+        };
+
+        let p = resume_plan_with_options(
+            &conn,
+            &sess,
+            "next",
+            None,
+            &[],
+            None,
+            Some(PermissionMode::Plan),
+        )
+        .unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w == ["--config", "sandbox_mode=\"read-only\""]),
+            "plan resume must narrow the sandbox: {:?}",
+            p.argv
+        );
+        assert!(
+            !p.argv
+                .contains(&"sandbox_mode=\"danger-full-access\"".to_string()),
+            "the default sandbox must not survive beside plan: {:?}",
+            p.argv
+        );
+
+        let explicit = args(&["-s", "workspace-write"]);
+        let p = resume_plan_with_options(
+            &conn,
+            &sess,
+            "next",
+            None,
+            &explicit,
+            None,
+            Some(PermissionMode::Plan),
+        )
+        .unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w == ["--config", "sandbox_mode=\"workspace-write\""]),
+            "explicit -s must win on resume too: {:?}",
+            p.argv
+        );
+        assert!(
+            !p.argv.contains(&"sandbox_mode=\"read-only\"".to_string()),
+            "semantic mode must not override explicit args: {:?}",
+            p.argv
+        );
+
+        let explicit_eq = args(&["--sandbox=read-only"]);
+        let p = resume_plan(&conn, &sess, "next", None, &explicit_eq).unwrap();
+        assert!(
+            p.argv
+                .windows(2)
+                .any(|w| w == ["--config", "sandbox_mode=\"read-only\""]),
+            "--sandbox=value must be translated for resume: {:?}",
+            p.argv
+        );
+
+        let dangerous = args(&["--dangerously-bypass-approvals-and-sandbox"]);
+        let p = resume_plan(&conn, &sess, "next", None, &dangerous).unwrap();
+        assert!(
+            p.argv
+                .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()),
+            "explicit bypass must be carried exactly on resume: {:?}",
+            p.argv
+        );
+        assert!(
+            !p.argv
+                .iter()
+                .any(|token| token.starts_with("sandbox_mode=")),
+            "the dedicated bypass flag must not be mixed with a sandbox mode: {:?}",
+            p.argv
+        );
     }
 
     #[test]
@@ -3684,9 +3841,10 @@ mod tests {
     // but the FIRST-run argv was never asserted. This is the whole shape a
     // first codex turn must have: `exec`, model before cwd, the prompt as a
     // POSITIONAL (after -C <cwd>, before the built-in sandbox), and exactly the
-    // one `-s danger-full-access`. Exact equality — a reorder (e.g. the prompt
-    // landing before `-C /work`, where codex would read it as the directory) is
-    // a live regression the resume test cannot catch.
+    // one `-s danger-full-access` plus the headless approval policy. Exact
+    // equality — a reorder (e.g. the prompt landing before `-C /work`, where
+    // codex would read it as the directory) is a live regression the resume
+    // test cannot catch.
     #[test]
     fn codex_first_run_argv_shape() {
         let mut t = task("r", "codex", &[]);
@@ -3708,6 +3866,8 @@ mod tests {
                 "-C",
                 "/work",
                 "do the thing",
+                "--config",
+                "approval_policy=\"never\"",
                 "-s",
                 "danger-full-access"
             ]),
@@ -3867,7 +4027,15 @@ mod tests {
         assert!(!plain.argv.iter().any(|t| t == "--"), "{:?}", plain.argv);
         assert_eq!(
             plain.argv,
-            g(&["codex", "exec", "hello", "-s", "danger-full-access"]),
+            g(&[
+                "codex",
+                "exec",
+                "hello",
+                "--config",
+                "approval_policy=\"never\"",
+                "-s",
+                "danger-full-access",
+            ]),
             "{:?}",
             plain.argv
         );
@@ -4149,6 +4317,10 @@ mod tests {
         t.permission_mode = Some(PermissionMode::Plan);
         let sp = plan(&codex, &t, "hi", None).unwrap();
         assert!(sp.argv.windows(2).any(|w| w == ["-s", "read-only"]));
+        assert!(sp
+            .argv
+            .windows(2)
+            .any(|w| w == ["--config", "approval_policy=\"never\""]));
         assert!(!sp.argv.contains(&"danger-full-access".to_string()));
 
         // explicit task.args still wins over permission_mode

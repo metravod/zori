@@ -21,7 +21,19 @@ Built-in agent harnesses: `coddy`, `codex`, `opencode`, `claude`, `pi`, `qwen`, 
 
 Coddy runs with `--permission-mode bypass` on first runs and follow-up turns. A task can choose a narrower mode for both, for example `args: ["--permission-mode", "accept_edits"]`.
 
-Codex runs with `-s danger-full-access`. Its `workspace-write` sandbox keeps `.git` read-only and the network off, so a headless agent can neither fetch nor commit. A task narrows it with its own `args`, e.g. a reviewer with `args: ["-s", "read-only"]`; the task's `-s` replaces the built-in one.
+Codex has no ACP transport, so zori drives `codex exec` JSONL. Because
+non-interactive exec cannot answer a human approval prompt, zori pins
+`approval_policy="never"`; tool execution is then governed by the selected
+sandbox instead of being auto-rejected. Without ACP zori cannot broker an
+approval interactively, so in non-bypass modes actions outside the sandbox fail
+rather than ask. Codex runs with `-s danger-full-access`.
+Its `workspace-write` sandbox keeps `.git` read-only and the network off, so a
+headless agent can neither fetch nor commit. A task narrows it with its own
+`args`, e.g. a reviewer with `args: ["-s", "read-only"]`; the task's `-s`
+replaces the built-in one. Follow-ups use `codex exec resume`, which rejects
+`-s`, so zori carries the same sandbox as `--config sandbox_mode="..."` and
+re-pins `approval_policy="never"` on every resume. This also repairs Codex
+threads created before the headless approval policy was pinned.
 
 OpenCode uses the ACP transport (`opencode acp`). Prompts, streaming, and
 `session/load` resume travel over JSON-RPC rather than positional argv. Its
