@@ -250,6 +250,13 @@ try {
   const replyMsg = (await crewMessages(runId)).find(m => m.kind === 'reply' && m.author === 'dev');
   assert.ok(askMsg?.to?.includes('dev'));
   assert.match(replyMsg.body, /artifacts=3 diff=yes output=yes/);
+  const askRow = page.locator('.crew-message', { hasText: 'ask → @dev' }).first();
+  await askRow.scrollIntoViewIfNeeded();
+  await askRow.hover();
+  await page.locator('.crew-links .crew-link-g.is-preview[data-from="architect"][data-to="dev"]').waitFor();
+  assert.equal(await page.locator('.crew-card.crew-linked').count(), 2, 'preview outlines both route participants');
+  await page.mouse.move(4, 4);
+  await page.locator('.crew-links .crew-link-g.is-preview').waitFor({ state: 'detached' });
   recordStep(evidence, '6_agent_consults_colleague', true, `${askMsg.id}: architect --ask dev`);
   recordStep(evidence, '7_second_agent_received_first_artifacts', true, replyMsg.body);
 

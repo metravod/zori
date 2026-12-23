@@ -2,7 +2,7 @@
 import { html, useEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
 import { S, set, nodes, useNow, api, addNode, createCrew, showCrewChat, crewAction, crewPath,
   crewLive, toggleRecipient, validMemberId, syncCrew, openQuestions, focusNode, retryNodeDetail,
-  syncCrewWorkspace, openCrewWorkspace } from './store.js';
+  syncCrewWorkspace, openCrewWorkspace, previewCrewMessage, clearCrewPreview } from './store.js';
 import { Icon, dur, nowSecs, size } from './icons.js';
 import { Card, usageLabel } from './canvas.js';
 import { TurnBlock, Transcript, Report, AskCard, stamp, useFollowTail, DialogueComposer,
@@ -294,9 +294,16 @@ function Message({ msg, s, inv, childrenInv, chain, details, reply, phone, paren
     ts: msg.created_at, text: msg.body, md: !mine && !system, fold: false };
   const links = messageFiles(msg, s.crewCursor.artifacts, inv);
   const canReply = !mine && !system && Object.hasOwn(s.snap.nodes, msg.author);
-  return html`<article class=${'crew-message' + (mine ? ' mine' : '') + (system ? ' system' : '')}>
+  const canPreview = !phone && !system;
+  const routeText = `${mine ? 'you · ' + stamp(msg.created_at, phone) : msg.kind}${targets ? ' → ' + targets : ''}`;
+  const previewOn = canPreview ? () => previewCrewMessage(msg.id) : undefined;
+  const previewOff = canPreview ? () => clearCrewPreview(msg.id) : undefined;
+  return html`<article class=${'crew-message' + (mine ? ' mine' : '') + (system ? ' system' : '')}
+    onPointerEnter=${previewOn} onPointerLeave=${previewOff}>
     ${parent && html`<div class="crew-quote cut">↩ ${author(parent.author)} · ${parent.body.slice(0, 90)}</div>`}
-    <div class="crew-route">${mine ? 'you · ' + stamp(msg.created_at, phone) : msg.kind} ${targets && '→ ' + targets}</div>
+    <div class="crew-route" tabIndex=${canPreview ? 0 : undefined}
+      aria-label=${canPreview ? `Highlight route: ${author(msg.author)}${targets ? ' → ' + targets : ''}` : undefined}
+      onFocus=${previewOn} onBlur=${previewOff}>${routeText}</div>
     <${TurnBlock} row=${row} n=${{ id: msg.author, harness: inv?.harness }} compact=${phone} />
     <div class="crew-foot">
       ${links.length > 0 && html`<${FileList} run=${s.runId} items=${links} chips />`}
@@ -557,6 +564,7 @@ export function TeamChat({ s, phone = false, onDetails }) {
   const [sheet, show] = useState(null);
   const input = useRef(), log = useRef();
   const tab = !phone && s.crewTab === 'Team' ? 'Chat' : s.crewTab;
+  useEffect(() => () => clearCrewPreview(), [s.runId, tab]);
   const members = nodes(s);
   const crew = s.snap?.crew, c = s.crewCursor;
   const messages = c?.messages || [];

@@ -127,6 +127,50 @@ export function edgePath(A, B, orient = 'vertical', ns = []) {
   return liveEdgePath(from, to, 'vertical');
 }
 
+// Directed curved link between two Crew member cards (no fixed DAG ports).
+// Anchors intersect the card perimeter; opposite pairs bow symmetrically apart
+// along each direction's left-hand normal so A→B and B→A never overlap.
+export function crewLinkPath(A, B, opposite = false) {
+  if (!A || !B || A.id === B.id) return null;
+  const cAx = A.x + W / 2, cAy = A.y + H / 2;
+  const cBx = B.x + W / 2, cBy = B.y + H / 2;
+  const dx = cBx - cAx, dy = cBy - cAy;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1) return null;
+  const ux = dx / dist, uy = dy / dist;
+  const nx = -uy, ny = ux;
+
+  const hwA = W / 2, hhA = H / 2;
+  const hwB = W / 2 + 5, hhB = H / 2 + 5;
+  const hitVert = Math.abs(ux) / hwA >= Math.abs(uy) / hhA;
+  const tStart = 1 / Math.max(Math.abs(ux) / hwA, Math.abs(uy) / hhA);
+  const tEnd = 1 / Math.max(Math.abs(ux) / hwB, Math.abs(uy) / hhB);
+  const overlap = tStart + tEnd >= dist - 4;
+
+  let x1 = overlap ? cAx : cAx + ux * tStart;
+  let y1 = overlap ? cAy : cAy + uy * tStart;
+  let x2 = overlap ? cBx : cBx - ux * tEnd;
+  let y2 = overlap ? cBy : cBy - uy * tEnd;
+
+  if (opposite && !overlap) {
+    const shift = 14;
+    if (hitVert) {
+      y1 = Math.max(A.y + 18, Math.min(A.y + H - 18, y1 + ny * shift));
+      y2 = Math.max(B.y + 18, Math.min(B.y + H - 18, y2 + ny * shift));
+    } else {
+      x1 = Math.max(A.x + 18, Math.min(A.x + W - 18, x1 + nx * shift));
+      x2 = Math.max(B.x + 18, Math.min(B.x + W - 18, x2 + nx * shift));
+    }
+  }
+
+  const span = Math.hypot(x2 - x1, y2 - y1);
+  const bow = opposite ? Math.min(48, Math.max(14, span * 0.22)) : Math.min(20, span * 0.08);
+  const mx = (x1 + x2) / 2 + nx * bow;
+  const my = (y1 + y2) / 2 + ny * bow;
+  const f = (n) => Math.round(n * 10) / 10;
+  return `M${f(x1)},${f(y1)} Q${f(mx)},${f(my)} ${f(x2)},${f(y2)}`;
+}
+
 export function hitNode(ns, wx, wy, except) {
   return ns.find((n) => n.id !== except && wx >= n.x - 24 && wx <= n.x + W + 24 && wy >= n.y - 24 && wy <= n.y + H + 24);
 }

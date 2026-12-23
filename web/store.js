@@ -8,6 +8,7 @@ import { layout, wouldCycle, uniqueId, serverTask, freeSpot, proposedTask, STEP_
 import { CENTER_VIEWS } from './desktop.js';
 
 const subs = new Set();
+let crewLinkTimer = null;
 const blankFlow = () => ({ name: 'new-flow', tasks: [] });
 export let S = {
   ...clearCrew(), runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
@@ -679,14 +680,95 @@ export const isCrew = (s = S) => s.snap?.kind === 'crew' || s.flow?.mode === 'cr
 export const crewLive = (inv) => ['queued', 'running', 'waiting-operator', 'waiting-reply'].includes(inv.status);
 export const crewPath = (id, path) => `/api/runs/${enc(id)}/crew/${path}`;
 function blankComposer() { return { to: [], body: '', new_session: false }; }
+export const CREW_LINK_TTL_MS = 4000;
+export const CREW_LINK_FADE_MS = 350;
+export const CREW_LINK_DOT_MS = 450;
+
+function stopCrewLinkTimer() {
+  if (crewLinkTimer != null) { clearTimeout(crewLinkTimer); crewLinkTimer = null; }
+}
+function scheduleCrewLinks(links) {
+  stopCrewLinkTimer();
+  if (!links?.length) return;
+  const nextAt = Math.min(...links.map(l => l.expiresAt));
+  const wait = Math.max(16, nextAt - Date.now() + 20);
+  crewLinkTimer = setTimeout(() => {
+    crewLinkTimer = null;
+    const nowMs = Date.now();
+    const kept = pruneCrewLinks(S.crewLinks, nowMs);
+    if (kept.length !== (S.crewLinks?.length || 0)) set({ crewLinks: kept });
+    scheduleCrewLinks(kept);
+  }, wait);
+}
+
+// Extract card-to-card directed pairs and highlightable member cards from a
+// CrewMessage. Uses msg.author and msg.to[] directly (including reply_to),
+// skips system messages, and ignores missing/non-card endpoints.
+export function crewMessageRoute(msg, memberIds) {
+  if (!msg || msg.author === 'system' || msg.kind === 'system') return { pairs: [], members: [] };
+  const ids = memberIds instanceof Set ? memberIds : new Set(memberIds || []);
+  const toList = Array.isArray(msg.to) ? [...new Set(msg.to)] : [];
+  const members = [];
+  const addMember = (id) => { if (id && id !== 'user' && ids.has(id) && !members.includes(id)) members.push(id); };
+  addMember(msg.author);
+  for (const t of toList) addMember(t);
+  const pairs = [];
+  if (msg.author && msg.author !== 'user' && ids.has(msg.author)) {
+    for (const to of toList) {
+      if (to && to !== msg.author && ids.has(to)) pairs.push({ key: `${msg.author}>${to}`, from: msg.author, to });
+    }
+  }
+  return { pairs, members };
+}
+
+export function pruneCrewLinks(links, nowMs = Date.now()) {
+  return (links || []).filter(l => l.expiresAt > nowMs);
+}
+
+export function nextCrewLinks(currentLinks, freshMsgs, memberIds, { afterReconnect = false, nowMs = Date.now(), refNowMs = nowMs } = {}) {
+  const active = new Map(pruneCrewLinks(currentLinks, nowMs).map(l => [l.key, l]));
+  const newestTs = Math.max(0, ...freshMsgs.map(m => (Number.isFinite(m?.created_at) ? m.created_at * 1000 : 0)));
+  const clockRef = Math.max(refNowMs, newestTs);
+  let changed = active.size !== (currentLinks?.length || 0);
+  for (const msg of freshMsgs) {
+    if (afterReconnect) {
+      if (!Number.isFinite(msg?.created_at)) continue;
+      if (clockRef - msg.created_at * 1000 > CREW_LINK_TTL_MS) continue;
+    } else if (newestTs && Number.isFinite(msg?.created_at) && newestTs - msg.created_at * 1000 > CREW_LINK_TTL_MS) {
+      continue;
+    }
+    const { pairs } = crewMessageRoute(msg, memberIds);
+    for (const p of pairs) {
+      const prev = active.get(p.key);
+      active.set(p.key, {
+        key: p.key, from: p.from, to: p.to,
+        startedAt: nowMs, expiresAt: nowMs + CREW_LINK_TTL_MS,
+        seq: msg.seq, pulse: (prev?.pulse || 0) + 1,
+      });
+      changed = true;
+    }
+  }
+  return changed ? [...active.values()] : currentLinks || [];
+}
+
+export function previewCrewMessage(msgId) {
+  const next = msgId || null;
+  if (S.crewPreviewMsg !== next) set({ crewPreviewMsg: next });
+}
+export function clearCrewPreview(msgId = null) {
+  if (S.crewPreviewMsg == null) return;
+  if (msgId == null || S.crewPreviewMsg === msgId) set({ crewPreviewMsg: null });
+}
+
 function clearCrew() {
+  stopCrewLinkTimer();
   return { crewCursor: null, crewCompose: blankComposer(), crewTab: 'Chat', crewMember: null, crewMemberError: null,
     crewAttempt: null, crewWorkspace: null, crewWorkspaceError: null, crewTrunk: null, crewTrunkError: null,
-    crewWorkspaceOpen: false };
+    crewWorkspaceOpen: false, crewLinks: [], crewPreviewMsg: null };
 }
 function crewCursor(id, instance) {
-  return { id, instance, msgSeq: 0, invSeq: 0, messages: [], invocations: [], artifacts: {},
-    loaded: {}, pending: {}, errors: {} };
+  return { id, instance, msgSeq: 0, invSeq: 0, seenMsgSeq: 0, msgBootstrapped: false, afterReconnect: false,
+    messages: [], invocations: [], artifacts: {}, loaded: {}, pending: {}, errors: {} };
 }
 
 async function followCrew(c, type) {
@@ -713,12 +795,19 @@ async function followCrew(c, type) {
           const open = c.invocations.find(crewLive);
           if (open) after = open.seq - 1;
         }
-        if (!target || after >= target) break;
+        if (!target || after >= target) {
+          if (messages) { c.msgBootstrapped = true; c.afterReconnect = false; }
+          break;
+        }
         const rows = new Map(c[type].map(row => [row.id, row]));
+        const freshMsgs = [];
         do {
           const page = await api(crewPath(c.id, `${type}?after_seq=${after}`));
           if (S.crewCursor !== c) return;
-          for (const row of page[type]) rows.set(row.id, row);
+          for (const row of page[type]) {
+            if (messages && row.seq > c.seenMsgSeq) freshMsgs.push(row);
+            rows.set(row.id, row);
+          }
           if (messages) Object.assign(c.artifacts, page.artifacts);
           const next = page.next_after_seq ?? page[type].at(-1)?.seq;
           if (!(next > after)) throw new Error('Crew history cursor did not advance');
@@ -728,6 +817,23 @@ async function followCrew(c, type) {
         const previous = c[key];
         c[type] = [...rows.values()];
         c[key] = Math.max(c[key], after);
+        if (messages) {
+          const wasBootstrapped = c.msgBootstrapped;
+          const wasReconnected = c.afterReconnect;
+          c.msgBootstrapped = true;
+          c.afterReconnect = false;
+          c.seenMsgSeq = Math.max(c.seenMsgSeq, c.msgSeq);
+          if (wasBootstrapped && freshMsgs.length) {
+            const memberIds = new Set(Object.keys(S.snap?.nodes || {}));
+            const nowMs = Date.now();
+            const refNowMs = Math.max(nowMs, (S.snap?.updated_at || 0) * 1000);
+            const nextLinks = nextCrewLinks(S.crewLinks, freshMsgs, memberIds, { afterReconnect: wasReconnected, nowMs, refNowMs });
+            if (nextLinks !== S.crewLinks) {
+              set({ crewLinks: nextLinks });
+              scheduleCrewLinks(nextLinks);
+            }
+          }
+        }
         if (after < target) throw new Error('Crew history is incomplete');
         // During fan-out, one invocation may finish as another is appended.
         // Reconcile older live rows only if they disagree with this snapshot.
@@ -922,6 +1028,7 @@ export async function openRun(id) {
   };
   stream.onerror = () => {
     if (generation !== openGeneration || S.runId !== id) return;
+    if (S.crewCursor?.id === id) S.crewCursor.afterReconnect = true;
     set({ conn: 'reconnecting' });
     if (S.auth?.enabled) {
       checkAuth().then((st) => {
@@ -1002,8 +1109,12 @@ export async function applySnapshot(id, snap) {
       || Object.entries(afterDeps).some(([id, deps]) => beforeDeps[id] != null && beforeDeps[id] !== deps)));
   const crew = snap.kind === 'crew' && snap.crew;
   const fresh = crew && (S.crewCursor?.id !== id || S.crewCursor.instance !== snap.instance);
+  if (fresh) stopCrewLinkTimer();
+  if (crew && !fresh && S.crewCursor?.afterReconnect && S.crewCursor.msgSeq >= (crew.last_message_seq || 0)) {
+    S.crewCursor.afterReconnect = false;
+  }
   set({ snap, logs: logs.slice(-500), spark,
-    ...(fresh && { crewCursor: crewCursor(id, snap.instance) }),
+    ...(fresh && { crewCursor: crewCursor(id, snap.instance), crewLinks: [], crewPreviewMsg: null }),
     ...(crew && !prev && { right: 'crew-chat', centerView: 'graph', focusCanvas: false }),
     ...(crew && { crewCompose: { ...S.crewCompose, to: S.crewCompose.to.filter(m => Object.hasOwn(snap.nodes, m)) } }),
   });

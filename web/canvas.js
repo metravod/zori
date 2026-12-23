@@ -2,11 +2,11 @@
 // drag cards, pull a wire from a card's ● output onto another card, drop a
 // harness·model from the Fleet to materialise a node.
 import { html, useRef, useEffect, useState } from './vendor/preact-htm.js';
-import { isCrew, toggleRecipient, S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun, showPlanner } from './store.js';
+import { isCrew, toggleRecipient, crewMessageRoute, S, set, useNow, select, connect, moveNodes, settleMove, nodes, edges, toast, focusNode, openAnalysis, openDerby, duplicate, rerun, removeSelected, runDrafts, stopRun, showPlanner } from './store.js';
 import { Icon, STATUS, liveNode, dur, size, runSecs, firstLine, MODE_BADGE, nonBypassMode } from './icons.js';
 import {
   W, H, relationEdges, foldedGraph, graphOrientation, portOut, portIn,
-  edgePath, liveEdgePath, hitNode, computeFitView, adjustViewForResize, compactModelName, sparkBars,
+  edgePath, liveEdgePath, crewLinkPath, hitNode, computeFitView, adjustViewForResize, compactModelName, sparkBars,
 } from './graph.js';
 
 export { W, H, hitNode };
@@ -136,7 +136,7 @@ export function memberStatus(n, crew) {
     : status === 'idle' ? 'Ready for a message' : status === 'queued' ? 'In queue' : n.draft ? 'Ready to join' : activityOf(n);
   return { status, activity, queued };
 }
-function MemberCard({ n, sel, flow, evs, spark, nowSec, onSettings }) {
+function MemberCard({ n, sel, linked, flow, evs, spark, nowSec, onSettings }) {
   const { status, activity, queued } = memberStatus(n, S.snap?.crew);
   const role = n.role || n.task.role;
   const ws = S.crewTrunk?.members?.find(row => row.id === n.id);
@@ -144,7 +144,7 @@ function MemberCard({ n, sel, flow, evs, spark, nowSec, onSettings }) {
   const selected = S.crewCompose.to.includes(n.id);
   const metrics = [dur(runSecs(n, nowSec)), (n.turns_count ?? n.turns?.length ?? 0) + ' turns',
     usageLabel(n.metrics), size(n.progress?.bytes || n.output_len)].filter(Boolean).join(' · ');
-  return html`<div class=${'card crew-card st-' + (status === 'idle' ? 'pending' : status) + (sel || selected ? ' sel' : '') + (flow ? ' flow' : '')} ...${evs}>
+  return html`<div class=${'card crew-card st-' + (status === 'idle' ? 'pending' : status) + (sel || selected ? ' sel' : '') + (linked ? ' crew-linked crew-linked-' + linked : '') + (flow ? ' flow' : '')} ...${evs}>
     <div class="card-top"><b class="card-title cut" title=${n.id}>@${n.id}</b>
       <span class="badge">${status}${queued > 0 && (status === 'queued' ? ' (' + queued + ')' : ' · +' + queued)}</span>
       ${!n.draft && html`<button class="crew-at" title="Toggle chat recipient" aria-label=${'Address @' + n.id}
@@ -165,7 +165,7 @@ function MemberCard({ n, sel, flow, evs, spark, nowSec, onSettings }) {
 
 // `flow` renders the card statically in a phone level row: no position, drag,
 // ports or tool bar; a tap calls `onTap`. Desktop callers leave it off.
-export function Card({ n, sel, single, target, spark, onDown, onPort, flow = false, onTap, onPickVersion, onToggleChain }) {
+export function Card({ n, sel, single, target, linked = false, spark, onDown, onPort, flow = false, onTap, onPickVersion, onToggleChain }) {
   const st = STATUS[n.status] || STATUS.pending;
   const view = n.task?.view, viewIcon = view === 'compare' || view === 'derby' ? view : 'fleet';
   const huskyTag = n.task?.husky
@@ -208,7 +208,7 @@ export function Card({ n, sel, single, target, spark, onDown, onPort, flow = fal
   const evs = flow
     ? { role: 'button', tabIndex: 0, onClick: () => onTap?.(n), onKeyDown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onTap?.(n)) }
     : { style: { left: n.x, top: n.y, width: W, height: H }, onPointerDown: (e) => onDown(e, n), onDblClick: (e) => { e.stopPropagation(); focusNode(n.id); } };
-  if (isCrew()) return html`<${MemberCard} n=${n} sel=${sel} flow=${flow} evs=${evs} spark=${spark} nowSec=${nowSec} onSettings=${openSettings} />`;
+  if (isCrew()) return html`<${MemberCard} n=${n} sel=${sel} linked=${linked} flow=${flow} evs=${evs} spark=${spark} nowSec=${nowSec} onSettings=${openSettings} />`;
   return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}${ask ? ' has-ask' : ''}${flow ? ' flow' : ''}`} ...${evs}>
     ${single && !flow && html`<div class="card-tools" onPointerDown=${stopEv}>
       ${!n.draft && liveNode(n.status) && html`<button type="button" class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
@@ -400,9 +400,45 @@ export function Canvas({ s }) {
   const counts = ns.reduce((m, n) => ((m[n.status] = (m[n.status] || 0) + 1), m), {});
   const empty = !ns.length;
   const snapTargetPt = snap ? (orient === 'horizontal' ? [s.drag.wx, s.drag.wy + H / 2] : [s.drag.wx + W / 2, s.drag.wy]) : null;
+  const memberIds = crew ? new Set(ns.map((n) => n.id)) : null;
+  const previewMsg = crew && s.crewPreviewMsg ? (s.crewCursor?.messages || []).find((m) => m.id === s.crewPreviewMsg) : null;
+  const preview = previewMsg ? crewMessageRoute(previewMsg, memberIds) : { pairs: [], members: [] };
+  const previewActive = !!(previewMsg && (preview.pairs.length || preview.members.length));
+  const previewPairKeys = new Set(preview.pairs.map((p) => p.key));
+  const previewMembers = new Set(preview.members);
+  const liveCrewLinks = crew ? (s.crewLinks || []).filter((l) => byId[l.from] && byId[l.to] && !previewPairKeys.has(l.key)) : [];
+  const allCrewKeys = crew ? new Set([...liveCrewLinks.map((l) => l.key), ...previewPairKeys]) : null;
+  const hasCrewLinks = crew && (liveCrewLinks.length > 0 || preview.pairs.length > 0);
   return html`<div class=${`canvas orient-${orient === 'horizontal' ? 'h' : 'v'}` + (link ? ' linking' : '') + (s.drag?.over ? ' dropping' : '')} ref=${ref} onPointerDown=${bgDown} onDblClick=${bgDbl}
       style=${{ backgroundPosition: `${v.x}px ${v.y}px`, backgroundSize: `${20 * v.k}px ${20 * v.k}px` }}>
     <div class=${'world' + (s.glide ? ' glide' : '')} style=${{ transform: `translate(${v.x}px,${v.y}px) scale(${v.k})` }}>
+      ${hasCrewLinks && html`<svg class="crew-links" width="1" height="1" aria-hidden="true">
+        <defs>
+          <marker id="crew-ah-live" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto">
+            <path d="M1,1.6 L9,5 L1,8.4 z" class="crew-ah" />
+          </marker>
+          <marker id="crew-ah-preview" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto">
+            <path d="M1,1.4 L9,5 L1,8.6 z" class="crew-ah preview" />
+          </marker>
+        </defs>
+        ${liveCrewLinks.map((l) => {
+          const d = crewLinkPath(byId[l.from], byId[l.to], allCrewKeys.has(`${l.to}>${l.from}`));
+          if (!d) return null;
+          return html`<g key=${`${l.key}:${l.pulse}`} class=${'crew-link-g is-live' + (previewActive ? ' is-dimmed' : '')}
+            data-from=${l.from} data-to=${l.to} data-pulse=${l.pulse}>
+            <path class="crew-link-line" d=${d} marker-end="url(#crew-ah-live)" />
+            <path class="crew-link-dot" d=${d} pathLength="1" />
+          </g>`;
+        })}
+        ${preview.pairs.map((p) => {
+          const d = crewLinkPath(byId[p.from], byId[p.to], allCrewKeys.has(`${p.to}>${p.from}`));
+          if (!d) return null;
+          return html`<g key=${'pv:' + p.key} class="crew-link-g is-preview" data-from=${p.from} data-to=${p.to}>
+            <path class="crew-link-halo" d=${d} />
+            <path class="crew-link-line" d=${d} marker-end="url(#crew-ah-preview)" />
+          </g>`;
+        })}
+      </svg>`}
       ${!crew && html`<svg class="edges" width="1" height="1">
         <defs>${['done', 'running', 'failed', 'stale', 'waiting', 'queued', 'supervising', 'pending', 'draft', 'skipped', 'stopped', 'review', 'sel'].map((k) => html`
           <marker id=${'ar-' + k} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -434,6 +470,7 @@ export function Canvas({ s }) {
         ${snap && html`<path class="edge live ok" d=${liveEdgePath(portOut(snap, orient), snapTargetPt, orient)} />`}
       </svg>`}
       ${ns.map((n) => html`<${Card} key=${n.id} n=${n} sel=${s.sel.includes(n.id)} single=${single === n.id} spark=${s.spark[n.id]}
+          linked=${crew && previewActive && previewMembers.has(n.id) ? (previewMsg.author === n.id ? 'from' : 'to') : false}
           target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${crew ? null : portDown}
           onPickVersion=${pickVersion} onToggleChain=${toggleChain} />`)}
     </div>

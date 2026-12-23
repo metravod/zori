@@ -2,7 +2,7 @@
 import {
   levels, layout, wouldCycle, uniqueId, serverTask, nearestOut, freeSpot,
   relationEdges, iterationChains, foldedGraph, graphOrientation, portOut, portIn,
-  edgePath, liveEdgePath, hitNode, computeFitView, compactModelName, sparkBars,
+  edgePath, liveEdgePath, crewLinkPath, hitNode, computeFitView, compactModelName, sparkBars,
   W, H, STEP_X, STEP_Y,
 } from './graph.js';
 
@@ -244,6 +244,25 @@ eq('serverTask preserves orchestration provenance fields',
   ];
   eq('disconnected, self-loop, and cyclic continues produce no chains', iterationChains(weird).chains, []);
   eq('foldedGraph passes disconnected/cyclic nodes through safely', foldedGraph(weird, [['cyc1', 'cyc2']], []).nodes.map((n) => n.id), ['orphan', 'self', 'cyc1', 'cyc2']);
+}
+
+// Crew message link curve geometry
+{
+  const left = { id: 'a', x: 0, y: 0 };
+  const right = { id: 'b', x: STEP_X, y: 0 };
+  const below = { id: 'c', x: 0, y: STEP_Y };
+  eq('crewLinkPath skips self and missing endpoints', [crewLinkPath(left, left), crewLinkPath(left, null)], [null, null]);
+  const ab = crewLinkPath(left, right, false);
+  ok('crewLinkPath produces quadratic curve from A right edge to B left edge', /^M300,73 Q[\d.-]+,[\d.-]+ 335,73$/.test(ab), ab);
+  const abOpp = crewLinkPath(left, right, true);
+  const baOpp = crewLinkPath(right, left, true);
+  const parseQ = (d) => d.match(/^M([\d.-]+),([\d.-]+) Q([\d.-]+),([\d.-]+) ([\d.-]+),([\d.-]+)$/)?.slice(1).map(Number);
+  const pAB = parseQ(abOpp), pBA = parseQ(baOpp);
+  ok('opposite horizontal crew links separate cleanly on y-axis', pAB && pBA && pAB[1] > 73 && pBA[1] < 73 && pAB[3] > pAB[1] && pBA[3] < pBA[1], `${abOpp} vs ${baOpp}`);
+  const acOpp = crewLinkPath(left, below, true);
+  const caOpp = crewLinkPath(below, left, true);
+  const pAC = parseQ(acOpp), pCA = parseQ(caOpp);
+  ok('opposite vertical crew links separate cleanly on x-axis', pAC && pCA && pAC[0] < 150 && pCA[0] > 150 && pAC[2] < pAC[0] && pCA[2] > pCA[0], `${acOpp} vs ${caOpp}`);
 }
 
 if (failed) { console.error(`graph: ${failed} failed, ${passed} passed`); process.exit(1); }

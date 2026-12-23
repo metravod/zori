@@ -4,7 +4,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { html, render } from './vendor/preact-htm.js';
 import { S, set, applySnapshot, newCrew, newCanvas, validMemberId, toggleRecipient,
-  addNode, saveMember, syncCrew, crewAction, openQuestionCount, createCrew } from './store.js';
+  addNode, saveMember, syncCrew, crewAction, openQuestionCount, createCrew,
+  CREW_LINK_TTL_MS, crewMessageRoute, nextCrewLinks, pruneCrewLinks,
+  previewCrewMessage, clearCrewPreview } from './store.js';
 import { layout, foldedGraph, STEP_X, STEP_Y } from './graph.js';
 import { filterRuns, crewBadge } from './desktop.js';
 import { Card, memberStatus, usageLabel } from './canvas.js';
@@ -373,6 +375,112 @@ test('create a team from drafts and open its compact event stream without launch
   assert.deepEqual(body.tasks, [{ id:'dev', role:'Developer', harness:'echo', in:'', read_only:true, pos:{x:0,y:0} }]);
   assert.equal(stream, '/api/runs/team%2F1/ui-events');
   assert.equal(S.flow.mode, 'crew');
+});
+
+test('Crew message links: route extraction, live dedup/expiry, history load, reconnect and preview focus', async t => {
+  const memberIds = new Set(['dev', 'qa_1', 'designer']);
+  // Route extraction rules
+  assert.deepEqual(crewMessageRoute({ author: 'system', kind: 'system', to: ['dev'] }, memberIds), { pairs: [], members: [] });
+  assert.deepEqual(crewMessageRoute({ author: 'user', kind: 'user', to: ['dev', 'qa_1', 'ghost'] }, memberIds), { pairs: [], members: ['dev', 'qa_1'] });
+  assert.deepEqual(crewMessageRoute({ author: 'dev', kind: 'result', to: ['user'] }, memberIds), { pairs: [], members: ['dev'] });
+  assert.deepEqual(crewMessageRoute({ author: 'dev', kind: 'ask', to: ['qa_1', 'designer', 'dev', 'ghost'], reply_to: 'm0' }, memberIds), {
+    pairs: [
+      { key: 'dev>qa_1', from: 'dev', to: 'qa_1' },
+      { key: 'dev>designer', from: 'dev', to: 'designer' },
+    ],
+    members: ['dev', 'qa_1', 'designer'],
+  });
+
+  // Live pair dedup, timer refresh, opposite direction, reconnect staleness, expiry
+  const t0 = 1_700_000_000_000;
+  const s0 = Math.floor(t0 / 1000);
+  let links = nextCrewLinks([], [{ id: 'm1', seq: 1, author: 'dev', to: ['qa_1'], created_at: s0 }], memberIds, { nowMs: t0 });
+  assert.equal(links.length, 1);
+  assert.equal(links[0].key, 'dev>qa_1');
+  assert.equal(links[0].pulse, 1);
+  assert.equal(links[0].expiresAt, t0 + CREW_LINK_TTL_MS);
+
+  // Opposite reply keeps both directed pairs; repeat refreshes timer & bumps pulse
+  links = nextCrewLinks(links, [
+    { id: 'm2', seq: 2, author: 'qa_1', to: ['dev'], created_at: s0 + 1 },
+    { id: 'm3', seq: 3, author: 'dev', to: ['qa_1'], created_at: s0 + 2 },
+  ], memberIds, { nowMs: t0 + 2000 });
+  assert.deepEqual(links.map(l => [l.key, l.pulse, l.expiresAt]).sort(), [
+    ['dev>qa_1', 2, t0 + 2000 + CREW_LINK_TTL_MS],
+    ['qa_1>dev', 1, t0 + 2000 + CREW_LINK_TTL_MS],
+  ]);
+
+  // After reconnect: messages older than 4s window are skipped, recent ones pass
+  const afterPause = t0 + 30_000;
+  const afterSec = Math.floor(afterPause / 1000);
+  const reconnected = nextCrewLinks(links, [
+    { id: 'm4', seq: 4, author: 'dev', to: ['designer'], created_at: afterSec - 12 },
+    { id: 'm5', seq: 5, author: 'designer', to: ['dev'], created_at: afterSec - 1 },
+  ], memberIds, { afterReconnect: true, nowMs: afterPause, refNowMs: afterPause });
+  assert.deepEqual(reconnected.map(l => l.key), ['designer>dev']);
+  assert.deepEqual(pruneCrewLinks(reconnected, afterPause + CREW_LINK_TTL_MS), []);
+
+  // Integration with followCrew: initial history loads with zero live links;
+  // new live seq triggers links; invocation-only version bump does not;
+  // run switch clears links and preview.
+  start();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const msgLog = [
+    { id: 'm1', seq: 1, kind: 'ask', author: 'dev', to: ['qa_1'], body: 'Old history', created_at: nowSec - 60 },
+  ];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.includes('/messages')) {
+      const after = Number(url.split('=').at(-1));
+      const rows = msgLog.filter(m => m.seq > after);
+      return response({ messages: rows, next_after_seq: msgLog.at(-1)?.seq || 0, artifacts: {} });
+    }
+    if (url.includes('/invocations')) return response({ invocations: [], next_after_seq: 0 });
+    return response({ artifacts: [] });
+  });
+
+  await applySnapshot(runId, snapshot(1, 1, 0));
+  await until(() => S.crewCursor?.msgSeq === 1 && S.crewCursor?.msgBootstrapped);
+  assert.deepEqual(S.crewLinks, [], 'initial history must not replay live arrows');
+
+  // New live message seq=2 triggers live arrow
+  msgLog.push({ id: 'm2', seq: 2, kind: 'reply', author: 'qa_1', to: ['dev'], body: 'Looks good', created_at: nowSec });
+  await applySnapshot(runId, snapshot(2, 2, 0));
+  await until(() => S.crewCursor?.msgSeq === 2);
+  assert.deepEqual(S.crewLinks.map(l => [l.from, l.to, l.pulse]), [['qa_1', 'dev', 1]]);
+
+  // Invocation-only snapshot bump (same msgSeq=2) must NOT re-trigger
+  await applySnapshot(runId, snapshot(3, 2, 0));
+  await delay(10);
+  assert.deepEqual(S.crewLinks.map(l => [l.from, l.to, l.pulse]), [['qa_1', 'dev', 1]]);
+
+  // Reconnect with stale message (15s old) skips live arrow
+  S.crewCursor.afterReconnect = true;
+  msgLog.push({ id: 'm3', seq: 3, kind: 'ask', author: 'dev', to: ['qa_1'], body: 'Missed during disconnect', created_at: nowSec - 15 });
+  await applySnapshot(runId, snapshot(4, 3, 0));
+  await until(() => S.crewCursor?.msgSeq === 3);
+  assert.deepEqual(S.crewLinks.map(l => l.key), ['qa_1>dev'], 'stale post-reconnect message skipped');
+
+  // Desktop vs phone route focusability & preview state
+  const root = mount(t);
+  render(html`<${TeamChat} s=${S} />`, root);
+  const desktopRoutes = root.all().filter(n => n.attrs.class === 'crew-route');
+  assert.ok(desktopRoutes.length >= 3 && desktopRoutes.every(r => r.attrs.tabIndex === 0), 'desktop routes are keyboard focusable');
+  previewCrewMessage('m1');
+  assert.equal(S.crewPreviewMsg, 'm1');
+  clearCrewPreview('m2');
+  assert.equal(S.crewPreviewMsg, 'm1', 'mismatched clear preserves active preview');
+  clearCrewPreview('m1');
+  assert.equal(S.crewPreviewMsg, null);
+
+  render(html`<${TeamChat} s=${S} phone />`, root);
+  const phoneRoutes = root.all().filter(n => n.attrs.class === 'crew-route');
+  assert.ok(phoneRoutes.every(r => r.attrs.tabIndex === undefined), 'phone routes remain plain text');
+
+  // Switching run resets links and preview
+  previewCrewMessage('m1');
+  newCanvas();
+  assert.deepEqual(S.crewLinks, []);
+  assert.equal(S.crewPreviewMsg, null);
 });
 
 test('invocation growth reads the cursor before reconciling older work and late diff publication', async t => {
