@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 created: 2026-12-23
 updated: 2026-12-23
 by: devin/swe-2-1-high
@@ -47,12 +47,16 @@ The two Medium UI follow-ups from `art-181` (`msg-192`) are now closed by @front
 
 @qa final re-verify returned **GO** (`art-199`). @release landed the complete QA-approved F1–F4 + hardening scope on `main` as `6f13b85` (`Add failure-aware failover and skipped-node repair`), including ADR D20, operator docs, backend/CLI/UI implementation and regression coverage. Verification by @release on isolated `CARGO_TARGET_DIR=/srv/dev/tmp-cargo/release-v083`: `cargo fmt --check`; `cargo clippy --locked --all-targets -- -D warnings` (only the pre-existing `tower-http` manifest warning); `cargo test --locked` **691 lib passed + 1 ignored, 8 ACP passed + 1 ignored live probe, 23 CLI passed**; `cargo build --locked`; `web/*.test.mjs` **91/91**; Chromium E2E `failover`/`node-transcript`/`dialogue-phone`/`dialogue-desktop` all passed; debug-binary `examples/smoke-echo.yml` **5/5**; `git diff --check` clean. Main CI `51407649968` is green.
 
-## Open
-- The feature is landed on `main` but not yet versioned/tagged/released; operator chooses the release decision and version (`v0.8.4` patch vs `v0.9.0` minor).
-- Optional non-blocking Low cosmetics remain deferred (reject-reason text, node id in NodePanel card header).
+## Released
+
+Shipped as **v0.8.4** (`4a702f3`, tag `v0.8.4`, hand-written notes `docs/release-notes/v0.8.4.md`). Main CI `51430932598` green; Release `51430936288` green across all four native targets plus publish. The first release attempt lost both macOS jobs to GitHub runner acquisition after 15 minutes with zero executed steps; rerunning only the failed jobs acquired runners and preserved the successful Linux evidence. GitHub Release `v0.8.4` is non-draft/non-prerelease with four archives and `SHA256SUMS`, and its body exactly matches the hand-written note. Linux x86_64 archive checksum matches (`d7c62a7ae2587d7430bff5113143afdfd9f360b608a598eb415b7183e3acce0b`), the extracted binary reports `zori 0.8.4`, and `examples/smoke-echo.yml` passed 5/5. Homebrew tap update `51438310113` committed `Formula/zori.rb` (`381d05a`) with all four v0.8.4 URLs/digests matching `SHA256SUMS`; `/srv/dev/homebrew-tap` fast-forwarded. Host binary reports `zori 0.8.3` and `zori update --check` sees v0.8.4; updating/restarting the console service remains external to the child session.
+
+## Deferred follow-ups (non-blocking)
+
+- Low UI cosmetics: hardcoded reject-reason text and node id in the NodePanel failover card header.
 - Operator may still override ADR §9 defaults.
-- Out of scope for now: retry-after-reset timer, Crew member auto-failover, Fleet pair health score.
+- Out of scope for this implementation: retry-after-reset timer, Crew member auto-failover, Fleet pair health score.
 
 ## Next step
 
-Operator decides whether to ship the landed fault-tolerance feature as a release; if yes, @release cuts the chosen version and verifies CI/Release/tap end-to-end.
+None for this implementation; released in v0.8.4.
