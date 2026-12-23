@@ -43,13 +43,16 @@ The two Medium UI follow-ups from `art-181` (`msg-192`) are now closed by @front
 - Bonus §6.4 E2E & focus hardening: failover modal dialogs mount `useSheetFocus` only while open (`FleetPairPickerDialog`, `LeaveFailedDialog`, `UnblockConfirmDialog`) and `useSheetFocus` Tab trap (`web/node-transcript.js`) includes form inputs; `web/failover.e2e.mjs` now verifies initial search-input focus, desktop `Tab+Enter` selection, `Escape` focus return, re-failover with a new action id/updated counters, `failover-timeout` (`Failover decision expired`), and `stop` (`Stopped` + `Skipped`).
 - Gates green: `web/*.test.mjs` **91/91**, Chromium E2E `failover`/`node-transcript`/`dialogue-phone`/`dialogue-desktop`, `git diff --check`.
 
+## Landed
+
+@qa final re-verify returned **GO** (`art-199`). @release landed the complete QA-approved F1–F4 + hardening scope on `main` as `6f13b85` (`Add failure-aware failover and skipped-node repair`), including ADR D20, operator docs, backend/CLI/UI implementation and regression coverage. Verification by @release on isolated `CARGO_TARGET_DIR=/srv/dev/tmp-cargo/release-v083`: `cargo fmt --check`; `cargo clippy --locked --all-targets -- -D warnings` (only the pre-existing `tower-http` manifest warning); `cargo test --locked` **691 lib passed + 1 ignored, 8 ACP passed + 1 ignored live probe, 23 CLI passed**; `cargo build --locked`; `web/*.test.mjs` **91/91**; Chromium E2E `failover`/`node-transcript`/`dialogue-phone`/`dialogue-desktop` all passed; debug-binary `examples/smoke-echo.yml` **5/5**; `git diff --check` clean. Main CI `51407649968` is green.
+
 ## Open
-- @qa runs final re-verify on the two UI hardening fixes, then selective landing.
+- The feature is landed on `main` but not yet versioned/tagged/released; operator chooses the release decision and version (`v0.8.4` patch vs `v0.9.0` minor).
 - Optional non-blocking Low cosmetics remain deferred (reject-reason text, node id in NodePanel card header).
-- Selective landing only: the tree is intentionally uncommitted.
 - Operator may still override ADR §9 defaults.
 - Out of scope for now: retry-after-reset timer, Crew member auto-failover, Fleet pair health score.
 
 ## Next step
 
-@qa re-verifies the two Medium UI hardening fixes on the uncommitted F1–F4 tree before selective landing.
+Operator decides whether to ship the landed fault-tolerance feature as a release; if yes, @release cuts the chosen version and verifies CI/Release/tap end-to-end.
