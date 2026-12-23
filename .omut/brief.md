@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-12-22
-verified: 2026-12-22
+updated: 2026-12-23
+verified: 2026-12-23
 dreamed: 2026-12-08
 by: devin/swe-2-1-high
 ---
@@ -17,7 +17,7 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.2 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-22
 
 ## Now
-**Docs restructured (on `main`, no release):** `docs/guide.md` split into topic pages with an index, new getting-started, flow reference, architecture, root `CONTRIBUTING.md` and `SECURITY.md`; old guide anchors preserved by a stub; built-in `zori-config` skill re-synced with the schema. [Thread](threads/docs-restructure.md)
+**Release candidate v0.8.3 in preparation:** Codex headless approval repair (`f49ae74`) and Crew message links on the canvas (`557e1c4`) are landed as selective feature commits; the already-landed docs restructure also enters this release. QA PASS (`art-141`) and release-local isolated gates are green (Rust, web units, static/real-browser e2e, smoke echo); tag, publish, tap and fresh-archive verification are in progress. [Codex thread](threads/codex-harness.md) · [links thread](threads/crew-message-links.md) · [docs thread](threads/docs-restructure.md)
 
 **Latest release: v0.8.2** on `main` (`987d101`, tag `v0.8.2`): Crew per-member worktrees (ADR D19 P0–P3 — attribution, isolation/trunk, automatic `integration-fix`, participant/operator land, upstream sync, Workspace/Trunk UI and migration) plus the Polaris ASK dialogue. CI `51071250679`, Release `51071254396` (four native targets + publish) and tap update `51075154517` are green; the published body is the hand-written note, linux x86_64 checksum matches, extracted `zori 0.8.2` passed smoke echo 5/5, and formula commit `80e0586` matches all four digests. Console host deliberately remains on installed/live 0.8.1; `zori update --check` sees v0.8.2 and update/restart must happen outside the child session. [Worktrees thread](threads/crew-worktrees.md) · [ASK thread](threads/ask-dialogue.md)
 

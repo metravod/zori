@@ -92,6 +92,10 @@ patch.
 - The Polaris ASK dialogue rework also shipped in v0.8.2; see
   [ask-dialogue](ask-dialogue.md).
 
+## Follow-up release v0.8.3 candidate
+
+- Animated communication lines between member cards are implemented as temporary Crew message links with Team Chat history preview; see [crew-message-links](crew-message-links.md).
+
 ## Open / unfinished
 
 - `zori update`/restart of the console host onto v0.8.2 was not run (the task rules keep the live child-session console untouched); installed/live `zori` is still 0.8.1 while `zori update --check` sees v0.8.2.
@@ -103,7 +107,6 @@ patch.
 ## Post-MVP (ADR §11.3)
 
 - Automatic recipient routing without `@mention`/selection (router/triage model).
-- Animated communication lines between member cards on the canvas.
 - UI graph of the actual execution chain (data is already stored in `CrewInvocation`).
 - Converting a Crew chain into a saved Pipeline (`flow.yml`).
 - Archiving/deleting a Crew from the UI and rotating `crew.messages` into a JSONL journal.

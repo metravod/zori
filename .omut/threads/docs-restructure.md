@@ -22,7 +22,7 @@ against `src/config.rs` and `docs/flows.md` (added devin, flow/task
 `permission_mode`, flow `skills`, orchestration `max_parallel`/`timeout_minutes`,
 `${env.VAR}`, the empty-`in` rule, system-owned fields, Pipeline-only scope,
 per-node readiness instead of "levels"); `SECURITY.md` added with the
-operator's reporting address. Pushed to `main` without a release.
+operator's reporting address. Pushed to `main` without a release; first packaged in the v0.8.3 release candidate.
 
 ## Open
 - `docs/img/console.png` — the operator replaces it himself.
@@ -30,3 +30,5 @@ operator's reporting address. Pushed to `main` without a release.
   is an operator setting (SECURITY.md currently names e-mail only).
 - `docs/orchestration.md` (238 lines) and `docs/harnesses.md` (247) are still
   dense; a later pass could tighten them.
+
+**Next step:** operator-side follow-ups remain: replace `docs/img/console.png`, decide whether to enable GitHub private vulnerability reporting, and optionally tighten the dense orchestration/harness pages in a later docs pass.
