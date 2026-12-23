@@ -74,6 +74,15 @@ pub(super) struct UpdateNodeReq {
     pub(super) task: serde_json::Value,
 }
 
+/// Explicit consumer-side decision to run without dependencies that already
+/// reached a terminal non-`Done` state.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UnblockReq {
+    pub(super) node: String,
+    pub(super) without: Vec<String>,
+}
+
 /// Validate an operator task edit arriving with a rerun: id and topology must
 /// stay identical (edges are the plan; changing them mid-run is a new run),
 /// the prompt may not be emptied, and the harness/model pair must resolve.
@@ -84,6 +93,31 @@ pub(super) fn validate_task_edit(
     existing: &Task,
     incoming: &Task,
     flow: &Flow,
+) -> Result<(), String> {
+    validate_task_edit_mode(node, existing, incoming, flow, false)
+}
+
+/// True when `incoming` keeps a subset of the existing dependency list in its
+/// original relative order. Reordering retained edges is not a narrowing: the
+/// order is meaningful for patch application, so it remains immutable.
+fn is_dependency_narrowing(existing: &[String], incoming: &[String]) -> bool {
+    let mut rest = existing;
+    for dep in incoming {
+        let Some(pos) = rest.iter().position(|old| old == dep) else {
+            return false;
+        };
+        rest = &rest[pos + 1..];
+    }
+    let mut seen = std::collections::HashSet::new();
+    incoming.iter().all(|dep| seen.insert(dep))
+}
+
+fn validate_task_edit_mode(
+    node: &str,
+    existing: &Task,
+    incoming: &Task,
+    flow: &Flow,
+    allow_dependency_narrowing: bool,
 ) -> Result<(), String> {
     if incoming.id != node {
         return Err(format!(
@@ -126,10 +160,21 @@ pub(super) fn validate_task_edit(
     // while the prompt reference masked that drop. A prompt may start using a
     // dependency that already exists, but it may not introduce a reference to
     // a node outside the booted edge set — that is a new data dependency.
-    if incoming.depends_on != existing.depends_on {
+    let deps_narrowed = incoming.depends_on != existing.depends_on;
+    if deps_narrowed
+        && !(allow_dependency_narrowing
+            && is_dependency_narrowing(&existing.depends_on, &incoming.depends_on))
+    {
         return Err(format!(
             "task '{node}': changing dependencies on a live run is not supported — save it as a new flow instead"
         ));
+    }
+    for missing in &incoming.allow_missing {
+        if !incoming.depends_on.iter().any(|dep| dep == missing) {
+            return Err(format!(
+                "task '{node}': allow_missing entry '{missing}' must also be in depends_on"
+            ));
+        }
     }
     let existing_refs: std::collections::BTreeSet<String> = step_refs(&existing.in_field)
         .into_iter()
@@ -139,6 +184,11 @@ pub(super) fn validate_task_edit(
         .into_iter()
         .chain(step_refs(incoming.out.as_deref().unwrap_or("")));
     for reference in incoming_refs {
+        if deps_narrowed && !incoming.depends_on.iter().any(|dep| dep == &reference) {
+            return Err(format!(
+                "task '{node}': reference to '{reference}' remains after its dependency was removed"
+            ));
+        }
         if !existing_refs.contains(&reference)
             && !existing.depends_on.iter().any(|d| d == &reference)
         {
@@ -152,6 +202,25 @@ pub(super) fn validate_task_edit(
     // and the model-support rule is the same one boot enforces.
     if let Some(error) = missing_task_harness(incoming) {
         return Err(error);
+    }
+    if incoming.failover.is_some() {
+        let mut validation_flow = flow.clone();
+        if let Some(slot) = validation_flow
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == incoming.id)
+        {
+            *slot = incoming.clone();
+        } else {
+            validation_flow.tasks.push(incoming.clone());
+        }
+        let errors = crate::runner::validate_failover_connectors(&validation_flow)
+            .into_iter()
+            .filter(|error| error.contains(&format!("task '{node}'")))
+            .collect::<Vec<_>>();
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
     }
     let conn = crate::connectors::resolve(&incoming.harness, flow.harnesses.get(&incoming.harness))
         .map_err(|e| format!("task '{node}': {e:#}"))?;
@@ -239,15 +308,30 @@ pub(super) async fn steer(
         // ran has no session — the steer would die inside the worker AFTER the
         // claim flipped the node to Queued, so refuse here instead.
         Some(TaskStatus::Stopped | TaskStatus::Failed)
-            if gate.nodes.get(&req.node).is_some_and(|n| n.session.is_some()) => {}
+            if gate
+                .nodes
+                .get(&req.node)
+                .is_some_and(|n| n.session.is_some()) => {}
         Some(TaskStatus::Waiting) => {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
+            let failover_parked = gate.pending_actions.iter().any(|action| {
+                action.is_pending()
+                    && matches!(
+                        &action.payload,
+                        crate::state::PendingActionKind::Failover { node, .. } if node == &req.node
+                    )
+            });
+            let message = if failover_parked {
+                format!(
+                    "node '{}' is parked for a failover decision — approve or reject that action instead of steering",
+                    req.node
+                )
+            } else {
                 format!(
                     "node '{}' is waiting for an answer to its question — use POST /api/runs/:id/answer",
                     req.node
-                ),
-            ))
+                )
+            };
+            return Err(ApiError(StatusCode::CONFLICT, message));
         }
         Some(other) => {
             return Err(ApiError(
@@ -255,7 +339,12 @@ pub(super) async fn steer(
                 format!("node '{}' is {}, not steerable", req.node, other.label()),
             ))
         }
-        None => return Err(ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node))),
+        None => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no node '{}'", req.node),
+            ))
+        }
     }
     if req.text.trim().is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "empty message".into()));
@@ -453,8 +542,8 @@ pub(super) async fn rerun(
     Ok(Json(ack))
 }
 
-/// Edit the configuration of a `pending` node after the pipeline has already
-/// started. This deliberately shares rerun-with-fix validation: ids, topology
+/// Edit the configuration of a `pending` or `skipped` node after the pipeline
+/// has already started. This deliberately shares rerun-with-fix validation: ids, topology
 /// and provenance relations stay immutable, while prompt/output/model/harness,
 /// cwd, timeout, env, args, permissions, watchdog knobs and utility flags may
 /// be corrected before the scheduler resolves the node.
@@ -470,23 +559,90 @@ pub(super) async fn update_node(
         .map_err(|errors| ApiError(StatusCode::BAD_REQUEST, errors.join("; ")))?;
     validate_task_input_refs(&req.node, &incoming, &m.tracked.inputs)
         .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
-    {
+    let repaired_skipped = {
         // Read the current spec, validate immutable topology/provenance and
         // apply the pending-node override in one admission transaction. A
         // concurrent graph patch otherwise could change the dependency facts
-        // between the check and the write.
+        // between the check and the write. A skipped node never executed, so
+        // it may additionally narrow its dependency list here; the corrected
+        // brief and corrected edges commit in this same critical section.
         let _admission = m.tracked.lock_graph();
         let existing = m
             .tracked
             .task(&req.node)
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node)))?;
-        validate_task_edit(&req.node, &existing, &incoming, &m.tracked.flow)
-            .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+        let status = m
+            .emitter
+            .persistence_snapshot()
+            .nodes
+            .get(&req.node)
+            .map(|node| node.status)
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{}'", req.node)))?;
+        validate_task_edit_mode(
+            &req.node,
+            &existing,
+            &incoming,
+            &m.tracked.flow,
+            status == crate::state::TaskStatus::Skipped,
+        )
+        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
         m.tracked
             .update_pending_task_locked(&m.emitter, incoming, m.tracked.flow.permission_mode)
             .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
-    }
+        status == crate::state::TaskStatus::Skipped
+    };
     persist_task_edit_flow(&m, "update-node");
+    if repaired_skipped {
+        let tracked = m.tracked.clone();
+        let emitter = m.emitter.clone();
+        let node = req.node.clone();
+        let epoch = m.tracked.epoch();
+        state.spawn_driver(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
+    }
+    Ok(Json(legacy_mutation_snapshot(&m)?))
+}
+
+/// Run a pending/skipped consumer without terminal non-`Done` dependencies.
+/// The effective task is persisted to `<run>/flow.yml`, so a restart keeps the
+/// same consumer-side missing-output contract.
+pub(super) async fn unblock_node(
+    State(state): State<std::sync::Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<UnblockReq>,
+) -> Result<Json<RunState>, ApiError> {
+    let m = lookup(&state, &id)?;
+    {
+        let _admission = m.tracked.lock_graph();
+        let repaired = m
+            .tracked
+            .validated_unblock_task_locked(&m.emitter, &req.node, &req.without)
+            .map_err(|error| {
+                let status = match error.kind {
+                    crate::runner::UnblockErrorKind::NodeNotFound
+                    | crate::runner::UnblockErrorKind::DependencyNotFound => StatusCode::NOT_FOUND,
+                    crate::runner::UnblockErrorKind::InvalidWithout
+                    | crate::runner::UnblockErrorKind::NotADependency => StatusCode::BAD_REQUEST,
+                    crate::runner::UnblockErrorKind::NodeNotRepairable
+                    | crate::runner::UnblockErrorKind::DependencyNotFailed => StatusCode::CONFLICT,
+                };
+                ApiError(status, error.to_string())
+            })?;
+        let mut flow = m.tracked.effective_flow();
+        let Some(slot) = flow.tasks.iter_mut().find(|task| task.id == repaired.id) else {
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("node '{}' is missing from the effective flow", req.node),
+            ));
+        };
+        *slot = repaired.clone();
+        write_run_flow_locked(&m, &flow)?;
+        m.tracked.apply_unblock_task_locked(&m.emitter, repaired);
+    }
+    let tracked = m.tracked.clone();
+    let emitter = m.emitter.clone();
+    let node = req.node.clone();
+    let epoch = m.tracked.epoch();
+    state.spawn_driver(async move { tracked.launch_at_epoch(&emitter, &node, epoch).await });
     Ok(Json(legacy_mutation_snapshot(&m)?))
 }
 
@@ -590,11 +746,13 @@ pub(super) struct VerdictReq {
 #[serde(deny_unknown_fields)]
 pub(super) struct ActionDecisionReq {
     #[serde(default)]
-    resolution: Option<String>,
+    pub(super) resolution: Option<String>,
     #[serde(default)]
-    note: Option<String>,
+    pub(super) note: Option<String>,
     #[serde(default)]
-    reason: Option<String>,
+    pub(super) reason: Option<String>,
+    #[serde(default)]
+    pub(super) candidate: Option<crate::config::FailoverTarget>,
 }
 
 const MAX_MESSAGE_BODY_BYTES: usize = 16_384;
@@ -697,6 +855,8 @@ impl BatchTaskReq {
             in_field: self.task_text,
             out: self.out,
             depends_on: self.depends_on,
+            allow_missing: Vec::new(),
+            failover: None,
             reviews: self.reviews,
             optional: self.optional,
             permission_mode: self.permission_mode,
@@ -1227,6 +1387,57 @@ pub(super) async fn approve_action(
     Json(req): Json<ActionDecisionReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let m = lookup(&state, &id)?;
+    let is_failover = m
+        .emitter
+        .persistence_snapshot()
+        .pending_actions
+        .iter()
+        .find(|action| action.id == action_id)
+        .is_some_and(|action| {
+            matches!(
+                action.payload,
+                crate::state::PendingActionKind::Failover { .. }
+            )
+        });
+    if is_failover {
+        let launch = m
+            .tracked
+            .approve_failover_action(
+                &m.emitter,
+                &action_id,
+                req.resolution.as_deref(),
+                req.candidate,
+            )
+            .map_err(orchestration_error)?;
+        let node = match &launch.action.payload {
+            crate::state::PendingActionKind::Failover { node, .. } => node.clone(),
+            _ => unreachable!("validated failover action"),
+        };
+        let tracked = m.tracked.clone();
+        let emitter = m.emitter.clone();
+        let log_node = node.clone();
+        state.spawn_driver(async move {
+            if let Err(error) = tracked
+                .continue_claimed(&emitter, launch.claim, launch.prior)
+                .await
+            {
+                eprintln!("warning: failover continuation for '{log_node}' ended early: {error:#}");
+            }
+        });
+        let snap = legacy_mutation_snapshot(&m)?;
+        let action = snap
+            .pending_actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .cloned()
+            .unwrap_or(launch.action);
+        return Ok(Json(json!({
+            "status": "approved",
+            "action": action,
+            "node": node,
+            "state": snap,
+        })));
+    }
     let epoch = m.tracked.epoch();
     let outcome = m
         .tracked
@@ -1272,21 +1483,43 @@ pub(super) async fn reject_action(
     Json(req): Json<ActionDecisionReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let m = lookup(&state, &id)?;
-    let outcome = m
-        .tracked
-        .reject_action(
-            &m.emitter,
-            &action_id,
-            req.reason.as_deref().or(req.note.as_deref()),
-        )
-        .map_err(orchestration_error)?;
+    let is_failover = m
+        .emitter
+        .persistence_snapshot()
+        .pending_actions
+        .iter()
+        .find(|action| action.id == action_id)
+        .is_some_and(|action| {
+            matches!(
+                action.payload,
+                crate::state::PendingActionKind::Failover { .. }
+            )
+        });
+    let original_action = if is_failover {
+        m.tracked
+            .reject_failover_action(
+                &m.emitter,
+                &action_id,
+                req.reason.as_deref().or(req.note.as_deref()),
+            )
+            .map_err(orchestration_error)?
+    } else {
+        m.tracked
+            .reject_action(
+                &m.emitter,
+                &action_id,
+                req.reason.as_deref().or(req.note.as_deref()),
+            )
+            .map_err(orchestration_error)?
+            .action
+    };
     let snap = legacy_mutation_snapshot(&m)?;
     let action = snap
         .pending_actions
         .iter()
         .find(|a| a.id == action_id)
         .cloned()
-        .unwrap_or(outcome.action);
+        .unwrap_or(original_action);
     Ok(Json(json!({
         "status": "rejected",
         "action": action,
@@ -1354,20 +1587,32 @@ fn persist_run_flow(m: &RunHandle) {
 /// Persist `<run>/flow.yml`. Caller must hold the admission lock, which makes
 /// the effective-flow snapshot and the atomic file write one serialization
 /// point with graph/task mutations.
-fn persist_run_flow_locked(m: &RunHandle) {
+fn write_run_flow_locked(m: &RunHandle, flow: &Flow) -> Result<(), ApiError> {
     let Some(dir) = m.emitter.persistence_snapshot().out_dir else {
-        return;
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "run has no artifact directory".into(),
+        ));
     };
     let path = dir.join("flow.yml");
-    let written = run_flow_yaml(&m.tracked.effective_flow())
-        .map_err(|e| e.1)
-        .and_then(|yaml| {
-            crate::artifacts::write_atomic(&path, yaml.as_bytes())
-                .map_err(|e| format!("writing {}: {e}", path.display()))
-        });
-    match written {
-        Ok(()) => m.emitter.mutate_control(|st| st.flow_path = path.clone()),
-        Err(e) => eprintln!("warning: could not persist the edited graph: {e}"),
+    let yaml = run_flow_yaml(flow)?;
+    crate::artifacts::write_atomic(&path, yaml.as_bytes()).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("writing {}: {e}", path.display()),
+        )
+    })?;
+    m.emitter.mutate_control(|st| st.flow_path = path.clone());
+    Ok(())
+}
+
+fn persist_run_flow_locked(m: &RunHandle) {
+    if m.emitter.persistence_snapshot().out_dir.is_none() {
+        return;
+    }
+    let flow = m.tracked.effective_flow();
+    if let Err(e) = write_run_flow_locked(m, &flow) {
+        eprintln!("warning: could not persist the edited graph: {}", e.1);
     }
 }
 

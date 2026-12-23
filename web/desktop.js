@@ -90,6 +90,11 @@ export function runConfigSummary(s) {
     effectiveParallel,
     permissionMode: flow.permission_mode ?? null,
     defaultTimeoutSecs: flow.default_timeout_secs ?? null,
+    failover: flow.failover ? {
+      mode: flow.failover.mode || 'ask',
+      to: Array.isArray(flow.failover.to) ? flow.failover.to : [],
+      maxHandoffs: flow.failover.max_handoffs ?? 2,
+    } : null,
     watchdog: wd ? {
       nudges: wd.nudges ?? null,
       retry: wd.retry ?? null,

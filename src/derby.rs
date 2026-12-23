@@ -1511,11 +1511,13 @@ pub fn fallback_metrics(node: &TaskNode, now: u64) -> TaskMetrics {
             .count() as u32,
         asks: node.questions.len() as u32,
         timeouts: 0,
+        handoffs: 0,
         verdict: node.attempts.iter().rev().find_map(|a| a.verdict.clone()),
         tokens: None,
         cost_usd: None,
         usage_source: "none".into(),
         workspace_fallback: None,
+        last_failure: None,
     }
 }
 
@@ -1532,11 +1534,13 @@ fn metrics_for(node: Option<&TaskNode>, now: u64) -> TaskMetrics {
             retries: 0,
             asks: 0,
             timeouts: 0,
+            handoffs: 0,
             verdict: None,
             tokens: None,
             cost_usd: None,
             usage_source: "none".into(),
             workspace_fallback: None,
+            last_failure: None,
         },
     }
 }
@@ -2424,6 +2428,7 @@ mod tests {
                 retries: metricsraw["retries"].as_u64().unwrap() as u32,
                 asks: metricsraw["ask_count"].as_u64().unwrap() as u32,
                 timeouts: metricsraw["timeouts"].as_u64().unwrap() as u32,
+                handoffs: metricsraw["handoffs"].as_u64().unwrap_or(0) as u32,
                 verdict: metricsraw["verdict"].as_str().map(str::to_string),
                 tokens: Some(TokenUsage {
                     input: metricsraw["tokens_in"].as_u64().unwrap_or(0),
@@ -2434,6 +2439,7 @@ mod tests {
                 cost_usd: None,
                 usage_source: "cli".into(),
                 workspace_fallback: None,
+                last_failure: None,
             },
             diff: DiffStat {
                 paths: Vec::new(),

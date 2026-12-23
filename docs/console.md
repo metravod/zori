@@ -74,8 +74,21 @@ workspace, rerun in `continue` mode (see [Console HTTP API](cli.md#console-http-
 Compare and Derby nodes open their own dashboards — see
 [Compare and Derby](compare-and-derby.md).
 
+When failure policy parks a node for failover, the card is `waiting` rather
+than `failed` and its transcript carries a zori system turn with the failure
+class and handoff state. The pending decision appears in **Inbox** through the
+shared approval mechanism. The dedicated failover card shows the failure
+class, attempt/handoff counts, one action per offered candidate, a Fleet picker
+for another pair, **Retry same pair** when the server marks that retry useful,
+and a confirmation before leaving the node failed. The same operations are
+available through the CLI/API (see [Runtime CLI](cli.md#operator-commands)).
+Downstream cards remain pending while the decision is open instead of being
+skipped.
+
 The console persists run state on disk and reloads it after a restart; open any
-earlier run from **Runs**. What each run keeps on disk is described in
+earlier run from **Runs**. An open failover decision is restored with its
+`waiting` node and pending downstream consumers rather than being crash-marked
+stale. What each run keeps on disk is described in
 [Runs on disk](runs.md).
 
 ## Planner

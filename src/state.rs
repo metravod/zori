@@ -494,12 +494,18 @@ pub struct TaskMetrics {
     pub retries: u32,
     pub asks: u32,
     pub timeouts: u32,
+    #[serde(default, skip_serializing_if = "crate::config::is_zero_u32")]
+    pub handoffs: u32,
     pub verdict: Option<String>,
     pub tokens: Option<TokenUsage>,
     pub cost_usd: Option<f64>,
     pub usage_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_fallback: Option<String>,
+    /// Latest classified failure observed by this node. Kept after a later
+    /// success as provenance of what the recovery had to overcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<crate::watchdog::FailureInfo>,
 }
 
 impl Default for TaskMetrics {
@@ -511,11 +517,13 @@ impl Default for TaskMetrics {
             retries: 0,
             asks: 0,
             timeouts: 0,
+            handoffs: 0,
             verdict: None,
             tokens: None,
             cost_usd: None,
             usage_source: "none".into(),
             workspace_fallback: None,
+            last_failure: None,
         }
     }
 }
@@ -687,6 +695,16 @@ pub enum PendingActionKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         held_downstream: Vec<String>,
     },
+    Failover {
+        node: String,
+        failure: crate::watchdog::FailureInfo,
+        attempts: u32,
+        same_pair_retry: bool,
+        handoffs: u32,
+        max_handoffs: u32,
+        candidates: Vec<crate::config::FailoverTarget>,
+        ask_timeout_secs: u64,
+    },
 }
 
 /// One operator-confirmation request persisted with the run.
@@ -811,6 +829,7 @@ impl PendingAction {
             PendingActionKind::SpawnBatch { tasks, .. }
             | PendingActionKind::FeedbackIteration { tasks, .. } => tasks,
             PendingActionKind::ReviewEscalation { proposed_tasks, .. } => proposed_tasks,
+            PendingActionKind::Failover { .. } => &[],
         }
     }
 
@@ -828,6 +847,7 @@ impl PendingAction {
             | PendingActionKind::ReviewEscalation {
                 held_downstream, ..
             } => held_downstream,
+            PendingActionKind::Failover { .. } => &[],
         }
     }
 }
@@ -4055,6 +4075,26 @@ fn compact_action_json(action: &PendingAction) -> serde_json::Value {
             );
             obj.insert("held_downstream".into(), serde_json::json!(held_downstream));
         }
+        PendingActionKind::Failover {
+            node,
+            failure,
+            attempts,
+            same_pair_retry,
+            handoffs,
+            max_handoffs,
+            candidates,
+            ask_timeout_secs,
+        } => {
+            obj.insert("kind".into(), "failover".into());
+            obj.insert("node".into(), node.clone().into());
+            obj.insert("failure".into(), serde_json::json!(failure));
+            obj.insert("attempts".into(), (*attempts).into());
+            obj.insert("same_pair_retry".into(), (*same_pair_retry).into());
+            obj.insert("handoffs".into(), (*handoffs).into());
+            obj.insert("max_handoffs".into(), (*max_handoffs).into());
+            obj.insert("candidates".into(), serde_json::json!(candidates));
+            obj.insert("ask_timeout_secs".into(), (*ask_timeout_secs).into());
+        }
     }
     value
 }
@@ -6853,6 +6893,8 @@ mod tests {
                     in_field: "review".into(),
                     out: None,
                     depends_on: vec!["a".into()],
+                    allow_missing: vec![],
+                    failover: None,
                     spawned_by: Some("a".into()),
                     reviews: Some("a".into()),
                     continues: None,

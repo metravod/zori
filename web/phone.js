@@ -7,6 +7,10 @@ import { S, set, isCrew, newCrew, select, nodes, attention, answer, rerun, rerun
 import { crewBadge } from './desktop.js';
 import { TeamChat, openAttempt } from './crew.js';
 import { MemberDrawer, Pipelines, Fleet, PlannerPanel, usePlannerComposer, NodePanel, RerunMenu, Reply } from './panels.js';
+import {
+  FailoverDecisionCard, FailoverPolicyEditor,
+  openFailoverForNode, failureClassLabel, pendingFailoverBlockers, formatPendingFailoverLabel,
+} from './failover.js';
 import { isBatchAction, batchActionView } from './store.js';
 import { levels } from './graph.js';
 import { Icon, dur, clock, runSecs, nowSecs, liveNode, firstLine } from './icons.js';
@@ -73,8 +77,8 @@ export function inboxSummary(s) {
   };
 }
 export function orderedAttention(items) {
-  const order = { question: 0, action: 1, failed: 2, stale: 3 };
-  return [...items].sort((a, b) => (order[a.kind] ?? 9) - (order[b.kind] ?? 9));
+  const rank = (a) => a.kind === 'question' ? 0 : (a.kind === 'action' && a.action?.kind === 'failover') ? 0.5 : ({ action: 1, failed: 2, stale: 3 }[a.kind] ?? 9);
+  return [...items].sort((a, b) => rank(a) - rank(b));
 }
 export function phoneHostStatus(s) {
   if (s.runId) {
@@ -414,6 +418,9 @@ export function PhoneInbox({ s }) {
     <div class="pib-summary"><span class="sum-runs">${sum.runs} run${sum.runs === 1 ? '' : 's'} active</span> · <span>${sum.working} agents working</span> · <span class="sum-failed">${sum.failed} failed</span></div>
     <div class="pib-list">${items.map((a) => {
       if (a.kind === 'question') return html`<${QuestionCard} key=${'q' + a.node.id + a.q.id} a=${a} s=${s} />`;
+      if (a.kind === 'action' && a.action.kind === 'failover') {
+        return html`<${FailoverDecisionCard} key=${a.action.id} action=${a.action} node=${s.snap?.nodes?.[a.action.node]} runId=${s.runId} runName=${runName(s)} surface="inbox" phone onOpenNode=${(id) => openPhoneNode(id)} />`;
+      }
       if (a.kind === 'action') return html`<${PhoneActionCard} key=${a.action.id} a=${a} s=${s} />`;
       if (a.kind === 'failed') return html`<${FailedCard} key=${'f' + a.node.id} a=${a} s=${s} />`;
       return html`<${StaleCard} key="stale" a=${a} />`;
@@ -523,33 +530,54 @@ function PhoneGraph({ ns, rows, list }) {
       style=${!list && cols > 2 ? { minWidth: (cols * 158 + 25) + 'px' } : null}>
     ${!list && html`<svg class="zr-wires" aria-hidden="true">${lines.map(p => html`<g><path d=${p.d} /><circle cx=${p.x} cy=${p.y-3} r="2.5" /></g>`)}</svg>`}
     ${rows.map((row, i) => html`<div class="zr-rank">
-      ${row.map(n => html`<button key=${n.id} data-znode=${n.id} data-rank=${i}
-        class=${'zr-node zr-' + n.status} onClick=${() => openPhoneNode(n.id)}>
-        <span class="zr-topline">
-          <span class=${'zr-harness hz-' + n.harness}><${Icon} n=${n.harness === 'agy' ? 'sparkles' : n.harness === 'coddy' ? 'logs' : 'node'} s=${16} />${n.harness || 'agent'}</span>
-          <span class="zr-check" aria-label=${n.status}><${Icon} n=${({done:'check', running:'ring', failed:'x', waiting:'clock'})[n.status] || 'clock'} s=${15} w=${2.3} /></span>
-        </span>
-        <b>${n.id}</b>
-        <span class="zr-foot"><span>${n.status}</span>${!!n.started_at && html` · ${dur(runSecs(n))}`}</span>
-        ${list && n.depends_on?.length > 0 && html`<small>Inputs · ${n.depends_on.join(', ')}</small>`}
-      </button>`)}
+      ${row.map(n => {
+        const fo = n.status === 'waiting' ? openFailoverForNode(S.snap, n.id) : null;
+        const foCls = fo ? failureClassLabel(fo.failure?.class) : (n.status === 'failed' ? failureClassLabel(n.metrics?.last_failure?.class) : '');
+        const pBlockers = n.status === 'pending' ? pendingFailoverBlockers(n.id, ns, S.snap) : [];
+        const footText = fo ? `Waiting for failover${foCls ? ' · ' + foCls : ''}`
+          : pBlockers.length ? formatPendingFailoverLabel(pBlockers, true)
+          : `${n.status}${foCls ? ' · ' + foCls : ''}`;
+        return html`<button key=${n.id} data-znode=${n.id} data-rank=${i}
+          class=${'zr-node zr-' + n.status + (fo ? ' zr-failover' : '')} onClick=${() => openPhoneNode(n.id)}>
+          <span class="zr-topline">
+            <span class=${'zr-harness hz-' + n.harness}><${Icon} n=${n.harness === 'agy' ? 'sparkles' : n.harness === 'coddy' ? 'logs' : 'node'} s=${16} />${n.harness || 'agent'}</span>
+            <span class="zr-check" aria-label=${fo ? 'Waiting for failover' : n.status}><${Icon} n=${fo ? 'branch' : ({done:'check', running:'ring', failed:'x', waiting:'clock'})[n.status] || 'clock'} s=${15} w=${2.3} /></span>
+          </span>
+          <b>${n.id}</b>
+          <span class="zr-foot"><span>${footText}</span>${!fo && !pBlockers.length && !!n.started_at && html` · ${dur(runSecs(n))}`}</span>
+          ${list && n.depends_on?.length > 0 && html`<small>Inputs · ${n.depends_on.join(', ')}</small>`}
+        </button>`;
+      })}
     </div>`)}
     ${!ns.length && html`<div class="empty big">${S.runId && !S.snap ? 'Loading pipeline…' : 'No nodes yet. Open Launch or ask the Planner.'}</div>`}
   </div>`;
 }
 
 
-function RunSheet({ s, onClose, onFolder }) {
+function RunSheet({ s, onClose, onFolder, onFailover }) {
   const stale = nodes(s).filter((n) => n.status === 'stale').length, dr = draftCount();
   const act = (f) => () => { onClose(); f(); };
   return html`<div class="ph-sheet-scrim" onClick=${onClose}>
     <div class="ph-sheet" role="menu" onClick=${(e) => e.stopPropagation()}>
       ${stale > 0 && html`<button class="btn" onClick=${act(rerunStale)}><${Icon} n="refresh" s=${14} /> Rerun stale (${stale})</button>`}
       ${dr > 0 && html`<button class="btn" onClick=${act(() => runDrafts())}><${Icon} n="play" s=${14} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
+      <button class="btn" onClick=${act(onFailover)}><${Icon} n="branch" s=${14} /> Failover policy</button>
       <button class="btn" onClick=${act(onFolder)}><${Icon} n="folder" s=${14} /> ${s.settings?.default_cwd || 'Choose project folder'}</button>
       ${s.auth?.enabled && s.auth.authenticated && html`<button class="btn" onClick=${act(logout)}><${Icon} n="logout" s=${14} /> Sign out</button>`}
       <button class="btn" onClick=${onClose}>Cancel</button>
     </div></div>`;
+}
+function PhoneFailoverSheet({ s, onClose }) {
+  return html`<div class="ph-sheet-scrim" onClick=${onClose}>
+    <div class="ph-sheet fo-policy-sheet" role="dialog" aria-modal="true" aria-label="Failover policy" onClick=${(e) => e.stopPropagation()}>
+      <div class="fo-picker-head">
+        <strong>Failover policy</strong>
+        <button type="button" class="ib" aria-label="Close" onClick=${onClose}><${Icon} n="x" s=${18} /></button>
+      </div>
+      <div class="fo-picker-list"><${FailoverPolicyEditor} s=${s} phone /></div>
+      <div class="fo-picker-foot"><button type="button" class="btn pri" onClick=${onClose}>Done</button></div>
+    </div>
+  </div>`;
 }
 const PHONE_ORCH_MODES = [['manual', 'Manual'], ['assisted', 'Assisted'], ['autonomous', 'Autonomous']];
 function PhoneOrchBar({ s }) {
@@ -566,7 +594,7 @@ function PhoneOrchBar({ s }) {
   </div>`;
 }
 function PhoneRun({ s, parts, memory }) {
-  const [sheet, setSheet] = useState(false), [folder, setFolder] = useState(false);
+  const [sheet, setSheet] = useState(false), [folder, setFolder] = useState(false), [foSheet, setFoSheet] = useState(false);
   const ns = nodes(s), rows = flowRows(ns), dr = draftCount(), m = runMeta(s), rst = runStatus(s);
   const [list, setList] = useState(!!memory.list);
   const scroll = useRunScroll(memory, list ? 'rows' : 'graph');
@@ -587,7 +615,8 @@ function PhoneRun({ s, parts, memory }) {
       ${dr > 0 && html`<button class="btn go run-flow" onClick=${() => runDrafts()}><${Icon} n="play" s=${13} /> ${s.runId ? `Run ${dr} new` : `Run flow (${dr})`}</button>`}
     </div>
     <div class="pf-scroll" ref=${scroll} key=${list ? 'list' : 'graph'}><${PhoneGraph} ns=${ns} rows=${rows} list=${list} /></div>
-    ${sheet && html`<${RunSheet} s=${s} onClose=${() => setSheet(false)} onFolder=${() => setFolder(true)} />`}
+    ${sheet && html`<${RunSheet} s=${s} onClose=${() => setSheet(false)} onFolder=${() => setFolder(true)} onFailover=${() => setFoSheet(true)} />`}
+    ${foSheet && html`<${PhoneFailoverSheet} s=${s} onClose=${() => setFoSheet(false)} />`}
     ${folder && FolderPicker && html`<${FolderPicker} cwd=${s.settings?.default_cwd} onSave=${(v) => saveSettings(v)} onClose=${() => setFolder(false)} />`}
   </section>`;
 }

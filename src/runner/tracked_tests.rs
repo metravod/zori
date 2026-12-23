@@ -17,6 +17,8 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         in_field: format!("say {id}"),
         out: None,
         depends_on: deps.iter().map(|s| s.to_string()).collect(),
+        allow_missing: vec![],
+        failover: None,
         cwd: None,
         env: BTreeMap::new(),
         args: vec![],
@@ -48,6 +50,8 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         in_field: in_field.into(),
         out: None,
         depends_on: vec![],
+        allow_missing: vec![],
+        failover: None,
         cwd: None,
         env: BTreeMap::new(),
         args: vec![],
@@ -82,6 +86,7 @@ fn preview_flow(task: Task) -> Flow {
         max_parallel: None,
         permission_mode: None,
         tasks: vec![task],
+        failover: None,
     }
 }
 
@@ -164,6 +169,7 @@ async fn tracked_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter) {
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &["a"])],
+        failover: None,
     };
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
@@ -214,6 +220,151 @@ async fn run_all_completes_nodes_in_order() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn wait_node_status(em: &Emitter, id: &str, wanted: TaskStatus) {
+    let mut rx = em.subscribe();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if em.snapshot().nodes[id].status == wanted {
+                return;
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{id} did not reach {wanted:?}: {:?}",
+            em.snapshot().nodes[id]
+        )
+    });
+}
+
+#[tokio::test]
+async fn skipped_consumers_auto_return_after_blocker_repair() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("skipped-auto-return"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("flaky.sh");
+    let marker = dir.join("failed-once");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+cat >/dev/null
+if test ! -f '{marker}'; then
+  touch '{marker}'
+  printf 'producer quota exploded\n' >&2
+  exit 7
+fi
+printf 'producer repaired\n'
+",
+            marker = marker.display()
+        ),
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+name: skipped-auto-return
+cwd: {cwd}
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+default_timeout_secs: 8
+harnesses:
+  flaky:
+    command: [sh, "{script}"]
+    prompt_via: stdin
+tasks:
+  - {{id: a, harness: flaky, in: produce}}
+  - {{id: b, harness: echo, in: "use ${{steps.a.output}}", depends_on: [a]}}
+  - {{id: c, harness: echo, in: "then ${{steps.b.output}}", depends_on: [b]}}
+"#,
+        cwd = dir.display(),
+        script = script.display()
+    );
+    let flow: Flow = serde_yaml::from_str(&yaml).unwrap();
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Failed);
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Skipped);
+    assert_eq!(snap.nodes["c"].status, TaskStatus::Skipped);
+
+    tr.rerun(&em, "a").await.unwrap();
+    wait_node_status(&em, "b", TaskStatus::Done).await;
+    wait_node_status(&em, "c", TaskStatus::Done).await;
+    let snap = em.snapshot();
+    assert!(
+        snap.nodes["b"].output.contains("producer repaired"),
+        "{}",
+        snap.nodes["b"].output
+    );
+    assert!(
+        snap.nodes["c"].output.contains("producer repaired"),
+        "the transitive consumer restarted without a manual stale sweep: {}",
+        snap.nodes["c"].output
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unblock_missing_dependency_feeds_placeholder_and_skips_its_patch() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("unblock-missing"));
+    let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
+        orchestration: None,
+        skills: vec![],
+        skills_dirs: vec![],
+        team_context: None,
+        watchdog: None,
+        name: "unblock-missing".into(),
+        harnesses: BTreeMap::new(),
+        inputs: BTreeMap::new(),
+        cwd: Some(dir.clone()),
+        default_timeout_secs: Some(8),
+        permission_mode: None,
+        max_parallel: Some(1),
+        tasks: vec![echo_task("a", &[]), {
+            let mut task = echo_task("b", &["a"]);
+            task.in_field = "use ${steps.a.output}".into();
+            task
+        }],
+        failover: None,
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    em.set_status("a", TaskStatus::Failed);
+    {
+        let _admission = tr.lock_graph();
+        tr.unblock_task_locked(&em, "b", &["a".into()]).unwrap();
+    }
+    assert_eq!(em.snapshot().nodes["b"].status, TaskStatus::Pending);
+    assert_eq!(
+        tr.effective_flow().tasks[1].allow_missing,
+        vec!["a".to_string()],
+        "the consumer-side override is part of the effective flow"
+    );
+
+    tr.launch(&em, "b").await;
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Done);
+    assert!(
+        snap.nodes["b"].output.contains(&missing_output("a")),
+        "the consumer receives the explicit placeholder: {}",
+        snap.nodes["b"].output
+    );
+
+    // Even if the producer later has a successful delta, the explicit
+    // `allow_missing` edge still excludes that delta from the consumer's
+    // inherited patch list.
+    em.set_status("a", TaskStatus::Done);
+    let task = tr.task("b").unwrap();
+    let missing = HashMap::from([("b".to_string(), vec!["a".to_string()])]);
+    let patches = super::run::collect_patch_deps(&em.snapshot(), &task, &missing);
+    assert!(
+        patches.iter().all(|(id, _)| id != "a"),
+        "missing producer patch must not be inherited: {patches:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- watchdog: the supervision loop, exercised on the echo probe ------
 //
 // Echo participates in supervision (its reply IS the rendered prompt /
@@ -228,6 +379,15 @@ async fn supervised_fixture(dir: &std::path::Path, mut flow: Flow) -> (TrackedRu
     // source checkout that happens to be running cargo test.
     if flow.cwd.is_none() {
         flow.cwd = Some(dir.to_path_buf());
+    }
+    // Most supervision fixtures predate failover and assert the terminal D3
+    // outcome directly. Keep them deterministic on machines with a populated
+    // personal Fleet; failover tests opt in explicitly through `flow.failover`.
+    if flow.failover.is_none() {
+        flow.failover = Some(crate::config::Failover {
+            mode: Some(crate::config::FailoverMode::Off),
+            ..Default::default()
+        });
     }
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
@@ -393,6 +553,7 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
                 },
                 echo_task("b", &["a"]),
             ],
+            failover: None,
         };
         let (tr, em) = supervised_fixture(&dir, flow).await;
         tr.run_all(&em).await;
@@ -404,8 +565,23 @@ async fn watchdog_checks_streams_before_unblocking_dependents() {
         let manifest: artifacts::Manifest =
             serde_json::from_slice(&std::fs::read(dir.join("run/manifest.json")).unwrap()).unwrap();
         let attempts = &manifest.tasks["a"].attempts;
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts.contains_key("r1"), !resume);
+        let same_pair_retry_expected = !(reason.contains("usage limit")
+            || reason.contains("API key")
+            || reason.contains("authentication failed")
+            || reason == "Empty");
+        assert_eq!(
+            attempts.len(),
+            if resume || same_pair_retry_expected {
+                2
+            } else {
+                1
+            },
+            "{harness}: {reason}"
+        );
+        assert_eq!(
+            attempts.contains_key("r1"),
+            !resume && same_pair_retry_expected
+        );
         for attempt in attempts.values() {
             assert_eq!(attempt.status, "failed");
             assert!(attempt.error.as_deref().unwrap().contains(reason));
@@ -1793,6 +1969,7 @@ echo '{"type":"turn.completed"}'
             },
             echo_task("b", &["a"]),
         ],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let operator = async {
@@ -1864,6 +2041,7 @@ async fn watchdog_delivers_concurrent_answers_to_the_right_node() {
                 ..echo_task(id, &[])
             })
             .collect(),
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let operator = async {
@@ -1920,6 +2098,7 @@ async fn watchdog_nudges_a_clipped_reply() {
             in_field: "working\n<response clipped>".into(),
             ..echo_task("a", &[])
         }],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
@@ -1989,6 +2168,7 @@ async fn watchdog_parks_ask_and_answer_resumes() {
             },
             echo_task("b", &["a"]),
         ],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
 
@@ -2075,6 +2255,7 @@ async fn watchdog_unattended_auto_answers() {
             in_field: "asking\nASK: what should I do?".into(),
             ..echo_task("a", &[])
         }],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
@@ -2308,6 +2489,7 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
             in_field: "do something".into(),
             ..echo_task("a", &[])
         }],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let mut updates = em.subscribe();
@@ -2368,6 +2550,94 @@ async fn watchdog_retries_a_failed_attempt_from_scratch() {
         nonces,
         vec!["r0".to_string(), "r1".to_string()],
         "exactly one retry: {nonces:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A provider-quota failure is deterministic on the same pair: the watchdog
+/// must not spend its retry budget there, and the structured class must land
+/// in meta.json, manifest.json and node metrics.
+#[tokio::test]
+async fn provider_quota_failure_is_classified_and_not_retried_on_the_same_pair() {
+    let dir = std::env::temp_dir().join(format!("zori-wd-quota-{}", now_secs()));
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "quota-false".to_string(),
+        crate::config::HarnessOverride {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo 'You’ve hit your usage limit. Your limit will reset at 18:00 UTC.' >&2; exit 1".into(),
+            ]),
+            ..Default::default()
+        },
+    );
+    let flow = Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
+        orchestration: None,
+        skills: vec![],
+        skills_dirs: vec![],
+        team_context: None,
+        name: "quota-no-retry".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: None,
+        default_timeout_secs: Some(20),
+        permission_mode: None,
+        max_parallel: Some(1),
+        watchdog: None, // defaults would allow one retry for a transient crash
+        tasks: vec![Task {
+            harness: "quota-false".into(),
+            in_field: "do something".into(),
+            ..echo_task("a", &[])
+        }],
+        failover: None,
+    };
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    let node = &snap.nodes["a"];
+    assert_eq!(node.status, TaskStatus::Failed);
+    assert_eq!(
+        node.attempts.len(),
+        1,
+        "quota must not burn a same-pair retry: {:?}",
+        node.attempts
+    );
+    let failure = node
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.last_failure.clone())
+        .expect("node metrics carry the classified failure");
+    assert_eq!(failure.class, crate::watchdog::FailureClass::ProviderQuota);
+    assert!(failure.summary.contains("usage limit"), "{failure:?}");
+    assert!(
+        node.turns.iter().any(|turn| {
+            turn.role == Role::System
+                && turn
+                    .text
+                    .contains("not retryable on the same harness/model")
+        }),
+        "the no-retry decision must be visible in the transcript: {:?}",
+        node.turns
+    );
+
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
+    let record = &manifest.tasks["a"].attempts["r0"];
+    assert_eq!(
+        record.details.failure.as_ref().map(|f| f.class),
+        Some(crate::watchdog::FailureClass::ProviderQuota)
+    );
+    let meta: AttemptMeta =
+        serde_json::from_slice(&std::fs::read(dir.join("run/tasks/a/r0/meta.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        meta.details.failure.as_ref().map(|f| f.class),
+        Some(crate::watchdog::FailureClass::ProviderQuota)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2480,6 +2750,7 @@ async fn tracked_failed_attempt_records_the_reason() {
             in_field: "get to work".into(),
             ..echo_task("a", &[])
         }],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
@@ -2547,6 +2818,7 @@ async fn tracked_timeout_records_the_reason() {
             in_field: "sleepy".into(),
             ..echo_task("a", &[])
         }],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let finished = tokio::time::timeout(Duration::from_secs(20), tr.run_all(&em)).await;
@@ -2613,6 +2885,7 @@ async fn watchdog_ask_timeout_fails_the_node() {
             },
             echo_task("b", &["a"]),
         ],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
@@ -2668,9 +2941,12 @@ async fn prompt_block_runs_scripted_and_feeds_dependents() {
             },
             Task {
                 depends_on: vec!["prompt".into()],
+                allow_missing: vec![],
+                failover: None,
                 ..echo_task("worker", &["prompt"])
             },
         ],
+        failover: None,
     };
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
@@ -2751,6 +3027,8 @@ async fn sleeper_fixture(
             harness: "sleeper".into(),
             in_field: id.to_string(),
             depends_on: vec![],
+            allow_missing: vec![],
+            failover: None,
             ..echo_task(id, &[])
         })
         .collect();
@@ -2770,6 +3048,7 @@ async fn sleeper_fixture(
         permission_mode: None,
         max_parallel,
         tasks,
+        failover: None,
     };
     let plan = plan(&flow).unwrap();
     let out_dir = dir.join("run");
@@ -3020,6 +3299,7 @@ async fn rerun_refuses_unfinished_deps_before_wiping_the_node() {
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &["a"])],
+        failover: None,
     };
     let plan = plan(&flow).unwrap();
     let tr = TrackedRun::new(
@@ -3091,6 +3371,7 @@ async fn rerun_stale_holds_back_nodes_with_unfinished_deps() {
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &["a"])],
+        failover: None,
     };
     let plan = plan(&flow).unwrap();
     let tr = TrackedRun::new(
@@ -3157,6 +3438,7 @@ async fn optional_failed_dep_does_not_block_join() {
             },
             echo_task("b", &["a"]),
         ],
+        failover: None,
     };
     let plan = plan(&flow).unwrap();
     let tr = TrackedRun::new(
@@ -3245,6 +3527,7 @@ async fn chat_gate_fixture(dir: &std::path::Path) -> (TrackedRun, Emitter, Task)
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![task.clone()],
+        failover: None,
     };
     let plan = plan(&flow).unwrap();
     let tr = TrackedRun::new(
@@ -3535,6 +3818,7 @@ async fn stop_run_kills_in_flight_and_settles_pending_stopped() {
                 ..echo_task("b", &["a"])
             },
         ],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let drive = {
@@ -3740,6 +4024,7 @@ async fn shutdown_kills_in_flight_without_retry_or_failure_accounting() {
                 ..echo_task("b", &["a"])
             },
         ],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let drive = {
@@ -3915,6 +4200,7 @@ async fn stop_node_settles_node_and_skips_dependents() {
             echo_task("b", &["a"]),
             echo_task("c", &[]),
         ],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let drive = {
@@ -4023,6 +4309,7 @@ async fn compare_gate_fixture(
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+        failover: None,
     };
     supervised_fixture(dir, flow).await
 }
@@ -4220,6 +4507,7 @@ exit 1
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.launch(&em, "a").await;
@@ -4330,6 +4618,7 @@ esac
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let worker = tokio::spawn({
@@ -4450,6 +4739,7 @@ esac
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), compare],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     let worker = tokio::spawn({
@@ -4633,6 +4923,7 @@ async fn derby_gate_fixture_mode(
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), derby],
+        failover: None,
     };
     supervised_fixture(dir, flow).await
 }
@@ -4678,6 +4969,7 @@ async fn derby_gate_nudges_unanchored_quotes_and_accepts_the_correction() {
         permission_mode: None,
         max_parallel: Some(1),
         tasks: vec![echo_task("a", &[]), echo_task("b", &[]), derby],
+        failover: None,
     };
     let (tr, em) = supervised_fixture(&dir, flow).await;
     tr.run_all(&em).await;
@@ -4948,6 +5240,7 @@ fn orchestrated_echo_flow(mode: crate::config::OrchestrationMode) -> Flow {
             echo_task("executor", &[]),
             echo_task("deploy", &["executor"]),
         ],
+        failover: None,
     };
     flow.tasks[0].in_field = "implement the feature".into();
     flow
@@ -5674,6 +5967,7 @@ cat '{copy}'
 name: handoff-continue
 cwd: {cwd}
 watchdog: {{retry: 1, nudges: 1, ask: false}}
+failover: {{mode: off}}
 default_timeout_secs: 10
 harnesses:
   writer:
@@ -5765,6 +6059,14 @@ tasks:
         node.output
     );
     assert!(
+        node.output.contains("## Why the previous agent stopped")
+            && node.output.contains("class: `crash`")
+            && node.output.contains("## Workspace state at handoff")
+            && node.output.contains("A handoff.txt"),
+        "brief v2 carries the classified cause and workspace diffstat: {}",
+        node.output
+    );
+    assert!(
         node.output.contains("partial output") && node.output.contains("boom diagnostic"),
         "brief carries prior output and diagnostics: {}",
         node.output
@@ -5804,6 +6106,14 @@ tasks:
         "the retried handoff records a successful attempt: {:?}",
         manifest.tasks["work"].attempts
     );
+    let handoff_attempt = manifest.tasks["work"]
+        .attempts
+        .values()
+        .find(|attempt| attempt.details.handoff_from.is_some())
+        .expect("fresh cross-pair continuation records handoff provenance");
+    let handoff_from = handoff_attempt.details.handoff_from.as_ref().unwrap();
+    assert_eq!(handoff_from.harness, "writer");
+    assert_eq!(handoff_from.class, crate::watchdog::FailureClass::Crash);
     let _ = std::process::Command::new("git")
         .args(["worktree", "prune", "--expire", "now"])
         .current_dir(&dir)
@@ -8326,10 +8636,14 @@ async fn spawn_batch_failures_preserve_graph_budget_and_pending_decision() {
         // Rewiring deploy behind a reviewer which itself needs deploy is cyclic.
         vec![Task {
             depends_on: vec!["self".into(), "deploy".into()],
+            allow_missing: vec![],
+            failover: None,
             ..reviewer_task("r", "self")
         }],
         vec![Task {
             depends_on: vec![],
+            allow_missing: vec![],
+            failover: None,
             ..reviewer_task("r", "self")
         }],
     ];
@@ -8460,5 +8774,668 @@ async fn spawn_batch_rejects_node_named_self() {
     );
     assert!(em.snapshot().pending_actions.is_empty());
     assert_eq!(tr.tasks().len(), 2, "rejected spawn adds no node");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Fake Claude CLI used by failover integration tests. `bad` and `also-bad`
+/// emit the real shape of a provider-quota refusal until the recovery marker
+/// exists; `good` emits a minimal successful stream-json transcript.
+const FAKE_FAILOVER_CLAUDE: &str = r#"
+model=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --model) model="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -n "$ZORI_FAILOVER_PROMPT_LOG" ]; then
+    cat >> "$ZORI_FAILOVER_PROMPT_LOG"
+else
+    cat >/dev/null 2>&1 || true
+fi
+if [ "$ZORI_FAILOVER_PATCH" = 1 ]; then
+    echo "patch-conflict applying inherited workspace changes" >&2
+    exit 1
+fi
+case "$model" in
+    bad|also-bad)
+        if [ ! -f "$ZORI_FAILOVER_RECOVER" ]; then
+            echo "Usage limit reached. Your usage limit will reset at 18:00 UTC." >&2
+            exit 1
+        fi
+        ;;
+esac
+sid="sid-${model:-none}"
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"%s"}\n' "$sid" "$model"
+printf '{"type":"result","subtype":"success","session_id":"%s","is_error":false,"result":"fallback-%s"}\n' "$sid" "$model"
+"#;
+
+fn failover_flow(
+    dir: &std::path::Path,
+    mode: crate::config::FailoverMode,
+    candidates: &[&str],
+    max_handoffs: u32,
+) -> Flow {
+    let mut a = echo_task("a", &[]);
+    a.harness = "claude".into();
+    a.model = Some("bad".into());
+    a.in_field = "do the original task".into();
+    a.env.insert(
+        "ZORI_FAILOVER_RECOVER".into(),
+        dir.join("recover-marker").display().to_string(),
+    );
+    a.env.insert(
+        "ZORI_FAILOVER_PROMPT_LOG".into(),
+        dir.join("prompts.log").display().to_string(),
+    );
+    let mut harnesses = BTreeMap::new();
+    harnesses.insert(
+        "claude".into(),
+        crate::config::HarnessOverride {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                FAKE_FAILOVER_CLAUDE.into(),
+                "fake-claude".into(),
+            ]),
+            ..Default::default()
+        },
+    );
+    Flow {
+        mode: crate::config::FlowMode::Pipeline,
+        crew: None,
+        orchestration: None,
+        skills: vec![],
+        skills_dirs: vec![],
+        team_context: None,
+        name: "failover-test".into(),
+        harnesses,
+        inputs: BTreeMap::new(),
+        cwd: Some(dir.to_path_buf()),
+        default_timeout_secs: Some(10),
+        permission_mode: None,
+        max_parallel: Some(1),
+        watchdog: Some(crate::config::Watchdog {
+            retry: Some(0),
+            ..Default::default()
+        }),
+        tasks: vec![a, echo_task("b", &["a"])],
+        failover: Some(crate::config::Failover {
+            mode: Some(mode),
+            to: Some(
+                candidates
+                    .iter()
+                    .map(|raw| crate::config::FailoverTarget::parse(raw).unwrap())
+                    .collect(),
+            ),
+            max_handoffs: Some(max_handoffs),
+            on: None,
+        }),
+    }
+}
+
+fn spawn_failover_run(tr: &TrackedRun, em: &Emitter) -> tokio::task::JoinHandle<()> {
+    let tr = tr.clone();
+    let em = em.clone();
+    tokio::spawn(async move { tr.run_all(&em).await })
+}
+
+async fn wait_failover_status(em: &Emitter, node: &str, status: TaskStatus) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = em.snapshot();
+        if snap.nodes[node].status == status {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node '{node}' did not reach {status:?}: {:?}",
+            snap.nodes[node].status
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn failover_action(state: &RunState, node: &str) -> crate::state::PendingAction {
+    state
+        .pending_actions
+        .iter()
+        .find(|action| {
+            matches!(
+                &action.payload,
+                crate::state::PendingActionKind::Failover { node: id, .. } if id == node
+            )
+        })
+        .cloned()
+        .expect("failover pending action")
+}
+
+#[tokio::test]
+async fn failover_auto_hands_off_to_the_first_candidate_and_unblocks_consumers() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-auto"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Auto, &["claude/good"], 2);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    let a = &snap.nodes["a"];
+    assert_eq!(a.status, TaskStatus::Done, "{a:?}");
+    assert_eq!(a.model.as_deref(), Some("good"));
+    assert!(a.output.contains("fallback-good"), "{}", a.output);
+    assert_eq!(
+        a.metrics.as_ref().map(|m| m.handoffs),
+        Some(1),
+        "cross-pair handoff counted: {:?}",
+        a.metrics
+    );
+    assert!(
+        a.turns.iter().any(|turn| {
+            turn.role == Role::System && turn.text.contains("handing off to claude·good")
+        }),
+        "system handoff turn missing: {:?}",
+        a.turns
+    );
+    assert_eq!(
+        snap.nodes["b"].status,
+        TaskStatus::Done,
+        "consumer must not be skipped while failover is open: {:?}",
+        snap.nodes["b"]
+    );
+    let action = failover_action(&snap, "a");
+    assert_eq!(action.status, crate::state::PendingActionStatus::Approved);
+    assert_eq!(action.resolution.as_deref(), Some("candidate:claude/good"));
+
+    let manifest: artifacts::Manifest =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run/manifest.json")).unwrap())
+            .unwrap();
+    let entry = &manifest.tasks["a"];
+    assert!(
+        entry.attempts.values().any(|attempt| {
+            attempt.status == "done"
+                && attempt.details.handoff_from.as_ref().is_some_and(|from| {
+                    from.harness == "claude"
+                        && from.model.as_deref() == Some("bad")
+                        && from.class == crate::watchdog::FailureClass::ProviderQuota
+                })
+        }),
+        "successful continuation attempt carries handoff provenance: {:?}",
+        entry.attempts
+    );
+    let persisted: Flow = serde_yaml::from_str(
+        &std::fs::read_to_string(dir.join("run/flow.yml")).expect("run flow.yml"),
+    )
+    .unwrap();
+    assert_eq!(persisted.tasks[0].model.as_deref(), Some("good"));
+    let prompts = std::fs::read_to_string(dir.join("prompts.log")).unwrap();
+    assert!(
+        prompts.contains("# Zori continuation handoff")
+            && prompts.contains("class: `provider_quota`")
+            && prompts.contains("- attempts: `")
+            && prompts.contains("SAME workspace"),
+        "handoff brief v2 reached the replacement harness: {prompts}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_ask_parks_without_skipping_consumers_and_approve_continues() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-ask"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Waiting);
+    assert_eq!(
+        snap.nodes["b"].status,
+        TaskStatus::Pending,
+        "consumer waits instead of taking the D3 skipped cascade"
+    );
+    let action = failover_action(&snap, "a");
+    assert!(action.is_pending());
+    match &action.payload {
+        crate::state::PendingActionKind::Failover {
+            failure,
+            candidates,
+            same_pair_retry,
+            ..
+        } => {
+            assert_eq!(failure.class, crate::watchdog::FailureClass::ProviderQuota);
+            assert!(failure.retry_after.is_some());
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].label(), "claude/good");
+            assert!(*same_pair_retry);
+        }
+        other => panic!("unexpected action payload: {other:?}"),
+    }
+
+    let launch = tr
+        .approve_failover_action(&em, &action.id, None, None)
+        .expect("approve first failover candidate");
+    tr.continue_claimed(&em, launch.claim, launch.prior)
+        .await
+        .expect("failover continuation");
+    driver.await.expect("initial scheduler worker");
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Done);
+    assert_eq!(snap.nodes["a"].model.as_deref(), Some("good"));
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Done);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_same_pair_retry_does_not_consume_handoff_budget() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-retry"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 1);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+    let action = failover_action(&em.snapshot(), "a");
+
+    // Simulate the provider quota resetting while the decision is open.
+    std::fs::write(dir.join("recover-marker"), "reset").unwrap();
+    let launch = tr
+        .approve_failover_action(&em, &action.id, Some("retry_same_pair"), None)
+        .expect("same-pair retry is a valid failover decision");
+    tr.continue_claimed(&em, launch.claim, launch.prior)
+        .await
+        .expect("failover continuation");
+    driver.await.expect("initial scheduler worker");
+
+    let snap = em.snapshot();
+    let a = &snap.nodes["a"];
+    assert_eq!(a.status, TaskStatus::Done);
+    assert_eq!(a.model.as_deref(), Some("bad"));
+    assert_eq!(
+        a.metrics.as_ref().map(|m| m.handoffs),
+        Some(0),
+        "same-pair retry is not a handoff"
+    );
+    let action = failover_action(&snap, "a");
+    assert_eq!(action.resolution.as_deref(), Some("retry_same_pair"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_max_handoffs_exhaustion_fails_and_restores_d3() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-exhaust"));
+    let flow = failover_flow(
+        &dir,
+        crate::config::FailoverMode::Auto,
+        &["claude/also-bad", "claude/good"],
+        1,
+    );
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    // Wait for the automatic continuation to run; run_all returns after the
+    // first worker parks, while the continuation is a separate driver task.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = em.snapshot();
+        if snap.nodes["a"].status == TaskStatus::Failed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "exhausted failover did not fail: {:?}",
+            snap.nodes["a"].status
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = em.snapshot();
+    let a = &snap.nodes["a"];
+    assert_eq!(a.model.as_deref(), Some("also-bad"));
+    assert_eq!(a.metrics.as_ref().map(|m| m.handoffs), Some(1));
+    assert_eq!(
+        a.metrics
+            .as_ref()
+            .and_then(|m| m.last_failure.as_ref())
+            .map(|f| f.class),
+        Some(crate::watchdog::FailureClass::ProviderQuota)
+    );
+    assert_eq!(
+        snap.nodes["b"].status,
+        TaskStatus::Skipped,
+        "ordinary D3 cascade resumes only after failover is impossible"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_repeated_handoffs_do_not_loop_back_to_a_tried_pair() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-no-loop"));
+    let flow = failover_flow(
+        &dir,
+        crate::config::FailoverMode::Auto,
+        &["claude/bad", "claude/also-bad", "claude/good"],
+        2,
+    );
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+    wait_failover_status(&em, "a", TaskStatus::Done).await;
+
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].model.as_deref(), Some("good"));
+    assert_eq!(
+        snap.nodes["a"].metrics.as_ref().map(|m| m.handoffs),
+        Some(2)
+    );
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Done);
+    let resolutions: Vec<_> = snap
+        .pending_actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                &action.payload,
+                crate::state::PendingActionKind::Failover { node, .. } if node == "a"
+            )
+        })
+        .filter_map(|action| action.resolution.clone())
+        .collect();
+    assert_eq!(
+        resolutions,
+        vec![
+            "candidate:claude/also-bad".to_string(),
+            "candidate:claude/good".to_string()
+        ],
+        "the second failure must skip both the original and current failed pairs"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_implicit_fleet_candidates_prefer_pairs_used_in_the_run() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-fleet-order"));
+    let mut flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    flow.failover.as_mut().unwrap().to = None;
+    let mut run_pair = echo_task("elsewhere", &[]);
+    run_pair.harness = "opencode".into();
+    run_pair.model = Some("run-used".into());
+    flow.tasks.push(run_pair);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let resolved = crate::config::ResolvedFailover::for_task(&tr.flow, &tr.task("a").unwrap());
+    let candidates = tr.failover_candidates_from_fleet(
+        &em,
+        &resolved,
+        &tr.task("a").unwrap(),
+        vec![
+            crate::config::FailoverTarget::new("claude", Some("bad".into())),
+            crate::config::FailoverTarget::new("claude", Some("good".into())),
+            crate::config::FailoverTarget::new("opencode", Some("fresh".into())),
+            crate::config::FailoverTarget::new("opencode", Some("run-used".into())),
+            crate::config::FailoverTarget::new("claude", Some("good".into())),
+        ],
+    );
+    let labels: Vec<_> = candidates.iter().map(|target| target.label()).collect();
+    assert_eq!(
+        labels,
+        vec!["opencode/run-used", "claude/good", "opencode/fresh"],
+        "the original pair is filtered, duplicates collapse, and run-used Fleet pairs lead"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_reject_marks_failed_and_skips_consumers() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-reject"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+    let action = failover_action(&em.snapshot(), "a");
+
+    tr.reject_failover_action(&em, &action.id, Some("operator kept the failure"))
+        .expect("reject failover");
+    driver.await.expect("initial scheduler worker");
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Failed);
+    assert!(
+        snap.nodes["a"].finished_at.is_some(),
+        "settling the failover decision closes the node's terminal timestamps"
+    );
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Skipped);
+    let action = failover_action(&snap, "a");
+    assert_eq!(action.status, crate::state::PendingActionStatus::Rejected);
+    assert_eq!(
+        action.resolution.as_deref(),
+        Some("operator kept the failure")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_ask_timeout_fails_the_decision_and_restores_d3() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-timeout"));
+    let mut flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    flow.watchdog.as_mut().unwrap().ask_timeout_secs = Some(1);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+    wait_failover_status(&em, "a", TaskStatus::Failed).await;
+    driver.await.expect("initial scheduler worker");
+
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Skipped);
+    let action = failover_action(&snap, "a");
+    assert_eq!(action.status, crate::state::PendingActionStatus::Rejected);
+    assert_eq!(
+        action.resolution.as_deref(),
+        Some("failover decision timed out")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_ask_with_unattended_and_explicit_candidates_acts_as_auto() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-unattended"));
+    let mut flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    flow.watchdog.as_mut().unwrap().unattended = Some(true);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Done);
+    assert_eq!(snap.nodes["a"].model.as_deref(), Some("good"));
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Done);
+    assert_eq!(
+        failover_action(&snap, "a").status,
+        crate::state::PendingActionStatus::Approved
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_auto_without_explicit_candidates_is_disabled() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-auto-no-to"));
+    let mut flow = failover_flow(&dir, crate::config::FailoverMode::Auto, &["claude/good"], 2);
+    flow.failover.as_mut().unwrap().to = None;
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    tr.run_all(&em).await;
+
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Failed);
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Skipped);
+    assert!(
+        !snap.pending_actions.iter().any(|action| matches!(
+            action.payload,
+            crate::state::PendingActionKind::Failover { .. }
+        )),
+        "auto must not pick an unapproved Fleet model on its own"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_off_and_workspace_failures_never_park() {
+    for (mode, patch) in [
+        (crate::config::FailoverMode::Off, false),
+        (crate::config::FailoverMode::Auto, true),
+    ] {
+        let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-disabled"));
+        let mut flow = failover_flow(&dir, mode, &["claude/good"], 2);
+        if patch {
+            flow.tasks[0]
+                .env
+                .insert("ZORI_FAILOVER_PATCH".into(), "1".into());
+        }
+        let (tr, em) = supervised_fixture(&dir, flow).await;
+        tr.run_all(&em).await;
+        let snap = em.snapshot();
+        assert_eq!(snap.nodes["a"].status, TaskStatus::Failed);
+        assert_eq!(snap.nodes["b"].status, TaskStatus::Skipped);
+        assert!(
+            !snap.pending_actions.iter().any(|action| matches!(
+                action.payload,
+                crate::state::PendingActionKind::Failover { .. }
+            )),
+            "mode {mode:?}, patch {patch}: unexpected failover action"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failover_invalid_decisions_do_not_mutate_the_parked_node() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-invalid"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+    let action = failover_action(&em.snapshot(), "a");
+
+    let bad = crate::config::FailoverTarget::new("nosuch", Some("model".into()));
+    assert!(tr
+        .approve_failover_action(&em, &action.id, None, Some(bad))
+        .is_err());
+    assert!(tr
+        .approve_failover_action(
+            &em,
+            &action.id,
+            Some("retry_same_pair"),
+            Some(crate::config::FailoverTarget::new(
+                "claude",
+                Some("good".into())
+            )),
+        )
+        .is_err());
+    assert!(tr
+        .approve_failover_action(&em, &action.id, Some("bogus_resolution"), None)
+        .is_err());
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Waiting);
+    assert_eq!(snap.nodes["a"].model.as_deref(), Some("bad"));
+    assert!(failover_action(&snap, "a").is_pending());
+    assert!(
+        !dir.join("run/flow.yml").exists(),
+        "failed validation must not persist a flow override"
+    );
+    tr.reject_failover_action(&em, &action.id, None).unwrap();
+    driver.await.expect("initial scheduler worker");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_parked_node_rejects_operator_answers() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-answer-gate"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+    let action = failover_action(&em.snapshot(), "a");
+    em.mutate_control(|st| {
+        st.nodes
+            .get_mut("a")
+            .unwrap()
+            .questions
+            .push(crate::state::OperatorQuestion {
+                id: 1,
+                text: "inline question left by the failed attempt".into(),
+                options: vec![],
+                inline: true,
+                answer: None,
+                closed: false,
+            });
+    });
+
+    let err = tr
+        .answer(&em, "a", "operator input")
+        .await
+        .expect_err("a failover-parked node is not an ASK park");
+    assert!(
+        err.to_string().contains("parked for failover"),
+        "unexpected error: {err:#}"
+    );
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Waiting);
+    assert!(
+        snap.nodes["a"].questions.iter().all(|q| q.answer.is_none()),
+        "rejected failover input must not be recorded as an ASK answer"
+    );
+    assert!(failover_action(&snap, "a").is_pending());
+    tr.reject_failover_action(&em, &action.id, None).unwrap();
+    driver.await.expect("initial scheduler worker");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_approve_rechecks_the_handoff_budget() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-budget-gate"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 1);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+    let action = failover_action(&em.snapshot(), "a");
+    let mut prior = action.clone();
+    prior.id = format!("{}-prior", action.id);
+    prior.status = crate::state::PendingActionStatus::Approved;
+    prior.resolved_at = Some(now_secs());
+    prior.resolution = Some("candidate:claude/previous".into());
+    em.mutate_control(|st| st.pending_actions.insert(0, prior));
+
+    for decision in [None, Some("retry_same_pair")] {
+        let err = match tr.approve_failover_action(&em, &action.id, decision, None) {
+            Err(err) => err,
+            Ok(_) => panic!("an action beyond the handoff budget must not approve"),
+        };
+        assert!(
+            err.to_string().contains("handoff budget exhausted"),
+            "unexpected error for {decision:?}: {err}"
+        );
+    }
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Waiting);
+    assert_eq!(snap.nodes["a"].model.as_deref(), Some("bad"));
+    assert!(snap
+        .pending_actions
+        .iter()
+        .find(|pending| pending.id == action.id)
+        .is_some_and(|pending| pending.is_pending()));
+    assert!(
+        !dir.join("run/flow.yml").exists(),
+        "a rejected over-budget approval must not persist a flow override"
+    );
+    tr.reject_failover_action(&em, &action.id, None).unwrap();
+    driver.await.expect("initial scheduler worker");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn stopping_a_parked_failover_cancels_the_action_without_losing_the_cascade() {
+    let dir = std::env::temp_dir().join(artifacts::new_run_id("failover-stop"));
+    let flow = failover_flow(&dir, crate::config::FailoverMode::Ask, &["claude/good"], 2);
+    let (tr, em) = supervised_fixture(&dir, flow).await;
+    let driver = spawn_failover_run(&tr, &em);
+    wait_failover_status(&em, "a", TaskStatus::Waiting).await;
+
+    tr.stop_node("a");
+    wait_failover_status(&em, "a", TaskStatus::Stopped).await;
+    driver.await.expect("initial scheduler worker");
+    let snap = em.snapshot();
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Skipped);
+    let action = failover_action(&snap, "a");
+    assert_eq!(action.status, crate::state::PendingActionStatus::Cancelled);
+    assert_eq!(action.resolution.as_deref(), Some("stopped by operator"));
     std::fs::remove_dir_all(dir).unwrap();
 }

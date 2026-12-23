@@ -105,7 +105,7 @@ use control::UpdateNodeReq;
 use control::{
     answer, approve_action, boot_flow, epoch_secs, list_actions, patch_graph, reject_action, rerun,
     rerun_stale, run_flow, slug, spawn_node, steer, stop, submit_verdict, team_context,
-    update_node, BootReq,
+    unblock_node, update_node, BootReq,
 };
 #[cfg(test)]
 use control::{RerunMode, RerunReq};

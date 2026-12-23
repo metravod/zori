@@ -144,6 +144,8 @@ pub(crate) struct TurnRequest<'a> {
     pub stop: &'a StopSet,
     pub invocation_id: Option<String>,
     pub write_output_md: bool,
+    /// Provenance attached to fresh handoff attempts in meta/manifest.
+    pub handoff_from: Option<crate::artifacts::HandoffFrom>,
 }
 
 /// Structured result of one execution-core turn. The Pipeline adapter consumes
@@ -165,6 +167,8 @@ pub(crate) struct TurnOutcome {
     pub crew_diff: Option<PathBuf>,
     #[allow(dead_code)]
     pub crew_upstream: Option<crate::crew::diff::CrewUpstreamCapture>,
+    /// Structured provider/config/workspace diagnosis for a failed turn.
+    pub failure_info: Option<crate::watchdog::FailureInfo>,
     pub started_at: Option<u64>,
     pub ended_at: u64,
 }
@@ -184,6 +188,7 @@ impl TurnOutcome {
             captured: None,
             crew_diff: None,
             crew_upstream: None,
+            failure_info: None,
             started_at: None,
             ended_at: now_secs(),
         }
@@ -238,6 +243,21 @@ pub(super) fn workspace_error_verdict(error: &anyhow::Error) -> &'static str {
     } else {
         "driver-error"
     }
+}
+
+fn handoff_system_note(task: &Task, handoff: &crate::artifacts::HandoffFrom) -> String {
+    let previous = match &handoff.model {
+        Some(model) => format!("{}·{}", handoff.harness, model),
+        None => handoff.harness.clone(),
+    };
+    let current = match &task.model {
+        Some(model) => format!("{}·{}", task.harness, model),
+        None => task.harness.clone(),
+    };
+    format!(
+        "[zori] {} on {previous} → handing off to {current}; workspace and artifacts were preserved",
+        handoff.class.as_str()
+    )
 }
 
 fn reset_node_for_policy(emitter: &Emitter, id: &str, transcript_reset: bool, policy: ResetPolicy) {
@@ -803,6 +823,7 @@ impl<'a> ExecutionCore<'a> {
             stop,
             invocation_id,
             write_output_md,
+            handoff_from,
         } = request;
         let reset_policy = input.reset_policy();
         let fresh_execution = input.fresh_execution();
@@ -937,6 +958,11 @@ impl<'a> ExecutionCore<'a> {
         ) = match workspace_res {
             Ok(pair) => pair,
             Err(error) => {
+                let failure_info = crate::watchdog::classify_driver_failure(
+                    &task.harness,
+                    task.model.as_deref(),
+                    &error,
+                );
                 if fresh_workspace {
                     emitter.mutate_control(|st| {
                         st.nodes
@@ -947,6 +973,33 @@ impl<'a> ExecutionCore<'a> {
                     });
                 }
                 tokio::fs::write(attempt_dir.join("err.txt"), format!("{error:#}")).await?;
+                let meta = AttemptMeta {
+                    harness: task.harness.clone(),
+                    model: task.model.clone(),
+                    argv: Vec::new(),
+                    env_keys: Vec::new(),
+                    status: "failed".into(),
+                    exit_code: None,
+                    started_at: None,
+                    ended_at: Some(now_secs()),
+                    cwd: None,
+                    prompt_sha256: artifacts::sha256_hex(b""),
+                    invocation_id: invocation_id.clone(),
+                    details: artifacts::AttemptDetails {
+                        queued_at,
+                        verdict: Some(workspace_error_verdict(&error).into()),
+                        process: None,
+                        failure: Some(failure_info),
+                        ..Default::default()
+                    },
+                    runtime: Some(artifacts::AttemptRuntime::current()),
+                };
+                if let Err(e) = artifacts::write_meta(&attempt_dir, &meta) {
+                    eprintln!(
+                        "warning: writing preparation failure metadata at {}: {e:#}",
+                        attempt_dir.display()
+                    );
+                }
                 self.art.manifest.record_attempt(
                     &task.id,
                     &task.harness,
@@ -963,12 +1016,7 @@ impl<'a> ExecutionCore<'a> {
                         cwd: None,
                         session: None,
                         out: None,
-                        details: artifacts::AttemptDetails {
-                            queued_at,
-                            verdict: Some(workspace_error_verdict(&error).into()),
-                            process: None,
-                            ..Default::default()
-                        },
+                        details: meta.details.clone(),
                     },
                 );
                 return Err(error);
@@ -1005,6 +1053,9 @@ impl<'a> ExecutionCore<'a> {
             let started_at = now_secs();
             if fresh_execution {
                 reset_node_for_policy(emitter, &task.id, transcript_reset, reset_policy);
+                if let Some(handoff) = &handoff_from {
+                    emitter.append_turn(&task.id, Role::System, handoff_system_note(task, handoff));
+                }
             }
             if attempt_start.nonce.is_some() || attempt_start.invocation_id.is_some() {
                 emitter.start_execution_attempt(&task.id, started_at, &attempt_start);
@@ -1055,6 +1106,17 @@ impl<'a> ExecutionCore<'a> {
             let unattended_asks = unattended_asks(supervision, &verdict, &reply);
             let ended_at = now_secs();
             let session = Some(SessionRef::Echo);
+            let failure_info = error.as_ref().and_then(|_| {
+                crate::watchdog::classify_failure(
+                    &conn.id,
+                    task.model.as_deref(),
+                    None,
+                    false,
+                    None,
+                    &stderr,
+                    &verdict,
+                )
+            });
             self.persist_attempt(
                 task,
                 &nonce,
@@ -1075,6 +1137,8 @@ impl<'a> ExecutionCore<'a> {
                         queued_at,
                         verdict: Some(verdict_label(&verdict).into()),
                         process: None,
+                        failure: failure_info.clone(),
+                        handoff_from: handoff_from.clone(),
                         ..Default::default()
                     },
                     runtime: Some(artifacts::AttemptRuntime::current()),
@@ -1091,6 +1155,9 @@ impl<'a> ExecutionCore<'a> {
                 let metrics = n.metrics_mut();
                 metrics.retries += u32::from(is_retry);
                 metrics.asks = metrics.asks.saturating_add(unattended_asks);
+                if let Some(failure) = &failure_info {
+                    metrics.last_failure = Some(failure.clone());
+                }
                 commit_attempt(n, status, &verdict, ended_at, reset_policy);
             });
             return Ok(TurnOutcome {
@@ -1106,6 +1173,7 @@ impl<'a> ExecutionCore<'a> {
                 captured: captured?,
                 crew_diff: None,
                 crew_upstream: None,
+                failure_info,
                 started_at: Some(started_at),
                 ended_at,
             });
@@ -1198,12 +1266,16 @@ impl<'a> ExecutionCore<'a> {
                 captured: None,
                 crew_diff: None,
                 crew_upstream: None,
+                failure_info: None,
                 started_at: None,
                 ended_at: now_secs(),
             });
         }
         if fresh_execution {
             reset_node_for_policy(emitter, &task.id, transcript_reset, reset_policy);
+            if let Some(handoff) = &handoff_from {
+                emitter.append_turn(&task.id, Role::System, handoff_system_note(task, handoff));
+            }
         }
 
         // Record the session handle before spawning, so even a crash keeps the
@@ -1599,6 +1671,17 @@ impl<'a> ExecutionCore<'a> {
                 .and_then(|n| n.session.clone())
         });
         let ended_at = now_secs();
+        let failure_info = fail_reason.as_ref().and_then(|_| {
+            crate::watchdog::classify_failure(
+                &conn.id,
+                task.model.as_deref(),
+                out.exit_code,
+                out.timed_out,
+                stream_error.as_deref(),
+                &out.stderr,
+                &verdict,
+            )
+        });
         self.persist_attempt(
             task,
             &nonce,
@@ -1619,6 +1702,8 @@ impl<'a> ExecutionCore<'a> {
                     queued_at,
                     verdict: Some(verdict_label(&verdict).into()),
                     process: out.process,
+                    failure: failure_info.clone(),
+                    handoff_from,
                     ..Default::default()
                 },
                 runtime: Some(artifacts::AttemptRuntime::current()),
@@ -1649,6 +1734,9 @@ impl<'a> ExecutionCore<'a> {
             metrics.retries += u32::from(is_retry);
             metrics.asks = metrics.asks.saturating_add(unattended_asks);
             metrics.timeouts += u32::from(out.timed_out);
+            if let Some(failure) = &failure_info {
+                metrics.last_failure = Some(failure.clone());
+            }
             metrics.record_usage(
                 if conn.acp {
                     "acp"
@@ -1677,6 +1765,7 @@ impl<'a> ExecutionCore<'a> {
             captured: captured?,
             crew_diff,
             crew_upstream,
+            failure_info,
             started_at: out.started_at,
             ended_at,
         })
@@ -1774,6 +1863,8 @@ mod tests {
             in_field: "hi".into(),
             out: None,
             depends_on: vec![],
+            allow_missing: vec![],
+            failover: None,
             cwd: None,
             env: BTreeMap::new(),
             args: vec![],
@@ -1808,6 +1899,7 @@ mod tests {
             inputs: BTreeMap::new(),
             harnesses: BTreeMap::new(),
             tasks: vec![task.clone()],
+            failover: None,
         }
     }
 
@@ -1918,6 +2010,7 @@ mod tests {
             stop,
             invocation_id,
             write_output_md: false,
+            handoff_from: None,
         }
     }
 

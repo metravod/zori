@@ -132,6 +132,8 @@ mod tests {
             in_field: format!("say {id}"),
             out: None,
             depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            allow_missing: vec![],
+            failover: None,
             cwd: None,
             env: BTreeMap::new(),
             args: vec![],
@@ -170,6 +172,7 @@ mod tests {
                 task("b", "echo", &[], None),
                 task("derby", "echo", &["a", "b"], view),
             ],
+            failover: None,
         };
         let yaml = crate::ui::spec_to_yaml(&flow).unwrap();
         let flows = dir.join("flows");

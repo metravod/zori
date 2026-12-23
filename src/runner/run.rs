@@ -83,6 +83,7 @@ pub(super) type PreSpawnProbe = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) enum NodeAction {
     Steer,
     Rerun,
+    Failover,
 }
 
 pub(crate) struct NodeClaim {
@@ -103,6 +104,7 @@ pub(crate) struct NodeHandoff {
     pub stderr: String,
     pub session: Option<SessionRef>,
     pub turns: Vec<crate::state::Turn>,
+    pub failure: Option<crate::watchdog::FailureInfo>,
 }
 
 impl NodeHandoff {
@@ -119,6 +121,10 @@ impl NodeHandoff {
             stderr: node.stderr.clone(),
             session: node.session.clone(),
             turns: node.turns.clone(),
+            failure: node
+                .metrics
+                .as_ref()
+                .and_then(|metrics| metrics.last_failure.clone()),
         }))
     }
 }
@@ -153,25 +159,40 @@ pub(crate) fn rerunnable(status: TaskStatus) -> bool {
     )
 }
 
-fn blocker_names<'a>(state: &crate::state::RunState, deps: &'a [String]) -> Vec<&'a str> {
+fn blocker_names_with_missing<'a>(
+    state: &crate::state::RunState,
+    deps: &'a [String],
+    allow_missing: &[String],
+) -> Vec<&'a str> {
     deps.iter()
         .filter(|id| {
-            !state.nodes.get(*id).is_some_and(|p| {
-                p.status == TaskStatus::Done || (p.optional && p.status.is_terminal())
-            })
+            !allow_missing.iter().any(|missing| missing == *id)
+                && !state.nodes.get(*id).is_some_and(|p| {
+                    p.status == TaskStatus::Done || (p.optional && p.status.is_terminal())
+                })
         })
         .map(String::as_str)
         .collect()
+}
+
+#[cfg(test)]
+fn blocker_names<'a>(state: &crate::state::RunState, deps: &'a [String]) -> Vec<&'a str> {
+    blocker_names_with_missing(state, deps, &[])
 }
 
 /// Collect the transitive upstream `Done` ancestors of `task` in topological
 /// post-order (preserving each node's declared `depends_on` order and emitting
 /// every ancestor at most once), so diamond DAGs apply each ancestor's
 /// incremental `delta.patch` exactly once without conflicts.
-fn collect_patch_deps(snap: &crate::state::RunState, task: &Task) -> Vec<(String, bool)> {
+pub(super) fn collect_patch_deps(
+    snap: &crate::state::RunState,
+    task: &Task,
+    allow_missing_by_node: &HashMap<String, Vec<String>>,
+) -> Vec<(String, bool)> {
     fn visit(
         snap: &crate::state::RunState,
         id: &str,
+        allow_missing_by_node: &HashMap<String, Vec<String>>,
         visited: &mut std::collections::HashSet<String>,
         out: &mut Vec<(String, bool)>,
     ) {
@@ -185,14 +206,22 @@ fn collect_patch_deps(snap: &crate::state::RunState, task: &Task) -> Vec<(String
             return;
         }
         for parent in &node.depends_on {
-            visit(snap, parent, visited, out);
+            let missing = allow_missing_by_node
+                .get(id)
+                .is_some_and(|missing| missing.iter().any(|m| m == parent));
+            if !missing {
+                visit(snap, parent, allow_missing_by_node, visited, out);
+            }
         }
         out.push((id.to_string(), node.optional));
     }
     let mut visited = std::collections::HashSet::new();
     let mut out = Vec::new();
     for dep in &task.depends_on {
-        visit(snap, dep, &mut visited, &mut out);
+        if task.allow_missing.iter().any(|missing| missing == dep) {
+            continue;
+        }
+        visit(snap, dep, allow_missing_by_node, &mut visited, &mut out);
     }
     out
 }
@@ -230,14 +259,113 @@ fn downstream_ids(state: &crate::state::RunState, id: &str) -> Vec<String> {
     ids
 }
 
+fn git_bytes_index(cwd: &Path, args: &[&str], index: Option<&Path>) -> Option<Vec<u8>> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(cwd).args(args);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    let out = cmd.output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    git_bytes_index(cwd, args, None)
+}
+
+fn read_only_tree_diff(cwd: &Path, tree: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let scratch = std::env::temp_dir().join(artifacts::new_run_id("zori-handoff-index"));
+    std::fs::create_dir_all(&scratch).ok()?;
+    let index = scratch.join("index");
+    let prepared = git_bytes_index(cwd, &["read-tree", tree], Some(&index)).is_some();
+    if !prepared {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return None;
+    }
+
+    let mut add = std::process::Command::new("git");
+    add.arg("-C")
+        .arg(cwd)
+        .env("GIT_INDEX_FILE", &index)
+        .args(["add", "-AN", "--", "."]);
+    add.args(capture_exclude_pathspecs());
+    let added = add.output().ok().is_some_and(|out| out.status.success());
+    let result = added.then(|| {
+        let numstat = git_bytes_index(
+            cwd,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--numstat",
+                "-z",
+                tree,
+                "--",
+            ],
+            Some(&index),
+        );
+        let names = git_bytes_index(
+            cwd,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-status",
+                "-z",
+                tree,
+                "--",
+            ],
+            Some(&index),
+        );
+        numstat.zip(names)
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    result.flatten()
+}
+
+fn parse_numstat_z(raw: &[u8]) -> (usize, u64, u64) {
+    let mut files = 0usize;
+    let mut added = 0u64;
+    let mut deleted = 0u64;
+    for rec in raw.split(|b| *b == 0).filter(|rec| !rec.is_empty()) {
+        let text = String::from_utf8_lossy(rec);
+        let mut parts = text.splitn(3, '\t');
+        let a = parts.next().unwrap_or("0");
+        let d = parts.next().unwrap_or("0");
+        files += 1;
+        added += a.parse::<u64>().unwrap_or(0);
+        deleted += d.parse::<u64>().unwrap_or(0);
+    }
+    (files, added, deleted)
+}
+
+fn parse_name_status_z(raw: &[u8]) -> Vec<String> {
+    let mut it = raw
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned());
+    let mut out = Vec::new();
+    while let Some(status) = it.next() {
+        let Some(path) = it.next() else { break };
+        let letter = status.chars().next().unwrap_or('?');
+        out.push(format!("{letter} {path}"));
+    }
+    out
+}
+
 fn outputs_for<'a>(
     state: &crate::state::RunState,
     ids: impl IntoIterator<Item = &'a str>,
+    allow_missing: &[String],
 ) -> HashMap<String, String> {
     ids.into_iter()
         .filter_map(|id| {
             let n = state.nodes.get(id)?;
-            let output = if n.status == TaskStatus::Done {
+            let output = if allow_missing.iter().any(|missing| missing == id) {
+                missing_output(id)
+            } else if n.status == TaskStatus::Done {
                 n.output.clone()
             } else if n.optional && n.status.is_terminal() {
                 missing_output(id)
@@ -249,16 +377,58 @@ fn outputs_for<'a>(
         .collect()
 }
 
-fn stale_descendants(state: &mut crate::state::RunState, id: &str, include_skipped: bool) {
-    for child in downstream_ids(state, id) {
-        let n = state.nodes.get_mut(&child).expect("descendant");
-        if n.status == TaskStatus::Done || (include_skipped && n.status == TaskStatus::Skipped) {
+/// Refresh descendants after a node is re-executed. Completed downstream work
+/// becomes `Stale` as before, but a skipped node that never ran may re-enter
+/// ordinary admission once every dependency it still requires is satisfied.
+/// Returns the skipped nodes transitioned back to `Pending`; callers launch
+/// fresh scheduler workers for them because their original workers exited
+/// when they first settled `Skipped`.
+fn stale_descendants(
+    state: &mut crate::state::RunState,
+    id: &str,
+    include_skipped: bool,
+    allow_missing_by_node: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let descendants = downstream_ids(state, id);
+    for child in &descendants {
+        let n = state.nodes.get_mut(child).expect("descendant");
+        if n.status == TaskStatus::Done {
             n.status = TaskStatus::Stale;
         }
     }
+    let mut repaired = Vec::new();
+    if include_skipped {
+        for child in descendants {
+            let n = state.nodes.get(&child).expect("descendant");
+            if n.status != TaskStatus::Skipped {
+                continue;
+            }
+            let empty = Vec::new();
+            let allow_missing = allow_missing_by_node.get(&child).unwrap_or(&empty);
+            if blocker_names_with_missing(state, &n.depends_on, allow_missing).is_empty() {
+                let n = state.nodes.get_mut(&child).expect("descendant");
+                n.status = TaskStatus::Pending;
+                repaired.push(child);
+            }
+        }
+        if !repaired.is_empty() {
+            state.status = crate::state::RunStatus::Running;
+        }
+    }
+    repaired
 }
 
+#[cfg(test)]
 pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Result<(), String> {
+    claim_node_with_missing(emitter, id, action, &[])
+}
+
+fn claim_node_with_missing(
+    emitter: &Emitter,
+    id: &str,
+    action: NodeAction,
+    allow_missing: &[String],
+) -> Result<(), String> {
     emitter.mutate_control(|st| {
         let n = st.nodes.get(id).ok_or_else(|| format!("no node '{id}'"))?;
         let eligible = match action {
@@ -267,6 +437,7 @@ pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Res
                 TaskStatus::Done | TaskStatus::Stopped | TaskStatus::Failed
             ),
             NodeAction::Rerun => rerunnable(n.status),
+            NodeAction::Failover => n.status == TaskStatus::Waiting,
         };
         if !eligible {
             return Err(format!(
@@ -277,8 +448,8 @@ pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Res
         if action == NodeAction::Steer && !resumable(&n.session) {
             return Err(format!("task '{id}' has no resumable session to steer"));
         }
-        if action == NodeAction::Rerun {
-            let blockers = blocker_names(st, &n.depends_on);
+        if matches!(action, NodeAction::Rerun | NodeAction::Failover) {
+            let blockers = blocker_names_with_missing(st, &n.depends_on, allow_missing);
             if !blockers.is_empty() {
                 return Err(format!(
                     "node '{id}' waits on unfinished dependencies: {}",
@@ -296,7 +467,8 @@ pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Res
         }
         // A failed producer may be repaired while consumers are still pending.
         // The consumer's readiness check and this claim share the admission lock.
-        let retry = action == NodeAction::Rerun && n.status == TaskStatus::Failed;
+        let retry = (action == NodeAction::Rerun && n.status == TaskStatus::Failed)
+            || action == NodeAction::Failover;
         let busy: Vec<_> = downstream_ids(st, id)
             .into_iter()
             .filter(|child| {
@@ -330,7 +502,7 @@ pub(crate) fn claim_node(emitter: &Emitter, id: &str, action: NodeAction) -> Res
             })?;
         }
         let node = st.nodes.get_mut(id).expect("claimed node");
-        if action == NodeAction::Rerun {
+        if matches!(action, NodeAction::Rerun | NodeAction::Failover) {
             // A rerun is always a fresh execution, possibly with a corrected
             // harness/model. Retire the old handle at claim time rather than
             // in reset_node after workspace/prompt preparation: an early
@@ -543,6 +715,15 @@ impl TrackedRun {
         self.stop_nodes.lock().expect("stop flags").remove(id);
     }
 
+    pub(crate) fn node_stop_flag(&self, id: &str) -> StopFlag {
+        self.stop_nodes
+            .lock()
+            .expect("stop flags")
+            .entry(id.to_string())
+            .or_default()
+            .clone()
+    }
+
     /// Construct a fresh [`StopSet`] for one Crew member invocation, clearing
     /// any previously consumed per-node stop flag first.
     pub(crate) fn crew_stop_set(&self, member: &str) -> StopSet {
@@ -691,7 +872,7 @@ impl TrackedRun {
     #[cfg(test)]
     pub(super) fn outputs_snapshot(&self, emitter: &Emitter) -> HashMap<String, String> {
         let snap = emitter.snapshot();
-        outputs_for(&snap, snap.nodes.keys().map(String::as_str))
+        outputs_for(&snap, snap.nodes.keys().map(String::as_str), &[])
     }
 
     fn dependency_outputs(&self, emitter: &Emitter, id: &str) -> Result<HashMap<String, String>> {
@@ -700,8 +881,16 @@ impl TrackedRun {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let allow_missing = self
+            .task(id)
+            .map(|task| task.allow_missing)
+            .unwrap_or_default();
         let snap = emitter.try_snapshot_hydrating(upstream.iter().map(String::as_str))?;
-        Ok(outputs_for(&snap, upstream.iter().map(String::as_str)))
+        Ok(outputs_for(
+            &snap,
+            upstream.iter().map(String::as_str),
+            &allow_missing,
+        ))
     }
 
     #[cfg(test)]
@@ -771,7 +960,9 @@ impl TrackedRun {
                 });
                 if stopped || (deps_terminal && !self.is_held_by_orchestration(&snap, id)) {
                     let Some(task) = self.task(id) else { return };
-                    let blockers = blocker_names(&snap, &n.depends_on).join(", ");
+                    let blockers =
+                        blocker_names_with_missing(&snap, &n.depends_on, &task.allow_missing)
+                            .join(", ");
                     emitter.set_status(id, TaskStatus::Queued);
                     Some((task, blockers, stopped))
                 } else {
@@ -909,7 +1100,11 @@ impl TrackedRun {
         action: NodeAction,
     ) -> Result<NodeClaim> {
         let epoch = self.epoch();
-        claim_node(emitter, id, action).map_err(anyhow::Error::msg)?;
+        let allow_missing = self
+            .task(id)
+            .map(|task| task.allow_missing)
+            .unwrap_or_default();
+        claim_node_with_missing(emitter, id, action, &allow_missing).map_err(anyhow::Error::msg)?;
         Ok(NodeClaim {
             id: id.to_owned(),
             epoch,
@@ -996,19 +1191,32 @@ impl TrackedRun {
     /// not be able to resume the old process session, so zori transfers the
     /// final output, diagnostics, recent transcript, and artifact pointers in
     /// the prompt instead of pretending the sessions are compatible.
-    pub(crate) async fn continue_claimed(
-        &self,
-        emitter: &Emitter,
+    pub(crate) fn continue_claimed<'a>(
+        &'a self,
+        emitter: &'a Emitter,
         claim: NodeClaim,
         prior: NodeHandoff,
-    ) -> Result<()> {
-        let task = self.task(&claim.id).expect("claimed task");
-        let context = self.handoff_context(&task, &prior);
-        let mode = ExecMode::Handoff {
-            outputs: self.dependency_outputs(emitter, &task.id)?,
-            operator_context: Some(context),
-        };
-        self.drive(emitter, claim, task, mode, true).await
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        async move {
+            let task = self.task(&claim.id).expect("claimed task");
+            let context = self.handoff_context(&task, &prior);
+            let handoff_from =
+                prior
+                    .failure
+                    .as_ref()
+                    .map(|failure| crate::artifacts::HandoffFrom {
+                        harness: prior.harness.clone(),
+                        model: prior.model.clone(),
+                        class: failure.class,
+                    });
+            let mode = ExecMode::Handoff {
+                outputs: self.dependency_outputs(emitter, &task.id)?,
+                operator_context: Some(context),
+                handoff_from,
+            };
+            self.drive(emitter, claim, task, mode, true).await
+        }
+        .boxed()
     }
 
     fn latest_attempt_dir(&self, id: &str) -> Option<(String, PathBuf)> {
@@ -1035,6 +1243,154 @@ impl TrackedRun {
         Some((nonce.clone(), self.art.dirs.attempt_dir(id, nonce)))
     }
 
+    /// Best-effort Git evidence for a handoff brief. This is intentionally
+    /// read-only and forgiving: a missing repository, a removed tree object or
+    /// a non-Git scratch workspace must never make the continuation itself
+    /// fail — the section is simply omitted or reduced.
+    fn workspace_handoff_context(&self, task: &Task) -> Option<String> {
+        use std::fmt::Write as _;
+
+        let task_dir = self.art.dirs.task_dir(&task.id);
+        let recorded_cwd = self.latest_attempt_dir(&task.id).and_then(|(nonce, _)| {
+            self.art
+                .manifest
+                .snapshot()
+                .tasks
+                .get(&task.id)?
+                .attempts
+                .get(&nonce)?
+                .cwd
+                .clone()
+        });
+        let provenance_cwd = std::fs::read(task_dir.join("worktree.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .and_then(|json| json.get("path")?.as_str().map(PathBuf::from));
+        let cwd = recorded_cwd.or(provenance_cwd).or_else(|| {
+            (task.workspace == Some(crate::config::Workspace::Flow)).then(|| {
+                task.cwd
+                    .as_deref()
+                    .or(self.flow.cwd.as_deref())
+                    .map(artifacts::absolute)
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            })
+        })?;
+        git_bytes(&cwd, &["rev-parse", "--show-toplevel"])?;
+
+        let post_deps = std::fs::read_to_string(task_dir.join("post-deps.tree"))
+            .ok()
+            .map(|tree| tree.trim().to_string())
+            .filter(|tree| !tree.is_empty());
+        let base = std::fs::read_to_string(task_dir.join("base"))
+            .ok()
+            .map(|base| base.trim().to_string())
+            .filter(|base| !base.is_empty());
+        let mut out = String::new();
+        if let Some(tree) = post_deps.or(base) {
+            let (numstat, names) = read_only_tree_diff(&cwd, &tree)?;
+            let (files, added, deleted) = parse_numstat_z(&numstat);
+            let mut paths = parse_name_status_z(&names);
+            let _ = writeln!(
+                out,
+                "- base/post-dependency tree: `{}`; uncommitted changes vs. it: {files} files, +{added}/−{deleted}",
+                tree
+            );
+            if files == 0 {
+                out.push_str(
+                    "- no uncommitted changes were captured against the post-dependency tree
+",
+                );
+            } else {
+                let omitted = paths.len().saturating_sub(40);
+                paths.truncate(40);
+                let _ = writeln!(out, "  {}", paths.join(" · "));
+                if omitted > 0 {
+                    let _ = writeln!(out, "  … {omitted} more paths");
+                }
+            }
+        } else {
+            let status = git_bytes(&cwd, &["status", "--short"])?;
+            let lines: Vec<&str> = status
+                .split(|b| *b == b'\n')
+                .map(|line| std::str::from_utf8(line).unwrap_or("").trim_end())
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.is_empty() {
+                out.push_str(
+                    "- working tree is clean
+",
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- working tree status: {} entr{}",
+                    lines.len(),
+                    if lines.len() == 1 { "y" } else { "ies" }
+                );
+                let omitted = lines.len().saturating_sub(40);
+                for line in lines.iter().take(40) {
+                    let _ = writeln!(out, "  {line}");
+                }
+                if omitted > 0 {
+                    let _ = writeln!(out, "  … {omitted} more entries");
+                }
+            }
+        }
+        out.push_str(
+            "- these are the previous agent's partial edits — review and keep what is correct
+",
+        );
+        Some(out)
+    }
+
+    fn handoff_attempt_history(&self, task: &Task) -> String {
+        use std::fmt::Write as _;
+
+        let manifest = self.art.manifest.snapshot();
+        let Some(entry) = manifest.tasks.get(&task.id) else {
+            return String::new();
+        };
+        let mut attempts: Vec<_> = entry.attempts.iter().collect();
+        attempts.sort_by_key(|(nonce, attempt)| {
+            (
+                attempt.details.seq.unwrap_or(0),
+                attempt.ended_at.or(attempt.started_at).unwrap_or(0),
+                (*nonce).clone(),
+            )
+        });
+        if attempts.is_empty() {
+            return String::new();
+        }
+        let start = attempts.len().saturating_sub(6);
+        let mut out = String::from("- attempts: ");
+        if start > 0 {
+            let _ = write!(out, "[… {start} earlier attempts omitted …] ");
+        }
+        let mut parts = Vec::new();
+        for (nonce, attempt) in attempts.iter().skip(start) {
+            let duration = match (attempt.started_at, attempt.ended_at) {
+                (Some(start), Some(end)) if end >= start => format!(", {}s", end - start),
+                _ => String::new(),
+            };
+            let class = attempt
+                .details
+                .failure
+                .as_ref()
+                .map(|failure| format!(" ({}{})", failure.class.as_str(), duration))
+                .unwrap_or_else(|| duration.clone());
+            let summary = attempt
+                .details
+                .failure
+                .as_ref()
+                .map(|failure| format!(": {}", failure.summary))
+                .unwrap_or_default();
+            parts.push(format!("`{nonce}` {}{}{}", attempt.status, class, summary));
+        }
+        out.push_str(&parts.join("; "));
+        out.push('\n');
+        out
+    }
+
     fn handoff_context(&self, task: &Task, prior: &NodeHandoff) -> String {
         use std::fmt::Write as _;
 
@@ -1046,7 +1402,64 @@ impl TrackedRun {
             This node previously ran as `{old_pair}` and ended `{}`. It is now continuing as `{new_pair}` in the SAME workspace. A fresh agent session is being used because sessions are harness/model-specific; Zori has transferred the prior context explicitly. {instruction}\n\n",
             prior.status.label(),
         );
-        text.push_str("## Workspace and artifacts\n");
+        if let Some(failure) = &prior.failure {
+            text.push_str("\n## Why the previous agent stopped\n");
+            let _ = writeln!(
+                text,
+                "- class: `{}` — {}",
+                failure.class.as_str(),
+                failure.class.explanation()
+            );
+            let _ = writeln!(text, "- cause: {}", failure.summary);
+            if let Some(retry_after) = failure.retry_after {
+                let _ = writeln!(
+                    text,
+                    "- provider signalled a retry/reset no earlier than Unix time {retry_after}"
+                );
+            }
+            let history = self.handoff_attempt_history(task);
+            if !history.is_empty() {
+                text.push_str(&history);
+            }
+            if !failure.class.allows_same_pair_retry() {
+                let _ = writeln!(
+                    text,
+                    "- zori did not spend another same-pair retry: `{}` cannot be fixed by restarting the same harness/model",
+                    failure.class.as_str()
+                );
+            }
+        }
+
+        if let Some(workspace) = self.workspace_handoff_context(task) {
+            text.push_str("\n## Workspace state at handoff\n");
+            text.push_str(&workspace);
+        }
+
+        text.push_str("\n## What to do\n");
+        if let Some(failure) = &prior.failure {
+            text.push_str(match failure.class {
+                crate::watchdog::FailureClass::ProviderQuota
+                | crate::watchdog::FailureClass::ProviderAccount => {
+                    "- Continue the same task rather than re-diagnosing the provider failure; preserve correct partial edits, finish the assignment, and report what changed.\n"
+                }
+                crate::watchdog::FailureClass::Incomplete => {
+                    "- Finish the interrupted work and produce the final report; do not restart pieces that are already correct in the workspace.\n"
+                }
+                crate::watchdog::FailureClass::ContentPolicy => {
+                    "- Rephrase or narrow the approach so it stays within provider policy while preserving the legitimate goal of the task.\n"
+                }
+                crate::watchdog::FailureClass::Config | crate::watchdog::FailureClass::Workspace => {
+                    "- Inspect the workspace/configuration carefully before editing; if the operator corrected the cause, continue the task without discarding useful partial work.\n"
+                }
+                _ => {
+                    "- Continue the existing work, preserve correct partial edits, finish the assignment, and report what changed.\n"
+                }
+            });
+        } else {
+            text.push_str("- Continue the existing work, preserve correct partial edits, finish the assignment, and report what changed.\n");
+        }
+
+        text.push_str("\n## Workspace and artifacts\n");
         text.push_str("- Current working directory: the preserved workspace for this node. Do not discard or reset existing files.\n");
         let _ = writeln!(
             text,
@@ -1266,7 +1679,13 @@ impl TrackedRun {
                     {
                         continue;
                     }
-                    if let Err(e) = claim_node(emitter, &id, NodeAction::Rerun) {
+                    let allow_missing = self
+                        .task(&id)
+                        .map(|task| task.allow_missing)
+                        .unwrap_or_default();
+                    if let Err(e) =
+                        claim_node_with_missing(emitter, &id, NodeAction::Rerun, &allow_missing)
+                    {
                         let message = format!("rerun-stale held back: {e}");
                         let _ = emitter.mutate_node_detail(&id, |node| {
                             node.replace_stderr(message);
@@ -1292,7 +1711,32 @@ impl TrackedRun {
     }
 
     pub(super) fn mark_downstream_stale(&self, emitter: &Emitter, id: &str) {
-        emitter.mutate_control(|st| stale_descendants(st, id, true));
+        let allow_missing_by_node = self.allow_missing_by_node();
+        let repaired =
+            emitter.mutate_control(|st| stale_descendants(st, id, true, &allow_missing_by_node));
+        self.launch_repaired_pending(emitter, repaired);
+    }
+
+    fn allow_missing_by_node(&self) -> HashMap<String, Vec<String>> {
+        self.tasks()
+            .into_iter()
+            .filter(|task| !task.allow_missing.is_empty())
+            .map(|task| (task.id, task.allow_missing))
+            .collect()
+    }
+
+    /// Start scheduler workers for skipped nodes whose blockers were repaired.
+    /// Their original workers exited when they first settled `Skipped`, so the
+    /// state transition alone would leave them Pending forever.
+    fn launch_repaired_pending(&self, emitter: &Emitter, ids: Vec<String>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for id in ids {
+            let tracked = self.clone();
+            let emitter = emitter.clone();
+            handle.spawn(async move { tracked.launch(&emitter, &id).await });
+        }
     }
 
     /// Own the claim through error recovery and publish the terminal state
@@ -1319,8 +1763,57 @@ impl TrackedRun {
                     .unwrap_or_else(|_| Err(anyhow!("task worker panicked")));
             match result {
                 Ok(status) => {
-                    tracked.finish_node(&emitter, &claim, status, None, refresh);
-                    Ok(())
+                    let failover_action = (status == TaskStatus::Waiting)
+                        .then(|| tracked.pending_failover_action(&emitter, &claim.id))
+                        .flatten();
+                    if let Some(action_id) = failover_action {
+                        if tracked.failover_auto_enabled(&task) {
+                            match tracked.approve_failover_action(
+                                &emitter,
+                                &action_id,
+                                None,
+                                None,
+                            ) {
+                                Ok(launch) => {
+                                    let continuation = tracked.clone();
+                                    let continuation_emitter = emitter.clone();
+                                    let node = claim.id.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(error) = continuation
+                                            .continue_claimed(
+                                                &continuation_emitter,
+                                                launch.claim,
+                                                launch.prior,
+                                            )
+                                            .await
+                                        {
+                                            eprintln!(
+                                                "warning: automatic failover continuation for '{node}' ended early: {error:#}"
+                                            );
+                                        }
+                                    });
+                                }
+                                Err(error) => {
+                                    let resolution = format!("automatic failover failed: {error}");
+                                    if let Some((node, _)) = super::failover::settle_failover_decision_locked(
+                                        &tracked,
+                                        &emitter,
+                                        &action_id,
+                                        &resolution,
+                                        "failover-unavailable",
+                                        TaskStatus::Failed,
+                                        crate::state::PendingActionStatus::Rejected,
+                                    ) {
+                                        tracked.disarm(&node);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    } else {
+                        tracked.finish_node(&emitter, &claim, status, None, refresh);
+                        Ok(())
+                    }
                 }
                 Err(e) => {
                     tracked.finish_node(&emitter, &claim, TaskStatus::Failed, Some(&e), false);
@@ -1340,6 +1833,8 @@ impl TrackedRun {
         error: Option<&anyhow::Error>,
         refresh: bool,
     ) {
+        let allow_missing_by_node = self.allow_missing_by_node();
+        let mut repaired_pending = Vec::new();
         let detail = {
             let _admission = self.admission.lock().expect("admission lock");
             self.disarm(&claim.id);
@@ -1360,8 +1855,25 @@ impl TrackedRun {
                             format!("driver error: {error:#}"),
                             workspace_fallback.as_deref(),
                         ));
+                        let failure = self
+                            .task(&claim.id)
+                            .map(|task| {
+                                crate::watchdog::classify_driver_failure(
+                                    &task.harness,
+                                    task.model.as_deref(),
+                                    error,
+                                )
+                            })
+                            .or_else(|| {
+                                Some(crate::watchdog::classify_driver_failure(
+                                    &n.harness,
+                                    n.model.as_deref(),
+                                    error,
+                                ))
+                            });
                         let metrics = n.metrics_mut();
                         metrics.verdict = Some(core::workspace_error_verdict(error).into());
+                        metrics.last_failure = failure;
                     } else if status == TaskStatus::Stopped {
                         // Name the real cause — an operator stop or a supervisor
                         // shutdown — and keep whatever the child already printed.
@@ -1379,8 +1891,13 @@ impl TrackedRun {
                     }
                 },
                 |st| {
-                    if refresh {
-                        stale_descendants(st, &claim.id, status == TaskStatus::Done);
+                    if refresh || status == TaskStatus::Done {
+                        repaired_pending = stale_descendants(
+                            st,
+                            &claim.id,
+                            status == TaskStatus::Done,
+                            &allow_missing_by_node,
+                        );
                     }
                 },
             );
@@ -1404,14 +1921,20 @@ impl TrackedRun {
                                 q.closed = true;
                             }
                         }
-                        if refresh {
-                            stale_descendants(st, &claim.id, status == TaskStatus::Done);
+                        if refresh || status == TaskStatus::Done {
+                            repaired_pending = stale_descendants(
+                                st,
+                                &claim.id,
+                                status == TaskStatus::Done,
+                                &allow_missing_by_node,
+                            );
                         }
                     });
                     format!("detail journal unavailable: {e}")
                 }
             }
         };
+        self.launch_repaired_pending(emitter, repaired_pending);
         if status == TaskStatus::Done {
             if let Some(task) = self
                 .task(&claim.id)
@@ -1502,7 +2025,7 @@ impl TrackedRun {
         let manual = matches!(mode, ExecMode::Resume(..));
         if !conn.is_agent && conn.id != "echo" {
             let nonce = mode_nonce(&mode, 0);
-            let (_, status, captured) = self
+            let (_, status, captured, _) = self
                 .exec_once(emitter, task, &mode, &nonce, None, false, stop)
                 .await?;
             return self.publish_result(task, status, captured).await;
@@ -1533,12 +2056,18 @@ impl TrackedRun {
             ExecMode::Handoff {
                 outputs,
                 operator_context,
-            } => Some((outputs.clone(), operator_context.clone())),
+                handoff_from,
+            } => Some((
+                outputs.clone(),
+                operator_context.clone(),
+                handoff_from.clone(),
+            )),
             _ => None,
         };
         let mut mode = mode;
         let mut verdict_nudged = false;
         let mut continue_fallback_used = false;
+        let mut last_failure_info = None;
 
         let (status, captured) = loop {
             emitter.set_status(&task.id, TaskStatus::Queued);
@@ -1548,7 +2077,7 @@ impl TrackedRun {
             let executed = self
                 .exec_once(emitter, task, &mode, &nonce, Some(&settings), !manual, stop)
                 .await;
-            let (verdict, status, captured) = match executed {
+            let (verdict, status, captured, failure_info) = match executed {
                 Ok(result) => result,
                 Err(_error) if continue_initial => {
                     continue_fallback_used = true;
@@ -1569,6 +2098,9 @@ impl TrackedRun {
                 }
                 Err(error) => return Err(error),
             };
+            if failure_info.is_some() {
+                last_failure_info = failure_info.clone();
+            }
             let snap = emitter.snapshot_hydrating([task.id.as_str()]);
             let n = &snap.nodes[&task.id];
 
@@ -1616,6 +2148,20 @@ impl TrackedRun {
                 attempt_no += 1;
                 continue;
             }
+            if !manual {
+                if let (Verdict::Retry(reason), Some(failure)) = (&verdict, &failure_info) {
+                    if !failure.class.allows_same_pair_retry() {
+                        Self::watchdog_note(
+                            emitter,
+                            &task.id,
+                            format!(
+                                "[watchdog] attempt failed ({reason}); class {} is not retryable on the same harness/model",
+                                failure.class.as_str()
+                            ),
+                        );
+                    }
+                }
+            }
             match verdict {
                 // The process stop verdict ends the drive without another turn.
                 Verdict::Stopped => break (TaskStatus::Stopped, captured),
@@ -1641,7 +2187,12 @@ impl TrackedRun {
                     };
                     continue;
                 }
-                Verdict::Retry(reason) if retries_left > 0 => {
+                Verdict::Retry(reason)
+                    if retries_left > 0
+                        && failure_info
+                            .as_ref()
+                            .is_none_or(|failure| failure.class.allows_same_pair_retry()) =>
+                {
                     retries_left -= 1;
                     attempt_no += 1;
                     let handoff = handoff_base.is_some();
@@ -1674,7 +2225,7 @@ impl TrackedRun {
                         &n.turns[first_turn..],
                     );
                     mode = match &handoff_base {
-                        Some((outputs, base_context)) => {
+                        Some((outputs, base_context, handoff_from)) => {
                             // The first handoff brief points at the attempt
                             // that preceded the continuation. A watchdog retry
                             // must additionally transfer the continuation
@@ -1718,6 +2269,7 @@ impl TrackedRun {
                             ExecMode::Handoff {
                                 outputs: outputs.clone(),
                                 operator_context: (!merged.is_empty()).then_some(merged),
+                                handoff_from: handoff_from.clone(),
                             }
                         }
                         _ => self.first_run(emitter, &task.id, operator_context)?,
@@ -1813,6 +2365,19 @@ impl TrackedRun {
                 }
             }
         };
+        if status == TaskStatus::Failed && !manual {
+            if let Some(failure) = last_failure_info.as_ref() {
+                if self.park_failover(
+                    emitter,
+                    task,
+                    failure,
+                    settings.ask_timeout_secs,
+                    settings.unattended,
+                )? {
+                    return Ok(TaskStatus::Waiting);
+                }
+            }
+        }
         self.publish_result(task, status, captured).await
     }
 
@@ -2519,25 +3084,33 @@ impl TrackedRun {
         // the canvas must already be stored. Same rule as `steer` — an absent
         // graph keeps the last known board rather than clearing it.
         self.set_canvas(graph);
-        let mut accepted = false;
-        let _ = emitter.mutate_node_detail(id, |n| {
-            if !n.status.accepts_answers() {
-                return;
-            }
-            let status = n.status;
-            let mut matching = n.questions.iter_mut().filter(|q| {
-                !q.closed
-                    && q.answer.is_none()
-                    && question_id.map_or(status == TaskStatus::Waiting, |qid| q.id == qid)
+        let accepted = {
+            let _admission = self.lock_graph();
+            anyhow::ensure!(
+                self.pending_failover_action(emitter, id).is_none(),
+                "node '{id}' is parked for failover — resolve the failover action instead of answering"
+            );
+            let mut accepted = false;
+            let _ = emitter.mutate_node_detail(id, |n| {
+                if !n.status.accepts_answers() {
+                    return;
+                }
+                let status = n.status;
+                let mut matching = n.questions.iter_mut().filter(|q| {
+                    !q.closed
+                        && q.answer.is_none()
+                        && question_id.map_or(status == TaskStatus::Waiting, |qid| q.id == qid)
+                });
+                let Some(q) = matching.next() else { return };
+                if matching.next().is_some() {
+                    return;
+                }
+                q.answer = Some(text.to_owned());
+                n.push_turn(Role::Human, text.to_owned());
+                accepted = true;
             });
-            let Some(q) = matching.next() else { return };
-            if matching.next().is_some() {
-                return;
-            }
-            q.answer = Some(text.to_owned());
-            n.push_turn(Role::Human, text.to_owned());
-            accepted = true;
-        });
+            accepted
+        };
         anyhow::ensure!(
             accepted,
             "question is closed, already answered, or requires a question_id"
@@ -2691,6 +3264,7 @@ impl TrackedRun {
             | ExecMode::Handoff {
                 outputs,
                 operator_context,
+                ..
             } => {
                 let preamble = if !scripted && crate::watchdog::preamble_applies(conn) {
                     supervision.and_then(crate::watchdog::preamble)
@@ -2775,7 +3349,12 @@ impl TrackedRun {
         supervision: Option<&Settings>,
         supervise_failures: bool,
         stop: &StopSet,
-    ) -> Result<(Verdict, TaskStatus, Option<paths::Captured>)> {
+    ) -> Result<(
+        Verdict,
+        TaskStatus,
+        Option<paths::Captured>,
+        Option<crate::watchdog::FailureInfo>,
+    )> {
         let conn = connector_for(&self.flow, task)?;
         // Continue iterations start in a fresh workspace (the next review
         // round applies upstream patches cleanly). Handoff continuations are
@@ -2794,7 +3373,13 @@ impl TrackedRun {
         // fresh run; when a saved workspace exists the list is ignored.
         let deps = if fresh_execution && paths::inherits_patches(task) {
             let snap = emitter.persistence_snapshot();
-            collect_patch_deps(&snap, task)
+            let allow_missing_by_node: HashMap<String, Vec<String>> = self
+                .tasks()
+                .into_iter()
+                .filter(|t| !t.allow_missing.is_empty())
+                .map(|t| (t.id, t.allow_missing))
+                .collect();
+            collect_patch_deps(&snap, task, &allow_missing_by_node)
         } else {
             Vec::new()
         };
@@ -2864,9 +3449,18 @@ impl TrackedRun {
                 stop,
                 invocation_id: None,
                 write_output_md: false,
+                handoff_from: match mode {
+                    ExecMode::Handoff { handoff_from, .. } => handoff_from.clone(),
+                    _ => None,
+                },
             })
             .await?;
-        Ok((outcome.verdict, outcome.status, outcome.captured))
+        Ok((
+            outcome.verdict,
+            outcome.status,
+            outcome.captured,
+            outcome.failure_info,
+        ))
     }
 }
 

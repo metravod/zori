@@ -8,6 +8,10 @@ import {
   W, H, relationEdges, foldedGraph, graphOrientation, portOut, portIn,
   edgePath, liveEdgePath, crewLinkPath, hitNode, computeFitView, adjustViewForResize, compactModelName, sparkBars,
 } from './graph.js';
+import {
+  openFailoverForNode, failureClassLabel, failoverVerdictLabel,
+  pendingFailoverBlockers, formatPendingFailoverLabel,
+} from './failover.js';
 
 export { W, H, hitNode };
 export const canvasApi = { el: null, nodes: null, orient: 'vertical', autoFitted: false };
@@ -165,7 +169,7 @@ function MemberCard({ n, sel, linked, flow, evs, spark, nowSec, onSettings }) {
 
 // `flow` renders the card statically in a phone level row: no position, drag,
 // ports or tool bar; a tap calls `onTap`. Desktop callers leave it off.
-export function Card({ n, sel, single, target, linked = false, spark, onDown, onPort, flow = false, onTap, onPickVersion, onToggleChain }) {
+export function Card({ n, sel, single, target, linked = false, pendingBlockers = [], spark, onDown, onPort, flow = false, onTap, onPickVersion, onToggleChain }) {
   const st = STATUS[n.status] || STATUS.pending;
   const view = n.task?.view, viewIcon = view === 'compare' || view === 'derby' ? view : 'fleet';
   const huskyTag = n.task?.husky
@@ -190,7 +194,9 @@ export function Card({ n, sel, single, target, linked = false, spark, onDown, on
   const fresh = n.born && now - n.born < 1200;
   const failed = n.status === 'failed';
   const openQ = (n.questions || []).find((q) => !q.closed && q.answer == null);
-  const ask = !!openQ;
+  const failover = !isCrew() && n.status === 'waiting' ? openFailoverForNode(S.snap, n.id) : null;
+  const failoverCls = failover ? failureClassLabel(failover.failure?.class) : '';
+  const ask = !!openQ && !failover;
   const live = n.status === 'running';
   const liveDevin = n.harness === 'devin' && live;
   const events = n.progress?.activity_events;
@@ -199,9 +205,17 @@ export function Card({ n, sel, single, target, linked = false, spark, onDown, on
     ? (n.progress?.bytes ?? 0)
     : (n.output_len ?? (n.output ? utf8Len(n.output) : 0) ?? n.progress?.bytes ?? 0);
   const turns = n.turns?.length ?? n.turns_count ?? 0;
-  const act = activityOf(n);
+  const pendingReason = !failover && n.status === 'pending' && pendingBlockers.length > 0
+    ? formatPendingFailoverLabel(pendingBlockers, true) : '';
+  const failedDiag = failed && (failoverVerdictLabel(n.metrics?.verdict) || failureClassLabel(n.metrics?.last_failure?.class));
+  const act = failover ? (failoverCls || 'Waiting for failover')
+    : pendingReason ? pendingReason
+    : failedDiag ? `${failedDiag}${n.metrics?.last_failure?.summary ? ' · ' + firstLine(n.metrics.last_failure.summary) : ''}`
+    : activityOf(n);
   const displayAct = act.replace(/^#+\s*/, '');
-  const actIcon = ask ? 'bell' : failed ? 'warn' : live ? 'play' : n.status === 'pending' ? 'branch' : n.review_verdict ? 'shield' : 'chevR';
+  const actIcon = failover ? 'branch' : ask ? 'bell' : failed ? 'warn' : live ? 'play' : n.status === 'pending' ? 'branch' : n.review_verdict ? 'shield' : 'chevR';
+  const badgeIcon = failover ? 'branch' : st.icon;
+  const badgeLabel = failover ? 'Waiting for failover' : st.label;
   const hasFlags = !!(huskyTag || verdictTag || iterationTag || optionalTag);
   const modelLabel = compactModelName(n.model);
   const fullModel = n.model || 'default model';
@@ -209,7 +223,7 @@ export function Card({ n, sel, single, target, linked = false, spark, onDown, on
     ? { role: 'button', tabIndex: 0, onClick: () => onTap?.(n), onKeyDown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onTap?.(n)) }
     : { style: { left: n.x, top: n.y, width: W, height: H }, onPointerDown: (e) => onDown(e, n), onDblClick: (e) => { e.stopPropagation(); focusNode(n.id); } };
   if (isCrew()) return html`<${MemberCard} n=${n} sel=${sel} linked=${linked} flow=${flow} evs=${evs} spark=${spark} nowSec=${nowSec} onSettings=${openSettings} />`;
-  return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}${ask ? ' has-ask' : ''}${flow ? ' flow' : ''}`} ...${evs}>
+  return html`<div class=${`card st-${n.status}${sel ? ' sel' : ''}${fresh ? ' born' : ''}${target ? ' target' : ''}${ask ? ' has-ask' : ''}${failover ? ' has-failover' : ''}${flow ? ' flow' : ''}`} ...${evs}>
     ${single && !flow && html`<div class="card-tools" onPointerDown=${stopEv}>
       ${!n.draft && liveNode(n.status) && html`<button type="button" class="stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${12} /></button>`}
       ${n.draft
@@ -222,7 +236,7 @@ export function Card({ n, sel, single, target, linked = false, spark, onDown, on
       <button type="button" title="Delete (⌫)" onClick=${removeSelected}><${Icon} n="trash" s=${12} /></button>
     </div>`}
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
-      <span class="badge"><${Icon} n=${st.icon} s=${12} w=${2.3} /><span>${st.label}</span></span></div>
+      <span class="badge"><${Icon} n=${badgeIcon} s=${12} w=${2.3} /><span>${badgeLabel}</span></span></div>
     ${flow
       ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model" title=${fullModel}>${fullModel}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
       : html`<div class="card-sub">
@@ -246,8 +260,9 @@ export function Card({ n, sel, single, target, linked = false, spark, onDown, on
         ${failed && html`<button type="button" class="card-retry" onPointerDown=${stopEv} onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${12} /> Retry</button>`}`
       : html`<div class="card-act-row">
           <div class="card-act" title=${act}><${Icon} n=${actIcon} s=${12} /><span class="cut">${displayAct}</span></div>
-          ${(hasFlags || failed) && html`<div class="card-act-meta">
+          ${(hasFlags || failed || failover) && html`<div class="card-act-meta">
             ${hasFlags && html`<span class="card-flags">${huskyTag}${verdictTag}${iterationTag}${optionalTag}</span>`}
+            ${failover && html`<button type="button" class="card-review-fo" title="Review failover" onPointerDown=${stopEv} onDblClick=${stopEv} onClick=${(e) => { e.stopPropagation(); focusNode(n.id, 'Transcript'); }}>Review failover</button>`}
             ${failed && html`<button type="button" class="card-retry" title="Retry this node" onPointerDown=${stopEv} onDblClick=${stopEv} onClick=${(e) => { e.stopPropagation(); rerun(n.id); }}><${Icon} n="refresh" s=${11} /> Retry</button>`}
           </div>`}
         </div>`}
@@ -470,6 +485,7 @@ export function Canvas({ s }) {
         ${snap && html`<path class="edge live ok" d=${liveEdgePath(portOut(snap, orient), snapTargetPt, orient)} />`}
       </svg>`}
       ${ns.map((n) => html`<${Card} key=${n.id} n=${n} sel=${s.sel.includes(n.id)} single=${single === n.id} spark=${s.spark[n.id]}
+          pendingBlockers=${crew ? [] : pendingFailoverBlockers(n.id, rawNs, s.snap)}
           linked=${crew && previewActive && previewMembers.has(n.id) ? (previewMsg.author === n.id ? 'from' : 'to') : false}
           target=${link?.target === n.id || snap?.id === n.id} onDown=${cardDown} onPort=${crew ? null : portDown}
           onPickVersion=${pickVersion} onToggleChain=${toggleChain} />`)}

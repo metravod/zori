@@ -71,6 +71,7 @@ pub fn validate_flow_spec(flow: &Flow) -> Result<crate::dag::ExecutionPlan, Vec<
     } else {
         errors.extend(crate::config::validate_orchestration(flow));
         errors.extend(crate::config::validate_relations(&flow.tasks));
+        errors.extend(crate::runner::validate_failover_connectors(flow));
     }
     for t in &flow.tasks {
         if t.id.trim().is_empty() {

@@ -22,6 +22,42 @@ pub(super) const HEARTBEAT_SECS: u64 = 30;
 /// How often a running node's progress reaches the console (no terminal line).
 pub(super) const LIVE_SECS: u64 = 3;
 
+pub(crate) fn validate_failover_connectors(flow: &Flow) -> Vec<String> {
+    let mut failover_errors = crate::config::validate_failover(flow);
+    for task in &flow.tasks {
+        if let Some(targets) = crate::config::ResolvedFailover::for_task(flow, task).to {
+            for target in targets {
+                match crate::connectors::resolve(
+                    &target.harness,
+                    flow.harnesses.get(&target.harness),
+                ) {
+                    Ok(conn) => {
+                        if !conn.is_agent {
+                            failover_errors.push(format!(
+                                "task '{}': failover target '{}' is not an agent harness",
+                                task.id,
+                                target.label()
+                            ));
+                        } else if target.model.is_some() && !conn.supports_model {
+                            failover_errors.push(format!(
+                                "task '{}': failover target '{}' cannot set a model per run",
+                                task.id,
+                                target.label()
+                            ));
+                        }
+                    }
+                    Err(e) => failover_errors.push(format!(
+                        "task '{}': failover target '{}': {e:#}",
+                        task.id,
+                        target.label()
+                    )),
+                }
+            }
+        }
+    }
+    failover_errors
+}
+
 /// Build the execution plan for a flow, surfacing DAG errors as `anyhow`.
 pub fn plan(flow: &Flow) -> Result<ExecutionPlan> {
     if flow.mode == crate::config::FlowMode::Crew {
@@ -49,9 +85,11 @@ pub fn plan(flow: &Flow) -> Result<ExecutionPlan> {
             task.id
         );
     }
+    let failover_errors = validate_failover_connectors(flow);
     let relation_errors = crate::config::validate_orchestration(flow)
         .into_iter()
         .chain(crate::config::validate_relations(&flow.tasks))
+        .chain(failover_errors)
         .collect::<Vec<_>>();
     anyhow::ensure!(
         relation_errors.is_empty(),

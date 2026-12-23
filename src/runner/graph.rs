@@ -28,6 +28,39 @@ pub(super) struct NodeRuntimeMeta {
     pub review_round: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnblockErrorKind {
+    NodeNotFound,
+    DependencyNotFound,
+    InvalidWithout,
+    NotADependency,
+    NodeNotRepairable,
+    DependencyNotFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnblockError {
+    pub(crate) kind: UnblockErrorKind,
+    message: String,
+}
+
+impl UnblockError {
+    fn new(kind: UnblockErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for UnblockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UnblockError {}
+
 /// One atomic edit of a live run's graph. Applied all-or-nothing.
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 pub struct GraphPatch {
@@ -156,13 +189,14 @@ impl TrackedRun {
                     node.status.label()
                 ));
             }
-        } else if node.status != TaskStatus::Pending {
+        } else if node.status != TaskStatus::Pending && node.status != TaskStatus::Skipped {
             return Err(format!(
-                "node '{}' is {}, not pending — only pending nodes can be edited in place",
+                "node '{}' is {}, not pending/skipped — only nodes that never started can be edited in place",
                 task.id,
                 node.status.label()
             ));
         }
+        let skipped_repair = !is_crew && node.status == TaskStatus::Skipped;
         let resumable_flag = is_crew.then(|| {
             connectors::resolve(&task.harness, self.flow.harnesses.get(&task.harness))
                 .map(|c| crate::crew::context::is_connector_resumable(&c))
@@ -177,6 +211,15 @@ impl TrackedRun {
                 node.model = task.model.clone();
                 node.optional = task.optional;
                 node.permission_mode = task.permission_mode.or(flow_default_permission);
+                if skipped_repair {
+                    // A skipped node never executed, so narrowing its edges is
+                    // a graph repair rather than a rewrite of history. Moving it
+                    // back to Pending makes the ordinary admission path apply
+                    // the corrected brief atomically with the corrected edges.
+                    node.depends_on = task.depends_on.clone();
+                    node.status = TaskStatus::Pending;
+                    st.status = crate::state::RunStatus::Running;
+                }
                 if is_crew {
                     node.role = task.role.clone();
                     node.resumable = resumable_flag;
@@ -191,6 +234,114 @@ impl TrackedRun {
                 }
             }
         });
+        Ok(())
+    }
+
+    /// Mark terminal non-`Done` dependencies as explicitly missing for a
+    /// skipped/pending consumer and return the consumer to ordinary admission.
+    /// The edge remains in `depends_on` for provenance; execution resolves its
+    /// output to the standard placeholder and omits its patch. Caller holds the
+    /// admission lock, making validation, the task override and the status
+    /// transition one atomic control-plane operation.
+    pub(crate) fn validated_unblock_task_locked(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        without: &[String],
+    ) -> std::result::Result<Task, UnblockError> {
+        if without.is_empty() {
+            return Err(UnblockError::new(
+                UnblockErrorKind::InvalidWithout,
+                "invalid_without: at least one dependency is required",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for dep in without {
+            if !seen.insert(dep) {
+                return Err(UnblockError::new(
+                    UnblockErrorKind::InvalidWithout,
+                    format!("invalid_without: duplicate dependency '{dep}'"),
+                ));
+            }
+        }
+        let mut task = self.task(id).ok_or_else(|| {
+            UnblockError::new(
+                UnblockErrorKind::NodeNotFound,
+                format!("node_not_found: no node '{id}'"),
+            )
+        })?;
+        let snap = emitter.persistence_snapshot();
+        let node = snap.nodes.get(id).ok_or_else(|| {
+            UnblockError::new(
+                UnblockErrorKind::NodeNotFound,
+                format!("node_not_found: no node '{id}'"),
+            )
+        })?;
+        if !matches!(node.status, TaskStatus::Pending | TaskStatus::Skipped) {
+            return Err(UnblockError::new(
+                UnblockErrorKind::NodeNotRepairable,
+                format!(
+                    "node_not_repairable: node '{id}' is {}, not pending/skipped",
+                    node.status.label()
+                ),
+            ));
+        }
+        for dep in without {
+            if !task.depends_on.iter().any(|d| d == dep) {
+                return Err(UnblockError::new(
+                    UnblockErrorKind::NotADependency,
+                    format!("not_a_dependency: node '{id}' does not depend on '{dep}'"),
+                ));
+            }
+            let Some(parent) = snap.nodes.get(dep) else {
+                return Err(UnblockError::new(
+                    UnblockErrorKind::DependencyNotFound,
+                    format!("dependency_not_found: no node '{dep}'"),
+                ));
+            };
+            if !parent.status.is_terminal() || parent.status == TaskStatus::Done {
+                return Err(UnblockError::new(
+                    UnblockErrorKind::DependencyNotFailed,
+                    format!(
+                        "dependency_not_failed: dependency '{dep}' is {}; unblock requires a terminal non-done dependency",
+                        parent.status.label()
+                    ),
+                ));
+            }
+        }
+        for dep in without {
+            if !task.allow_missing.iter().any(|missing| missing == dep) {
+                task.allow_missing.push(dep.clone());
+            }
+        }
+        Ok(task)
+    }
+
+    pub(crate) fn apply_unblock_task_locked(&self, emitter: &Emitter, task: Task) {
+        let id = task.id.clone();
+        self.override_task(task);
+        emitter.mutate_control(|st| {
+            if let Some(node) = st.nodes.get_mut(&id) {
+                if node.status == TaskStatus::Skipped {
+                    node.status = TaskStatus::Pending;
+                }
+                // `Pending` alone leaves a completed run status unchanged in
+                // `recompute_status`; this control action is explicit work
+                // resumption just like a manual rerun.
+                st.status = crate::state::RunStatus::Running;
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unblock_task_locked(
+        &self,
+        emitter: &Emitter,
+        id: &str,
+        without: &[String],
+    ) -> std::result::Result<(), UnblockError> {
+        let task = self.validated_unblock_task_locked(emitter, id, without)?;
+        self.apply_unblock_task_locked(emitter, task);
         Ok(())
     }
 
@@ -268,6 +419,7 @@ impl TrackedRun {
             }
             for t in graph.values_mut() {
                 t.depends_on.retain(|d| d != id);
+                t.allow_missing.retain(|d| d != id);
             }
         }
         for t in &patch.add {
@@ -326,12 +478,18 @@ impl TrackedRun {
                 return Err(format!("'{to}' quotes ${{steps.{from}…}} in its brief — edit the brief before unwiring"));
             }
             t.depends_on.retain(|d| d != from);
+            t.allow_missing.retain(|d| d != from);
         }
         let added_ids: Vec<String> = patch.add.iter().map(|t| t.id.trim().to_string()).collect();
         validate_added_relations(&graph, &added_ids)?;
         for (id, t) in &graph {
             if t.depends_on.iter().any(|d| !graph.contains_key(d)) {
                 return Err(format!("node '{id}' depends on a node that does not exist"));
+            }
+            if t.allow_missing.iter().any(|d| !t.depends_on.contains(d)) {
+                return Err(format!(
+                    "node '{id}' has allow_missing entries outside depends_on"
+                ));
             }
             let rewired = before.get(id).is_some_and(|b| b.depends_on != t.depends_on);
             if rewired && status(id).is_some_and(|status| status.is_active()) {

@@ -9,6 +9,7 @@ import { CENTER_VIEWS } from './desktop.js';
 
 const subs = new Set();
 let crewLinkTimer = null;
+const failoverInFlight = new Set();
 const blankFlow = () => ({ name: 'new-flow', tasks: [] });
 export let S = {
   ...clearCrew(), runs: [], runId: null, snap: null, flow: blankFlow(), conn: 'idle',
@@ -90,7 +91,11 @@ export async function api(path, body, method) {
   if (r.status === 401 && path !== '/api/auth/login') {
     handleUnauthorized('Session expired — sign in again.');
   }
-  if (!r.ok) throw new Error(parseApiError(text, r.status, r.statusText));
+  if (!r.ok) {
+    const err = new Error(parseApiError(text, r.status, r.statusText));
+    err.status = r.status;
+    throw err;
+  }
   return text ? JSON.parse(text) : null;
 }
 export async function checkAuth() {
@@ -124,7 +129,11 @@ export async function login(password) {
     body: JSON.stringify({ password }),
   });
   const text = await r.text();
-  if (!r.ok) throw new Error(parseApiError(text, r.status, r.statusText));
+  if (!r.ok) {
+    const err = new Error(parseApiError(text, r.status, r.statusText));
+    err.status = r.status;
+    throw err;
+  }
   set({
     auth: { checked: true, enabled: true, authenticated: true, has_password: true, reason: null },
   });
@@ -135,7 +144,11 @@ export async function logout() {
   try {
     const r = await fetch('/api/auth/logout', { method: 'POST' });
     const text = await r.text();
-    if (!r.ok) throw new Error(parseApiError(text, r.status, r.statusText));
+    if (!r.ok) {
+    const err = new Error(parseApiError(text, r.status, r.statusText));
+    err.status = r.status;
+    throw err;
+  }
   } catch (e) {
     toast(`Sign out failed — the server did not revoke this session: ${e.message || e}`, 'error');
     return false;
@@ -762,9 +775,10 @@ export function clearCrewPreview(msgId = null) {
 
 function clearCrew() {
   stopCrewLinkTimer();
+  failoverInFlight.clear();
   return { crewCursor: null, crewCompose: blankComposer(), crewTab: 'Chat', crewMember: null, crewMemberError: null,
     crewAttempt: null, crewWorkspace: null, crewWorkspaceError: null, crewTrunk: null, crewTrunkError: null,
-    crewWorkspaceOpen: false, crewLinks: [], crewPreviewMsg: null };
+    crewWorkspaceOpen: false, crewLinks: [], crewPreviewMsg: null, failoverOps: {} };
 }
 function crewCursor(id, instance) {
   return { id, instance, msgSeq: 0, invSeq: 0, seenMsgSeq: 0, msgBootstrapped: false, afterReconnect: false,
@@ -1113,7 +1127,19 @@ export async function applySnapshot(id, snap) {
   if (crew && !fresh && S.crewCursor?.afterReconnect && S.crewCursor.msgSeq >= (crew.last_message_seq || 0)) {
     S.crewCursor.afterReconnect = false;
   }
+  const openFailoverIds = new Set((snap.pending_actions || []).filter((a) => a.kind === 'failover' && a.status === 'pending').map((a) => `${id}:${a.id}`));
+  let nextFailoverOps = S.failoverOps;
+  if (S.failoverOps && Object.keys(S.failoverOps).length) {
+    let pruned = false;
+    const kept = {};
+    for (const [k, v] of Object.entries(S.failoverOps)) {
+      if (openFailoverIds.has(k)) kept[k] = v;
+      else { failoverInFlight.delete(k); pruned = true; }
+    }
+    if (pruned) nextFailoverOps = kept;
+  }
   set({ snap, logs: logs.slice(-500), spark,
+    ...(nextFailoverOps !== S.failoverOps && { failoverOps: nextFailoverOps }),
     ...(fresh && { crewCursor: crewCursor(id, snap.instance), crewLinks: [], crewPreviewMsg: null }),
     ...(crew && !prev && { right: 'crew-chat', centerView: 'graph', focusCanvas: false }),
     ...(crew && { crewCompose: { ...S.crewCompose, to: S.crewCompose.to.filter(m => Object.hasOwn(snap.nodes, m)) } }),
@@ -1326,6 +1352,33 @@ export function setOrchestration(patch = {}) {
   }
   set({ flow });
 }
+const FAILOVER_MODES = ['ask', 'auto', 'off'];
+export function setFailover(patch = {}) {
+  if (S.runId) return;
+  const prev = S.flow?.failover || {};
+  const raw = { ...prev, ...(patch || {}) };
+  const mode = FAILOVER_MODES.includes(raw.mode) ? raw.mode : 'ask';
+  const next = { ...raw, mode };
+  if (Array.isArray(raw.to)) {
+    const clean = raw.to.map((x) => (typeof x === 'string' ? x.trim() : x)).filter(Boolean);
+    if (clean.length) next.to = clean;
+    else delete next.to;
+  } else {
+    delete next.to;
+  }
+  if (raw.max_handoffs === '' || raw.max_handoffs == null) {
+    delete next.max_handoffs;
+  } else {
+    const n = Number(raw.max_handoffs);
+    if (Number.isInteger(n) && n >= 0) next.max_handoffs = n;
+    else delete next.max_handoffs;
+  }
+  const nextFlow = { ...S.flow };
+  const hasExtra = Object.keys(next).some((k) => !['mode', 'to', 'max_handoffs'].includes(k));
+  if (mode === 'ask' && !next.to?.length && next.max_handoffs == null && !hasExtra) delete nextFlow.failover;
+  else nextFlow.failover = next;
+  set({ flow: nextFlow });
+}
 const isLocal = (id) => !!S.drafts[id] || !S.runId;
 
 export function addNode({ harness, model, husky, x, y, from, depends_on, id }) {
@@ -1505,9 +1558,65 @@ export async function updatePendingNode(id, task) {
   try {
     await runAction(runId, 'update-node', { node: id, task: serverTask(task) });
     await fetchRunFlow(runId);
-    toast(isCrew() ? `@${id} updated` : `${id}: pending changes applied`);
+    toast(isCrew() ? `@${id} updated` : `${id}: changes applied`);
     return true;
   } catch (e) { fail(e); return false; }
+}
+export async function unblockNode(id, without) {
+  const runId = S.runId;
+  try {
+    await runAction(runId, 'unblock', { node: id, without });
+    await fetchRunFlow(runId);
+    toast(`${id}: unblocked without ${without.join(', ')}`);
+    return { ok: true };
+  } catch (e) {
+    fail(e);
+    return { ok: false, error: e?.message || String(e) };
+  }
+}
+export async function decideFailover(actionId, kind, body = {}) {
+  const runId = S.runId;
+  if (!runId || !actionId) return { ok: false, error: 'No active run' };
+  const key = `${runId}:${actionId}`;
+  if (failoverInFlight.has(key)) return { ok: false, duplicate: true };
+  failoverInFlight.add(key);
+  const setOp = (op) => {
+    if (S.runId !== runId) return;
+    set({ failoverOps: { ...S.failoverOps, [key]: op } });
+  };
+  setOp({ busy: true, error: null, resolved: false });
+  try {
+    const endpoint = kind === 'reject' ? 'reject' : 'approve';
+    await api(`/api/runs/${enc(runId)}/actions/${enc(actionId)}/${endpoint}`, body);
+    // Keep locked until the authoritative compact SSE frame closes the action;
+    // never overwrite compact state with the legacy snapshot in the HTTP body.
+    setOp({ busy: true, error: null, resolved: true });
+    toast(kind === 'reject' ? 'Failover declined' : 'Failover decision accepted');
+    return { ok: true };
+  } catch (e) {
+    failoverInFlight.delete(key);
+    const status = e?.status || 0;
+    const msg = e?.message || String(e);
+    const maybeResolved = status === 409
+      || (status === 400 && /no pending action|not found/i.test(msg))
+      || status === 403
+      || status >= 500
+      || status === 0;
+    if (maybeResolved) {
+      try {
+        const list = await api(`/api/runs/${enc(runId)}/actions`);
+        const match = Array.isArray(list) ? list.find((a) => a.id === actionId) : null;
+        if (!match || match.status !== 'pending') {
+          setOp({ busy: false, error: 'Decision already resolved', resolved: true });
+          toast('Decision already resolved', 'warn');
+          return { ok: false, resolved: true, error: 'Decision already resolved' };
+        }
+      } catch { /* fall through and show original error */ }
+    }
+    setOp({ busy: false, error: msg, resolved: false });
+    toast(msg, 'error');
+    return { ok: false, status, error: msg };
+  }
 }
 export async function approveAction(actionId, body = {}) {
   try {

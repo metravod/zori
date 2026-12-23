@@ -406,6 +406,8 @@ mod tests {
             in_field: "hi".into(),
             out: None,
             depends_on: vec![],
+            allow_missing: vec![],
+            failover: None,
             spawned_by: None,
             reviews: None,
             continues: None,
@@ -442,6 +444,7 @@ mod tests {
             skills: skills.iter().map(|s| s.to_string()).collect(),
             skills_dirs: vec![],
             team_context: None,
+            failover: None,
         }
     }
 

@@ -3218,6 +3218,7 @@ impl CrewCoordinator {
                     stop: &stop,
                     invocation_id: Some(inv_id.to_string()),
                     write_output_md: true,
+                    handoff_from: None,
                 })
                 .await;
 
@@ -4975,6 +4976,7 @@ mod guard_tests {
             inputs: Default::default(),
             harnesses: Default::default(),
             tasks: vec![],
+            failover: None,
         };
         let (_emitter, _tracked, coord) = super::super::tests::build_crew_runtime(flow, &dir);
         let is_in_flight = |m: &str| {

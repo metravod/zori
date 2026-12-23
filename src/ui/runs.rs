@@ -1342,6 +1342,7 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
     // unfinished queues/chains remain.
     let now = epoch_secs();
     let recovered_at = now;
+    let mut failover_resume_nodes = Vec::new();
     if snap.kind == crate::state::RunKind::Crew {
         let changed = crate::crew::scheduler::recover_crew_on_load(&mut snap, &flow, now);
         if changed {
@@ -1352,8 +1353,50 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
             }
         }
     } else {
+        let failover_waiting: std::collections::HashSet<String> = snap
+            .pending_actions
+            .iter()
+            .filter(|action| action.is_pending())
+            .filter_map(|action| match &action.payload {
+                crate::state::PendingActionKind::Failover { node, .. } => Some(node.clone()),
+                _ => None,
+            })
+            .collect();
+        // An open failover decision is a live continuation point, not a crash
+        // artifact: the parked node and its not-yet-started downstream stay in
+        // place so approval after a restart resumes the original DAG shape.
+        let mut failover_preserved = failover_waiting.clone();
+        loop {
+            let mut grew = false;
+            for n in snap.nodes.values() {
+                if n.status != TaskStatus::Pending || failover_preserved.contains(&n.id) {
+                    continue;
+                }
+                if n.depends_on
+                    .iter()
+                    .any(|dep| failover_preserved.contains(dep))
+                {
+                    failover_preserved.insert(n.id.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        failover_resume_nodes = snap
+            .nodes
+            .values()
+            .filter(|n| n.status == TaskStatus::Pending && failover_preserved.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
         let mut interrupted = false;
         for n in snap.nodes.values_mut() {
+            if failover_preserved.contains(&n.id)
+                && (n.status == TaskStatus::Waiting || n.status == TaskStatus::Pending)
+            {
+                continue;
+            }
             if !n.status.is_terminal() {
                 interrupted = true;
                 let hydration_failed = match crate::state::hydrate_node_detail(&opened_dir, n) {
@@ -1443,6 +1486,12 @@ pub async fn load_run(state: std::sync::Arc<AppState>, dir: &Path) -> anyhow::Re
         tracked.restore_transcript_chats(&mut snap);
     }
     let emitter = Emitter::new(snap);
+    tracked.spawn_failover_timeouts(&emitter);
+    for node in failover_resume_nodes {
+        let tracked = tracked.clone();
+        let emitter = emitter.clone();
+        state.spawn_driver(async move { tracked.launch(&emitter, &node).await });
+    }
     let id = emitter.read(|snap| snap.run_id.clone());
     if emitter.detail_migration_dirty() {
         let projected = emitter.persistence_snapshot();

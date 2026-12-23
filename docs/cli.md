@@ -40,7 +40,19 @@ zori node steer <run_id> <node> "follow-up" [--json]
 zori node rerun <run_id> <node> [--json]
 zori node answer <run_id> <node> "answer" [--question-id N] [--json]
 zori node add <run_id> --husky reviewer --after impl --prompt "Review changes" [--json]
+
+zori runs actions <run_id> [--json]          # pending/resolved orchestration and failover decisions
+zori runs approve <run_id> act-N [--candidate harness/model] [--json]
+zori runs approve <run_id> act-N --resolution retry_same_pair [--json]
+zori runs reject <run_id> act-N [--reason "…"] [--json]
 ```
+
+For a failover action, omitting `--candidate` approves the first candidate in
+the action. `retry_same_pair` is available only when the failure class makes
+that useful (notably after a provider quota reset) and does not consume the
+node's cross-pair `max_handoffs` budget. Plain `zori runs approve` / `reject`
+remain the operator approval commands for spawn, batch, feedback and review
+escalation actions.
 
 ## Agent commands & scoped tokens
 
@@ -91,10 +103,33 @@ mode for those corrections. A terminal node with a resumable session can
 still be steered in the same session through `steer` (including after
 `failed` or `stopped`).
 `POST /api/runs/:id/update-node` accepts `{node, task}` and atomically edits a
-node only while it is still `pending`; ids, dependencies, and review/spawn
-relations are immutable, while harness/model, prompt `in`, `out`, cwd,
-workspace, timeout, args/env, permission mode, watchdog settings, skills and
-the optional flag can be corrected before the scheduler resolves the node.
-Both endpoints validate harness/model support and unresolved `${inputs…}`
-references, persist the effective flow for restart recovery, and return the
-current run snapshot.
+node while it is still `pending` or `skipped`; ids and review/spawn relations
+are immutable, while harness/model, prompt `in`, `out`, cwd, workspace,
+timeout, args/env, permission mode, watchdog/failover settings, skills and the
+optional flag can be corrected before the scheduler resolves the node. For a
+`skipped` node `depends_on` may only be narrowed (entries removed in their
+original relative order), and prompt/output references must point at the
+remaining edges. Both endpoints validate harness/model support and unresolved
+`${inputs…}` references, persist the effective flow for restart recovery, and
+return the current run snapshot. `POST /api/runs/:id/unblock` accepts
+`{node, without: [dep…]}` and records the corresponding `allow_missing`
+consumer-side override. The override is written to the run-owned effective
+flow before the in-memory node repair is applied; a persistence failure returns
+an error without changing the node. Error responses use 404 for an unknown
+node/dependency, 400 for an invalid or non-edge `without` entry, and 409 when
+the node or dependency state is not repairable.
+
+Failover decisions use the shared actions endpoints. `GET
+/api/runs/:id/actions` returns the run's action records (open and resolved); a failover payload is
+`{kind:"failover", node, failure, attempts, same_pair_retry, handoffs,
+max_handoffs, candidates, ask_timeout_secs}`. `POST
+/api/runs/:id/actions/:aid/approve` accepts `{}` (first candidate),
+`{candidate:"claude/sonnet"}` (or the structured `{candidate:{harness,model}}`
+form), or `{resolution:"retry_same_pair"}`. The response is
+`{status:"approved", action, node, state}` and the continuation starts
+asynchronously. `POST /api/runs/:id/actions/:aid/reject` accepts `{reason?}`;
+it marks the parked node `failed`, resolves the action, and lets the ordinary
+dependency cascade resume. Approval validates the current handoff budget
+again at commit time and returns 409 if that budget has already been exhausted.
+A failover park is not answerable or steerable as an ASK park; resolve the
+failover action first.

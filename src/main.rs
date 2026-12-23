@@ -428,9 +428,12 @@ enum RunsCommand {
         run_id: String,
         /// Pending action id (act-N).
         action_id: String,
-        /// Escalation resolution.
-        #[arg(long, value_parser = ["continue_downstream", "spawn_extra_round"])]
+        /// Escalation or failover resolution.
+        #[arg(long, value_parser = ["continue_downstream", "spawn_extra_round", "retry_same_pair"])]
         resolution: Option<String>,
+        /// Failover candidate as harness or harness/model.
+        #[arg(long)]
+        candidate: Option<String>,
         /// Operator note recorded with the decision.
         #[arg(long)]
         note: Option<String>,
@@ -500,6 +503,16 @@ enum NodeCommand {
         run_id: String,
         /// Node id.
         node: String,
+    },
+    /// Run a skipped/pending node without terminal non-done dependencies.
+    Unblock {
+        /// Run id.
+        run_id: String,
+        /// Node id.
+        node: String,
+        /// Dependency to treat as explicitly missing (repeatable).
+        #[arg(long = "without", required = true)]
+        without: Vec<String>,
     },
     /// Answer a parked node's `ASK:` question.
     Answer {
@@ -1051,6 +1064,7 @@ async fn real() -> Result<()> {
                     run_id,
                     action_id,
                     resolution,
+                    candidate,
                     note,
                 } => cli_runtime::cmd_runs_action_decision(
                     &opts,
@@ -1060,6 +1074,7 @@ async fn real() -> Result<()> {
                     resolution.as_deref(),
                     note.as_deref(),
                     None,
+                    candidate.as_deref(),
                 ),
                 RunsCommand::Reject {
                     run_id,
@@ -1073,6 +1088,7 @@ async fn real() -> Result<()> {
                     None,
                     None,
                     reason.as_deref(),
+                    None,
                 ),
             }
         }
@@ -1115,6 +1131,11 @@ async fn real() -> Result<()> {
                 NodeCommand::Rerun { run_id, node } => {
                     cli_runtime::cmd_node_rerun(&opts, &run_id, &node)
                 }
+                NodeCommand::Unblock {
+                    run_id,
+                    node,
+                    without,
+                } => cli_runtime::cmd_node_unblock(&opts, &run_id, &node, &without),
                 NodeCommand::Answer {
                     run_id,
                     node,

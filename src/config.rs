@@ -476,6 +476,8 @@ pub struct Flow {
     /// defaults apply — see [`crate::watchdog::Settings::defaults`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog: Option<Watchdog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<Failover>,
     /// Skills attached to EVERY task by default (see [`crate::skills`]): named
     /// markdown fragments mixed into each task's starting prompt as a
     /// `# Skill:` section. A task's own `skills:` are appended to these
@@ -681,6 +683,12 @@ pub struct Task {
     /// Ids of tasks this one waits for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Dependencies this consumer may run without after they reached a
+    /// terminal non-`Done` state. The edge stays visible for provenance, but
+    /// prompt references resolve to an explicit missing-output placeholder
+    /// and the missing producer's patch is not inherited.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_missing: Vec<String>,
     /// Provenance: which node initiated this node's creation. Unlike
     /// `depends_on`, this never participates in topological scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -742,6 +750,8 @@ pub struct Task {
     /// inherit the flow-level block (or the defaults).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog: Option<Watchdog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<Failover>,
     /// Skills for THIS task, appended after the flow's `skills` (de-duplicated;
     /// see [`crate::skills`]). Each resolves to a markdown fragment mixed into
     /// the starting prompt as a `# Skill:` section — the operator's way to hand
@@ -800,6 +810,151 @@ pub struct Watchdog {
     /// Parked-question timeout in seconds; 0 waits forever. Default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailoverMode {
+    Off,
+    #[default]
+    Ask,
+    Auto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailoverTarget {
+    pub harness: String,
+    pub model: Option<String>,
+}
+
+impl FailoverTarget {
+    pub fn new(harness: impl Into<String>, model: Option<String>) -> Self {
+        Self {
+            harness: harness.into(),
+            model,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{}/{}", self.harness, model),
+            None => self.harness.clone(),
+        }
+    }
+
+    /// Parse `harness` or `harness/model`. Model ids may themselves contain
+    /// slashes (`opencode/zai-coding-plan/glm`), so only the first separator
+    /// is structural.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("failover target is empty".into());
+        }
+        let (harness, model) = match trimmed.split_once('/') {
+            Some((harness, model)) => (harness.trim(), Some(model.trim().to_string())),
+            None => (trimmed, None),
+        };
+        if harness.is_empty() || model.as_deref().is_some_and(str::is_empty) {
+            return Err(format!(
+                "invalid failover target '{raw}' (expected harness or harness/model)"
+            ));
+        }
+        Ok(Self::new(harness, model))
+    }
+}
+
+impl Serialize for FailoverTarget {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.label())
+    }
+}
+
+impl<'de> Deserialize<'de> for FailoverTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Pair(String),
+            Structured {
+                harness: String,
+                #[serde(default)]
+                model: Option<String>,
+            },
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Pair(pair) => Self::parse(&pair).map_err(serde::de::Error::custom),
+            Repr::Structured { harness, model } => Ok(Self::new(harness, model)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct Failover {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<FailoverMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Vec<FailoverTarget>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_handoffs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<Vec<crate::watchdog::FailureClass>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFailover {
+    pub mode: FailoverMode,
+    pub to: Option<Vec<FailoverTarget>>,
+    pub max_handoffs: u32,
+    pub on: Vec<crate::watchdog::FailureClass>,
+}
+
+impl ResolvedFailover {
+    pub fn default_on() -> Vec<crate::watchdog::FailureClass> {
+        use crate::watchdog::FailureClass as F;
+        vec![
+            F::ProviderQuota,
+            F::ProviderAccount,
+            F::ContentPolicy,
+            F::Incomplete,
+            F::Transient,
+            F::Timeout,
+            F::Crash,
+        ]
+    }
+
+    pub fn resolve(flow: Option<&Failover>, task: Option<&Failover>) -> Self {
+        let mut resolved = Self {
+            mode: FailoverMode::Ask,
+            to: None,
+            max_handoffs: 2,
+            on: Self::default_on(),
+        };
+        for layer in [flow, task].into_iter().flatten() {
+            if let Some(mode) = layer.mode {
+                resolved.mode = mode;
+            }
+            if let Some(to) = &layer.to {
+                resolved.to = Some(to.clone());
+            }
+            if let Some(max_handoffs) = layer.max_handoffs {
+                resolved.max_handoffs = max_handoffs;
+            }
+            if let Some(on) = &layer.on {
+                resolved.on = on.clone();
+            }
+        }
+        resolved
+    }
+
+    pub fn for_task(flow: &Flow, task: &Task) -> Self {
+        Self::resolve(flow.failover.as_ref(), task.failover.as_ref())
+    }
 }
 
 /// Where a task's file side-effects land. See `Task::workspace`.
@@ -912,6 +1067,21 @@ pub fn validate_relations(tasks: &[Task]) -> Vec<String> {
                 ));
             }
         }
+        let mut seen_missing = std::collections::HashSet::new();
+        for missing in &task.allow_missing {
+            if !seen_missing.insert(missing.as_str()) {
+                errors.push(format!(
+                    "task '{}': allow_missing contains duplicate '{missing}'",
+                    task.id
+                ));
+            }
+            if !task.depends_on.iter().any(|d| d == missing) {
+                errors.push(format!(
+                    "task '{}': allow_missing entry '{missing}' must also be in depends_on",
+                    task.id
+                ));
+            }
+        }
     }
 
     // `continues` is a chain, never a scheduling edge; reject cycles here so
@@ -931,6 +1101,48 @@ pub fn validate_relations(tasks: &[Task]) -> Vec<String> {
                 break;
             }
             cur = by_id.get(id).and_then(|t| t.continues.as_deref());
+        }
+    }
+    errors
+}
+
+pub fn validate_failover(flow: &Flow) -> Vec<String> {
+    fn target_errors(owner: &str, failover: &Failover, errors: &mut Vec<String>) {
+        if failover.mode == Some(FailoverMode::Off) {
+            return;
+        }
+        if failover.max_handoffs == Some(0) {
+            errors.push(format!("{owner}: failover.max_handoffs must be at least 1"));
+        }
+        if let Some(targets) = &failover.to {
+            let mut seen = std::collections::HashSet::new();
+            for target in targets {
+                if target.harness.trim().is_empty() {
+                    errors.push(format!("{owner}: failover.to contains an empty harness"));
+                }
+                if target.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
+                    errors.push(format!(
+                        "{owner}: failover target '{}' has an empty model",
+                        target.harness
+                    ));
+                }
+                if !seen.insert(target.label()) {
+                    errors.push(format!(
+                        "{owner}: failover.to contains duplicate '{}'",
+                        target.label()
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
+    if let Some(failover) = &flow.failover {
+        target_errors("flow", failover, &mut errors);
+    }
+    for task in &flow.tasks {
+        if let Some(failover) = &task.failover {
+            target_errors(&format!("task '{}'", task.id), failover, &mut errors);
         }
     }
     errors
@@ -1086,6 +1298,7 @@ mod tests {
             skills_dirs: vec![],
             team_context: None,
             tasks: vec![flow.tasks[1].clone()],
+            failover: None,
         };
         let out = serde_yaml::to_string(&bare).unwrap();
         assert!(!out.contains("skills"), "empty skills omitted: {out}");
@@ -1201,6 +1414,71 @@ tasks:
     }
 
     #[test]
+    fn failover_config_parses_resolves_roundtrips_and_validates() {
+        let yaml = r#"name: f
+failover:
+  mode: ask
+  to: [claude/sonnet, opencode/zai-coding-plan/glm-5.1]
+  max_handoffs: 3
+  on: [provider_quota, transient]
+tasks:
+  - id: a
+    harness: codex
+    model: gpt
+    in: hi
+    failover:
+      mode: auto
+      to: [agy/gemini]
+"#;
+        let flow: Flow = serde_yaml::from_str(yaml).unwrap();
+        let resolved = ResolvedFailover::for_task(&flow, &flow.tasks[0]);
+        assert_eq!(resolved.mode, FailoverMode::Auto);
+        assert_eq!(resolved.to.as_ref().unwrap()[0].label(), "agy/gemini");
+        assert_eq!(resolved.max_handoffs, 3);
+        assert_eq!(
+            resolved.on,
+            vec![
+                crate::watchdog::FailureClass::ProviderQuota,
+                crate::watchdog::FailureClass::Transient
+            ]
+        );
+        assert_eq!(
+            flow.failover.as_ref().unwrap().to.as_ref().unwrap()[1].label(),
+            "opencode/zai-coding-plan/glm-5.1",
+            "only the first slash separates harness from model"
+        );
+        let out = serde_yaml::to_string(&flow).unwrap();
+        assert!(out.contains("mode: auto"), "{out}");
+        let back: Flow = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(back.failover, flow.failover);
+        assert_eq!(back.tasks[0].failover, flow.tasks[0].failover);
+
+        let mut duplicate = flow.clone();
+        duplicate.failover.as_mut().unwrap().to = Some(vec![
+            FailoverTarget::new("claude", Some("sonnet".into())),
+            FailoverTarget::new("claude", Some("sonnet".into())),
+        ]);
+        assert!(validate_failover(&duplicate)
+            .iter()
+            .any(|e| e.contains("duplicate 'claude/sonnet'")));
+        let mut zero = flow.clone();
+        zero.failover.as_mut().unwrap().max_handoffs = Some(0);
+        assert!(validate_failover(&zero)
+            .iter()
+            .any(|e| e.contains("max_handoffs must be at least 1")));
+        assert!(FailoverTarget::parse("claude").unwrap().model.is_none());
+        assert!(
+            FailoverTarget::parse("opencode/zai/glm")
+                .unwrap()
+                .model
+                .as_deref()
+                == Some("zai/glm")
+        );
+        assert!(FailoverTarget::parse("/model").is_err());
+        assert!(FailoverTarget::parse("claude/").is_err());
+    }
+
+    #[test]
     fn relation_validation_separates_provenance_from_the_dag() {
         let yaml = r#"name: f
 tasks:
@@ -1236,6 +1514,22 @@ tasks:
         assert!(validate_relations(&not_dep.tasks)
             .iter()
             .any(|e| e.contains("must also be in depends_on")));
+        let mut missing_edge = flow.clone();
+        missing_edge.tasks[1].allow_missing = vec!["executor".into()];
+        assert_eq!(
+            validate_relations(&missing_edge.tasks),
+            Vec::<String>::new(),
+            "allow_missing is a consumer-side exception on an existing edge"
+        );
+        missing_edge.tasks[1].depends_on.clear();
+        assert!(validate_relations(&missing_edge.tasks)
+            .iter()
+            .any(|e| e.contains("allow_missing entry 'executor' must also be in depends_on")));
+        let mut duplicate_missing = flow.clone();
+        duplicate_missing.tasks[1].allow_missing = vec!["executor".into(), "executor".into()];
+        assert!(validate_relations(&duplicate_missing.tasks)
+            .iter()
+            .any(|e| e.contains("allow_missing contains duplicate 'executor'")));
         let mut cyclic = flow.clone();
         cyclic.tasks[0].continues = Some("executor-v2".into());
         assert!(validate_relations(&cyclic.tasks)

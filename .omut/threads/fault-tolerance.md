@@ -1,0 +1,55 @@
+---
+status: active
+created: 2026-12-23
+updated: 2026-12-23
+by: devin/swe-2-1-high
+---
+# Fault tolerance: failure classes, failover, Skipped repair
+
+Design source: `docs/design/fault-tolerance.md` (D20, accepted; Crew artifact `art-156`). Evidence: all local `zori-runs/*/manifest.json` (79 runs) — 121 failed attempts, 63 provider quota/account, 20 same-pair retries that hit the same quota again, 38 skipped attempts.
+
+## Plan / owners (crew zori-dev-team, chain-153)
+- F1 classification + retry policy + v2 handoff brief — @backend
+- F2 Skipped repair (auto back to Pending, update-node for skipped, unblock/allow_missing) — @backend
+- F3 failover policy (`off|ask|auto`, Waiting + `PendingAction::Failover`, restart) — @backend
+- F4 UI spec — @designer; implementation — @frontend
+- F5 end-to-end QA incl. a live failover — @qa
+
+## Where we got
+F1–F3 are implemented in the uncommitted working tree:
+
+- Failure classes are stable snake_case values (`provider_quota`, `provider_account`, `content_policy`, `config`, `workspace`, `timeout`, `transient`, `crash`, `incomplete`, `stopped`); failure provenance lands in `meta.json`, manifest attempts and `metrics.last_failure`. Same-pair retry is class-aware; deterministic quota/account/content/config/workspace causes do not burn the normal retry budget. `retry_after` is parsed for reset hints.
+- Manual and failover continuations use handoff brief v2: stop class/cause, latest attempts, artifact pointers, output/stderr/transcript and read-only Git workspace diffstat evidence. Untracked evidence uses a disposable Git index initialized from the post-dependency tree.
+- Skipped consumers can be repaired in place: producer repair returns still-blocked-free skipped nodes to Pending and starts them; Done descendants still become Stale. `update-node` supports atomic skipped-node repair with dependency narrowing; `/api/runs/:id/unblock` and `zori node unblock` write consumer-side `allow_missing`; missing outputs are explicit placeholders and their patches are not inherited.
+- Failover config resolves flow-wide with task overrides (`mode`, `to`, `max_handoffs`, `on`). Eligible failures park as Waiting without an execution slot, create `PendingActionKind::Failover`, hold consumers Pending, support approve candidate/retry-same-pair/reject through HTTP+CLI, auto/unattended explicit-candidate mode, timeout/stop/shutdown settlement, flow persistence, handoff accounting without retry-budget consumption, Fleet fallback only in ask, and restart recovery of the open decision.
+- Operator docs updated: `docs/supervision.md`, `docs/flows.md`, `docs/console.md`, `docs/cli.md`, `skills/zori-config.md`.
+
+Verification on final diff with `CARGO_TARGET_DIR=/srv/dev/tmp-cargo/backend-ft-check`: `cargo fmt --check` green; `cargo clippy --locked --all-targets -- -D warnings` green (only pre-existing `tower-http` manifest warning); `cargo test --locked` **689 lib passed + 1 ignored, 8 ACP passed + 1 ignored live probe, 23 CLI passed**; all `web/*.test.mjs` **21/21** green; `git diff --check` green.
+
+F4 desktop and phone UI is implemented in the same uncommitted working tree per [ADR §6](../../docs/design/fault-tolerance.md#6-ui-спек--designer-реализация--frontend):
+
+- New `web/failover.js` (registered in `src/ui/router.rs`) plus integration across `web/store.js`, `web/graph.js`, `web/desktop.js`, `web/node-transcript.js`, `web/canvas.js`, `web/app.js`, `web/panels.js`, `web/phone.js`, and `web/styles.css`.
+- Dedicated lavender `Waiting for failover` status and `Choose how to continue` decision card in NodePanel (replacing composer while keeping `Stop` in header) and Inbox (`Failover · {node}` + `Open node`), visually distinct from amber `ASK` and red `Failed`.
+- Full §6.2–§6.4 contract: 10 failure class labels + legacy stderr fallback, `Attempts`/`Handoffs`, local timezone reset/expiry timestamps (`ask_timeout_secs === 0` hidden), first-slash candidate splitting for multi-slash model IDs, searchable Fleet Picker dialog/sheet with focus restoration, conditional `Retry same pair` (`same_pair_retry === true`), `Leave failed…` confirmation dialog, shared `(runId, actionId)` in-flight lock (`Applying decision…`), compact-SSE authority (ignoring legacy HTTP `state`), 409/400/5xx `/actions` reconciliation, and transitive `Waiting for failover on {producer}` consumer labels respecting `allow_missing` and `Done`.
+- §6.5 terminal & draft controls: `Failed` › Settings `Continue on another pair…`, `Skipped` › Settings blocker diagnosis + `Run without {dep}…` (`POST /unblock`) + atomic brief/dependency narrowing (`POST /update-node`), and Draft flow-level failover policy editor (desktop `Run configuration › Failover` and phone `Failover policy` sheet) preserving candidate order, `max_handoffs = 0`, and task overrides.
+
+F4 verification: `web/*.test.mjs` **91/91** (22 files incl. `web/failover.test.mjs`), Chromium E2E `web/failover.e2e.mjs` + `node-transcript.e2e.mjs` + `dialogue-phone.e2e.mjs` + `dialogue-desktop.e2e.mjs` green, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --lib ui::` (**113/113**) in `CARGO_TARGET_DIR=/srv/dev/tmp-cargo/frontend-f4-check`, `git diff --check` green, and desktop/phone screenshots visually verified.
+
+F5 QA returned **PASS** (`art-181`) with no landing blockers. The three backend follow-ups from that report are now closed and accepted by @qa (`art-186`, `art-194`): failover-parked nodes reject operator answer/steer input until the failover action is resolved; failover approve re-checks `max_handoffs` before committing a stale or re-injected decision; `/unblock` maps typed validation errors and writes run-owned `flow.yml` before applying the in-memory repair, so persistence failure returns 500 without mutation.
+
+The two Medium UI follow-ups from `art-181` (`msg-192`) are now closed by @frontend in the same uncommitted tree:
+- `decideFailover` (`web/store.js`) now includes `403` in `maybeResolved`, reconciling `GET /api/runs/:id/actions` before re-enabling buttons (or marking `Decision already resolved` if already closed).
+- `eligibleFleetPairs` (`web/failover.js`) now fails closed (`pairs: []`, `loadingCatalog: true`, `Loading harness catalog…`) while `S.harnesses` is empty so non-agent harnesses cannot appear in Fleet Picker or policy candidate add before capabilities load.
+- Bonus §6.4 E2E & focus hardening: failover modal dialogs mount `useSheetFocus` only while open (`FleetPairPickerDialog`, `LeaveFailedDialog`, `UnblockConfirmDialog`) and `useSheetFocus` Tab trap (`web/node-transcript.js`) includes form inputs; `web/failover.e2e.mjs` now verifies initial search-input focus, desktop `Tab+Enter` selection, `Escape` focus return, re-failover with a new action id/updated counters, `failover-timeout` (`Failover decision expired`), and `stop` (`Stopped` + `Skipped`).
+- Gates green: `web/*.test.mjs` **91/91**, Chromium E2E `failover`/`node-transcript`/`dialogue-phone`/`dialogue-desktop`, `git diff --check`.
+
+## Open
+- @qa runs final re-verify on the two UI hardening fixes, then selective landing.
+- Optional non-blocking Low cosmetics remain deferred (reject-reason text, node id in NodePanel card header).
+- Selective landing only: the tree is intentionally uncommitted.
+- Operator may still override ADR §9 defaults.
+- Out of scope for now: retry-after-reset timer, Crew member auto-failover, Fleet pair health score.
+
+## Next step
+
+@qa re-verifies the two Medium UI hardening fixes on the uncommitted F1–F4 tree before selective landing.

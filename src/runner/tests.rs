@@ -76,6 +76,8 @@ fn plain_task(id: &str) -> Task {
         in_field: String::new(),
         out: None,
         depends_on: vec![],
+        allow_missing: vec![],
+        failover: None,
         cwd: None,
         env: BTreeMap::new(),
         args: vec![],
@@ -160,6 +162,8 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
             chat: None,
             out: None,
             depends_on: vec![],
+            allow_missing: vec![],
+            failover: None,
             spawned_by: None,
             reviews: None,
             continues: None,
@@ -174,6 +178,7 @@ fn sh_flow(name: &str, task_id: &str, script: &str) -> Flow {
             env: BTreeMap::new(),
             team_context: None,
         }],
+        failover: None,
     }
 }
 
@@ -538,6 +543,8 @@ fn dep_edges_feed_outputs_into_the_prompt() {
         skills: vec![],
         in_field: "Do a review".into(),
         depends_on: vec!["a".into(), "b".into()],
+        allow_missing: vec![],
+        failover: None,
         ..plain_task("join")
     };
     let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
@@ -551,6 +558,8 @@ fn dep_edges_feed_outputs_into_the_prompt() {
         skills: vec![],
         in_field: "x ${steps.a.output}".into(),
         depends_on: vec!["a".into(), "b".into()],
+        allow_missing: vec![],
+        failover: None,
         ..plain_task("join")
     };
     let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
@@ -571,6 +580,8 @@ fn dep_edges_feed_outputs_into_the_prompt() {
             skills: vec![],
             in_field: template.into(),
             depends_on: vec!["a".into()],
+            allow_missing: vec![],
+            failover: None,
             ..plain_task("join")
         };
         let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
@@ -583,6 +594,8 @@ fn dep_edges_feed_outputs_into_the_prompt() {
     // Empty `in`: the fed section IS the prompt (the prompt-block case).
     let t = Task {
         depends_on: vec!["a".into()],
+        allow_missing: vec![],
+        failover: None,
         ..plain_task("join")
     };
     let p = render_prompt(&t, &HashMap::new(), &outputs, &ctx, None, None).unwrap();
@@ -643,6 +656,8 @@ fn skill_section_rides_between_deps_and_output() {
         skills: vec![],
         in_field: "do it".into(),
         depends_on: vec!["a".into()],
+        allow_missing: vec![],
+        failover: None,
         out: Some("report".into()),
         ..plain_task("join")
     };
@@ -724,9 +739,12 @@ async fn prompt_block_feeds_a_child_process() {
                 harness: "catting".into(),
                 in_field: "You are a reviewer.".into(),
                 depends_on: vec!["prompt".into()],
+                allow_missing: vec![],
+                failover: None,
                 ..plain_task("worker")
             },
         ],
+        failover: None,
     };
     let report = run_fixture(&flow, &root).await;
     assert!(
@@ -800,6 +818,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -828,6 +848,8 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 chat: None,
                 out: None,
                 depends_on: vec!["writer".to_string()],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -843,6 +865,7 @@ async fn join_reads_upstream_work_files_via_steps_dir() {
                 team_context: None,
             },
         ],
+        failover: None,
     };
     let report = run_fixture(&flow, &root).await;
     assert!(
@@ -936,6 +959,8 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
             chat: None,
             out: None,
             depends_on: vec![],
+            allow_missing: vec![],
+            failover: None,
             spawned_by: None,
             reviews: None,
             continues: None,
@@ -950,6 +975,7 @@ fn hanging_flow(timeout_secs: u64) -> Flow {
             env: BTreeMap::new(),
             team_context: None,
         }],
+        failover: None,
     }
 }
 
@@ -1345,6 +1371,8 @@ async fn happy_path_captures_output_for_downstream() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -1373,6 +1401,8 @@ async fn happy_path_captures_output_for_downstream() {
                 chat: None,
                 out: None,
                 depends_on: vec!["a".to_string()],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -1388,6 +1418,7 @@ async fn happy_path_captures_output_for_downstream() {
                 team_context: None,
             },
         ],
+        failover: None,
     };
     let report = run_fixture(&flow, &test_runs_root()).await;
     assert!(
@@ -1462,6 +1493,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -1490,6 +1523,8 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 chat: None,
                 out: None,
                 depends_on: vec!["a".to_string()],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -1505,6 +1540,7 @@ async fn optional_branch_failure_does_not_skip_the_join() {
                 team_context: None,
             },
         ],
+        failover: None,
     };
     let report = run_fixture(&flow, &test_runs_root()).await;
 
@@ -1615,6 +1651,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 chat: None,
                 out: None,
                 depends_on: vec![],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -1643,6 +1681,8 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 chat: None,
                 out: None,
                 depends_on: vec!["a".to_string()],
+                allow_missing: vec![],
+                failover: None,
                 spawned_by: None,
                 reviews: None,
                 continues: None,
@@ -1658,6 +1698,7 @@ async fn skipped_dependent_is_recorded_in_the_manifest_with_its_blocker() {
                 team_context: None,
             },
         ],
+        failover: None,
     };
     let report = run_fixture(&flow, &test_runs_root()).await;
     assert_eq!(report.nodes["a"].status, TaskStatus::Failed);
@@ -1958,6 +1999,8 @@ esac
     let worker = |id: &str, arm: &str, deps: &[&str]| Task {
         id: id.into(),
         depends_on: deps.iter().map(|dep| (*dep).into()).collect(),
+        allow_missing: vec![],
+        failover: None,
         env: BTreeMap::from([("ARM".into(), arm.into())]),
         ..a.clone()
     };
@@ -2320,6 +2363,8 @@ esac
     let worker = |id: &str, arm: &str, deps: &[&str]| Task {
         id: id.into(),
         depends_on: deps.iter().map(|dep| (*dep).into()).collect(),
+        allow_missing: vec![],
+        failover: None,
         env: BTreeMap::from([("ARM".into(), arm.into())]),
         ..base_task.clone()
     };
@@ -2450,4 +2495,23 @@ tasks:
         plan(&fed).is_ok(),
         "a task fed by dependencies needs no `in`"
     );
+}
+
+#[test]
+fn failover_targets_are_validated_at_plan_time() {
+    let base = |target: &str| {
+        serde_yaml::from_str::<crate::config::Flow>(&format!(
+            "name: f\nfailover:\n  mode: ask\n  to: [{target}]\ntasks:\n  - {{id: a, harness: codex, model: gpt, in: hi}}\n"
+        ))
+        .unwrap()
+    };
+    let err = plan(&base("echo")).unwrap_err().to_string();
+    assert!(err.contains("not an agent harness"), "{err}");
+    let err = plan(&base("echo/model")).unwrap_err().to_string();
+    assert!(
+        err.contains("not an agent harness") || err.contains("cannot set a model"),
+        "{err}"
+    );
+    let err = plan(&base("nosuch/model")).unwrap_err().to_string();
+    assert!(err.contains("unknown harness"), "{err}");
 }

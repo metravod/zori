@@ -440,6 +440,18 @@ impl RuntimeClient {
         )
     }
 
+    pub fn unblock_node(&self, run_id: &str, node: &str, without: &[String]) -> Result<RunState> {
+        validate_path_segment("run id", run_id)?;
+        validate_path_segment("node id", node)?;
+        for dep in without {
+            validate_path_segment("dependency id", dep)?;
+        }
+        self.post_json(
+            &format!("/api/runs/{run_id}/unblock"),
+            &json!({ "node": node, "without": without }),
+        )
+    }
+
     pub fn answer_node(
         &self,
         run_id: &str,
@@ -969,6 +981,9 @@ pub fn cmd_runs_actions(opts: &RuntimeOpts, run_id: &str) -> Result<()> {
         if kind == "spawn-batch" {
             print_spawn_batch_action_details(&action);
         }
+        if kind == "failover" {
+            print_failover_action_details(&action);
+        }
         let held = json_string_list(&action, "held_downstream");
         if !held.is_empty() {
             println!("  holds downstream: {}", held.join(", "));
@@ -987,6 +1002,43 @@ fn json_string_list(value: &serde_json::Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn print_failover_action_details(action: &serde_json::Value) {
+    if let Some(node) = action.get("node").and_then(|v| v.as_str()) {
+        println!("  node: {node}");
+    }
+    if let Some(failure) = action.get("failure") {
+        let class = failure
+            .get("class")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let summary = failure
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        println!("  failure: {class} — {summary}");
+        if let Some(retry_after) = failure.get("retry_after").and_then(|v| v.as_u64()) {
+            println!("  retry-after: {retry_after}");
+        }
+    }
+    let candidates = json_string_list(action, "candidates");
+    if !candidates.is_empty() {
+        println!("  candidates: {}", candidates.join(", "));
+    }
+    if action
+        .get("same_pair_retry")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        println!("  same-pair retry: available (--resolution retry_same_pair)");
+    }
+    if let (Some(handoffs), Some(max_handoffs)) = (
+        action.get("handoffs").and_then(|v| v.as_u64()),
+        action.get("max_handoffs").and_then(|v| v.as_u64()),
+    ) {
+        println!("  handoffs: {handoffs}/{max_handoffs}");
+    }
 }
 
 fn print_spawn_batch_action_details(action: &serde_json::Value) {
@@ -1029,6 +1081,7 @@ fn print_spawn_batch_action_details(action: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_runs_action_decision(
     opts: &RuntimeOpts,
     run_id: &str,
@@ -1037,6 +1090,7 @@ pub fn cmd_runs_action_decision(
     resolution: Option<&str>,
     note: Option<&str>,
     reason: Option<&str>,
+    candidate: Option<&str>,
 ) -> Result<()> {
     let client = RuntimeClient::new(opts);
     let mut body = serde_json::Map::new();
@@ -1048,6 +1102,9 @@ pub fn cmd_runs_action_decision(
     }
     if let Some(v) = reason {
         body.insert("reason".into(), json!(v));
+    }
+    if let Some(v) = candidate {
+        body.insert("candidate".into(), json!(v));
     }
     let decision = if approve { "approve" } else { "reject" };
     let response = client.decide_action(
@@ -1064,6 +1121,9 @@ pub fn cmd_runs_action_decision(
             if approve { "approved" } else { "rejected" }
         );
         if approve {
+            if let Some(node) = response.get("node").and_then(|v| v.as_str()) {
+                println!("failover continuation started for node: {node}");
+            }
             let mut node_ids = json_string_list(&response, "node_ids");
             if node_ids.is_empty() {
                 if let Some(tasks) = response
@@ -1876,6 +1936,28 @@ pub fn cmd_node_rerun(opts: &RuntimeOpts, run_id: &str, node_id: &str) -> Result
     Ok(())
 }
 
+pub fn cmd_node_unblock(
+    opts: &RuntimeOpts,
+    run_id: &str,
+    node_id: &str,
+    without: &[String],
+) -> Result<()> {
+    if without.is_empty() {
+        bail!("provide at least one --without <dependency>");
+    }
+    let client = RuntimeClient::new(opts);
+    let state = client.unblock_node(run_id, node_id, without)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+    } else {
+        println!(
+            "node '{node_id}' in run '{run_id}' will run without: {}",
+            without.join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub fn cmd_node_answer(
     opts: &RuntimeOpts,
     run_id: &str,
@@ -2124,6 +2206,7 @@ pub fn cmd_context(opts: &RuntimeOpts, run_id: Option<&str>, node_id: Option<&st
                 inputs: BTreeMap::new(),
                 harnesses: BTreeMap::new(),
                 watchdog: None,
+                failover: None,
                 skills: Vec::new(),
                 skills_dirs: Vec::new(),
                 team_context: None,

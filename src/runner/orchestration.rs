@@ -116,7 +116,7 @@ fn unique_node_id(taken: &HashSet<String>, base: &str) -> String {
         .expect("finite graph")
 }
 
-fn next_action_id(actions: &[PendingAction]) -> String {
+pub(super) fn next_action_id(actions: &[PendingAction]) -> String {
     let max = actions
         .iter()
         .filter_map(|a| a.id.strip_prefix("act-"))
@@ -1386,6 +1386,11 @@ impl TrackedRun {
                     held_downstream.clone(),
                 )?;
             }
+            PendingActionKind::Failover { .. } => {
+                return Err(OrchestrationError::from(
+                    "failover actions use the failover approval path".to_string(),
+                ));
+            }
             PendingActionKind::ReviewEscalation {
                 reviewer,
                 target,
@@ -1565,6 +1570,11 @@ impl TrackedRun {
                 "action '{action_id}' is already resolved"
             )));
         }
+        if matches!(action.payload, PendingActionKind::Failover { .. }) {
+            return Err(OrchestrationError::from(
+                "failover actions use the failover rejection path".to_string(),
+            ));
+        }
         if let PendingActionKind::ReviewEscalation {
             held_downstream, ..
         } = &action.payload
@@ -1634,6 +1644,7 @@ impl TrackedRun {
                         return true;
                     }
                 }
+                PendingActionKind::Failover { .. } => {}
             }
         }
         let Some(node) = snap.nodes.get(id) else {

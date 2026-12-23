@@ -11,6 +11,7 @@ import {
   undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, openRun, savePipeline, saveSettings,
 } from './store.js';
 import { effectiveHuskies } from './husky.js';
+import { FailoverPolicyEditor, openFailoverForNode, failureClassLabel, failoverVerdictLabel, pendingFailoverBlockers, formatPendingFailoverLabel } from './failover.js';
 import { Canvas, activityOf, canvasApi, fitView, toWorld, zoomBy, W, H } from './canvas.js';
 import { compactModelName } from './graph.js';
 import { MemberDrawer, Runs, Pipelines, Fleet, Artifacts, Timeline, Logs, NodePanel, Planner, Inbox, addCentered, usePlannerComposer } from './panels.js';
@@ -273,6 +274,7 @@ function RunConfigMenu({ s, onOpenFolder }) {
           </div>
           <div class="d-cfg-note">Run-level settings were fixed when the run started.</div>
         </div>`}
+        <${FailoverPolicyEditor} s=${s} />
       </div>`}
   </span>`;
 }
@@ -496,20 +498,29 @@ function NodeListView({ s }) {
       const events = n.progress?.activity_events;
       const bytes = live ? (n.progress?.bytes ?? 0) : (n.output_len ?? n.output?.length ?? n.progress?.bytes ?? 0);
       const openQ = (n.questions || []).find((q) => !q.closed && q.answer == null);
-      const act = activityOf(n);
+      const failover = n.status === 'waiting' ? openFailoverForNode(s.snap, n.id) : null;
+      const failoverCls = failover ? failureClassLabel(failover.failure?.class) : '';
+      const pendingBlockers = n.status === 'pending' ? pendingFailoverBlockers(n.id, ns, s.snap) : [];
+      const pendingReason = pendingBlockers.length ? formatPendingFailoverLabel(pendingBlockers, true) : '';
+      const failedDiag = n.status === 'failed' && (failoverVerdictLabel(n.metrics?.verdict) || failureClassLabel(n.metrics?.last_failure?.class));
+      const act = failover ? (failoverCls || 'Waiting for failover')
+        : pendingReason ? pendingReason
+        : failedDiag ? `${failedDiag}${n.metrics?.last_failure?.summary ? ' · ' + n.metrics.last_failure.summary.split('\n')[0] : ''}`
+        : activityOf(n);
       const view = n.task?.view;
       const fullModel = n.model || 'default model';
       const onRowClick = (e) => {
         if (e.shiftKey || e.metaKey) select(n.id, true);
         else focusNode(n.id);
       };
-      return html`<div key=${n.id} role="listitem" class=${'d-list-item st-' + n.status + (selected ? ' current' : '')}>
+      return html`<div key=${n.id} role="listitem" class=${'d-list-item st-' + n.status + (failover ? ' has-failover' : '') + (selected ? ' current' : '')}>
         <button type="button" class="d-list-main" aria-pressed=${selected} onClick=${onRowClick}>
           <div class="d-list-top">
             <i class=${'dot st-' + n.status} />
             <b class="cut" title=${n.id}>${n.id}</b>
-            <span class="badge"><${Icon} n=${st.icon} s=${11} w=${2.2} /><span>${st.label}</span></span>
-            ${openQ && html`<span class="d-list-ask" title=${openQ.text} aria-label="Open question">?</span>`}
+            <span class="badge"><${Icon} n=${failover ? 'branch' : st.icon} s=${11} w=${2.2} /><span>${failover ? 'Waiting for failover' : st.label}</span></span>
+            ${failoverCls && html`<span class="fo-class-tag">${failoverCls}</span>`}
+            ${openQ && !failover && html`<span class="d-list-ask" title=${openQ.text} aria-label="Open question">?</span>`}
             <span class="d-list-agent cut" title=${`${n.harness || 'no harness'} / ${fullModel}`}>
               <span class=${'hz hz-' + (n.harness || '')}>${n.harness || 'no harness'}</span>
               <span class="cut" title=${fullModel}>${compactModelName(n.model)}</span>
@@ -539,6 +550,7 @@ function NodeListView({ s }) {
           ${view === 'compare' && !n.draft && html`<button type="button" class="d-icon sm" title="Open analysis" onClick=${() => openAnalysis(n.id)}><${Icon} n="compare" s=${13} /></button>`}
           ${view === 'derby' && !n.draft && html`<button type="button" class="d-icon sm" title="Open derby" onClick=${() => openDerby(n.id)}><${Icon} n="derby" s=${13} /></button>`}
           ${!n.draft && liveNode(n.status) && html`<button type="button" class="d-icon sm stop" title="Stop this node" onClick=${() => stopRun(n.id)}><${Icon} n="stop" s=${13} /></button>`}
+          ${failover && html`<button type="button" class="btn fo-list-btn" onClick=${() => focusNode(n.id, 'Transcript')}>Review failover</button>`}
           ${n.status === 'failed' && html`<button type="button" class="btn" onClick=${() => rerun(n.id)}><${Icon} n="refresh" s=${12} /> Retry</button>`}
         </div>
       </div>`;

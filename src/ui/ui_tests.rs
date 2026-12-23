@@ -1208,6 +1208,7 @@ async fn corrected_model_rejoins_the_active_level_before_the_join() {
 name: retry
 default_timeout_secs: 8
 watchdog: {retry: 0, nudges: 0, ask: false}
+failover: {mode: off}
 harnesses:
   probe:
     command: [sh, -c, 'test "$2" != bad || exit 1; while test ! -f "$2"; do sleep 0.02; done; echo result-"$2"', probe]
@@ -1289,7 +1290,7 @@ tasks:
 }
 
 #[tokio::test]
-async fn repaired_producer_marks_skipped_consumers_stale_for_refresh() {
+async fn repaired_producer_requeues_skipped_consumers_for_refresh() {
     let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("skipped-stale"));
     std::fs::create_dir_all(&dir).unwrap();
     let state = Arc::new(AppState {
@@ -1310,6 +1311,7 @@ async fn repaired_producer_marks_skipped_consumers_stale_for_refresh() {
 name: skipped-stale
 default_timeout_secs: 8
 watchdog: {retry: 0, nudges: 0, ask: false}
+failover: {mode: off}
 harnesses:
   probe:
     command: [sh, -c, 'test "$2" != bad || exit 1; echo result-"$2"', probe]
@@ -1359,15 +1361,8 @@ tasks:
     .await
     .unwrap();
     wait_for("producer", TaskStatus::Done).await;
-    assert_eq!(
-        status("consumer"),
-        TaskStatus::Stale,
-        "a consumer skipped by the original failure must become refreshable work"
-    );
-
-    m.tracked.rerun_stale(&m.emitter).await;
+    wait_for("consumer", TaskStatus::Done).await;
     let snap = m.emitter.snapshot();
-    assert_eq!(snap.nodes["consumer"].status, TaskStatus::Done);
     assert!(
         snap.nodes["consumer"].output.contains("result-fixed"),
         "consumer output: {}",
@@ -1692,6 +1687,250 @@ tasks:
     wait_for_persisted_snapshot(&m.emitter).await;
     m.tracked.stop_run();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn update_node_repairs_skipped_by_narrowing_dependencies_and_brief_atomically() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("skipped-update"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let script = dir.join("fail-producer.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh
+cat >/dev/null
+printf 'producer failed\\n' >&2
+exit 7
+",
+    )
+    .unwrap();
+    let mut flow = spec(&format!(
+        r#"
+name: skipped-update
+default_timeout_secs: 8
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+failover: {{mode: off}}
+harnesses:
+  failer:
+    command: [sh, "{script}"]
+    prompt_via: stdin
+tasks:
+  - {{id: producer, harness: failer, in: produce}}
+  - {{id: consumer, harness: echo, in: "use ${{steps.producer.output}}", depends_on: [producer]}}
+"#,
+        script = script.display()
+    ));
+    for task in &mut flow.tasks {
+        task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
+    }
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let source = dir.join("flow.yml");
+    std::fs::write(&source, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(source), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    let emitter = m.emitter.clone();
+    let wait_for = |id: &'static str, wanted: TaskStatus| {
+        let emitter = emitter.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                while emitter.snapshot().nodes[id].status != wanted {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{id} did not reach {wanted:?}"));
+        }
+    };
+    wait_for("producer", TaskStatus::Failed).await;
+    wait_for("consumer", TaskStatus::Skipped).await;
+
+    let mut bad = flow.tasks[1].clone();
+    bad.depends_on.clear();
+    let err = update_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(UpdateNodeReq {
+            node: "consumer".into(),
+            task: serde_json::to_value(&bad).unwrap(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1.contains("remains after its dependency was removed"),
+        "{}",
+        err.1
+    );
+    assert_eq!(
+        m.emitter.snapshot().nodes["consumer"].status,
+        TaskStatus::Skipped
+    );
+
+    let mut fixed = flow.tasks[1].clone();
+    fixed.depends_on.clear();
+    fixed.in_field = "independent repaired brief".into();
+    let Json(_ack) = update_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(UpdateNodeReq {
+            node: "consumer".into(),
+            task: serde_json::to_value(&fixed).unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        m.emitter.snapshot().nodes["consumer"].status,
+        TaskStatus::Skipped,
+        "the successful repair returns the node to admission"
+    );
+    wait_for("consumer", TaskStatus::Done).await;
+    let snap = m.emitter.snapshot();
+    assert!(snap.nodes["consumer"].depends_on.is_empty());
+    assert!(snap.nodes["consumer"]
+        .output
+        .contains("independent repaired brief"));
+
+    let persisted =
+        spec(&std::fs::read_to_string(snap.out_dir.as_ref().unwrap().join("flow.yml")).unwrap());
+    assert!(persisted.tasks[1].depends_on.is_empty());
+    assert_eq!(persisted.tasks[1].in_field, "independent repaired brief");
+    drop(emitter);
+    teardown_run_fixtures(&state, vec![(run, m)], dir).await;
+}
+
+#[tokio::test]
+async fn unblock_endpoint_persists_allow_missing_and_runs_with_placeholder() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("skipped-unblock"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let script = dir.join("fail-producer.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh
+cat >/dev/null
+printf 'producer failed\\n' >&2
+exit 7
+",
+    )
+    .unwrap();
+    let mut flow = spec(&format!(
+        r#"
+name: skipped-unblock
+default_timeout_secs: 8
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+failover: {{mode: off}}
+harnesses:
+  failer:
+    command: [sh, "{script}"]
+    prompt_via: stdin
+tasks:
+  - {{id: producer, harness: failer, in: produce}}
+  - {{id: consumer, harness: echo, in: "use ${{steps.producer.output}}", depends_on: [producer]}}
+"#,
+        script = script.display()
+    ));
+    for task in &mut flow.tasks {
+        task.cwd = Some(dir.clone());
+        task.workspace = Some(crate::config::Workspace::Flow);
+    }
+    let yaml = spec_to_yaml(&flow).unwrap();
+    let source = dir.join("flow.yml");
+    std::fs::write(&source, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(source), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while m.emitter.snapshot().nodes["consumer"].status != TaskStatus::Skipped {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("consumer settles skipped");
+
+    let err = unblock_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(crate::ui::control::UnblockReq {
+            node: "consumer".into(),
+            without: vec!["ghost".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.starts_with("not_a_dependency:"), "{}", err.1);
+
+    let flow_path = m
+        .emitter
+        .snapshot()
+        .out_dir
+        .as_ref()
+        .expect("run artifact dir")
+        .join("flow.yml");
+    if flow_path.is_file() {
+        std::fs::remove_file(&flow_path).unwrap();
+    }
+    std::fs::create_dir(&flow_path).unwrap();
+    let err = unblock_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(crate::ui::control::UnblockReq {
+            node: "consumer".into(),
+            without: vec!["producer".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        m.emitter.snapshot().nodes["consumer"].status,
+        TaskStatus::Skipped,
+        "a failed flow write must not apply the in-memory unblock"
+    );
+    assert!(
+        m.tracked.effective_flow().tasks[1].allow_missing.is_empty(),
+        "a failed flow write must not apply the task override"
+    );
+    std::fs::remove_dir(&flow_path).unwrap();
+
+    let Json(_ack) = unblock_node(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(crate::ui::control::UnblockReq {
+            node: "consumer".into(),
+            without: vec!["producer".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while m.emitter.snapshot().nodes["consumer"].status != TaskStatus::Done {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("unblocked consumer finishes");
+    let snap = m.emitter.snapshot();
+    assert!(
+        snap.nodes["consumer"]
+            .output
+            .contains("step 'producer' did not complete"),
+        "output: {}",
+        snap.nodes["consumer"].output
+    );
+    let persisted =
+        spec(&std::fs::read_to_string(snap.out_dir.as_ref().unwrap().join("flow.yml")).unwrap());
+    assert_eq!(
+        persisted.tasks[1].allow_missing,
+        vec!["producer".to_string()]
+    );
+    teardown_run_fixtures(&state, vec![(run, m)], dir).await;
 }
 
 #[tokio::test]
@@ -3419,6 +3658,322 @@ tasks:
     if let Some(persister) = persister {
         persister.finished().await;
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reload_preserves_open_failover_decision_and_pending_consumers() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("reload-failover"));
+    let run_id = "restart-failover";
+    let run_dir = dir.join(run_id);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let flow_path = run_dir.join("flow.yml");
+    std::fs::write(
+        &flow_path,
+        r#"
+name: restart-failover
+failover:
+  mode: ask
+  to: [claude/good]
+tasks:
+  - {id: a, harness: claude, model: bad, in: start}
+  - {id: b, harness: echo, in: consume, depends_on: [a]}
+  - {id: unrelated, harness: echo, in: other}
+"#,
+    )
+    .unwrap();
+    let tasks: Vec<crate::state::TaskMeta> = vec![
+        (
+            "a".into(),
+            "claude".into(),
+            Some("bad".into()),
+            false,
+            vec![],
+        ),
+        ("b".into(), "echo".into(), None, false, vec!["a".into()]),
+        ("unrelated".into(), "echo".into(), None, false, vec![]),
+    ];
+    let mut snapshot = RunState::new(
+        run_id.into(),
+        "restart-failover".into(),
+        flow_path,
+        Some(run_dir.clone()),
+        vec![vec!["a".into(), "unrelated".into()], vec!["b".into()]],
+        &tasks,
+    );
+    snapshot.nodes.get_mut("a").unwrap().status = TaskStatus::Waiting;
+    snapshot.pending_actions.push(crate::state::PendingAction {
+        id: "act-failover".into(),
+        status: crate::state::PendingActionStatus::Pending,
+        requested_by: "a".into(),
+        reason: Some("node failed on claude/bad".into()),
+        created_at: super::control::epoch_secs(),
+        resolved_at: None,
+        resolution: None,
+        payload: crate::state::PendingActionKind::Failover {
+            node: "a".into(),
+            failure: crate::watchdog::FailureInfo {
+                class: crate::watchdog::FailureClass::ProviderQuota,
+                summary: "usage limit reached".into(),
+                retry_after: None,
+                harness: "claude".into(),
+                model: Some("bad".into()),
+            },
+            attempts: 1,
+            same_pair_retry: true,
+            handoffs: 0,
+            max_handoffs: 2,
+            candidates: vec![crate::config::FailoverTarget::new(
+                "claude",
+                Some("good".into()),
+            )],
+            ask_timeout_secs: 0,
+        },
+    });
+    snapshot.recompute_status();
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let state = Arc::new(AppState {
+        runs: Mutex::default(),
+        drivers: Default::default(),
+        shutdown: crate::runner::StopFlag::default(),
+        runs_root: dir.clone(),
+        flows_root: dir.clone(),
+        models_cache: Mutex::default(),
+        allowed_hosts: AllowedHosts::for_bind("127.0.0.1:8787".parse().unwrap()),
+        auth: Default::default(),
+        agent_tokens: Default::default(),
+        local_endpoint: String::new(),
+        update: Default::default(),
+    });
+
+    let loaded = load_run(state.clone(), &run_dir).await.unwrap();
+    let handle = lookup(&state, &loaded).unwrap();
+    let snap = handle.emitter.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Waiting);
+    assert_eq!(
+        snap.nodes["b"].status,
+        TaskStatus::Pending,
+        "a downstream consumer of an open failover decision is not crash-staled"
+    );
+    assert_eq!(
+        snap.nodes["unrelated"].status,
+        TaskStatus::Stale,
+        "ordinary interrupted work keeps the existing Stale recovery"
+    );
+    assert!(snap.pending_actions.iter().any(|action| {
+        action.id == "act-failover"
+            && action.is_pending()
+            && matches!(
+                action.payload,
+                crate::state::PendingActionKind::Failover { .. }
+            )
+    }));
+
+    handle
+        .tracked
+        .reject_failover_action(&handle.emitter, "act-failover", Some("restart test reject"))
+        .expect("persisted failover action remains rejectable");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snap = handle.emitter.snapshot();
+        if snap.nodes["b"].status == TaskStatus::Skipped {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reloaded consumer did not observe the failover rejection: {:?}",
+            snap.nodes["b"].status
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let snap = handle.emitter.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Failed);
+    assert_eq!(snap.nodes["b"].status, TaskStatus::Skipped);
+    unload_run(&state, &loaded, handle).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failover_actions_http_contract_approves_a_candidate_and_reports_errors() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("failover-http"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = orchestration_test_state(&dir);
+    let script = dir.join("fake-claude.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+model=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --model) model="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat >/dev/null
+if [ "$model" = bad ]; then
+  echo "Usage limit reached. Your usage limit will reset in 2 hours." >&2
+  exit 1
+fi
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sid"}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"sid","is_error":false,"result":"fallback complete"}'
+"#,
+    )
+    .unwrap();
+    let yaml = format!(
+        r#"
+name: failover-http
+default_timeout_secs: 8
+watchdog: {{retry: 0, nudges: 0, ask: false}}
+failover: {{mode: ask, to: [claude/good], max_handoffs: 1}}
+harnesses:
+  claude:
+    command: [sh, "{script}"]
+    model_flag: --model
+    prompt_via: stdin
+tasks:
+  - {{id: a, harness: claude, model: bad, in: start}}
+  - {{id: b, harness: echo, in: consume, depends_on: [a]}}
+"#,
+        script = script.display()
+    );
+    let flow_path = dir.join("flow.yml");
+    std::fs::write(&flow_path, &yaml).unwrap();
+    let run = boot_flow(state.clone(), &yaml, Some(flow_path), vec![], None)
+        .await
+        .unwrap();
+    let m = lookup(&state, &run).unwrap();
+    let emitter = m.emitter.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while emitter.snapshot().nodes["a"].status != TaskStatus::Waiting {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("failover decision parks the node");
+
+    let Json(actions) = list_actions(State(state.clone()), AxPath(run.clone()))
+        .await
+        .unwrap();
+    assert_eq!(actions.len(), 1);
+    let wire = serde_json::to_value(&actions[0]).unwrap();
+    assert_eq!(wire["kind"], "failover");
+    assert_eq!(wire["node"], "a");
+    assert_eq!(wire["failure"]["class"], "provider_quota");
+    assert_eq!(wire["failure"]["harness"], "claude");
+    assert_eq!(wire["failure"]["model"], "bad");
+    assert_eq!(wire["candidates"], serde_json::json!(["claude/good"]));
+    assert_eq!(wire["same_pair_retry"], true);
+    assert_eq!(wire["handoffs"], 0);
+    assert_eq!(wire["max_handoffs"], 1);
+
+    let answer_err = answer(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(serde_json::from_value(json!({"node": "a", "text": "operator input"})).unwrap()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(answer_err.0, StatusCode::CONFLICT);
+    assert!(
+        answer_err.1.contains("parked for failover"),
+        "unexpected answer error: {}",
+        answer_err.1
+    );
+    let steer_err = steer(
+        State(state.clone()),
+        AxPath(run.clone()),
+        Json(serde_json::from_value(json!({"node": "a", "text": "operator input"})).unwrap()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(steer_err.0, StatusCode::CONFLICT);
+    assert!(
+        steer_err.1.contains("failover decision"),
+        "unexpected steer error: {}",
+        steer_err.1
+    );
+    let snap = m.emitter.snapshot();
+    assert_eq!(snap.nodes["a"].status, TaskStatus::Waiting);
+    assert!(snap
+        .pending_actions
+        .iter()
+        .any(|action| action.id == actions[0].id && action.is_pending()));
+
+    let invalid = approve_action(
+        State(state.clone()),
+        AxPath((run.clone(), actions[0].id.clone())),
+        Json(super::control::ActionDecisionReq {
+            resolution: None,
+            note: None,
+            reason: None,
+            candidate: Some(crate::config::FailoverTarget::new(
+                "nosuch",
+                Some("model".into()),
+            )),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        m.emitter.snapshot().nodes["a"].status,
+        TaskStatus::Waiting,
+        "a bad candidate must not consume or settle the decision"
+    );
+
+    let Json(body) = approve_action(
+        State(state.clone()),
+        AxPath((run.clone(), actions[0].id.clone())),
+        Json(super::control::ActionDecisionReq {
+            resolution: None,
+            note: None,
+            reason: None,
+            candidate: Some(crate::config::FailoverTarget::new(
+                "claude",
+                Some("good".into()),
+            )),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(body["status"], "approved");
+    assert_eq!(body["node"], "a");
+    assert_eq!(body["action"]["status"], "approved");
+    assert_eq!(body["action"]["resolution"], "candidate:claude/good");
+    assert_eq!(body["state"]["nodes"]["a"]["harness"], "claude");
+    assert_eq!(body["state"]["nodes"]["a"]["model"], "good");
+
+    let conflict = approve_action(
+        State(state.clone()),
+        AxPath((run.clone(), actions[0].id.clone())),
+        Json(super::control::ActionDecisionReq {
+            resolution: None,
+            note: None,
+            reason: None,
+            candidate: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
+
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        loop {
+            let snap = m.emitter.snapshot();
+            if snap.nodes["a"].status == TaskStatus::Done
+                && snap.nodes["b"].status == TaskStatus::Done
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("approved failover continuation finishes the graph");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

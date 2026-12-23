@@ -182,7 +182,7 @@ export function useSheetFocus(first, onClose, returnFocus = null) {
         return;
       }
       if (e.key !== 'Tab' || !root.current) return;
-      const items = [...root.current.querySelectorAll('button:not([disabled])')];
+      const items = [...root.current.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
       if (!items.length) return;
       const firstItem = items[0], lastItem = items[items.length - 1];
       const outside = !root.current.contains(document.activeElement);
@@ -323,16 +323,30 @@ export function Report({ text, title = 'FINAL REPORT', meta = null, final = fals
     <div class="report-b md" dangerouslySetInnerHTML=${{ __html: md(text) }} /></div>`;
 }
 
-// Why the node failed: exit code, the head of stderr (it folds when long) and
-// the rerun actions the caller passes.
+const FAIL_CLASS_LABEL = {
+  provider_quota: 'Quota', provider_account: 'Provider account', content_policy: 'Content policy',
+  config: 'Configuration', workspace: 'Workspace', timeout: 'Timeout',
+  transient: 'Transient', crash: 'Crash', incomplete: 'Incomplete', stopped: 'Stopped',
+};
+// Why the node failed: exit code, structured failure diagnosis when available,
+// the head of stderr (it folds when long) and the rerun actions the caller passes.
 export function FailureCard({ n, children = null }) {
   const [open, setOpen] = useState(false);
   const v = stderrView(n);
   const shown = open || !v.hidden ? v.excerpt : v.excerpt.split('\n').slice(0, STDERR_LINES).join('\n');
+  const f = n.metrics?.last_failure || null;
+  const clsLabel = f?.class ? (FAIL_CLASS_LABEL[f.class] || String(f.class)) : null;
+  const verdictText = n.metrics?.verdict === 'failover-rejected' ? 'Failover declined'
+    : n.metrics?.verdict === 'failover-timeout' ? 'Failover decision expired' : null;
+  const handoffs = n.metrics?.handoffs;
   return html`<div class="fail" role="alert">
     <div class="fail-h"><span class="fail-title"><${Icon} n="x" s=${12} w=${2.4} /> FAILED</span>
+      ${clsLabel && html`<span class="fo-class-tag">${clsLabel}</span>`}
+      ${verdictText && html`<span class="fo-verdict-tag">${verdictText}</span>`}
+      ${handoffs > 0 && html`<span class="fail-exit">Handoffs ${handoffs}</span>`}
       ${n.exit_code != null && html`<span class="fail-exit">exit ${n.exit_code}</span>`}
       ${v.text && html`<button type="button" class="turn-act" title="Copy all stderr" onClick=${() => copy(v.text, 'stderr copied')}>copy stderr</button>`}</div>
+    ${f?.summary && html`<div class="fail-summary">${f.summary}</div>`}
     ${v.text && html`<pre class="fail-pre">${shown}</pre>
       ${(v.hidden > 0 || v.truncated > 0) && html`<div class="fail-fold">
         <span>${v.hidden > 0 && !open ? 'stderr excerpt' : 'stderr'} · ${v.truncated > 0 ? `${fmt(v.excerpt.length)} of ${fmt(v.text.length)} chars` : `${fmt(v.text.length)} chars`}</span>

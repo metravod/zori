@@ -58,6 +58,8 @@ fn crew_task(id: &str, harness: &str, role: Option<&str>, read_only: bool) -> Ta
         in_field: String::new(),
         out: None,
         depends_on: Vec::new(),
+        allow_missing: vec![],
+        failover: None,
         spawned_by: None,
         reviews: None,
         continues: None,
@@ -94,6 +96,7 @@ fn crew_flow(name: &str, cwd: Option<PathBuf>, tasks: Vec<Task>) -> Flow {
         team_context: None,
         orchestration: None,
         tasks,
+        failover: None,
     }
 }
 

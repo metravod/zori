@@ -35,11 +35,15 @@ run continues unattended and auto-answers.
   code, diagnostic and raw stream, and the node chat records the decision.
 - **A failed attempt** (timeout, non-zero exit, a Codex, OpenCode, Claude Code, pi, Qwen Code or Antigravity stream error,
   an interrupted model turn, or a standalone diagnostic such as `connection lost` or
-  `usage limit exceeded`) is **retried from
-  scratch** — a fresh session, a fresh attempt dir (`r1`, `r2`, …).
-  Deterministic driver errors (a broken prompt, a missing binary) are not
-  retried. The manifest records the reason alongside the actual exit code.
-  Failed Codex, OpenCode, Claude Code, pi, Qwen Code and Antigravity attempts retain the
+  `usage limit exceeded`) is classified before zori decides what to do.
+  `transient`, `timeout` and an unrecognized `crash` may spend the configured
+  same-pair retry budget — a fresh session, a fresh attempt dir (`r1`, `r2`, …).
+  `provider_quota`, `provider_account`, `content_policy`, `config`, `workspace`
+  and `incomplete` do not burn that budget on the same harness/model pair: the
+  same process would ordinarily hit the same cause again. The manifest,
+  `meta.json`, node metrics and transcript record the structured class, a short
+  cause and any provider reset hint (`retry_after`) alongside the actual exit
+  code. Failed Codex, OpenCode, Claude Code, pi, Qwen Code and Antigravity attempts retain the
   captured event stream in `stdout.log`.
 - **Blocking questions** use a standalone `ASK: Which branch?` line. The agent
   ends its turn and the node waits for the operator: in the console through
@@ -63,6 +67,74 @@ run continues unattended and auto-answers.
   preamble for "nobody will answer — assume and proceed", and a question
   that slips through anyway is auto-answered with exactly that, capped at
   two canned answers per node.
+
+## Failure classes and failover
+
+The failure classes are stable machine-readable values: `provider_quota`,
+`provider_account`, `content_policy`, `config`, `workspace`, `timeout`,
+`transient`, `crash`, `incomplete` and `stopped`. They are the input to the
+failover policy. `config` and `workspace` never fail over: another model would
+inherit the same broken configuration or workspace conflict.
+For the other classes zori first exhausts any same-pair recovery that the class
+permits, then applies `failover` (flow-wide, with per-task overrides):
+
+```yaml
+failover:
+  mode: ask                # off | ask | auto; default ask
+  to:                      # optional ordered candidates, harness[/model]
+    - claude/sonnet
+    - opencode/zai-coding-plan/glm-5.1
+  max_handoffs: 2          # cross-pair handoffs per node per run
+  on: [provider_quota, provider_account, content_policy, incomplete, transient, timeout, crash]
+
+tasks:
+  - id: implement
+    harness: codex
+    model: gpt-6.2-sol
+    failover: {mode: auto, to: [claude/sonnet], max_handoffs: 1}
+```
+
+With `mode: ask` (the default, even when the block is absent) the node does not
+immediately become `failed` while failover is possible. It parks in `waiting`,
+releases its execution slot, and creates an Inbox pending action carrying the
+failure, attempt count, handoff budget and candidate list. Downstream nodes stay
+`pending`; they do not take the normal skipped cascade unless the decision is
+rejected, times out, stops, or becomes impossible. `ask_timeout_secs` also
+bounds this decision. Restarting zori preserves the open decision and the
+pending downstream nodes instead of crash-marking them stale. A failover park
+is not an ASK park: questions left behind by the failed attempt are closed, and
+steer/answer input is rejected until the failover decision itself is resolved.
+
+Approving a candidate keeps the node workspace, starts a fresh session on that
+harness/model, and passes a handoff brief with the previous pair, failure class,
+cause, attempt history, diagnostics, artifact paths and workspace state. The
+run-owned `<run>/flow.yml` is updated so a reload keeps the replacement pair.
+`mode: auto` makes the same decision immediately with the first suitable
+explicit candidate; for safety, `auto` without an explicit `to` never picks a
+Fleet model by itself. `watchdog.unattended: true` makes `ask` behave like
+`auto` only when `to` is explicit. `off` disables failover. Each cross-pair
+transfer consumes `max_handoffs`; an explicit same-pair retry does not.
+Approval re-checks that budget when the decision is committed, not only when
+the action is created: once the budget is exhausted, a stale or externally
+re-injected decision cannot be approved at all. Rejecting it leaves the node
+`failed`, after which the ordinary manual repair/rerun controls remain
+available.
+
+The decision can be resolved through the console action mechanism, HTTP, or CLI:
+
+```bash
+zori runs actions <run>
+zori runs approve <run> act-7 --candidate claude/sonnet
+zori runs approve <run> act-7 --resolution retry_same_pair   # after a quota reset
+zori runs reject <run> act-7 --reason "leave it failed"
+```
+
+When no explicit `to` exists in `ask` mode, candidates come from the operator's
+Fleet: pairs already used in the run first, then the rest in Fleet order, with
+the failed pair and pairs already tried on that node removed. A candidate must
+resolve to an agent harness and support the requested per-run model. Crew
+members currently receive failure classification only; automatic Crew-member
+failover is intentionally out of scope.
 
 ## Records and configuration
 

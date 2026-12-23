@@ -102,6 +102,411 @@ impl Settings {
     }
 }
 
+/// Coarse cause of a failed attempt. The class is deliberately small and
+/// stable: scheduling, retry policy, failover and the UI all need the same
+/// machine-readable distinction instead of grepping stderr in several places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    /// Provider-side usage quota/budget was exhausted.
+    ProviderQuota,
+    /// The provider account/org/subscription cannot serve the request.
+    ProviderAccount,
+    /// The model/provider refused the content on policy grounds.
+    ContentPolicy,
+    /// The run or harness configuration is wrong; another model will hit it too.
+    Config,
+    /// Workspace preparation/inheritance failed (notably a patch conflict).
+    Workspace,
+    /// The attempt hit zori's timeout.
+    Timeout,
+    /// A network/server/stream failure that can plausibly succeed on retry.
+    Transient,
+    /// The process failed without a more specific recognized cause.
+    Crash,
+    /// The agent stopped before producing a usable answer.
+    Incomplete,
+    /// The operator or zori shutdown stopped the attempt.
+    Stopped,
+}
+
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderQuota => "provider_quota",
+            Self::ProviderAccount => "provider_account",
+            Self::ContentPolicy => "content_policy",
+            Self::Config => "config",
+            Self::Workspace => "workspace",
+            Self::Timeout => "timeout",
+            Self::Transient => "transient",
+            Self::Crash => "crash",
+            Self::Incomplete => "incomplete",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// Whether a from-scratch retry on the same harness/model has a plausible
+    /// chance. Quota/account/content/config/workspace failures are deterministic
+    /// on that pair (or need an operator), so spending watchdog retry there only
+    /// burns quota and time.
+    pub fn allows_same_pair_retry(self) -> bool {
+        matches!(self, Self::Transient | Self::Timeout | Self::Crash)
+    }
+
+    /// Short operator-facing explanation used in handoff briefs.
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::ProviderQuota => {
+                "the agent was cut off by the provider quota, not by a problem in the task"
+            }
+            Self::ProviderAccount => {
+                "the provider account or subscription cannot serve this harness"
+            }
+            Self::ContentPolicy => {
+                "the provider refused the content; rephrase or narrow the approach"
+            }
+            Self::Config => "the run or harness configuration needs an operator fix",
+            Self::Workspace => {
+                "the preserved workspace or dependency patches need an operator decision"
+            }
+            Self::Timeout => "the attempt exceeded its time budget",
+            Self::Transient => "the provider or stream failed transiently",
+            Self::Crash => "the harness exited without a more specific diagnosis",
+            Self::Incomplete => "the agent stopped before completing its answer",
+            Self::Stopped => "the attempt was stopped deliberately",
+        }
+    }
+}
+
+/// Machine-readable failure provenance attached to one attempt and retained
+/// as the node's latest failure. `retry_after` is Unix seconds when the
+/// provider text exposes a reset time. Relative hints are exact; clock-only
+/// hints are interpreted in the host's local zone and rolled to the next day.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailureInfo {
+    pub class: FailureClass,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+fn clean_failure_summary(text: &str) -> String {
+    let summary = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("attempt failed")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    const MAX: usize = 240;
+    if summary.chars().count() <= MAX {
+        summary
+    } else {
+        let mut out: String = summary.chars().take(MAX.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn parse_reset_clock(rest: &str) -> Option<(u64, u64)> {
+    let bytes = rest.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == 0 || pos > 2 {
+        return None;
+    }
+    let mut hour: u64 = rest[..pos].parse().ok()?;
+    let mut minute = 0;
+    if bytes.get(pos) == Some(&b':') {
+        let start = pos + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end != start + 2 {
+            return None;
+        }
+        minute = rest[start..end].parse().ok()?;
+        pos = end;
+    }
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let meridiem = rest
+        .get(pos..pos + 2)
+        .filter(|raw| raw.eq_ignore_ascii_case("am") || raw.eq_ignore_ascii_case("pm"));
+    if let Some(raw) = meridiem {
+        if hour == 0 || hour > 12 {
+            return None;
+        }
+        if raw.eq_ignore_ascii_case("am") {
+            if hour == 12 {
+                hour = 0;
+            }
+        } else if hour != 12 {
+            hour += 12;
+        }
+    }
+    if hour >= 24 || minute >= 60 {
+        return None;
+    }
+    Some((hour, minute))
+}
+
+fn local_seconds_into_day(now: u64) -> u64 {
+    let raw = now.min(libc::time_t::MAX as u64) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&raw, &mut tm) }.is_null() {
+        return now % 86_400;
+    }
+    (tm.tm_hour as u64) * 3_600 + (tm.tm_min as u64) * 60 + tm.tm_sec as u64
+}
+
+fn retry_after_from(text: &str, now: u64) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["resets at ", "reset at "] {
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        let rest = &lower[pos + marker.len()..];
+        let Some((hour, minute)) = parse_reset_clock(rest) else {
+            continue;
+        };
+        // Provider messages rarely carry a date or an explicit zone. Interpret
+        // the clock in the host's local zone (the zone the CLI usually prints)
+        // and roll to tomorrow when today's reset time has already passed.
+        // Across a DST transition this is approximate by the transition offset.
+        let day_start = now.saturating_sub(local_seconds_into_day(now));
+        let mut at = day_start
+            .saturating_add(hour.saturating_mul(3_600))
+            .saturating_add(minute.saturating_mul(60));
+        if at <= now {
+            at = at.saturating_add(86_400);
+        }
+        return Some(at);
+    }
+    for marker in ["resets in ", "reset in ", "try again in "] {
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        let rest = &lower[pos + marker.len()..];
+        let mut parts = rest.split_whitespace();
+        let value = parts.next()?.trim_matches(|c: char| !c.is_ascii_digit());
+        let Ok(amount) = value.parse::<u64>() else {
+            continue;
+        };
+        let unit = parts.next().unwrap_or_default();
+        let secs = if unit.starts_with("minute") {
+            amount.saturating_mul(60)
+        } else if unit.starts_with("hour") {
+            amount.saturating_mul(60 * 60)
+        } else if unit.starts_with("day") {
+            amount.saturating_mul(24 * 60 * 60)
+        } else {
+            amount
+        };
+        return Some(now.saturating_add(secs));
+    }
+    None
+}
+
+fn has_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Classify one failed attempt from process facts, stream diagnostics and the
+/// harness stderr. The patterns are intentionally case-insensitive and mostly
+/// harness-independent: providers recycle the same wording across CLIs, while
+/// harness-specific lines below come from real zori runs.
+pub fn classify_failure(
+    harness: &str,
+    model: Option<&str>,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    stream_error: Option<&str>,
+    stderr: &str,
+    verdict: &Verdict,
+) -> Option<FailureInfo> {
+    if matches!(verdict, Verdict::Ok | Verdict::Ask(_)) {
+        return None;
+    }
+    let mut evidence = String::new();
+    if let Some(stream) = stream_error {
+        evidence.push_str(stream);
+        evidence.push('\n');
+    }
+    evidence.push_str(stderr);
+    if let Verdict::Retry(reason) = verdict {
+        evidence.push('\n');
+        evidence.push_str(reason);
+    }
+    let lower = evidence.to_ascii_lowercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let retry_after = retry_after_from(&lower, now);
+
+    let class = if matches!(verdict, Verdict::Stopped) {
+        FailureClass::Stopped
+    } else if timed_out {
+        FailureClass::Timeout
+    } else if has_any(
+        &lower,
+        &[
+            "patch-conflict",
+            "patch conflict",
+            "conflict applying",
+            "failed to apply patch",
+        ],
+    ) {
+        FailureClass::Workspace
+    } else if has_any(
+        &lower,
+        &[
+            "usage limit",
+            "weekly limit exhausted",
+            "monthly limit exhausted",
+            "insufficient_quota",
+            "third-party quota",
+            "third-party usage limit",
+            "quota exhausted",
+            "quota reached",
+        ],
+    ) || (lower.contains("429") && lower.contains("reset"))
+    {
+        FailureClass::ProviderQuota
+    } else if has_any(
+        &lower,
+        &[
+            "organization can't receive replies",
+            "organisation can't receive replies",
+            "disabled claude subscription access",
+            "subscription access",
+            "subscription disabled",
+            "login required",
+            "not logged in",
+            "authentication required",
+            "authentication failed",
+            "invalid api key",
+            "unauthorized",
+        ],
+    ) {
+        FailureClass::ProviderAccount
+    } else if has_any(
+        &lower,
+        &[
+            "content flagged",
+            "flagged for possible",
+            "content_policy",
+            "content policy",
+            "safety policy",
+        ],
+    ) {
+        FailureClass::ContentPolicy
+    } else if has_any(
+        &lower,
+        &[
+            "ended its turn without a response",
+            "coddy reached agent.max_turns",
+            "summary reports unfinished work",
+            "unfinished reply",
+        ],
+    ) || matches!(
+        verdict,
+        Verdict::Nudge(_) | Verdict::CoddyStepLimit(_) | Verdict::Incomplete
+    ) {
+        FailureClass::Incomplete
+    } else if has_any(
+        &lower,
+        &[
+            "not inside a git repository",
+            "not a git repository",
+            "no api key",
+            "no such file or directory",
+            "unknown reference",
+            "unresolved input",
+            "failed to spawn",
+            "error spawning",
+            "driver error",
+        ],
+    ) {
+        FailureClass::Config
+    } else if stream_error.is_some()
+        || has_any(
+            &lower,
+            &[
+                "connection lost",
+                "connection reset",
+                "stream disconnected",
+                "unexpected server error",
+                "internal server error",
+                "bad gateway",
+                "service unavailable",
+                "gateway timeout",
+                "502",
+                "503",
+                "504",
+                "rate limit exceeded",
+            ],
+        )
+    {
+        FailureClass::Transient
+    } else {
+        let _ = exit_code;
+        FailureClass::Crash
+    };
+
+    let summary_source = stream_error.unwrap_or(stderr);
+    Some(FailureInfo {
+        class,
+        summary: clean_failure_summary(if summary_source.trim().is_empty() {
+            match verdict {
+                Verdict::Retry(reason) => reason.as_str(),
+                _ => class.explanation(),
+            }
+        } else {
+            summary_source
+        }),
+        retry_after,
+        harness: harness.to_string(),
+        model: model.filter(|m| !m.trim().is_empty()).map(str::to_string),
+    })
+}
+
+/// Classify a driver-level failure that never reached a harness process
+/// (workspace preparation, prompt rendering, argv planning).
+pub fn classify_driver_failure(
+    harness: &str,
+    model: Option<&str>,
+    error: &anyhow::Error,
+) -> FailureInfo {
+    let text = format!("{error:#}");
+    classify_failure(
+        harness,
+        model,
+        None,
+        false,
+        None,
+        &text,
+        &Verdict::Retry(text.clone()),
+    )
+    .unwrap_or_else(|| FailureInfo {
+        class: FailureClass::Crash,
+        summary: clean_failure_summary(&text),
+        retry_after: None,
+        harness: harness.to_string(),
+        model: model.map(str::to_string),
+    })
+}
+
 /// Why a reply deserves a nudge: the same session continues with
 /// [`nudge_text`] as the next message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +1031,218 @@ mod tests {
             ..Settings::defaults()
         })
         .is_none());
+    }
+
+    #[test]
+    fn failure_classification_matches_the_real_provider_corpus() {
+        let cases: &[(&str, &str, FailureClass)] = &[
+            (
+                "codex",
+                "You’ve hit your usage limit. Your limit will reset at 18:00 UTC.",
+                FailureClass::ProviderQuota,
+            ),
+            (
+                "codex",
+                "Usage limit reached for 5 hour. Your limit will reset at 18:00 UTC.",
+                FailureClass::ProviderQuota,
+            ),
+            (
+                "opencode",
+                "Weekly Limit Exhausted: please upgrade or wait for the weekly reset.",
+                FailureClass::ProviderQuota,
+            ),
+            (
+                "agy",
+                "Third-party quota reached for this model; please try another provider.",
+                FailureClass::ProviderQuota,
+            ),
+            (
+                "agy",
+                "5-hour third-party usage limit reached; resets in 2 hours",
+                FailureClass::ProviderQuota,
+            ),
+            (
+                "claude",
+                "This organization can't receive replies because of provider settings.",
+                FailureClass::ProviderAccount,
+            ),
+            (
+                "claude",
+                "Your account has disabled Claude subscription access.",
+                FailureClass::ProviderAccount,
+            ),
+            (
+                "claude",
+                "Login required: run claude login first",
+                FailureClass::ProviderAccount,
+            ),
+            (
+                "qwen",
+                "Qwen authentication failed",
+                FailureClass::ProviderAccount,
+            ),
+            (
+                "codex",
+                "Content flagged for possible wrongdoing risk by the provider.",
+                FailureClass::ContentPolicy,
+            ),
+            (
+                "claude",
+                "Unexpected server error from the API",
+                FailureClass::Transient,
+            ),
+            (
+                "zori-acp",
+                "agent ended its turn without a response",
+                FailureClass::Incomplete,
+            ),
+            ("pi", "No API key for provider", FailureClass::Config),
+            (
+                "codex",
+                "/srv/dev is not inside a Git repository",
+                FailureClass::Config,
+            ),
+            (
+                "zori",
+                "patch-conflict applying 'impl': git apply failed",
+                FailureClass::Workspace,
+            ),
+        ];
+        for (harness, stderr, expected) in cases {
+            let info = classify_failure(
+                harness,
+                Some("model"),
+                Some(1),
+                false,
+                None,
+                stderr,
+                &Verdict::Retry("exit 1".into()),
+            )
+            .unwrap_or_else(|| panic!("{harness} failure must classify: {stderr}"));
+            assert_eq!(
+                info.class, *expected,
+                "{harness}: {stderr} → {:?}",
+                info.class
+            );
+            assert_eq!(info.harness, *harness);
+            assert_eq!(info.model.as_deref(), Some("model"));
+        }
+    }
+
+    #[test]
+    fn failure_classification_covers_timeout_stream_crash_and_retry_policy() {
+        let timeout = classify_failure(
+            "codex",
+            None,
+            None,
+            true,
+            None,
+            "partial output",
+            &Verdict::Retry("timed out".into()),
+        )
+        .unwrap();
+        assert_eq!(timeout.class, FailureClass::Timeout);
+        assert!(timeout.class.allows_same_pair_retry());
+
+        let transient = classify_failure(
+            "opencode",
+            None,
+            Some(1),
+            false,
+            Some("stream disconnected before completion"),
+            "",
+            &Verdict::Retry("stream disconnected".into()),
+        )
+        .unwrap();
+        assert_eq!(transient.class, FailureClass::Transient);
+        assert!(transient.class.allows_same_pair_retry());
+
+        let crash = classify_failure(
+            "codex",
+            None,
+            Some(17),
+            false,
+            None,
+            "unexplained harness death",
+            &Verdict::Retry("exit 17".into()),
+        )
+        .unwrap();
+        assert_eq!(crash.class, FailureClass::Crash);
+        assert!(crash.class.allows_same_pair_retry());
+
+        let stopped =
+            classify_failure("codex", None, None, false, None, "", &Verdict::Stopped).unwrap();
+        assert_eq!(stopped.class, FailureClass::Stopped);
+        assert!(!stopped.class.allows_same_pair_retry());
+
+        for class in [
+            FailureClass::ProviderQuota,
+            FailureClass::ProviderAccount,
+            FailureClass::ContentPolicy,
+            FailureClass::Config,
+            FailureClass::Workspace,
+        ] {
+            assert!(
+                !class.allows_same_pair_retry(),
+                "{class:?} must not burn a same-pair retry"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_retry_after_parses_clock_reset_hints() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let info = classify_failure(
+            "codex",
+            None,
+            Some(1),
+            false,
+            None,
+            "Usage limit reached. Your limit will reset at 5pm",
+            &Verdict::Retry("exited with code 1".into()),
+        )
+        .expect("quota classified");
+        let at = info.retry_after.expect("clock reset parsed");
+        assert!(at > before, "{at} vs {before}");
+        assert_eq!(local_seconds_into_day(at), 17 * 3_600);
+
+        let info = classify_failure(
+            "codex",
+            None,
+            Some(1),
+            false,
+            None,
+            "Usage limit reached. Your limit will reset at 18:00 UTC.",
+            &Verdict::Retry("exited with code 1".into()),
+        )
+        .expect("quota classified");
+        let at = info.retry_after.expect("24-hour clock reset parsed");
+        assert_eq!(local_seconds_into_day(at), 18 * 3_600);
+    }
+
+    #[test]
+    fn failure_retry_after_parses_relative_reset_hints() {
+        let info = classify_failure(
+            "agy",
+            None,
+            Some(1),
+            false,
+            None,
+            "5-hour third-party usage limit reached; resets in 2 hours",
+            &Verdict::Retry("exit 1".into()),
+        )
+        .unwrap();
+        assert_eq!(info.class, FailureClass::ProviderQuota);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let retry_after = info.retry_after.expect("relative reset parsed");
+        assert!(retry_after >= now + 7100, "{retry_after} vs {now}");
+        assert!(retry_after <= now + 7300, "{retry_after} vs {now}");
     }
 
     #[test]

@@ -485,6 +485,21 @@ pub struct AttemptDetails {
     pub verdict: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessExit>,
+    /// Structured cause for a failed attempt. Old runs simply lack the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<crate::watchdog::FailureInfo>,
+    /// Provenance of a cross-pair continuation/handoff attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_from: Option<HandoffFrom>,
+}
+
+/// Which pair/class a continuation attempt inherited its workspace from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffFrom {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub class: crate::watchdog::FailureClass,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

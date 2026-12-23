@@ -11,6 +11,10 @@ import { isCrew, saveMember, validMemberId, crewAction, removeSelected, showCrew
 import { PhoneDrawer, Reply, ServerArtifactPreview, DialogueComposer, Transcript, Report, AskCard, TurnBlock, TranscriptSkeleton, DetailLoadError, useFollowTail, useSheetFocus, nodeMetrics, attemptNote, composerState, FOLD_CHARS, pad } from './node-transcript.js';
 import { resolveNodeTab } from './desktop.js';
 import { showZymi } from './zymi.js';
+import {
+  FailoverDecisionCard, FailedContinueBox, SkippedRepairBox,
+  openFailoverForNode, pendingFailoverBlockers, formatPendingFailoverLabel,
+} from './failover.js';
 
 export { Transcript };
 
@@ -414,7 +418,7 @@ export function canRerunNode(n) {
 
 // Read the assignment first. Keep the editor mounted across tab changes so
 // checking the transcript doesn't discard a work-in-progress revision.
-function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, flowMode, pickHarness, canRerun, keep }) {
+function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, flowMode, pickHarness, canRerun, keep, phone = false }) {
   const [editing, setEditing] = useState(false);
   const [sheet, setSheet] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -424,10 +428,14 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
   const nameError = member && (!validMemberId(t.id) || ((n.adding || t.id !== n.id) && S.flow.tasks.some(task => task.id === t.id)));
   const [skills, setSkills] = useState(() => (t.skills || []).join(', '));
   const pending = n.status === 'pending';
-  const canChange = pending || canRerun;
+  const skipped = n.status === 'skipped';
+  const atomicUpdate = pending || skipped;
+  const canChange = atomicUpdate || canRerun;
+  const allNodes = nodes();
+  const effectiveDeps = Array.isArray(t.depends_on) ? t.depends_on : (n.depends_on || []);
   const spaces = { flow: 'In place', task: 'Scratch', worktree: 'Require Git worktree' };
   const dirChanged = ['workspace', 'cwd'].some(k => (t[k] || '') !== (n.task[k] || ''));
-  const dirty = !!edit && Object.keys(edit).some(k => t[k] !== n.task[k]);
+  const dirty = !!edit && Object.keys(edit).some(k => JSON.stringify(t[k]) !== JSON.stringify(n.task[k]));
   const missingHarness = (!!t.husky || !!member) && !t.harness;
   const changeMode = (next) => {
     setSheet(null);
@@ -446,8 +454,8 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
           if (!n.adding && n.draft) showCrewChat();
         }
       } else if (n.draft) await runDrafts(n.id);
-      else if (pending || canRerun) {
-        const ok = pending ? await updatePendingNode(n.id, t) : await rerun(n.id, t, mode);
+      else if (atomicUpdate || canRerun) {
+        const ok = atomicUpdate ? await updatePendingNode(n.id, t) : await rerun(n.id, t, mode);
         if (ok) changeMode(false);
       }
     } finally { setBusy(false); setSheet(null); }
@@ -479,8 +487,10 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
           <button class="btn stop" disabled=${busy || !writing} onClick=${() => { if (confirm('Remove @' + n.id + ' and cancel queued work?')) removeSelected(); }}>Remove</button></div>`}
         ${!writing && html`<small>Settings unlock when this member is idle.</small>`}
       </section>`}
-      ${(n.draft || member) && html`<section class="zb-task">
-        <div class="zb-line"><h3><${Icon} n="task" s=${19} />Task</h3><small>${member ? 'Optional instructions' : 'Required before run'}</small></div>
+      ${!member && !n.draft && n.status === 'failed' && html`<${FailedContinueBox} n=${n} phone=${phone} />`}
+      ${!member && !n.draft && skipped && html`<${SkippedRepairBox} n=${n} allNodes=${allNodes} phone=${phone} />`}
+      ${(n.draft || member || (writing && atomicUpdate)) && html`<section class="zb-task">
+        <div class="zb-line"><h3><${Icon} n="task" s=${19} />Task</h3><small>${member ? 'Optional instructions' : atomicUpdate ? 'Saved atomically with inputs' : 'Required before run'}</small></div>
         <textarea class="inp" aria-label="Task" disabled=${!writing} rows=${member ? 3 : 5} value=${t.in || ''} placeholder="What should this agent do?" onInput=${e => up({ in: e.target.value })} />
       </section>`}
       ${(writing || t.out) && html`<section>
@@ -488,13 +498,21 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
         ${writing ? html`<textarea class="inp" aria-label="Expected output" rows="3" value=${t.out || ''} placeholder="Format, files or acceptance criteria" onInput=${e => up({ out: e.target.value || undefined })} />`
           : html`<p>${t.out}</p>`}
       </section>`}
-      ${!member && (!!n.depends_on.length || writing) && html`<section class="zb-inputs">
-        <div class="zb-line"><h3><${Icon} n="branch" s=${19} />Inputs</h3><small>${n.depends_on.length}</small></div>
-        ${n.depends_on.map(id => html`<div class="zb-input" key=${id}>
-          <${Icon} n="link" s=${17} /><span>${id}</span>
-          ${writing && html`<button class="ib" aria-label=${'Disconnect ' + id} onClick=${() => setSheet({ id })}><${Icon} n="x" s=${17} /></button>`}
+      ${!member && (!!effectiveDeps.length || writing) && html`<section class="zb-inputs">
+        <div class="zb-line"><h3><${Icon} n="branch" s=${19} />Inputs</h3><small>${effectiveDeps.length}</small></div>
+        ${effectiveDeps.map(id => html`<div class="zb-input" key=${id}>
+          <${Icon} n="link" s=${17} /><span>${id}${(t.allow_missing || []).includes(id) ? ' (allow missing)' : ''}</span>
+          ${writing && html`<button type="button" class="ib" aria-label=${'Disconnect ' + id} onClick=${() => {
+            if (skipped) {
+              const nextDeps = effectiveDeps.filter((d) => d !== id);
+              const nextMissing = (t.allow_missing || []).filter((d) => d !== id);
+              up({ depends_on: nextDeps, allow_missing: nextMissing.length ? nextMissing : undefined });
+            } else {
+              setSheet({ id });
+            }
+          }}><${Icon} n="x" s=${17} /></button>`}
         </div>`)}
-        ${writing && html`<small>${n.depends_on.length ? 'Each result is appended to the task under its node ID.' : 'Connect a node on the canvas to add its output.'}</small>`}
+        ${writing && html`<small>${skipped ? 'Removing an input narrows depends_on in order and applies atomically with Brief edits.' : effectiveDeps.length ? 'Each result is appended to the task under its node ID.' : 'Connect a node on the canvas to add its output.'}</small>`}
       </section>`}
       <details class="zb-settings" key=${writing ? 'edit' : 'view'} open>
         <summary><${Icon} n="sliders" s=${19} /><span>Run settings</span><${Icon} n="chevD" s=${18} /></summary>
@@ -528,8 +546,8 @@ function PhoneBrief({ n, t, edit, setEdit, up, modes, selectedMode, activeMode, 
       ${!writing ? html`<button onClick=${() => changeMode(true)}><${Icon} n="compose" s=${18} /> Edit settings</button>`
         : html`${!n.draft && html`<button class="zb-discard" disabled=${busy} onClick=${() => changeMode(false)}>${dirty ? 'Discard' : 'Cancel'}</button>`}
           <button class="zb-primary" disabled=${busy || missingHarness || (!n.draft && (!canChange || !dirty))}
-            onClick=${() => n.draft || pending ? apply('restart') : setSheet('rerun')}>
-            ${busy ? 'Applying…' : n.draft ? 'Run this node' : pending ? 'Apply before start' : 'Run options'}
+            onClick=${() => n.draft || atomicUpdate ? apply('restart') : setSheet('rerun')}>
+            ${busy ? 'Applying…' : n.draft ? 'Run this node' : skipped ? 'Apply & resume' : pending ? 'Apply before start' : 'Run options'}
           </button>`}
     </div>`}
     ${sheet && html`<${PhoneDrawer} title=${sheet.id ? 'Disconnect input?' : 'Run with changes'} close=${() => setSheet(null)}>
@@ -569,7 +587,7 @@ function Brief({ n, phone = false, keep }) {
   };
   return html`<${PhoneBrief} n=${n} t=${t} edit=${edit} setEdit=${setEdit} up=${up}
     modes=${modes} selectedMode=${selectedMode} activeMode=${activeMode} flowMode=${flowMode}
-    pickHarness=${pickHarness} canRerun=${canRerun} keep=${keep || (() => {})} />`;
+    pickHarness=${pickHarness} canRerun=${canRerun} keep=${keep || (() => {})} phone=${phone} />`;
 }
 // `split`: a plain Rerun button next to a menu of other fleet models — the
 // phone composer and the transcript's failure card. `up` opens that menu above.
@@ -914,13 +932,18 @@ function PipelineNodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, on
   const detailsError = detailsPending && n?._detail_error;
   const retryDetails = () => retryNodeDetail(s.runId, id);
   const signature = [turnCount, n?.status, stderrLen, progress?.bytes, progress?.activity, n?.detail_version].join(':');
+  const hasOpenFailover = n?.status === 'waiting' && !!openFailoverForNode(s.snap, n.id);
   const [away, tail] = useFollowTail(bodyRef, [id,
-    phone && tab === 'Transcript' && n?.status === 'done' && turnCount <= 1 ? 'Start' : tab, signature]);
+    hasOpenFailover && tab === 'Transcript' ? 'Start'
+      : phone && tab === 'Transcript' && n?.status === 'done' && turnCount <= 1 ? 'Start' : tab, signature]);
   if (!n) return html`<${Head} title="Node"><button class="ib ph-x" onClick=${() => set({ right: null })}><${Icon} n="x" /></button><//><div class="empty big">Select a card on the canvas.</div>`;
   const closeActions = () => { setActionsOpen(false); };
-  const ids = nodes(s).map((x) => x.id), i = ids.indexOf(id);
+  const allNodes = nodes(s);
+  const ids = allNodes.map((x) => x.id), i = ids.indexOf(id);
   const st = STATUS[n.status] || STATUS.pending;
-  const q = (n.questions || []).find((x) => !x.closed && x.answer == null);
+  const failover = n.status === 'waiting' ? openFailoverForNode(s.snap, n.id) : null;
+  const q = !failover ? (n.questions || []).find((x) => !x.closed && x.answer == null) : null;
+  const pendingBlockers = n.status === 'pending' ? pendingFailoverBlockers(n.id, allNodes, s.snap) : [];
   const key = nodeDraftKey(s.runId, id, q?.id);
   if (draftKey.current !== key) {
     draftKey.current = key;
@@ -959,7 +982,7 @@ function PipelineNodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, on
   return html`<div class=${'np st-' + n.status + (phone ? ' np-phone' : ' np-inspector')}>
     <div class="np-h">
       <div class="np-id"><b title=${n.id}>${n.id}</b>${n.harness && html`<span class="np-pair"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="dim">${n.model || 'default model'}</span></span>`}</div>
-      <span class=${'pill st-' + n.status}><${Dot} st=${n.status} /> ${st.label}</span>
+      <span class=${'pill st-' + n.status + (failover ? ' pill-failover' : q ? ' pill-ask' : '')}><${Dot} st=${n.status} /> ${failover ? 'Waiting for failover' : q ? 'Waiting for answer' : st.label}</span>
       ${!n.draft && html`<button type="button" class="ib np-more" ref=${moreRef} aria-label="Node actions" title="Node actions" aria-haspopup="dialog" aria-expanded=${actionsOpen} onClick=${() => setActionsOpen(true)}>···</button>`}
       ${!phone && html`<span class="ph-a">
         <button class="ib" title="Previous node" onClick=${() => select(ids[(i - 1 + ids.length) % ids.length])}><${Icon} n="chevL" /></button>
@@ -976,10 +999,12 @@ function PipelineNodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, on
     ${tab === 'Transcript' && n.task?.view === 'compare' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenAnalysis(id)}><${Icon} n="compare" /> Open analysis</button></div>`}
     ${tab === 'Transcript' && n.task?.view === 'derby' && html`<div class="analysis-entry"><button class="btn" disabled=${n.draft} onClick=${() => onOpenDerby(id)}><${Icon} n="derby" /> Open derby</button></div>`}
     ${(reading || keptBrief === briefKey) && html`<div class="zb-panel" hidden=${!reading}>
-      <${Brief} key=${briefKey} n=${n} keep=${v => setKeptBrief(v ? briefKey : null)} />
+      <${Brief} key=${briefKey} n=${n} phone=${phone} keep=${v => setKeptBrief(v ? briefKey : null)} />
     </div>`}
     <div class="np-scroll" hidden=${reading}>
       <div class=${'np-body' + (tab === 'Transcript' ? ' np-log' : '')} ref=${bodyRef} onScroll=${tail.onScroll}>
+        ${tab === 'Transcript' && failover && html`<div class="fo-node-wrap"><${FailoverDecisionCard} action=${failover} node=${n} runId=${s.runId} surface="node" phone=${phone} /></div>`}
+        ${tab === 'Transcript' && pendingBlockers.length > 0 && html`<div class="fo-pending-banner" role="status"><${Icon} n="branch" s=${13} /> ${formatPendingFailoverLabel(pendingBlockers, false)}</div>`}
         ${tab === 'Transcript' && html`<${Provenance} n=${n} />
           ${phone ? html`<${PhoneContext} key=${s.runId + ':' + id} n=${n} messages=${n.messages || s.snap?.messages} />`
             : html`<${NodeContext} key=${s.runId + ':' + id} n=${n} messages=${n.messages || s.snap?.messages} />`}`}
@@ -998,7 +1023,7 @@ function PipelineNodePanel({ s, phone = false, onOpenAnalysis = openAnalysis, on
     </div>
     ${q && html`<${AskCard} n=${n} q=${q} busy=${sending} onAnswer=${answerOption} />`}
     ${canEditTask && editingTask === briefKey && html`<${TaskEditor} key=${briefKey} n=${n} close=${() => editTask(null)} />`}
-    ${tab !== 'Transcript' && !q ? null : n.draft ? html`<div class="steer np-steer"><div class="row-in np-bar"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim np-hint">or ▶ Run all new nodes in the top bar</span></div></div>`
+    ${tab !== 'Transcript' && !q ? null : failover ? null : n.draft ? html`<div class="steer np-steer"><div class="row-in np-bar"><button class="btn pri" onClick=${() => runDrafts(n.id)}><${Icon} n="play" s=${12} /> Run ${n.id}</button><span class="dim np-hint">or ▶ Run all new nodes in the top bar</span></div></div>`
       : html`<div class=${'steer np-steer ' + compose.mode + (phone ? ' steer-phone' : '')}>
         <div class="row-in np-compose">
           <textarea class="inp ta" rows="1" aria-label=${compose.aria} disabled=${!canSteer || sending} placeholder=${compose.placeholder}
@@ -1838,7 +1863,9 @@ export function InboxList({ s }) {
   const runName = s?.snap?.flow_name || s?.flow?.name || '';
   return html`<div class="inbox">${items.map((a) => a.kind === 'question'
     ? html`<${InboxQuestion} key=${a.node.id + ':' + a.q.id} a=${a} runName=${runName} />`
-    : html`<div class=${'ib-item k-' + a.kind} onClick=${() => a.node && focusNode(a.node.id)}>
+    : a.kind === 'action' && a.action.kind === 'failover'
+      ? html`<${FailoverDecisionCard} key=${a.action.id} action=${a.action} node=${s?.snap?.nodes?.[a.action.node]} runId=${s?.runId} runName=${runName} surface="inbox" onOpenNode=${(id) => focusNode(id, 'Transcript')} />`
+      : html`<div class=${'ib-item k-' + a.kind} onClick=${() => a.node && focusNode(a.node.id)}>
       ${a.kind === 'action' && html`<${ActionCard} a=${a} />`}
       ${a.kind === 'failed' && html`<div class="ib-t"><${Icon} n="x" s=${14} /> <b>${a.node.id}</b> failed${a.node.exit_code != null ? ` · exit ${a.node.exit_code}` : ''}${a.node.optional ? html` <span class="dim">(optional)</span>` : ''}</div>
         <div class="dim clip">${firstLine(a.node.stderr || a.node.stderr_preview)}</div><div class="row-in"><${RerunMenu} n=${a.node} up=${false} /></div>`}

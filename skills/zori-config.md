@@ -42,6 +42,10 @@ harnesses:                    # overrides/custom harnesses (usually empty)
     prompt_via: arg           # arg | stdin | file
 watchdog:                     # the supervisor (see below), usually not needed
   nudges: 1
+failover:                     # optional failure handoff policy; mode defaults to ask
+  mode: ask                   # off | ask | auto
+  to: [claude/sonnet]         # ordered harness[/model] candidates; omit to use Fleet in ask mode
+  max_handoffs: 2
 team_context: true            # optional: inject live "# Zori team context" into every task
 orchestration:                # optional dynamic agent orchestration (default mode: manual)
   mode: assisted              # manual | assisted | autonomous
@@ -66,6 +70,7 @@ tasks:                        # required, the list of nodes
   in: "${inputs.brief}"       # prompt: text with references; may be empty only if depends_on feeds it
   out: "What the result should be" # plain-words spec of the result; reaches the agent as a "# Output" section
   depends_on: [prepare]       # ids of tasks that must finish first
+  allow_missing: []           # normally runtime-written repair override; do not emit for a fresh plan
   reviews: prepare            # optional: formal review target (must also be in depends_on)
   optional: false             # true = best-effort branch: its failure doesn't sink the join
   cwd: /path                  # working directory of this task (overrides the flow cwd)
@@ -78,6 +83,7 @@ tasks:                        # required, the list of nodes
   skills: [code-review]       # skills from the store, reach the agent as "# Skill:" sections (built-in: zori-team)
   team_context: true          # optional per-task override for live "# Zori team context"
   watchdog: { retry: 2 }      # local watchdog knobs
+  failover: {mode: ask, to: [agy/gemini]}  # optional per-task handoff override
   pos: { x: 120, y: 40 }      # block coordinates on the canvas (UI; the runner ignores them)
 ```
 
@@ -139,7 +145,7 @@ accept it. Give read-only roles (reviewers, analysts, judges) `permission_mode:
 plan`. Agents run in `bypass` by default, and a harness without a plan mode
 falls back to its own non-bypass default.
 
-## The watchdog — briefly
+## The watchdog and failover — briefly
 
 A task counts as failed on a truncated/empty reply or a non-zero exit. Knobs:
 `nudges` (complete a cut-off reply in the same session), `retry` (restart from
@@ -150,6 +156,17 @@ best-effort branches of the fan-out so one failed leg doesn't sink the join.
 In the console, recent agent output or Coddy transcript activity earns another
 ten minutes at each deadline. Set `watchdog: {extend_on_progress: false}` on a
 task or flow when it needs a hard timeout.
+
+Failures are classified (`provider_quota`, `provider_account`, `content_policy`,
+`config`, `workspace`, `timeout`, `transient`, `crash`, `incomplete`). Zori does
+not retry deterministic classes on the same harness/model pair. `failover`
+controls whether the node then waits for an operator handoff decision (`ask`,
+the default), transfers automatically (`auto`), or simply fails (`off`). Use
+explicit `harness/model` pairs in `to`; model ids may themselves contain
+slashes, and only the first slash separates the harness. `auto` requires an
+explicit `to`. `config` and `workspace` never fail over. Do not emit
+`allow_missing` in a fresh plan: it is a consumer-side repair override normally
+written by `zori node unblock` after a real dependency failure.
 
 ## Minimal example (review fan-out + summary)
 

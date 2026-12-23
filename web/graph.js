@@ -256,6 +256,7 @@ export function serverTask(t) {
   if (task.cwd == null || task.cwd === '') delete task.cwd;
   if (task.permission_mode == null || task.permission_mode === '') delete task.permission_mode;
   if (!task.depends_on?.length) delete task.depends_on;
+  if (!task.allow_missing?.length) delete task.allow_missing;
   for (const rel of ['spawned_by', 'reviews', 'continues']) if (task[rel] == null || task[rel] === '') delete task[rel];
   if (task.in == null) task.in = '';
   return task;

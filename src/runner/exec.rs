@@ -29,6 +29,10 @@ pub(super) enum ExecMode {
     Handoff {
         outputs: HashMap<String, String>,
         operator_context: Option<String>,
+        /// Structured provenance of the pair/class this continuation is
+        /// recovering from. Present on failure handoffs; a voluntary continue
+        /// of a successful node may legitimately have none.
+        handoff_from: Option<crate::artifacts::HandoffFrom>,
     },
     /// Resume an existing session with this human/system message (the
     /// watchdog's nudges and canned answers take the same path as a steer).

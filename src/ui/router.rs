@@ -13,6 +13,7 @@ const WEB_FILES: &[(&str, &str)] = &[
     ("crew.js", include_str!("../../web/crew.js")),
     ("derby.js", include_str!("../../web/derby.js")),
     ("desktop.js", include_str!("../../web/desktop.js")),
+    ("failover.js", include_str!("../../web/failover.js")),
     ("graph.js", include_str!("../../web/graph.js")),
     ("husky.js", include_str!("../../web/husky.js")),
     ("icons.js", include_str!("../../web/icons.js")),
@@ -376,6 +377,7 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
         .route("/api/runs/:id/answer", post(answer))
         .route("/api/runs/:id/rerun", post(rerun))
         .route("/api/runs/:id/update-node", post(update_node))
+        .route("/api/runs/:id/unblock", post(unblock_node))
         .route("/api/runs/:id/rerun-stale", post(rerun_stale))
         .route("/api/runs/:id/stop", post(stop))
         .route("/api/runs/:id/patch", post(patch_graph))
