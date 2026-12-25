@@ -2200,6 +2200,63 @@ fn worktree_repo_fixture(tag: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn crew_trunk_absolutizes_relative_run_dir_before_git_worktree_add() {
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cwd = std::env::current_dir().unwrap();
+    let dir = cwd.join("target").join(format!(
+        "zori-crew-test-relative-{}-{uniq}",
+        std::process::id()
+    ));
+    let repo = dir.join("repo");
+    let run_dir = dir.join("run-relative");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    let rel_run_dir = run_dir.strip_prefix(&cwd).unwrap().to_path_buf();
+    assert!(
+        !rel_run_dir.is_absolute(),
+        "fixture must be relative: {}",
+        rel_run_dir.display()
+    );
+
+    let mut trunk =
+        crate::crew::workspace::CrewTrunk::ensure(&rel_run_dir, &repo, "run-relative", None)
+            .unwrap();
+    let expected = run_dir.join("worktrees/.trunk");
+    assert!(trunk.path.is_absolute());
+    assert_eq!(
+        std::fs::canonicalize(&trunk.path).unwrap(),
+        std::fs::canonicalize(&expected).unwrap()
+    );
+    assert!(expected.join(".git").is_file());
+    assert!(!repo.join("target").exists());
+
+    let checkout =
+        crate::crew::workspace::prepare_member(&mut trunk, &repo, "alice", &[], &[]).unwrap();
+    let expected_member = run_dir.join("worktrees/alice");
+    assert_eq!(
+        std::fs::canonicalize(&checkout.path).unwrap(),
+        std::fs::canonicalize(&expected_member).unwrap()
+    );
+    assert!(expected_member.join(".git").is_file());
+    assert!(!repo.join("target").exists());
+    assert!(crate::crew::workspace::remove_member_checkout(&rel_run_dir, &repo, "alice").unwrap());
+    assert!(!expected_member.exists());
+    assert!(!repo.join("target").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn crew_workspace_commit_integrate_and_squash_land() {
     let (dir, repo) = worktree_repo_fixture("crew-worktree-basic");
     let run_dir = dir.join("run-basic");

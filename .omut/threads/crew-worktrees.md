@@ -1,7 +1,7 @@
 ---
-status: done
+status: active
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-25
 by: devin/swe-2-1-high
 ---
 # Crew: isolated per-member worktrees and patch exchange
@@ -24,6 +24,7 @@ real Crew run on this host, `zori-runs/zori-2ddev-2dteam-1797914814232`.
 Operator accepted all six recommendations of ADR §12; D19 is accepted.
 
 ## Progress
+- 2026-12-25 · devin/swe-2-1-high · The first real default-worktree Crew creation exposed a relative-runs-root P0: the console default `zori-runs` is relative, while `git worktree add` resolved `<run>/worktrees/.trunk` against the project repository cwd, so three attempts created nested `<repo>/zori-runs/...` trunks and failed verification with `has no .git entry`. Fixed by absolutizing the run dir in `CrewTrunk::ensure` and `remove_member_checkout`; regression coverage exercises trunk creation, member preparation and member removal with a genuinely relative run dir. Gates green: fmt, clippy `-D warnings`, 704 lib tests + 1 ignored, 19/19 Crew-worktree tests, and a patched-binary end-to-end `POST /api/crews` from a console started with relative `zori-runs` (correct `.trunk` + member worktree, no nested path in the project repo). Not yet deployed; the three erroneous worktrees/branches and empty failed run dirs still need operator-approved cleanup.
 - 2026-12-22 · @backend implemented P0 in the shared checkout as an uncommitted diff:
   `pre_head`/`pre_refs` capture, own-vs-imported commit classification, ADR §6
   3-way attribution baseline through `git read-tree -m -i` in a disposable index,

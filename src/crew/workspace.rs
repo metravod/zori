@@ -331,6 +331,7 @@ impl CrewTrunk {
             )
         })?;
         let repo_root = fs::canonicalize(&repo_root).unwrap_or(repo_root);
+        let run_dir = artifacts::absolute(run_dir);
         let worktrees_root = run_dir.join("worktrees");
         fs::create_dir_all(&worktrees_root)?;
         let trunk_path = worktrees_root.join(".trunk");
@@ -904,6 +905,7 @@ pub fn remove_member_checkout(run_dir: &Path, project_cwd: &Path, member: &str) 
     let Some(repo_root) = find_git_root(project_cwd)? else {
         return Ok(false);
     };
+    let run_dir = artifacts::absolute(run_dir);
     let path = run_dir
         .join("worktrees")
         .join(artifacts::sanitize_component(member));
