@@ -3846,9 +3846,8 @@ tasks:
         .await
         .unwrap();
     let m = lookup(&state, &run).unwrap();
-    let emitter = m.emitter.clone();
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
-        while emitter.snapshot().nodes["a"].status != TaskStatus::Waiting {
+        while m.emitter.snapshot().nodes["a"].status != TaskStatus::Waiting {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
@@ -3974,7 +3973,7 @@ tasks:
     })
     .await
     .expect("approved failover continuation finishes the graph");
-    std::fs::remove_dir_all(dir).unwrap();
+    teardown_run_fixtures(&state, vec![(run, m)], dir).await;
 }
 
 #[tokio::test]
