@@ -771,11 +771,21 @@ impl TrackedRun {
             .cloned()
     }
 
-    fn derby_arm_tasks(&self, task: &Task) -> BTreeMap<String, Task> {
-        task.depends_on
-            .iter()
-            .filter_map(|dep| self.task(dep).map(|t| (dep.clone(), t)))
-            .collect()
+    /// Every task reachable from the judge's `depends_on` — direct arms plus
+    /// their ancestors, so pipeline-arm members (`arm:` cones) resolve.
+    pub(crate) fn derby_arm_tasks(&self, task: &Task) -> BTreeMap<String, Task> {
+        let mut out = BTreeMap::new();
+        let mut stack: Vec<String> = task.depends_on.clone();
+        while let Some(id) = stack.pop() {
+            if out.contains_key(&id) {
+                continue;
+            }
+            if let Some(t) = self.task(&id) {
+                stack.extend(t.depends_on.iter().cloned());
+                out.insert(id, t);
+            }
+        }
+        out
     }
 
     /// Register an operator edit for the task with this id (which must already
@@ -861,6 +871,19 @@ impl TrackedRun {
     fn detail_scan_ids(task: &Task) -> Vec<String> {
         let mut ids = task.depends_on.clone();
         ids.push(task.id.clone());
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Detail hydration ids for a derby node: the judge plus its arms and
+    /// every pipeline member inside those arms, so stage evidence resolves.
+    fn derby_scan_ids(&self, task: &Task) -> Vec<String> {
+        let mut ids = Self::detail_scan_ids(task);
+        let arm_tasks = self.derby_arm_tasks(task);
+        for dep in &task.depends_on {
+            ids.extend(crate::derby::arm_member_ids(dep, &arm_tasks));
+        }
         ids.sort();
         ids.dedup();
         ids
@@ -1940,7 +1963,7 @@ impl TrackedRun {
                 .task(&claim.id)
                 .filter(|t| t.view.as_deref() == Some("derby"))
             {
-                let scan_ids = Self::detail_scan_ids(&task);
+                let scan_ids = self.derby_scan_ids(&task);
                 match emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str)) {
                     Ok(snap) => {
                         crate::derby::build_report(
@@ -2768,7 +2791,7 @@ impl TrackedRun {
         if task.view.as_deref() != Some("derby") {
             return Ok(None);
         }
-        let scan_ids = Self::detail_scan_ids(task);
+        let scan_ids = self.derby_scan_ids(task);
         let snap = emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str))?;
         let Some(node) = snap.nodes.get(&task.id) else {
             return Ok(None);
@@ -2796,7 +2819,7 @@ impl TrackedRun {
 
         let run_root = self.art.dirs.root().to_path_buf();
         let arm_tasks = self.derby_arm_tasks(task);
-        let computed = crate::derby::blinding(&snap.run_id, &task.id, &task.depends_on);
+        let computed = crate::derby::task_blinding(&snap.run_id, task);
         let blind = node
             .derby
             .as_ref()
@@ -2809,28 +2832,40 @@ impl TrackedRun {
             .and_then(|text| serde_json::from_str::<crate::derby::Dossier>(&text).ok())
             .filter(|cached| cached.blinding == blind)
             .unwrap_or_else(|| {
-                let (arms, patches) = crate::derby::gather_arms(
-                    &run_root,
-                    &snap,
-                    task,
-                    &self.flow,
-                    &arm_tasks,
-                    &blind,
-                    now_secs(),
-                );
+                let (arms, patches) = if task.run_arm_ids().is_empty() {
+                    crate::derby::gather_arms(
+                        &run_root,
+                        &snap,
+                        task,
+                        &self.flow,
+                        &arm_tasks,
+                        &blind,
+                        now_secs(),
+                    )
+                } else {
+                    crate::derby::gather_run_arms(&run_root, task, &blind, now_secs())
+                };
                 let overlap = crate::derby::overlap(&arms);
+                let conditions = crate::derby::condition_groups(&arms);
+                let kind = crate::derby::dossier_kind(task, &arms);
                 crate::derby::Dossier {
                     arms,
                     patches,
                     overlap,
-                    rubric: crate::derby::effective_rubric(task.in_text()),
+                    rubric: crate::derby::effective_rubric(task.in_text(), kind),
                     blinding: blind.clone(),
                     check: crate::derby::ReportCheck {
                         command: task.check.clone(),
                         timeout_secs: crate::derby::DEFAULT_CHECK_SECS,
+                        repeats: crate::derby::check_repeat_count(task),
                         ran: task.check.as_deref().is_some_and(|c| !c.trim().is_empty()),
                     },
-                    evidence: crate::derby::evidence_fingerprint(&run_root, &snap, task),
+                    conditions,
+                    base: crate::derby::dossier_base(&run_root, task),
+                    zori: env!("CARGO_PKG_VERSION").to_string(),
+                    evidence: crate::derby::evidence_fingerprint(
+                        &run_root, &snap, task, &arm_tasks,
+                    ),
                 }
             });
 
@@ -3178,8 +3213,9 @@ impl TrackedRun {
             return Ok(None);
         }
         let dossier_path = task_dir.join("derby-dossier.json");
-        let scan_ids = Self::detail_scan_ids(task);
+        let scan_ids = self.derby_scan_ids(task);
         let snap = emitter.try_snapshot_hydrating(scan_ids.iter().map(String::as_str))?;
+        let arm_tasks = self.derby_arm_tasks(task);
         let cached = if matches!(mode, ExecMode::Handoff { .. }) {
             std::fs::read_to_string(&dossier_path)
                 .ok()
@@ -3189,7 +3225,13 @@ impl TrackedRun {
                 // settings change, the old dossier judges a superseded attempt
                 // and must be rebuilt, not reused.
                 .filter(|dossier| {
-                    crate::derby::frozen_dossier_current(dossier, self.art.dirs.root(), &snap, task)
+                    crate::derby::frozen_dossier_current(
+                        dossier,
+                        self.art.dirs.root(),
+                        &snap,
+                        task,
+                        &arm_tasks,
+                    )
                 })
         } else {
             None
@@ -3197,12 +3239,10 @@ impl TrackedRun {
         let dossier = match cached {
             Some(dossier) => dossier,
             None => {
-                let arm_tasks = self.derby_arm_tasks(task);
                 crate::derby::prepare_dossier(
                     stop,
                     self.art.dirs.root(),
                     &snap.run_id,
-                    &task.id,
                     task,
                     &self.flow,
                     &snap,

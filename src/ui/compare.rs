@@ -140,6 +140,11 @@ mod tests {
             workspace: Some(crate::config::Workspace::Task),
             permission_mode: None,
             check: None,
+            condition: None,
+            arm: None,
+            runs: vec![],
+            run_conditions: BTreeMap::new(),
+            check_repeats: None,
             chat: None,
             team_context: None,
         }

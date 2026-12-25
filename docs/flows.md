@@ -98,6 +98,9 @@ spending tokens.
 | `husky` | Named task preset that fills unset fields. See [Huskies](harnesses.md#huskies). |
 | `view` | Console rendering: `compare` or `derby` (normally set by the husky). |
 | `check` | Objective check command for a Derby judge. See [Derby](compare-and-derby.md#judge-implementations-with-derby). |
+| `check_repeats` | Derby judge only: run `check` this many times per arm (1–10, default 1). |
+| `condition` | Free-form experiment label on an arm; arms sharing it are trials of one condition in a Derby dossier. |
+| `arm` | Derby only: pipeline label. Every task sharing the label that is an ancestor of a Derby arm's sink joins that arm; the judge sees the stages as bounded per-node evidence. See [Derby](compare-and-derby.md). |
 | `reviews`, `continues`, `spawned_by` | Orchestration relations. See [Dynamic orchestration](orchestration.md). |
 | `role`, `read_only` | Crew-only: member role description and the read-only marker. |
 | `pos`, `chat` | Written by the console (canvas position, bound planner chat). The runner ignores them. |

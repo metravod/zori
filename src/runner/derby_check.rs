@@ -66,5 +66,7 @@ pub(crate) async fn run_check_command(
         reason: stopped.then(|| "stopped".into()),
         duration_secs: started.elapsed().as_secs(),
         log_tail: crate::derby::tail_log(tail.make_contiguous()),
+        flaky: false,
+        repeats: Vec::new(),
     }
 }

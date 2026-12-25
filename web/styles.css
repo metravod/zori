@@ -1049,6 +1049,9 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .db-card details[open] summary { color: var(--text); }
 .db-card ul { margin: 4px 0 0 16px; font-size: 11.5px; overflow-wrap: anywhere; }
 .db-log pre { margin-top: 4px; max-height: 160px; overflow: auto; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--mono); }
+.db-stages > summary { display: flex; align-items: center; gap: 4px; }
+.db-stage-h { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; font-size: 11.5px; }
+.db-stage-out { margin: 4px 0 8px; max-height: 120px; overflow: auto; padding: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--mono); color: var(--dim); }
 .db-verdict { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
 .db-card-f { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); font-size: 11.5px; }
 .db-judge { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }

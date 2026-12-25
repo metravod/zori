@@ -77,6 +77,9 @@ tasks:                        # required, the list of nodes
   workspace: worktree         # omit for auto; worktree (required Git) | task (scratch) | flow (in place)
   permission_mode: plan       # overrides the flow default; plan = read-only (reviewers, analysts)
   check: cargo test           # optional objective command for a Derby node
+  check_repeats: 3            # Derby judge only: run check N times per arm (1-10)
+  condition: codex+skill      # optional experiment label; same label = trials of one condition
+  arm: pipeline-a             # optional Derby pipeline label; same-label ancestors of an arm join its evidence
   timeout_secs: 900           # overrides default_timeout_secs
   args: ["--flag"]            # trailing harness arguments (escape hatch)
   env: { K: V }               # task environment variables

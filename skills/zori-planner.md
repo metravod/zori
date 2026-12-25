@@ -114,7 +114,12 @@ override its defaults, including its optional `view:`. The built-in
 `husky: compare` sets `view: compare` and needs an explicit `harness` and
 `model` from the Fleet. `husky: derby` sets `view: derby` for blind judging of
 several arms that did the same work; it likewise needs an explicit harness and
-model, and can carry one `check:` shell command. For either judgement node,
+model, and can carry one `check:` shell command (with optional `check_repeats:`).
+Replicate arms may share a `condition:` label so the judge sees them as trials
+of one condition. An arm may also be a pipeline: give every stage of it,
+sink included, the same `arm:` label and the derby judge expands the labelled
+sink into its same-label ancestors as bounded stage evidence. For either
+judgement node,
 wire the nodes to compare into it with `depends_on`. The built-in
 `husky: planner` is a *runtime* subplanner, also harness-less (explicit harness
 and model from the Fleet): you place one when a chunk of the job is best

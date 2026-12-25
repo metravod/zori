@@ -43,6 +43,39 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Blind-judge whole runs against each other (run derby). Creates a
+    /// single-node judge run whose arms are the compared runs' evidence.
+    Derby {
+        /// Run ids to compare, comma-separated (2–8; each must exist under
+        /// the runs root and be a pipeline run).
+        #[arg(long, value_delimiter = ',')]
+        runs: Vec<String>,
+        /// Judge harness id. Optional when a `derby` husky preset (fleet or
+        /// personal) supplies one; the run fails at plan time otherwise.
+        #[arg(long)]
+        harness: Option<String>,
+        /// Judge model id.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional objective check run inside each compared run's surviving
+        /// terminal worktree.
+        #[arg(long)]
+        check: Option<String>,
+        /// Judge instructions and rubric overrides (the task `in:`).
+        #[arg(long = "in")]
+        in_text: Option<String>,
+        /// Condition labels `run_id=condition`, comma-separated — groups the
+        /// compared runs into trial groups for the judge.
+        #[arg(long, value_delimiter = ',')]
+        label: Vec<String>,
+        /// Experiment name; the judge run's flow name becomes
+        /// `run-derby:<name>`.
+        #[arg(long)]
+        name: Option<String>,
+        /// Repeat the objective check N times per arm (1–10).
+        #[arg(long)]
+        check_repeats: Option<u32>,
+    },
     /// Emit the planner's JSON inventory of harnesses, models, limits and operator notes.
     Catalog {
         /// Include overrides and routing notes from this trusted flow.
@@ -996,6 +1029,28 @@ async fn real() -> Result<()> {
 
             run_in_terminal(flow, plan, path, &inputs, interactive).await
         }
+        Command::Derby {
+            runs,
+            harness,
+            model,
+            check,
+            in_text,
+            label,
+            name,
+            check_repeats,
+        } => {
+            cmd_derby(
+                runs,
+                harness,
+                model,
+                check,
+                in_text,
+                label,
+                name,
+                check_repeats,
+            )
+            .await
+        }
         Command::Update { check, force } => zori::update::run(check, force),
         Command::Auth { action } => run_auth(action),
         Command::Ui {
@@ -1494,6 +1549,142 @@ async fn real() -> Result<()> {
             )
         }
     }
+}
+
+/// Default judge brief for `zori derby` when `--in` is omitted. The `in`
+/// field doubles as the rubric-override carrier, so it must be non-empty
+/// (a run-derby judge has no `depends_on` to source a prompt from).
+const RUN_DERBY_DEFAULT_IN: &str =
+    "You are blind-judging several whole runs of the same kind of work. \
+Score every arm on the effective rubric and anchor each score to the evidence aliases shown.";
+
+/// `zori derby --runs …`: validate the compared runs, synthesize a
+/// single-judge flow (`view: derby` via `husky: derby`) and boot it as an
+/// ordinary pipeline run — the judge run's arms are the external run ids.
+#[allow(clippy::too_many_arguments)]
+async fn cmd_derby(
+    runs: Vec<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    check: Option<String>,
+    in_text: Option<String>,
+    label: Vec<String>,
+    name: Option<String>,
+    check_repeats: Option<u32>,
+) -> Result<()> {
+    let runs_root = zori::artifacts::runs_root();
+    // Normalize first: validation, condition keys and the synthesized flow
+    // must all see the same trimmed `run_id[=cond]` entries.
+    let runs: Vec<String> = runs.iter().map(|r| r.trim().to_string()).collect();
+    anyhow::ensure!(
+        (2..=8).contains(&runs.len()),
+        "--runs must list 2–8 run ids (got {})",
+        runs.len()
+    );
+    if check.is_none() && check_repeats.is_some() {
+        eprintln!("warning: --check-repeats has no effect without --check");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut flow_names = std::collections::BTreeSet::new();
+    for entry in &runs {
+        let run_id = entry
+            .split_once('=')
+            .map(|(id, _)| id)
+            .unwrap_or(entry)
+            .trim();
+        anyhow::ensure!(
+            !run_id.is_empty()
+                && !run_id.contains('/')
+                && run_id != "."
+                && run_id != ".."
+                && run_id.chars().count() <= 200,
+            "invalid run id '{run_id}' in --runs"
+        );
+        anyhow::ensure!(
+            seen.insert(run_id.to_string()),
+            "duplicate run id '{run_id}' in --runs"
+        );
+        let manifest_path = runs_root.join(run_id).join("manifest.json");
+        let text = std::fs::read_to_string(&manifest_path).with_context(|| {
+            format!(
+                "run '{run_id}' not found under {} (no readable manifest.json)",
+                runs_root.display()
+            )
+        })?;
+        let manifest: zori::artifacts::Manifest = serde_json::from_str(&text)
+            .with_context(|| format!("parsing manifest for run '{run_id}'"))?;
+        anyhow::ensure!(
+            manifest.kind.is_pipeline(),
+            "run '{run_id}' is a {} run — run derby compares pipeline runs only",
+            manifest.kind.as_str()
+        );
+        flow_names.insert(manifest.flow_name.clone());
+    }
+    let different_flows = flow_names.len() > 1;
+    if different_flows {
+        eprintln!(
+            "warning: compared runs come from different flows ({}); the judge scores each arm against the same brief",
+            flow_names.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    // K2: the warning must also reach the judge — bake it into `in:` so it
+    // lands in the dossier/prompt, not only on the operator's stderr.
+    let mut judge_in = in_text
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| RUN_DERBY_DEFAULT_IN.to_string());
+    if different_flows {
+        judge_in.push_str(&format!(
+            "\n\nNote: compared runs come from different flows: {}. Score every arm against the same brief.",
+            flow_names.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let mut run_conditions = std::collections::BTreeMap::new();
+    for entry in &label {
+        let (id, condition) = entry
+            .split_once('=')
+            .with_context(|| format!("--label '{entry}' must be run_id=condition"))?;
+        run_conditions.insert(id.trim().to_string(), condition.trim().to_string());
+    }
+    let mut task = serde_json::json!({
+        "id": "judge",
+        "husky": "derby",
+        // Explicit view: a personal husky named `derby` cannot strip the
+        // judge's view during expansion (`task.view` wins over the husky's).
+        "view": "derby",
+        "in": judge_in,
+        "runs": runs,
+    });
+    if let Some(harness) = harness {
+        task["harness"] = serde_json::json!(harness);
+    }
+    if let Some(model) = model {
+        task["model"] = serde_json::json!(model);
+    }
+    if let Some(check) = check {
+        task["check"] = serde_json::json!(check);
+    }
+    if let Some(repeats) = check_repeats {
+        task["check_repeats"] = serde_json::json!(repeats);
+    }
+    if !run_conditions.is_empty() {
+        task["run_conditions"] = serde_json::to_value(&run_conditions)?;
+    }
+    let flow_name = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("run-derby:{n}"),
+        None => "run-derby".to_string(),
+    };
+    let yaml = serde_yaml::to_string(&serde_json::json!({
+        "name": flow_name,
+        "tasks": [task],
+    }))?;
+    let mut flow: Flow =
+        serde_yaml::from_str(&yaml).context("building the run-derby judge flow")?;
+    zori::husky::expand(&mut flow).map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+    zori::ui::validate_harness_presence(&flow)?;
+    let plan = runner::plan(&flow)?;
+    let interactive = io::stdin().is_terminal();
+    run_in_terminal(flow, plan, PathBuf::from("<run-derby>"), &[], interactive).await
 }
 
 async fn run_in_terminal(

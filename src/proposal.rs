@@ -264,7 +264,11 @@ pub fn validate(yaml: &str) -> Proposal {
             hash,
             valid: true,
             errors: Vec::new(),
-            warnings: crate::ui::missing_input_warnings(&flow),
+            warnings: {
+                let mut warnings = crate::ui::missing_input_warnings(&flow);
+                warnings.extend(crate::config::arm_overlap_warnings(&flow));
+                warnings
+            },
             levels: plan.levels,
             // The canvas mirror travels with the verdict: the same JSON shape
             // open_flow hands the builder, so the console can lay the graph

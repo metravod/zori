@@ -1,13 +1,5 @@
 use super::*;
 use axum::response::Response;
-use std::collections::BTreeMap;
-
-fn arm_tasks(tracked: &TrackedRun, task: &Task) -> BTreeMap<String, Task> {
-    task.depends_on
-        .iter()
-        .filter_map(|dep| tracked.task(dep).map(|t| (dep.clone(), t)))
-        .collect()
-}
 
 fn text_response(text: Vec<u8>) -> Response {
     (
@@ -47,7 +39,7 @@ pub(super) async fn get_derby(
         .as_ref()
         .filter(|mark| !mark.blinding.is_empty())
         .map(|mark| mark.blinding.clone())
-        .unwrap_or_else(|| crate::derby::blinding(&id, &node, &task.depends_on));
+        .unwrap_or_else(|| crate::derby::task_blinding(&id, &task));
 
     if let Some(part) = query.get("part") {
         let letter = query.get("arm").map(String::as_str).unwrap_or("");
@@ -61,6 +53,22 @@ pub(super) async fn get_derby(
                 format!("no derby arm '{letter}'"),
             ));
         };
+        if part == "patch" && !task.run_arm_ids().is_empty() {
+            // A run arm's "dep" is a compared run id: its patch is the
+            // concatenated terminal result.patches of THAT run.
+            let run_dir = run_root
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| run_root.clone())
+                .join(crate::artifacts::sanitize_component(&dep));
+            return match crate::derby::run_arm_patch_bundle(&run_dir) {
+                Some(text) => Ok(text_response(text.into_bytes())),
+                None => Err(ApiError(
+                    StatusCode::NOT_FOUND,
+                    "no patch: compared run produced no terminal patches".to_string(),
+                )),
+            };
+        }
         let dir = run_root
             .join("tasks")
             .join(crate::artifacts::sanitize_component(&dep));
@@ -85,15 +93,19 @@ pub(super) async fn get_derby(
         return Ok(text_response(text));
     }
 
+    let arm_tasks = m.tracked.derby_arm_tasks(&task);
     let mut scan_ids = task.depends_on.clone();
     scan_ids.push(node.clone());
+    for dep in &task.depends_on {
+        scan_ids.extend(crate::derby::arm_member_ids(dep, &arm_tasks));
+    }
     scan_ids.sort();
     scan_ids.dedup();
     let snap = m
         .emitter
         .try_snapshot_hydrating(scan_ids.iter().map(String::as_str))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    let tasks = arm_tasks(&m.tracked, &task);
+    let tasks = arm_tasks;
     let report = crate::derby::build_report(
         &id,
         &node,
@@ -116,12 +128,18 @@ pub(super) async fn get_derby(
 mod tests {
     use super::*;
     use crate::config::Flow;
+    use std::collections::BTreeMap;
 
     fn task(id: &str, harness: &str, deps: &[&str], view: Option<&str>) -> Task {
         Task {
             role: None,
             read_only: false,
             check: None,
+            condition: None,
+            arm: None,
+            runs: vec![],
+            run_conditions: BTreeMap::new(),
+            check_repeats: None,
             skills: vec![],
             watchdog: None,
             id: id.into(),

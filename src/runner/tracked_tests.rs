@@ -31,6 +31,11 @@ fn echo_task(id: &str, deps: &[&str]) -> Task {
         workspace: Some(Workspace::Task),
         permission_mode: None,
         check: None,
+        condition: None,
+        arm: None,
+        runs: vec![],
+        run_conditions: BTreeMap::new(),
+        check_repeats: None,
         chat: None,
         team_context: None,
     }
@@ -64,6 +69,11 @@ fn codex_task(id: &str, in_field: &str) -> Task {
         workspace: Some(Workspace::Task),
         permission_mode: None,
         check: None,
+        condition: None,
+        arm: None,
+        runs: vec![],
+        run_conditions: BTreeMap::new(),
+        check_repeats: None,
         chat: None,
         team_context: None,
     }
@@ -4797,7 +4807,7 @@ esac
 }
 
 fn derby_harness_script(dir: &std::path::Path, correct_on_fix: bool) -> PathBuf {
-    let blind = crate::derby::blinding("sup-1", "derby", &["a".into(), "b".into()]);
+    let blind = crate::derby::blinding("sup-1", &["a".into(), "b".into()]);
     let letters: Vec<_> = blind.iter().map(|b| b.letter.clone()).collect();
     let rubric = crate::derby::default_rubric();
     let mut approaches = Vec::new();
@@ -5046,9 +5056,16 @@ async fn frozen_derby_dossier_currency_tracks_participants_and_judge_settings() 
         "a dossier frozen by this version carries evidence fingerprints"
     );
     let task = tr.task("derby").expect("derby task");
+    let arm_tasks = tr.derby_arm_tasks(&task);
     let snap = em.snapshot();
     assert!(
-        crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &snap, &task),
+        crate::derby::frozen_dossier_current(
+            &dossier,
+            tr.art.dirs.root(),
+            &snap,
+            &task,
+            &arm_tasks
+        ),
         "nothing moved since the freeze: the dossier is current"
     );
 
@@ -5056,7 +5073,13 @@ async fn frozen_derby_dossier_currency_tracks_participants_and_judge_settings() 
     let mut tampered = snap.clone();
     tampered.nodes.get_mut("a").unwrap().output = "rewritten arm report".into();
     assert!(
-        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &tampered, &task),
+        !crate::derby::frozen_dossier_current(
+            &dossier,
+            tr.art.dirs.root(),
+            &tampered,
+            &task,
+            &arm_tasks
+        ),
         "a rerun participant's new output invalidates the freeze"
     );
 
@@ -5072,7 +5095,13 @@ async fn frozen_derby_dossier_currency_tracks_participants_and_judge_settings() 
         .expect("the arm ran at least once");
     reattempted.nodes.get_mut("a").unwrap().attempts.push(span);
     assert!(
-        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &reattempted, &task),
+        !crate::derby::frozen_dossier_current(
+            &dossier,
+            tr.art.dirs.root(),
+            &reattempted,
+            &task,
+            &arm_tasks
+        ),
         "a new participant attempt invalidates the freeze even with identical output"
     );
 
@@ -5081,21 +5110,51 @@ async fn frozen_derby_dossier_currency_tracks_participants_and_judge_settings() 
     let mut edited = task.clone();
     edited.in_field = format!("{}\ncriterion timing: favour fast arms", task.in_field);
     assert!(
-        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &snap, &edited),
+        !crate::derby::frozen_dossier_current(
+            &dossier,
+            tr.art.dirs.root(),
+            &snap,
+            &edited,
+            &arm_tasks
+        ),
         "a rubric correction invalidates the freeze"
     );
     let mut checked = task.clone();
     checked.check = Some("make test".into());
     assert!(
-        !crate::derby::frozen_dossier_current(&dossier, tr.art.dirs.root(), &snap, &checked),
+        !crate::derby::frozen_dossier_current(
+            &dossier,
+            tr.art.dirs.root(),
+            &snap,
+            &checked,
+            &arm_tasks
+        ),
         "a check-command correction invalidates the freeze"
+    );
+    let mut repeated = task.clone();
+    repeated.check_repeats = Some(2);
+    assert!(
+        !crate::derby::frozen_dossier_current(
+            &dossier,
+            tr.art.dirs.root(),
+            &snap,
+            &repeated,
+            &arm_tasks
+        ),
+        "a check-repeat correction invalidates the freeze"
     );
 
     // Freezes from before fingerprints existed fail safe: rebuild, never trust.
     let mut legacy = dossier.clone();
     legacy.evidence.clear();
     assert!(
-        !crate::derby::frozen_dossier_current(&legacy, tr.art.dirs.root(), &snap, &task),
+        !crate::derby::frozen_dossier_current(
+            &legacy,
+            tr.art.dirs.root(),
+            &snap,
+            &task,
+            &arm_tasks
+        ),
         "a fingerprint-less freeze counts as stale"
     );
     let _ = std::fs::remove_dir_all(&dir);

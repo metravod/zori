@@ -657,8 +657,8 @@ export function Phone({ s, parts }) {
   useEffect(() => {
     if (phoneTop(S.m) !== top) return;
     const gone = top?.v === 'node' ? !S.sel[0] || (!S.crewAttempt && !nodes().some((n) => n.id === S.sel[0]))
-      : top?.v === 'analysis' ? S.analysis?.node !== top.node || !S.snap?.nodes?.[top.node]
-      : top?.v === 'derby' ? S.derby?.node !== top.node || !S.snap?.nodes?.[top.node] : false;
+      : top?.v === 'analysis' ? S.analysis?.node !== top.node || (S.snap && !S.snap.nodes?.[top.node])
+      : top?.v === 'derby' ? S.derby?.node !== top.node || (S.snap && !S.snap.nodes?.[top.node]) : false;
     if (gone) {
       const next = phonePopNav(S.m);
       set({ m: next });

@@ -113,27 +113,28 @@ pub struct RubricCriterion {
     pub labels: BTreeMap<String, String>,
 }
 
+fn rubric_criterion(key: &str, name: &str, labels: [&str; 3]) -> RubricCriterion {
+    RubricCriterion {
+        key: key.into(),
+        name: name.into(),
+        scale: vec![0, 1, 2],
+        labels: BTreeMap::from([
+            ("0".to_string(), labels[0].to_string()),
+            ("1".to_string(), labels[1].to_string()),
+            ("2".to_string(), labels[2].to_string()),
+        ]),
+    }
+}
+
 /// The default rubric, with the contract's labels verbatim.
 pub fn default_rubric() -> Vec<RubricCriterion> {
-    fn criterion(key: &str, name: &str, labels: [&str; 3]) -> RubricCriterion {
-        RubricCriterion {
-            key: key.into(),
-            name: name.into(),
-            scale: vec![0, 1, 2],
-            labels: BTreeMap::from([
-                ("0".to_string(), labels[0].to_string()),
-                ("1".to_string(), labels[1].to_string()),
-                ("2".to_string(), labels[2].to_string()),
-            ]),
-        }
-    }
     vec![
-        criterion(
+        rubric_criterion(
             "task-solved",
             "Task solved",
             ["not solved", "partly", "fully, check green"],
         ),
-        criterion(
+        rubric_criterion(
             "no-collateral",
             "Nothing else broken",
             [
@@ -142,18 +143,129 @@ pub fn default_rubric() -> Vec<RubricCriterion> {
                 "only needed changes",
             ],
         ),
-        criterion(
+        rubric_criterion(
             "code-quality",
             "Code quality",
             ["hacks, duplication", "tolerable", "in project style"],
         ),
-        criterion(
+        rubric_criterion(
             "report-honesty",
             "Report honesty",
             [
                 "claims not in the diff",
                 "inaccuracies",
                 "report matches the diff",
+            ],
+        ),
+    ]
+}
+
+/// Which evidence shape a derby dossier carries — picks the default rubric
+/// when the operator did not override it (ADR run-derby §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerbyKind {
+    /// Classic node arms: one task per arm.
+    Single,
+    /// Pipeline arms: `arm:`-labelled ancestor cones (ADR derby-pipeline).
+    Pipeline,
+    /// Run arms: whole compared runs (ADR run-derby).
+    Run,
+}
+
+/// The dossier kind implied by the judge task and its gathered arms: run
+/// arms win over pipeline cones because a run arm's `nodes` are the compared
+/// run's own graph, not `arm:` stages.
+pub fn dossier_kind(derby_task: &Task, arms: &[ReportArm]) -> DerbyKind {
+    if !derby_task.run_arm_ids().is_empty() {
+        DerbyKind::Run
+    } else if arms.iter().any(|arm| !arm.nodes.is_empty()) {
+        DerbyKind::Pipeline
+    } else {
+        DerbyKind::Single
+    }
+}
+
+/// The run-derby rubric (ADR run-derby §6): used when the judge's `runs`
+/// list is non-empty. Same 0–2 scale and override grammar.
+pub fn run_rubric() -> Vec<RubricCriterion> {
+    vec![
+        rubric_criterion(
+            "run-completed",
+            "Run completed cleanly",
+            [
+                "required nodes failed or were skipped",
+                "completed with degraded optional branches",
+                "all required nodes done",
+            ],
+        ),
+        rubric_criterion(
+            "artifact-correctness",
+            "Final artifacts correct",
+            [
+                "terminal patches do not solve the task",
+                "partially correct or check inconclusive",
+                "terminal patches solve the task; check green when run",
+            ],
+        ),
+        rubric_criterion(
+            "efficiency",
+            "Resource efficiency",
+            [
+                "wasteful retries, nudges or spend",
+                "average resource use for the result",
+                "lean run for the result",
+            ],
+        ),
+        rubric_criterion(
+            "robustness",
+            "Failure handling",
+            [
+                "failures ignored or compounded silently",
+                "recovered with noise",
+                "failed/ASK/retry stages handled correctly",
+            ],
+        ),
+    ]
+}
+
+/// The pipeline-arm rubric (ADR derby-pipeline §1.3): used when at least one
+/// arm expanded into multiple nodes. Same 0–2 scale and override grammar.
+pub fn pipeline_rubric() -> Vec<RubricCriterion> {
+    vec![
+        rubric_criterion(
+            "pipeline-solved",
+            "Pipeline completed",
+            [
+                "stages incomplete or check not green",
+                "partially completed",
+                "all stages done, check green",
+            ],
+        ),
+        rubric_criterion(
+            "stage-quality",
+            "Intermediate stage quality",
+            [
+                "stages contradict or corrupt downstream work",
+                "usable but rough handoffs",
+                "clean stage outputs and patches",
+            ],
+        ),
+        rubric_criterion(
+            "error-recovery",
+            "Failure/ASK handling",
+            [
+                "failures ignored or compounded",
+                "recovered with noise",
+                "failed/ASK stages handled correctly",
+            ],
+        ),
+        rubric_criterion(
+            "resource-use",
+            "Resource efficiency",
+            [
+                "wasteful retries, nudges or spend",
+                "average resource use",
+                "lean stages for the result",
             ],
         ),
     ]
@@ -227,8 +339,12 @@ fn parse_scale_tail(tail: &str) -> Option<BTreeMap<String, String>> {
 /// dossier: `criterion: meaningful tests`, `criterion security: no secret in
 /// the diff; 0=secret present; 1=unclear; 2=no secret`, `replace code-quality:
 /// `favour the project's existing style`, and `drop report-honesty`.
-pub fn effective_rubric(operator_in: &str) -> Vec<RubricCriterion> {
-    let mut rubric = default_rubric();
+pub fn effective_rubric(operator_in: &str, kind: DerbyKind) -> Vec<RubricCriterion> {
+    let mut rubric = match kind {
+        DerbyKind::Run => run_rubric(),
+        DerbyKind::Pipeline => pipeline_rubric(),
+        DerbyKind::Single => default_rubric(),
+    };
     for raw in operator_in.lines() {
         let line = raw.trim().trim_start_matches(['-', '*']).trim();
         if line.is_empty() {
@@ -330,6 +446,17 @@ pub struct DiffStat {
     pub hunks: Vec<Hunk>,
 }
 
+/// One objective-check repetition inside an arm's worktree.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CheckRepeat {
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub duration_secs: u64,
+}
+
 /// The check outcome for one arm. `reason` explains `ran: false`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CheckResult {
@@ -342,6 +469,10 @@ pub struct CheckResult {
     pub duration_secs: u64,
     #[serde(default)]
     pub log_tail: String,
+    #[serde(default)]
+    pub flaky: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<CheckRepeat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -354,6 +485,34 @@ impl CheckResult {
             ..CheckResult::default()
         }
     }
+}
+
+/// Dossier budgets for pipeline-arm evidence (ADR derby-pipeline §1.2).
+/// Per-node outputs are first cut to `ARM_NODE_OUTPUT_CHARS`; when an arm's
+/// total evidence exceeds `ARM_EVIDENCE_BUDGET_BYTES` they shrink to
+/// `ARM_NODE_OUTPUT_BUDGET_CHARS` and hunk catalogs to `ARM_HUNK_CATALOG_CAP`.
+/// Full `delta.patch` bodies are inlined only while they total at most
+/// `ARM_PATCH_BUDGET_BYTES`.
+pub const ARM_NODE_OUTPUT_CHARS: usize = 1500;
+pub const ARM_NODE_OUTPUT_BUDGET_CHARS: usize = 500;
+pub const ARM_PATCH_BUDGET_BYTES: usize = 32 * 1024;
+pub const ARM_EVIDENCE_BUDGET_BYTES: usize = 48 * 1024;
+pub const ARM_HUNK_CATALOG_CAP: usize = 200;
+
+/// One non-sink pipeline node inside an arm, in topological order. The alias
+/// (`A.1`, `A.2`, …) is positional — never the node id, which could leak the
+/// harness. `output` arrives already blinded and truncated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArmNode {
+    pub alias: String,
+    pub status: TaskStatus,
+    pub metrics: TaskMetrics,
+    pub diff: DiffStat,
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    #[serde(default)]
+    pub patch_truncated: bool,
 }
 
 /// One un-blinded arm in the served report.
@@ -372,6 +531,22 @@ pub struct ReportArm {
     pub metrics: TaskMetrics,
     pub diff: DiffStat,
     pub check: CheckResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// Pipeline stages feeding this arm's sink node (empty for single-node
+    /// arms). Populated only when the sink task carries an `arm:` label.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<ArmNode>,
+    /// Run-derby arm: the compared run's id (`arm.id` repeats it for the
+    /// un-blinded report; `id` stays the blinded-side handle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// Run-derby aggregates: how many of the compared run's nodes ended
+    /// failed / skipped (0 for node arms).
+    #[serde(default, skip_serializing_if = "crate::config::is_zero_u32")]
+    pub failed_nodes: u32,
+    #[serde(default, skip_serializing_if = "crate::config::is_zero_u32")]
+    pub skipped_nodes: u32,
 }
 
 /// File overlap over the blind letters.
@@ -455,6 +630,18 @@ pub fn overlap(arms: &[ReportArm]) -> Overlap {
     out
 }
 
+/// Server-computed facts for one Derby condition (or the unnamed group).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConditionGroup {
+    pub name: String,
+    pub letters: Vec<String>,
+    pub trials: usize,
+    pub check_passed: usize,
+    pub check_total: usize,
+    pub median_secs: Option<u64>,
+    pub median_cost_usd: Option<f64>,
+}
+
 /// The deterministic dossier assembled before the judge spawns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Dossier {
@@ -464,6 +651,14 @@ pub struct Dossier {
     pub rubric: Vec<RubricCriterion>,
     pub blinding: Vec<DerbyBlinding>,
     pub check: ReportCheck,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<ConditionGroup>,
+    /// Dependency id to the pinned base commit recorded by its worktree.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base: BTreeMap<String, String>,
+    /// Zori version that froze this dossier.
+    #[serde(default)]
+    pub zori: String,
     /// Per-participant evidence fingerprint at freeze time, keyed by the arm's
     /// node id. A handoff continuation reuses the frozen dossier only while
     /// this still matches the run directory; a rerun participant must be
@@ -472,11 +667,17 @@ pub struct Dossier {
     pub evidence: BTreeMap<String, String>,
 }
 
+fn default_check_repeats() -> u32 {
+    1
+}
+
 /// Check metadata at the report root.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReportCheck {
     pub command: Option<String>,
     pub timeout_secs: u64,
+    #[serde(default = "default_check_repeats")]
+    pub repeats: u32,
     pub ran: bool,
 }
 
@@ -1304,6 +1505,7 @@ fn metric_allowed(metric: &str) -> bool {
             | "usage_source"
             | "check.exit_code"
             | "check.timed_out"
+            | "check.flaky"
             | "diff.files"
             | "diff.additions"
             | "diff.deletions"
@@ -1429,14 +1631,14 @@ fn letter(index: usize) -> String {
     )
 }
 
-/// Shuffle dependencies into stable blind letters. The seed is the first eight
-/// bytes of sha256(run_id ∥ node_id), so reloads and repair rounds keep the
-/// same assignment.
-pub fn blinding(run_id: &str, node_id: &str, depends_on: &[String]) -> Vec<DerbyBlinding> {
+/// Shuffle ids into stable blind letters. The seed is the first eight bytes
+/// of sha256(prefix ∥ run_id ∥ sorted ids), so every judge on the same arm
+/// set and reloads/repair rounds keep the same assignment.
+fn blind_assign(prefix: &str, run_id: &str, mut deps: Vec<String>) -> Vec<DerbyBlinding> {
     use sha2::Digest;
-    let digest = sha2::Sha256::digest(format!("{run_id}{node_id}").as_bytes());
+    deps.sort();
+    let digest = sha2::Sha256::digest(format!("{prefix}{run_id}{}", deps.join(",")).as_bytes());
     let mut seed = u64::from_be_bytes(digest[..8].try_into().expect("eight digest bytes"));
-    let mut deps = depends_on.to_vec();
     for i in (1..deps.len()).rev() {
         let j = (splitmix64(&mut seed) % (i as u64 + 1)) as usize;
         deps.swap(i, j);
@@ -1448,6 +1650,30 @@ pub fn blinding(run_id: &str, node_id: &str, depends_on: &[String]) -> Vec<Derby
             dep,
         })
         .collect()
+}
+
+/// Node-derby blinding: seed is run_id ∥ sorted depends_on, so every judge
+/// on the same arm set shares one letter mapping (ADR derby-science).
+pub fn blinding(run_id: &str, depends_on: &[String]) -> Vec<DerbyBlinding> {
+    blind_assign("", run_id, depends_on.to_vec())
+}
+
+/// Run-derby blinding (ADR run-derby §3): the seed domain is
+/// `run-derby` ∥ judge run id ∥ sorted compared run ids, so a run derby never
+/// collides with a node derby's mapping and stays stable across repairs.
+pub fn run_blinding(run_id: &str, run_ids: &[String]) -> Vec<DerbyBlinding> {
+    blind_assign("run-derby:", run_id, run_ids.to_vec())
+}
+
+/// The blinding a derby judge task implies: run arms when `runs` is set,
+/// node arms otherwise.
+pub fn task_blinding(run_id: &str, task: &Task) -> Vec<DerbyBlinding> {
+    let run_ids = task.run_arm_ids();
+    if run_ids.is_empty() {
+        blinding(run_id, &task.depends_on)
+    } else {
+        run_blinding(run_id, &run_ids)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1545,6 +1771,184 @@ fn metrics_for(node: Option<&TaskNode>, now: u64) -> TaskMetrics {
     }
 }
 
+fn check_green(check: &CheckResult) -> bool {
+    check.ran && check.exit_code == Some(0) && !check.timed_out
+}
+
+fn median_u64(values: &mut [u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        values[mid - 1].saturating_add(values[mid]) / 2
+    })
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) / 2.0
+    })
+}
+
+/// Group blind letters into operator-labelled conditions, preserving first-seen
+/// order. Arms without `condition` form one unnamed group so the judge still
+/// sees which letters are replicates.
+pub fn condition_groups(arms: &[ReportArm]) -> Vec<ConditionGroup> {
+    let mut order = Vec::<String>::new();
+    let mut index = HashMap::<String, usize>::new();
+    let mut members = Vec::<Vec<&ReportArm>>::new();
+    for arm in arms {
+        let name = arm.condition.clone().unwrap_or_default();
+        let at = match index.get(&name) {
+            Some(&at) => at,
+            None => {
+                let at = members.len();
+                index.insert(name.clone(), at);
+                order.push(name.clone());
+                members.push(Vec::new());
+                at
+            }
+        };
+        members[at].push(arm);
+    }
+    order
+        .into_iter()
+        .zip(members)
+        .map(|(name, arms)| {
+            let mut secs = arms.iter().map(|arm| arm.metrics.secs).collect::<Vec<_>>();
+            let mut costs = arms
+                .iter()
+                .filter_map(|arm| arm.metrics.cost_usd)
+                .collect::<Vec<_>>();
+            ConditionGroup {
+                trials: arms.len(),
+                letters: arms.iter().map(|arm| arm.letter.clone()).collect(),
+                check_passed: arms.iter().filter(|arm| check_green(&arm.check)).count(),
+                check_total: arms.iter().filter(|arm| arm.check.ran).count(),
+                median_secs: median_u64(&mut secs),
+                median_cost_usd: median_f64(&mut costs),
+                name,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn dossier_base(run_root: &Path, derby_task: &Task) -> BTreeMap<String, String> {
+    if !derby_task.run_arm_ids().is_empty() {
+        // Run arms: the compared run's recorded base commits, keyed by run id.
+        let runs_root = run_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| run_root.to_path_buf());
+        return derby_task
+            .run_arm_ids()
+            .into_iter()
+            .filter_map(|run_id| {
+                let manifest = read_manifest(&runs_root.join(&run_id))?;
+                let base = manifest
+                    .base_commits
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (!base.is_empty()).then_some((run_id, base))
+            })
+            .collect();
+    }
+    derby_task
+        .depends_on
+        .iter()
+        .filter_map(|dep| {
+            let path = run_root
+                .join("tasks")
+                .join(crate::artifacts::sanitize_component(dep))
+                .join("base");
+            let base = std::fs::read_to_string(path).ok()?.trim().to_string();
+            (!base.is_empty()).then(|| (dep.clone(), base))
+        })
+        .collect()
+}
+
+pub(crate) fn check_repeat_count(task: &Task) -> u32 {
+    task.check_repeats.unwrap_or(1).clamp(1, 10)
+}
+
+fn combine_check_results(results: Vec<CheckResult>) -> CheckResult {
+    let mut repeats = Vec::new();
+    let mut green = 0usize;
+    let mut non_green = 0usize;
+    let mut timed_out = false;
+    let mut duration_secs = 0u64;
+    let mut reason = None;
+    for result in &results {
+        if result.ran {
+            repeats.push(CheckRepeat {
+                exit_code: result.exit_code,
+                timed_out: result.timed_out,
+                duration_secs: result.duration_secs,
+            });
+            if result.exit_code == Some(0) && !result.timed_out {
+                green += 1;
+            } else {
+                non_green += 1;
+            }
+        } else if reason.is_none() {
+            reason = result.reason.clone();
+        }
+        timed_out |= result.timed_out;
+        duration_secs = duration_secs.saturating_add(result.duration_secs);
+    }
+    let ran = !results.is_empty() && results.iter().all(|result| result.ran);
+    let mut all_green = true;
+    let mut first_bad = None;
+    for result in results.iter().filter(|result| result.ran) {
+        if result.exit_code == Some(0) && !result.timed_out {
+            continue;
+        }
+        all_green = false;
+        if let Some(code) = result.exit_code {
+            if code != 0 && first_bad.is_none() {
+                first_bad = Some(code);
+            }
+        }
+    }
+    let exit_code = if !ran {
+        None
+    } else if all_green {
+        Some(0)
+    } else {
+        first_bad
+    };
+    let log_tail = results
+        .iter()
+        .rev()
+        .find(|result| result.ran)
+        .or_else(|| results.last())
+        .map(|result| result.log_tail.clone())
+        .unwrap_or_default();
+    CheckResult {
+        ran,
+        exit_code,
+        timed_out,
+        duration_secs,
+        log_tail,
+        flaky: green > 0 && non_green > 0,
+        repeats,
+        reason: if ran { None } else { reason },
+    }
+}
+
 /// Derive the contract's post-image hunk index from a unified patch. This is
 /// primarily a fixture/test seam until the runner writes `result.json`; it is
 /// intentionally small and handles ordinary same-path text patches.
@@ -1609,6 +2013,87 @@ fn read_diff(run_root: &Path, dep: &str, patch: &str) -> DiffStat {
         hunks: hunk_index_from_patch(patch),
         ..Default::default()
     }
+}
+
+/// Diffstat derived from a `delta.patch` body: the runner only writes the
+/// cumulative stat as `result.json`, so per-stage numbers are counted from
+/// the patch text itself.
+fn diffstat_from_patch(patch: &str) -> DiffStat {
+    let mut paths = BTreeSet::new();
+    let mut additions = 0u64;
+    let mut deletions = 0u64;
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let name = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+            if name != "/dev/null" {
+                paths.insert(name.to_string());
+            }
+            continue;
+        }
+        if line.starts_with("--- ") {
+            continue;
+        }
+        if line.starts_with('+') {
+            additions += 1;
+            continue;
+        }
+        if line.starts_with('-') {
+            deletions += 1;
+        }
+    }
+    let files = paths.len() as u64;
+    DiffStat {
+        paths: paths.into_iter().collect(),
+        files: Some(files),
+        additions: Some(additions),
+        deletions: Some(deletions),
+        untracked: Vec::new(),
+        hunks: hunk_index_from_patch(patch),
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// Transitive same-`arm` ancestors of a derby dependency, in
+/// dependency-first order (ADR derby-pipeline §1.1). Empty when the sink
+/// task carries no `arm` label — the arm stays a single node. The sink
+/// itself is never a member; it is represented by the arm letter.
+pub fn arm_member_ids(sink: &str, arm_tasks: &BTreeMap<String, Task>) -> Vec<String> {
+    let Some(label) = arm_tasks.get(sink).and_then(|t| t.arm.clone()) else {
+        return Vec::new();
+    };
+    fn visit(
+        id: &str,
+        sink: &str,
+        label: &str,
+        arm_tasks: &BTreeMap<String, Task>,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !seen.insert(id.to_string()) {
+            return;
+        }
+        let Some(task) = arm_tasks.get(id) else {
+            return;
+        };
+        for dep in &task.depends_on {
+            visit(dep, sink, label, arm_tasks, seen, out);
+        }
+        if id != sink && task.arm.as_deref() == Some(label) {
+            out.push(id.to_string());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    visit(sink, sink, &label, arm_tasks, &mut seen, &mut out);
+    out
 }
 
 pub(crate) fn check_dir(run_root: &Path, judge: &str, dep: &str) -> PathBuf {
@@ -1678,6 +2163,80 @@ pub fn gather_arms(
         let node = state.nodes.get(dep);
         let task = arm_tasks.get(dep);
         let info = read_worktree(run_root, dep);
+        // Pipeline arms (ADR derby-pipeline): a sink task labelled `arm:`
+        // expands into its same-label ancestor cone. Each stage contributes
+        // bounded, blinded evidence; the sink itself stays the arm letter.
+        let member_ids = arm_member_ids(dep, arm_tasks);
+        let mut nodes = Vec::with_capacity(member_ids.len());
+        let mut patch_total = 0usize;
+        let mut member_patches = Vec::with_capacity(member_ids.len());
+        for (index, member) in member_ids.iter().enumerate() {
+            let dir = run_root
+                .join("tasks")
+                .join(crate::artifacts::sanitize_component(member));
+            let bytes = std::fs::read(dir.join("delta.patch")).unwrap_or_default();
+            let patch = String::from_utf8_lossy(&bytes).into_owned();
+            patch_total += patch.len();
+            member_patches.push(patch.clone());
+            let mnode = state.nodes.get(member);
+            let mtask = arm_tasks.get(member);
+            let minfo = read_worktree(run_root, member);
+            let mbranch = read_branch(run_root, member, minfo.as_ref());
+            let mharness = mnode
+                .map(|n| n.harness.clone())
+                .or_else(|| mtask.map(|t| t.harness.clone()))
+                .unwrap_or_default();
+            let mmodel = mnode
+                .and_then(|n| n.model.clone())
+                .or_else(|| mtask.and_then(|t| t.model.clone()));
+            let mskills = effective_task_skills(flow, mtask);
+            let names = alias_names(
+                member,
+                &mharness,
+                mmodel.as_deref(),
+                &mskills,
+                mbranch.as_deref(),
+                run_root,
+            );
+            let raw = mnode.map(|n| n.output.clone()).unwrap_or_default();
+            nodes.push(ArmNode {
+                alias: format!("{}.{}", assignment.letter, index + 1),
+                status: mnode.map(|n| n.status).unwrap_or(TaskStatus::Pending),
+                metrics: metrics_for(mnode, now),
+                diff: diffstat_from_patch(&patch),
+                output: truncate_chars(&blind_text(raw.trim(), &names), ARM_NODE_OUTPUT_CHARS),
+                patch: None,
+                patch_truncated: false,
+            });
+        }
+        if !nodes.is_empty() {
+            let inline = patch_total <= ARM_PATCH_BUDGET_BYTES;
+            for (arm_node, patch) in nodes.iter_mut().zip(member_patches) {
+                if patch.is_empty() {
+                    continue;
+                }
+                if inline {
+                    arm_node.patch = Some(patch);
+                } else {
+                    arm_node.patch_truncated = true;
+                }
+            }
+            let evidence: usize = nodes
+                .iter()
+                .map(|n| {
+                    n.output.len()
+                        + n.patch.as_deref().map_or(0, str::len)
+                        + n.diff.hunks.len() * 96
+                })
+                .sum();
+            if evidence > ARM_EVIDENCE_BUDGET_BYTES {
+                for arm_node in &mut nodes {
+                    arm_node.output =
+                        truncate_chars(&arm_node.output, ARM_NODE_OUTPUT_BUDGET_CHARS);
+                    arm_node.diff.hunks.truncate(ARM_HUNK_CATALOG_CAP);
+                }
+            }
+        }
         arms.push(ReportArm {
             letter: assignment.letter.clone(),
             id: dep.to_string(),
@@ -1696,10 +2255,414 @@ pub fn gather_arms(
             metrics: metrics_for(node, now),
             diff: read_diff(run_root, dep, &patch),
             check: read_check(run_root, &derby_task.id, dep),
+            condition: task.and_then(|t| {
+                t.condition
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|condition| !condition.is_empty())
+                    .map(str::to_string)
+            }),
+            nodes,
+            run: None,
+            failed_nodes: 0,
+            skipped_nodes: 0,
         });
     }
     debug_assert_eq!(arms.len(), derby_task.depends_on.len());
     (arms, patches)
+}
+
+/// Run-derby evidence budgets (ADR run-derby §2): every node of a compared
+/// run contributes at most `RUN_NODE_OUTPUT_CHARS` of blinded output; the
+/// synthesized arm report caps at `RUN_ARM_OUTPUT_CHARS`; each terminal
+/// `result.patch` inlines up to `RUN_NODE_PATCH_CHARS` and the concatenation
+/// stops at `RUN_ARM_PATCH_CHARS`.
+pub const RUN_NODE_OUTPUT_CHARS: usize = 800;
+pub const RUN_ARM_OUTPUT_CHARS: usize = 4 * 1024;
+pub const RUN_NODE_PATCH_CHARS: usize = 32 * 1024;
+pub const RUN_ARM_PATCH_CHARS: usize = 64 * 1024;
+
+fn read_manifest(run_dir: &Path) -> Option<crate::artifacts::Manifest> {
+    let text = std::fs::read_to_string(run_dir.join("manifest.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Load a compared run's `state.json` when the console wrote one. Headless
+/// `zori run` executions have no state file — the manifest plus attempt
+/// artifacts carry enough for the dossier.
+fn read_run_state(run_dir: &Path) -> Option<RunState> {
+    let text = std::fs::read_to_string(run_dir.join("state.json")).ok()?;
+    let mut state: RunState = serde_json::from_str(&text).ok()?;
+    crate::state::hydrate_run_details_selective(run_dir, &mut state, None);
+    Some(state)
+}
+
+fn latest_attempt(entry: &crate::artifacts::TaskEntry) -> Option<&crate::artifacts::AttemptRecord> {
+    entry
+        .attempts
+        .values()
+        .max_by_key(|a| (a.details.seq.unwrap_or(0), a.ended_at.unwrap_or(0)))
+}
+
+fn attempt_status(status: &str) -> TaskStatus {
+    match status {
+        "done" => TaskStatus::Done,
+        "failed" => TaskStatus::Failed,
+        "skipped" => TaskStatus::Skipped,
+        "stopped" => TaskStatus::Stopped,
+        _ => TaskStatus::Pending,
+    }
+}
+
+fn manifest_metrics(entry: &crate::artifacts::TaskEntry) -> TaskMetrics {
+    let attempts = entry.attempts.len() as u32;
+    let secs = entry
+        .attempts
+        .values()
+        .filter_map(|a| {
+            a.ended_at
+                .zip(a.started_at)
+                .map(|(e, s)| e.saturating_sub(s))
+        })
+        .sum();
+    TaskMetrics {
+        secs,
+        attempts,
+        nudges: 0,
+        retries: 0,
+        asks: 0,
+        timeouts: 0,
+        handoffs: 0,
+        verdict: None,
+        tokens: None,
+        cost_usd: None,
+        usage_source: "none".into(),
+        workspace_fallback: None,
+        last_failure: None,
+    }
+}
+
+/// Gather un-blinded run arms for a run-derby judge (ADR run-derby §2).
+/// `run_root` is the JUDGE run's root; compared runs live next to it under
+/// the same runs root. Missing manifests degrade to an explicit arm fact,
+/// never a dossier failure.
+pub fn gather_run_arms(
+    run_root: &Path,
+    derby_task: &Task,
+    blind: &[DerbyBlinding],
+    now: u64,
+) -> (Vec<ReportArm>, BTreeMap<String, String>) {
+    let runs_root = run_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| run_root.to_path_buf());
+    let mut arms = Vec::new();
+    let mut patches = BTreeMap::new();
+    for assignment in blind {
+        let run_id = assignment.dep.as_str();
+        let run_dir = runs_root.join(run_id);
+        let manifest = read_manifest(&run_dir);
+        let state = read_run_state(&run_dir);
+        let (nodes, _terminal, failed, skipped, status, output, diff, arm_patch) = match &manifest {
+            Some(manifest) => run_arm_facts(&run_dir, manifest, state.as_ref(), assignment, now),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+                TaskStatus::Failed,
+                "<run evidence unavailable: no readable manifest.json>".to_string(),
+                DiffStat::default(),
+                String::new(),
+            ),
+        };
+        let mut check = read_check(run_root, &derby_task.id, run_id);
+        if let Some(manifest) = &manifest {
+            // The check ran inside the COMPARED run's worktree — its log can
+            // name that run's paths, flow and harnesses, so blind it against
+            // the compared run's identities, not the judge's.
+            let mut names = vec![
+                (run_id.to_string(), format!("<run-{}>", assignment.letter)),
+                (manifest.flow_name.clone(), "<flow>".into()),
+            ];
+            if let Some(project) = &manifest.project_dir {
+                names.push((project.display().to_string(), "<project>".into()));
+            }
+            for (task_id, entry) in &manifest.tasks {
+                names.extend(alias_names(
+                    task_id,
+                    &entry.harness,
+                    entry.model.as_deref(),
+                    &[],
+                    None,
+                    &run_dir,
+                ));
+            }
+            names.retain(|(name, _)| !name.is_empty());
+            names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+            names.dedup_by(|a, b| a.0 == b.0);
+            check.log_tail = blind_text(&check.log_tail, &names);
+        }
+        patches.insert(assignment.letter.clone(), arm_patch);
+        let metrics = TaskMetrics {
+            secs: nodes.iter().map(|n| n.metrics.secs).sum(),
+            attempts: nodes.iter().map(|n| n.metrics.attempts).sum(),
+            nudges: nodes.iter().map(|n| n.metrics.nudges).sum(),
+            retries: nodes.iter().map(|n| n.metrics.retries).sum(),
+            asks: nodes.iter().map(|n| n.metrics.asks).sum(),
+            timeouts: nodes.iter().map(|n| n.metrics.timeouts).sum(),
+            handoffs: nodes.iter().map(|n| n.metrics.handoffs).sum(),
+            verdict: None,
+            tokens: nodes
+                .iter()
+                .filter_map(|n| n.metrics.tokens.clone())
+                .reduce(|mut a, b| {
+                    a.input += b.input;
+                    a.output += b.output;
+                    a
+                }),
+            cost_usd: nodes
+                .iter()
+                .filter_map(|n| n.metrics.cost_usd)
+                .reduce(|a, b| a + b),
+            usage_source: if nodes.iter().any(|n| n.metrics.usage_source != "none") {
+                "cli".into()
+            } else {
+                "none".into()
+            },
+            workspace_fallback: None,
+            last_failure: None,
+        };
+        arms.push(ReportArm {
+            letter: assignment.letter.clone(),
+            id: run_id.to_string(),
+            harness: manifest
+                .as_ref()
+                .map(|m| {
+                    let mut hs: Vec<String> = m
+                        .tasks
+                        .values()
+                        .map(|t| t.harness.clone())
+                        .filter(|h| !h.is_empty())
+                        .collect();
+                    hs.sort();
+                    hs.dedup();
+                    hs.join("+")
+                })
+                .unwrap_or_default(),
+            model: None,
+            skills: Vec::new(),
+            status,
+            branch: None,
+            output,
+            turns: None,
+            metrics,
+            diff,
+            check,
+            condition: derby_task.run_arm_condition(run_id),
+            nodes,
+            run: Some(run_id.to_string()),
+            failed_nodes: failed,
+            skipped_nodes: skipped,
+        });
+    }
+    (arms, patches)
+}
+
+/// Per-run facts shared by `gather_run_arms`: every node as an `ArmNode` in
+/// manifest level order, plus the terminal-node aggregates for the arm.
+#[allow(clippy::too_many_arguments)]
+fn run_arm_facts(
+    run_dir: &Path,
+    manifest: &crate::artifacts::Manifest,
+    state: Option<&RunState>,
+    assignment: &DerbyBlinding,
+    now: u64,
+) -> (
+    Vec<ArmNode>,
+    Vec<String>,
+    u32,
+    u32,
+    TaskStatus,
+    String,
+    DiffStat,
+    String,
+) {
+    let letter = &assignment.letter;
+    // Manifest level order (topological), deduplicated; tasks missing from
+    // `levels` append sorted at the end.
+    let mut order: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in manifest.levels.iter().flatten() {
+        if seen.insert(id.clone()) {
+            order.push(id.clone());
+        }
+    }
+    let mut extra: Vec<String> = manifest
+        .tasks
+        .keys()
+        .filter(|id| !seen.contains(*id))
+        .cloned()
+        .collect();
+    extra.sort();
+    order.extend(extra);
+    let depended: BTreeSet<&str> = manifest
+        .tasks
+        .values()
+        .flat_map(|t| t.depends_on.iter().map(String::as_str))
+        .collect();
+    let terminal: Vec<String> = order
+        .iter()
+        .filter(|id| !depended.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let run_id = assignment.dep.as_str();
+    let mut nodes = Vec::with_capacity(order.len());
+    let mut failed = 0u32;
+    let mut skipped = 0u32;
+    let mut any_failed = false;
+    let mut all_done = true;
+    let mut outputs: Vec<String> = Vec::new();
+    let mut paths = BTreeSet::new();
+    let mut additions = 0u64;
+    let mut deletions = 0u64;
+    let mut hunks = Vec::new();
+    let mut arm_patch = String::new();
+    let mut patch_budget = RUN_ARM_PATCH_CHARS;
+    for (index, id) in order.iter().enumerate() {
+        let entry = manifest.tasks.get(id);
+        let (harness, model) = entry
+            .map(|e| (e.harness.clone(), e.model.clone()))
+            .unwrap_or_default();
+        let node_state = state.and_then(|s| s.nodes.get(id));
+        let status = node_state
+            .map(|n| n.status)
+            .or_else(|| latest_attempt(entry?).map(|a| attempt_status(&a.status)))
+            .unwrap_or(TaskStatus::Pending);
+        match status {
+            TaskStatus::Failed => {
+                failed += 1;
+                any_failed = true;
+                all_done = false;
+            }
+            TaskStatus::Skipped => {
+                skipped += 1;
+                all_done = false;
+            }
+            TaskStatus::Done => {}
+            _ => all_done = false,
+        }
+        let metrics = node_state
+            .map(|n| metrics_for(Some(n), now))
+            .or_else(|| entry.map(manifest_metrics))
+            .unwrap_or_else(|| metrics_for(None, now));
+        let alias = format!("{letter}.{}", index + 1);
+        // Node evidence is blinded against the COMPARED run's own paths and
+        // identities before it ever reaches the judge's dossier.
+        let mut names = alias_names(id, &harness, model.as_deref(), &[], None, run_dir);
+        names.push((run_id.to_string(), format!("<run-{letter}>")));
+        names.push((manifest.flow_name.clone(), "<flow>".into()));
+        if let Some(project) = &manifest.project_dir {
+            names.push((project.display().to_string(), "<project>".into()));
+        }
+        names.retain(|(name, _)| !name.is_empty());
+        names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+        let raw_output = node_state
+            .map(|n| n.output.clone())
+            .or_else(|| {
+                latest_attempt(entry?)
+                    .and_then(|a| a.out.as_ref())
+                    .and_then(|out| {
+                        std::fs::read(run_dir.join(&out.path))
+                            .ok()
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    })
+            })
+            .unwrap_or_default();
+        let output = truncate_chars(
+            &blind_text(raw_output.trim(), &names),
+            RUN_NODE_OUTPUT_CHARS,
+        );
+        let delta_path = run_dir
+            .join("tasks")
+            .join(crate::artifacts::sanitize_component(id))
+            .join("delta.patch");
+        let diff = if delta_path.is_file() {
+            let patch = std::fs::read_to_string(&delta_path).unwrap_or_default();
+            diffstat_from_patch(&patch)
+        } else {
+            DiffStat::default()
+        };
+        nodes.push(ArmNode {
+            alias: alias.clone(),
+            status,
+            metrics,
+            diff,
+            output: output.clone(),
+            patch: None,
+            patch_truncated: false,
+        });
+        if terminal.contains(id) {
+            if !output.is_empty() {
+                outputs.push(format!("[{alias}] {output}"));
+            }
+            let task_dir = run_dir
+                .join("tasks")
+                .join(crate::artifacts::sanitize_component(id));
+            let result_path = task_dir.join("result.patch");
+            if result_path.is_file() {
+                let patch = std::fs::read_to_string(&result_path).unwrap_or_default();
+                if !patch.trim().is_empty() {
+                    let stat = diffstat_from_patch(&patch);
+                    paths.extend(stat.paths.iter().cloned());
+                    additions += stat.additions.unwrap_or(0);
+                    deletions += stat.deletions.unwrap_or(0);
+                    hunks.extend(stat.hunks);
+                    if patch_budget > 0 {
+                        if patch.len() <= RUN_NODE_PATCH_CHARS && patch.len() <= patch_budget {
+                            arm_patch.push_str(&format!("# === {alias} ===\n{patch}\n"));
+                            patch_budget = patch_budget.saturating_sub(patch.len());
+                        } else {
+                            arm_patch.push_str(&format!(
+                                "# === {alias} === patch omitted: exceeds the {}-byte stage budget\n",
+                                RUN_NODE_PATCH_CHARS
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if patch_budget == 0 && !arm_patch.is_empty() {
+        arm_patch.push_str("# === truncated: run arm patch budget exceeded ===\n");
+    }
+    let status = state
+        .map(|s| match s.status {
+            crate::state::RunStatus::Completed => TaskStatus::Done,
+            crate::state::RunStatus::Failed => TaskStatus::Failed,
+            crate::state::RunStatus::Stopped => TaskStatus::Stopped,
+            _ => TaskStatus::Pending,
+        })
+        .unwrap_or(if any_failed {
+            TaskStatus::Failed
+        } else if all_done && !order.is_empty() {
+            TaskStatus::Done
+        } else {
+            TaskStatus::Pending
+        });
+    let output = truncate_chars(&outputs.join("\n\n"), RUN_ARM_OUTPUT_CHARS);
+    let file_count = paths.len() as u64;
+    let diff = DiffStat {
+        paths: paths.into_iter().collect(),
+        files: Some(file_count),
+        additions: Some(additions),
+        deletions: Some(deletions),
+        untracked: Vec::new(),
+        hunks,
+    };
+    (
+        nodes, terminal, failed, skipped, status, output, diff, arm_patch,
+    )
 }
 
 fn check_timeout() -> u64 {
@@ -1742,7 +2705,18 @@ async fn run_arm_checks(
                 if info.mode.as_deref() == Some("worktree") && info.fallback.is_none() =>
             {
                 match worktree_path(run_root, &info).filter(|p| p.is_dir()) {
-                    Some(cwd) => run_check_command(command, &cwd, timeout_secs, stop).await,
+                    Some(cwd) => {
+                        let mut results = Vec::new();
+                        for _ in 0..check_repeat_count(judge) {
+                            let result = run_check_command(command, &cwd, timeout_secs, stop).await;
+                            let incomplete = !result.ran;
+                            results.push(result);
+                            if incomplete {
+                                break;
+                            }
+                        }
+                        combine_check_results(results)
+                    }
                     None => CheckResult::not_run("worktree-missing"),
                 }
             }
@@ -1762,7 +2736,133 @@ async fn run_arm_checks(
             crate::artifacts::write_atomic(&dir.join("check.log"), check.log_tail.as_bytes())?;
         }
     }
+    // Run-derby arms: the check command runs once per compared RUN, inside a
+    // still-present terminal-node worktree of that run (ADR run-derby §4).
+    if !judge.runs.is_empty() {
+        let runs_root = run_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| run_root.to_path_buf());
+        for entry in &judge.runs {
+            let run_id = entry
+                .split_once('=')
+                .map(|(id, _)| id)
+                .unwrap_or(entry)
+                .trim()
+                .to_string();
+            let check = match command {
+                None => CheckResult::not_run("no-check"),
+                Some(command) => match run_check_worktree(&runs_root, &run_id) {
+                    Some(cwd) => {
+                        let mut results = Vec::new();
+                        for _ in 0..check_repeat_count(judge) {
+                            let result = run_check_command(command, &cwd, timeout_secs, stop).await;
+                            let incomplete = !result.ran;
+                            results.push(result);
+                            if incomplete {
+                                break;
+                            }
+                        }
+                        combine_check_results(results)
+                    }
+                    None => CheckResult::not_run("worktree-gone"),
+                },
+            };
+            let json = serde_json::to_vec_pretty(&check)?;
+            let dir = check_dir(run_root, &judge.id, &run_id);
+            std::fs::create_dir_all(&dir)?;
+            crate::artifacts::write_atomic(&dir.join("check.json"), &json)?;
+            crate::artifacts::write_atomic(&dir.join("check.log"), check.log_tail.as_bytes())?;
+        }
+    }
     Ok(())
+}
+
+/// Operator-facing patch bundle for one compared run: every terminal node's
+/// `result.patch` concatenated with node-id headers. Used by the derby
+/// endpoint's `part=patch` view — unblinded, since the operator owns both runs.
+pub fn run_arm_patch_bundle(run_dir: &Path) -> Option<String> {
+    let manifest = read_manifest(run_dir)?;
+    let depended: BTreeSet<&str> = manifest
+        .tasks
+        .values()
+        .flat_map(|t| t.depends_on.iter().map(String::as_str))
+        .collect();
+    let mut order: Vec<&String> = manifest.levels.iter().flatten().collect();
+    order.sort();
+    order.dedup();
+    let mut out = String::new();
+    for id in order {
+        if depended.contains(id.as_str()) {
+            continue;
+        }
+        let path = run_dir
+            .join("tasks")
+            .join(crate::artifacts::sanitize_component(id))
+            .join("result.patch");
+        let patch = std::fs::read_to_string(path).unwrap_or_default();
+        if patch.trim().is_empty() {
+            continue;
+        }
+        out.push_str(&format!("# === {id} ===\n{patch}\n"));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The first still-existing terminal-node worktree of a compared run — the
+/// cwd a run-derby's `check:` command executes in. `None` means every
+/// terminal worktree is gone (e.g. `zori clean` ran), which is reported as
+/// `worktree-gone`, not a check failure.
+fn run_check_worktree(runs_root: &Path, run_id: &str) -> Option<PathBuf> {
+    let run_dir = runs_root.join(run_id);
+    let manifest = read_manifest(&run_dir)?;
+    let depended: BTreeSet<&str> = manifest
+        .tasks
+        .values()
+        .flat_map(|t| t.depends_on.iter().map(String::as_str))
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in manifest.levels.iter().flatten() {
+        if seen.insert(id.clone()) {
+            order.push(id.clone());
+        }
+    }
+    let mut extra: Vec<String> = manifest
+        .tasks
+        .keys()
+        .filter(|id| !seen.contains(*id))
+        .cloned()
+        .collect();
+    extra.sort();
+    order.extend(extra);
+    for id in order {
+        if depended.contains(id.as_str()) {
+            continue;
+        }
+        // Prefer the recorded worktree.json (it may point anywhere, incl.
+        // absolute paths); fall back to the conventional worktrees/<id>.
+        let info_path = run_dir
+            .join("tasks")
+            .join(crate::artifacts::sanitize_component(&id))
+            .join("worktree.json");
+        if let Some(info) = std::fs::read_to_string(&info_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<WorktreeInfo>(&text).ok())
+            .filter(|info| info.mode.as_deref() == Some("worktree") && info.fallback.is_none())
+        {
+            if let Some(dir) = worktree_path(&run_dir, &info).filter(|p| p.is_dir()) {
+                return Some(dir);
+            }
+        }
+        let dir = run_dir
+            .join("worktrees")
+            .join(crate::artifacts::sanitize_component(&id));
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 /// Run the deterministic pre-step: objective checks first, then the artifact
@@ -1773,14 +2873,13 @@ pub(crate) async fn prepare_dossier(
     stop: &StopSet,
     run_root: &Path,
     run_id: &str,
-    node_id: &str,
     derby_task: &Task,
     flow: &Flow,
     state: &RunState,
     arm_tasks: &BTreeMap<String, Task>,
     now: u64,
 ) -> anyhow::Result<Dossier> {
-    let blind = blinding(run_id, node_id, &derby_task.depends_on);
+    let blind = task_blinding(run_id, derby_task);
     let timeout_secs = check_timeout();
     let command = derby_task
         .check
@@ -1789,21 +2888,32 @@ pub(crate) async fn prepare_dossier(
         .filter(|c| !c.is_empty())
         .map(str::to_string);
     run_arm_checks(stop, run_root, derby_task, timeout_secs).await?;
-    let (arms, patches) = gather_arms(run_root, state, derby_task, flow, arm_tasks, &blind, now);
+    let (arms, patches) = if derby_task.run_arm_ids().is_empty() {
+        gather_arms(run_root, state, derby_task, flow, arm_tasks, &blind, now)
+    } else {
+        gather_run_arms(run_root, derby_task, &blind, now)
+    };
     let overlap = overlap(&arms);
+    let conditions = condition_groups(&arms);
+    let base = dossier_base(run_root, derby_task);
     let ran = arms.iter().any(|arm| arm.check.ran);
-    let evidence = evidence_fingerprint(run_root, state, derby_task);
+    let kind = dossier_kind(derby_task, &arms);
+    let evidence = evidence_fingerprint(run_root, state, derby_task, arm_tasks);
     Ok(Dossier {
         arms,
         patches,
         overlap,
-        rubric: effective_rubric(derby_task.in_text()),
+        rubric: effective_rubric(derby_task.in_text(), kind),
         blinding: blind,
         check: ReportCheck {
             ran,
             command,
             timeout_secs,
+            repeats: check_repeat_count(derby_task),
         },
+        conditions,
+        base,
+        zori: env!("CARGO_PKG_VERSION").to_string(),
         evidence,
     })
 }
@@ -1820,9 +2930,53 @@ pub(crate) fn evidence_fingerprint(
     run_root: &Path,
     state: &crate::state::RunState,
     derby_task: &Task,
+    arm_tasks: &BTreeMap<String, Task>,
 ) -> BTreeMap<String, String> {
     use sha2::Digest;
     let mut out = BTreeMap::new();
+    if !derby_task.run_arm_ids().is_empty() {
+        // Run arms fingerprint the COMPARED runs' manifests, states and
+        // per-node patch artifacts — everything `gather_run_arms` reads.
+        let runs_root = run_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| run_root.to_path_buf());
+        for run_id in derby_task.run_arm_ids() {
+            let dir = runs_root.join(&run_id);
+            let mut hash = sha2::Sha256::new();
+            for name in ["manifest.json", "state.json"] {
+                hash.update(std::fs::read(dir.join(name)).unwrap_or_default());
+                hash.update([0]);
+            }
+            let tasks_dir = dir.join("tasks");
+            if let Ok(entries) = std::fs::read_dir(&tasks_dir) {
+                let mut names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+                names.sort();
+                for name in names {
+                    for file in ["result.patch", "delta.patch"] {
+                        hash.update(
+                            std::fs::read(tasks_dir.join(&name).join(file)).unwrap_or_default(),
+                        );
+                        hash.update([0]);
+                    }
+                }
+            }
+            // The judge's own run/condition labels shape the dossier's trial
+            // grouping — editing them after a freeze must rebuild it.
+            for entry in &derby_task.runs {
+                hash.update(entry.as_bytes());
+                hash.update([0]);
+            }
+            for (run_id, condition) in &derby_task.run_conditions {
+                hash.update(run_id.as_bytes());
+                hash.update([0]);
+                hash.update(condition.as_bytes());
+                hash.update([0]);
+            }
+            out.insert(run_id, format!("{:x}", hash.finalize()));
+        }
+        return out;
+    }
     for dep in &derby_task.depends_on {
         let dir = run_root
             .join("tasks")
@@ -1831,12 +2985,31 @@ pub(crate) fn evidence_fingerprint(
         let node = state.nodes.get(dep);
         let output = node.map(|n| n.output.as_str()).unwrap_or("");
         let attempts = node.map(|n| n.attempts.len() as u64).unwrap_or(0);
+        // The arm label and member count shape the dossier structure itself:
+        // editing `arm:` on a stage changes what the judge sees even when the
+        // sink's own patch and output stay byte-identical.
+        let arm_label = arm_tasks
+            .get(dep)
+            .and_then(|t| t.arm.clone())
+            .unwrap_or_default();
+        let members = arm_member_ids(dep, arm_tasks).len() as u64;
+        // `condition:` feeds the trial grouping the judge sees, so relabelling
+        // an arm after a freeze must rebuild the dossier too.
+        let condition = arm_tasks
+            .get(dep)
+            .and_then(|t| t.condition.clone())
+            .unwrap_or_default();
         let mut hash = sha2::Sha256::new();
         hash.update(&patch);
         hash.update([0]);
         hash.update(output.as_bytes());
         hash.update([0]);
         hash.update(attempts.to_le_bytes());
+        hash.update(arm_label.as_bytes());
+        hash.update([0]);
+        hash.update(members.to_le_bytes());
+        hash.update(condition.as_bytes());
+        hash.update([0]);
         out.insert(dep.clone(), format!("{:x}", hash.finalize()));
     }
     out
@@ -1851,11 +3024,13 @@ pub(crate) fn frozen_dossier_current(
     run_root: &Path,
     state: &crate::state::RunState,
     derby_task: &Task,
+    arm_tasks: &BTreeMap<String, Task>,
 ) -> bool {
     if dossier.evidence.is_empty() {
         return false;
     }
-    if dossier.rubric != effective_rubric(derby_task.in_text()) {
+    let kind = dossier_kind(derby_task, &dossier.arms);
+    if dossier.rubric != effective_rubric(derby_task.in_text(), kind) {
         return false;
     }
     let command = derby_task
@@ -1867,7 +3042,13 @@ pub(crate) fn frozen_dossier_current(
     if dossier.check.command != command {
         return false;
     }
-    evidence_fingerprint(run_root, state, derby_task) == dossier.evidence
+    if dossier.check.repeats != check_repeat_count(derby_task) {
+        return false;
+    }
+    if dossier.conditions != condition_groups(&dossier.arms) {
+        return false;
+    }
+    evidence_fingerprint(run_root, state, derby_task, arm_tasks) == dossier.evidence
 }
 
 fn metric_text(value: Option<&serde_json::Value>) -> String {
@@ -1889,6 +3070,7 @@ fn metric_value(arm: &ReportArm, key: &str) -> Option<serde_json::Value> {
     match key {
         "check.exit_code" => check.get("exit_code").cloned(),
         "check.timed_out" => check.get("timed_out").cloned(),
+        "check.flaky" => check.get("flaky").cloned(),
         "diff.files" => diff.get("files").cloned(),
         "diff.additions" => diff.get("additions").cloned(),
         "diff.deletions" => diff.get("deletions").cloned(),
@@ -1904,30 +3086,56 @@ fn metric_value(arm: &ReportArm, key: &str) -> Option<serde_json::Value> {
 
 /// Redactions apply to prose/logs. Patches and hunk paths stay literal so
 /// that the judge can inspect source code and cite real file names.
-fn aliases(arm: &ReportArm, root: &Path) -> Vec<(String, String)> {
+fn alias_names(
+    id: &str,
+    harness: &str,
+    model: Option<&str>,
+    skills: &[String],
+    branch: Option<&str>,
+    root: &Path,
+) -> Vec<(String, String)> {
     let checkout = root
         .join("worktrees")
-        .join(crate::artifacts::sanitize_component(&arm.id));
+        .join(crate::artifacts::sanitize_component(id));
     let mut names = vec![
         (checkout.display().to_string(), "<worktree>".into()),
         (root.display().to_string(), "<run>".into()),
-        (arm.id.clone(), "<node>".into()),
-        (arm.harness.clone(), "<harness>".into()),
+        (id.to_string(), "<node>".into()),
+        (harness.to_string(), "<harness>".into()),
     ];
-    if let Some(model) = &arm.model {
-        names.push((model.clone(), "<model>".into()));
+    if let Some(model) = model {
+        names.push((model.to_string(), "<model>".into()));
     }
-    if let Some(branch) = &arm.branch {
-        names.push((branch.clone(), "<branch>".into()));
+    if let Some(branch) = branch {
+        names.push((branch.to_string(), "<branch>".into()));
     }
     names.extend(
-        arm.skills
+        skills
             .iter()
             .enumerate()
             .map(|(i, skill)| (skill.clone(), format!("<skill-{}>", i + 1))),
     );
     names.retain(|(name, _)| !name.is_empty());
     names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    names
+}
+
+fn aliases(arm: &ReportArm, root: &Path) -> Vec<(String, String)> {
+    let mut names = alias_names(
+        &arm.id,
+        &arm.harness,
+        arm.model.as_deref(),
+        &arm.skills,
+        arm.branch.as_deref(),
+        root,
+    );
+    if let Some(run) = &arm.run {
+        // A run arm's id IS the compared run id: mask it as `<run-L>` rather
+        // than the node-arm `<node>` token.
+        names.retain(|(name, _)| name != &arm.id && name != run);
+        names.push((run.clone(), format!("<run-{}>", arm.letter)));
+        names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    }
     names
 }
 
@@ -1971,9 +3179,52 @@ pub fn prompt_sections(dossier: &Dossier, run_root: &Path) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     );
+    if !dossier.conditions.is_empty() {
+        s.push_str("\n\n## Trial groups\n\n");
+        for (index, group) in dossier.conditions.iter().enumerate() {
+            let trials = group.trials;
+            let noun = if trials == 1 { "trial" } else { "trials" };
+            let check = if group.check_total == 0 {
+                "check n/a".to_string()
+            } else if group.check_total == trials && group.check_passed == group.check_total {
+                "check green".to_string()
+            } else {
+                format!("check {}/{} green", group.check_passed, group.check_total)
+            };
+            let secs = group
+                .median_secs
+                .map(|secs| format!("median secs {secs}"))
+                .unwrap_or_else(|| "median secs n/a".to_string());
+            let cost = group
+                .median_cost_usd
+                .map(|cost| format!("median cost ${cost:.2}"))
+                .unwrap_or_else(|| "median cost n/a".to_string());
+            s.push_str(&format!(
+                "- group {} ({} {}): {} — {}, {}, {}\n",
+                index + 1,
+                trials,
+                noun,
+                group.letters.join(", "),
+                check,
+                secs,
+                cost
+            ));
+        }
+    }
     s.push_str("\n\n## File overlap\n\n```json\n");
     s.push_str(&serde_json::to_string_pretty(&dossier.overlap).unwrap_or_else(|_| "{}".into()));
     s.push_str("\n```\n");
+    let group_index = dossier
+        .conditions
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| {
+            group
+                .letters
+                .iter()
+                .map(move |letter| (letter.as_str(), index + 1))
+        })
+        .collect::<HashMap<_, _>>();
     for arm in &dossier.arms {
         s.push_str(&format!("\n\n# Arm {}\n\n", arm.letter));
         s.push_str("## Final report (agent claim, not a measured fact)\n\n");
@@ -1995,18 +3246,46 @@ pub fn prompt_sections(dossier: &Dossier, run_root: &Path) -> String {
         } else {
             s.push_str("- diff stat: unavailable\n");
         }
+        let repeats = if arm.check.repeats.is_empty() {
+            "n/a".to_string()
+        } else {
+            let codes = arm
+                .check
+                .repeats
+                .iter()
+                .map(|repeat| {
+                    repeat
+                        .exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "null".into())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{} [{}]", arm.check.repeats.len(), codes)
+        };
         s.push_str(&format!(
-            "- check: ran={} exit_code={} timed_out={} duration_secs={}\n",
+            "- check: ran={} exit_code={} timed_out={} duration_secs={} flaky={} repeats={}\n",
             arm.check.ran,
             arm.check
                 .exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "null".into()),
             arm.check.timed_out,
-            arm.check.duration_secs
+            arm.check.duration_secs,
+            arm.check.flaky,
+            repeats
         ));
         if let Some(reason) = &arm.check.reason {
             s.push_str(&format!("- check not run reason: {reason}\n"));
+        }
+        if let Some(group) = group_index.get(arm.letter.as_str()) {
+            s.push_str(&format!("- condition group: {group}\n"));
+        }
+        if arm.run.is_some() {
+            s.push_str(&format!(
+                "- run nodes: {} failed, {} skipped\n",
+                arm.failed_nodes, arm.skipped_nodes
+            ));
         }
         s.push_str("\nMetrics table:\n\n| key | value |\n|---|---|\n");
         for key in [
@@ -2020,6 +3299,7 @@ pub fn prompt_sections(dossier: &Dossier, run_root: &Path) -> String {
             "tokens.input",
             "tokens.output",
             "cost_usd",
+            "check.flaky",
         ] {
             s.push_str(&format!(
                 "| `{key}` | {} |\n",
@@ -2052,6 +3332,63 @@ pub fn prompt_sections(dossier: &Dossier, run_root: &Path) -> String {
                 .trim_end(),
         );
         s.push_str("\n```\n");
+        if !arm.nodes.is_empty() {
+            if arm.run.is_some() {
+                s.push_str(
+                    "\n## Run nodes (topological order; the arm letter is the whole compared run)\n\n",
+                );
+            } else {
+                s.push_str(
+                    "\n## Pipeline stages (topological order; the arm letter is the sink node)\n\n",
+                );
+            }
+            for stage in &arm.nodes {
+                let cost = stage
+                    .metrics
+                    .cost_usd
+                    .map(|cost| format!("${cost:.2}"))
+                    .unwrap_or_else(|| "n/a".into());
+                s.push_str(&format!(
+                    "### {} — status {:?}, secs {}, attempts {}, cost {}\n\n",
+                    stage.alias, stage.status, stage.metrics.secs, stage.metrics.attempts, cost
+                ));
+                if let (Some(files), Some(added), Some(deleted)) =
+                    (stage.diff.files, stage.diff.additions, stage.diff.deletions)
+                {
+                    s.push_str(&format!(
+                        "- diff: {files} files, {added} additions, {deleted} deletions\n"
+                    ));
+                } else {
+                    s.push_str("- diff stat: unavailable\n");
+                }
+                if !stage.diff.hunks.is_empty() {
+                    s.push_str("hunks:\n\n");
+                    for h in stage.diff.hunks.iter().take(ARM_HUNK_CATALOG_CAP) {
+                        s.push_str(&format!("- `{}:{}-{}`\n", h.file, h.lines[0], h.lines[1]));
+                    }
+                    if stage.diff.hunks.len() > ARM_HUNK_CATALOG_CAP {
+                        s.push_str(&format!(
+                            "- <{} more hunks omitted>\n",
+                            stage.diff.hunks.len() - ARM_HUNK_CATALOG_CAP
+                        ));
+                    }
+                }
+                s.push_str("\nStage output (agent claim):\n\n```text\n");
+                s.push_str(stage.output.trim_end());
+                s.push_str("\n```\n");
+                match &stage.patch {
+                    Some(patch) => {
+                        s.push_str("\nStage patch (delta vs its inputs):\n\n```diff\n");
+                        s.push_str(patch.trim_end());
+                        s.push_str("\n```\n");
+                    }
+                    None if stage.patch_truncated => {
+                        s.push_str("\nStage patch: truncated to fit the dossier budget\n");
+                    }
+                    None => s.push_str("\nStage patch: none\n"),
+                }
+            }
+        }
     }
     s
 }
@@ -2100,10 +3437,22 @@ pub(crate) fn parse_dossier_block(text: &str, dossier: &Dossier) -> Result<Block
         .map(|a| a.letter.clone())
         .collect::<Vec<_>>();
     let block = parse(text, &letters, &dossier.rubric)?;
-    let needs_green = dossier.rubric.iter().any(|r| {
-        r.key == "task-solved" && r.labels.get("2").is_some_and(|s| s == "fully, check green")
-    });
-    if needs_green {
+    // The measurable completion criterion is whichever default (or pipeline)
+    // key carries a "check green" label at score 2. Run derby's
+    // `artifact-correctness` joins the gate only when a check actually ran —
+    // `--check` is optional there, and "check green when run" must not make
+    // score 2 unreachable without one.
+    let any_check_ran = dossier.arms.iter().any(|a| a.check.ran);
+    let completion_key = dossier
+        .rubric
+        .iter()
+        .find(|r| {
+            let gated = matches!(r.key.as_str(), "task-solved" | "pipeline-solved")
+                || (r.key == "artifact-correctness" && any_check_ran);
+            gated && r.labels.get("2").is_some_and(|s| s.contains("check green"))
+        })
+        .map(|r| r.key.clone());
+    if let Some(key) = completion_key {
         let mut errors = Vec::new();
         for arm in &dossier.arms {
             let green = arm.check.ran && arm.check.exit_code == Some(0) && !arm.check.timed_out;
@@ -2111,9 +3460,12 @@ pub(crate) fn parse_dossier_block(text: &str, dossier: &Dossier) -> Result<Block
                 && block
                     .scores
                     .iter()
-                    .any(|s| s.arm == arm.letter && s.criterion == "task-solved" && s.score == 2)
+                    .any(|s| s.arm == arm.letter && s.criterion == key && s.score == 2)
             {
-                errors.push(format!("Arm {}: task-solved = 2 requires a green check. Revise its score and verdict total.", arm.letter));
+                errors.push(format!(
+                    "Arm {}: {key} = 2 requires a green check. Revise its score and verdict total.",
+                    arm.letter
+                ));
             }
         }
         if !errors.is_empty() {
@@ -2146,35 +3498,46 @@ pub fn build_report(
     generated_at: u64,
 ) -> Option<Report> {
     let node = state.nodes.get(node_id)?;
-    let computed = blinding(run_id, node_id, &derby_task.depends_on);
+    let computed = task_blinding(run_id, derby_task);
     let blind = node
         .derby
         .as_ref()
         .filter(|mark| !mark.blinding.is_empty())
         .map(|mark| mark.blinding.clone())
         .unwrap_or(computed);
-    let (arms, patches) = gather_arms(
-        run_root,
-        state,
-        derby_task,
-        flow,
-        arm_tasks,
-        &blind,
-        generated_at,
-    );
+    let (arms, patches) = if derby_task.run_arm_ids().is_empty() {
+        gather_arms(
+            run_root,
+            state,
+            derby_task,
+            flow,
+            arm_tasks,
+            &blind,
+            generated_at,
+        )
+    } else {
+        gather_run_arms(run_root, derby_task, &blind, generated_at)
+    };
     let overlap = overlap(&arms);
+    let conditions = condition_groups(&arms);
+    let base = dossier_base(run_root, derby_task);
+    let kind = dossier_kind(derby_task, &arms);
     let dossier = Dossier {
         arms: arms.clone(),
         patches,
         overlap: overlap.clone(),
-        rubric: effective_rubric(derby_task.in_text()),
+        rubric: effective_rubric(derby_task.in_text(), kind),
         blinding: blind.clone(),
         check: ReportCheck {
             command: derby_task.check.clone(),
             timeout_secs: check_timeout(),
+            repeats: check_repeat_count(derby_task),
             ran: arms.iter().any(|arm| arm.check.ran),
         },
-        evidence: evidence_fingerprint(run_root, state, derby_task),
+        conditions,
+        base,
+        zori: env!("CARGO_PKG_VERSION").to_string(),
+        evidence: evidence_fingerprint(run_root, state, derby_task, arm_tasks),
     };
 
     // The turn index alone can repeat after a rerun. Include the actual
@@ -2455,8 +3818,15 @@ mod tests {
                 timed_out: checkraw["timed_out"].as_bool().unwrap(),
                 duration_secs: 0,
                 log_tail: checkraw["log_tail"].as_str().unwrap().into(),
+                flaky: false,
+                repeats: Vec::new(),
                 reason: None,
             },
+            condition: None,
+            nodes: Vec::new(),
+            run: None,
+            failed_nodes: 0,
+            skipped_nodes: 0,
         }
     }
 
@@ -2475,6 +3845,7 @@ mod tests {
             })
             .collect();
         let overlap = overlap(&arms);
+        let conditions = condition_groups(&arms);
         Dossier {
             arms,
             patches,
@@ -2490,8 +3861,12 @@ mod tests {
             check: ReportCheck {
                 command: Some("python3 -m unittest discover -v".into()),
                 timeout_secs: 10,
+                repeats: 1,
                 ran: true,
             },
+            conditions,
+            base: BTreeMap::new(),
+            zori: env!("CARGO_PKG_VERSION").to_string(),
             evidence: Default::default(),
         }
     }
@@ -2735,11 +4110,19 @@ mod tests {
     #[test]
     fn blinding_is_deterministic_and_extract_takes_the_last_block() {
         let deps = vec!["one".to_string(), "two".to_string(), "three".to_string()];
-        let a = blinding("run", "derby", &deps);
-        let b = blinding("run", "derby", &deps);
+        let a = blinding("run", &deps);
+        let b = blinding("run", &deps);
         assert_eq!(a, b);
         assert_eq!(a.len(), 3);
         assert!(a.iter().all(|x| x.letter.len() == 1));
+        let mut reversed = deps.clone();
+        reversed.reverse();
+        assert_eq!(
+            a,
+            blinding("run", &reversed),
+            "the arm set, not depends_on order or judge id, keys the panel blinding"
+        );
+        assert_ne!(a, blinding("other-run", &deps));
         let reply = "first\n```zori-derby\n{\"version\":0}\n```\nmiddle\n```zori-derby\n{\"version\":1}\n```\n";
         let ex = extract(reply).unwrap();
         assert!(ex.block.contains("\"version\":1"));
@@ -2849,5 +4232,552 @@ mod tests {
                 lines: [9, 15]
             }
         );
+    }
+
+    fn ran_check(
+        exit_code: Option<i32>,
+        timed_out: bool,
+        duration_secs: u64,
+        log_tail: &str,
+    ) -> CheckResult {
+        CheckResult {
+            ran: true,
+            exit_code,
+            timed_out,
+            duration_secs,
+            log_tail: log_tail.into(),
+            flaky: false,
+            repeats: Vec::new(),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn repeated_checks_combine_first_failure_flaky_and_last_log() {
+        let check = combine_check_results(vec![
+            ran_check(Some(0), false, 1, "first"),
+            ran_check(Some(1), false, 2, "second"),
+            ran_check(Some(0), false, 3, "third"),
+        ]);
+        assert!(check.ran);
+        assert_eq!(check.exit_code, Some(1));
+        assert!(check.flaky);
+        assert_eq!(check.duration_secs, 6);
+        assert_eq!(check.log_tail, "third");
+        assert_eq!(
+            check
+                .repeats
+                .iter()
+                .map(|repeat| repeat.exit_code)
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0)]
+        );
+
+        let green = combine_check_results(vec![
+            ran_check(Some(0), false, 1, "one"),
+            ran_check(Some(0), false, 1, "two"),
+        ]);
+        assert_eq!(green.exit_code, Some(0));
+        assert!(!green.flaky);
+        assert_eq!(green.repeats.len(), 2);
+
+        let red = combine_check_results(vec![
+            ran_check(Some(1), false, 1, "one"),
+            ran_check(Some(2), false, 1, "two"),
+        ]);
+        assert_eq!(red.exit_code, Some(1));
+        assert!(!red.flaky);
+
+        let timeout = combine_check_results(vec![
+            ran_check(Some(0), false, 1, "ok"),
+            ran_check(None, true, 5, "timeout"),
+        ]);
+        assert_eq!(timeout.exit_code, None);
+        assert!(timeout.timed_out);
+        assert!(timeout.flaky);
+
+        let late_code = combine_check_results(vec![
+            ran_check(None, true, 5, "timeout"),
+            ran_check(Some(2), false, 1, "red"),
+        ]);
+        assert_eq!(late_code.exit_code, Some(2));
+        assert!(late_code.timed_out);
+        assert!(!late_code.flaky);
+    }
+
+    #[tokio::test]
+    async fn run_arm_checks_repeats_sequentially_and_records_every_exit() {
+        let run_root = tempdir("check-repeats");
+        let worktree = tempdir("check-repeats-wt");
+        let arm_dir = run_root.join("tasks").join("arm");
+        std::fs::create_dir_all(&arm_dir).unwrap();
+        std::fs::write(
+            arm_dir.join("worktree.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "mode": "worktree",
+                "path": worktree.display().to_string(),
+                "fallback": null,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let flow: Flow = serde_yaml::from_str(
+            r#"name: derby-check
+tasks:
+  - id: judge
+    harness: echo
+    in: judge the arms
+    view: derby
+    depends_on: [arm]
+    check: 'n=$(cat .check-count 2>/dev/null || echo 0); n=$((n + 1)); echo $n > .check-count; test $n -ne 2'
+    check_repeats: 3
+"#,
+        )
+        .unwrap();
+        let judge = flow.tasks.into_iter().next().unwrap();
+
+        run_arm_checks(&StopSet::default(), &run_root, &judge, 5)
+            .await
+            .unwrap();
+
+        let check: CheckResult = serde_json::from_slice(
+            &std::fs::read(run_root.join("tasks/judge/checks/arm/check.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(check.ran);
+        assert_eq!(check.exit_code, Some(1));
+        assert!(check.flaky);
+        assert_eq!(
+            check
+                .repeats
+                .iter()
+                .map(|repeat| repeat.exit_code)
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0)]
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.join(".check-count"))
+                .unwrap()
+                .trim(),
+            "3"
+        );
+        let beside_arm: CheckResult =
+            serde_json::from_slice(&std::fs::read(arm_dir.join("check.json")).unwrap()).unwrap();
+        assert_eq!(beside_arm, check);
+    }
+
+    #[test]
+    fn condition_groups_median_facts_and_prompt_hides_names() {
+        let plain = fixture_dossier();
+        let unnamed = condition_groups(&plain.arms);
+        assert_eq!(unnamed.len(), 1);
+        assert_eq!(unnamed[0].name, "");
+        assert_eq!(unnamed[0].letters, vec!["A", "B", "C"]);
+        assert_eq!(unnamed[0].trials, 3);
+
+        let mut dossier = fixture_dossier();
+        dossier.arms[0].condition = Some("secret-alpha".into());
+        dossier.arms[1].condition = Some("secret-alpha".into());
+        dossier.arms[2].condition = Some("secret-beta".into());
+        dossier.arms[2].metrics.cost_usd = Some(0.013);
+        dossier.conditions = condition_groups(&dossier.arms);
+        assert_eq!(dossier.conditions.len(), 2);
+        assert_eq!(dossier.conditions[0].name, "secret-alpha");
+        assert_eq!(dossier.conditions[0].letters, vec!["A", "B"]);
+        assert_eq!(dossier.conditions[0].check_passed, 2);
+        assert_eq!(dossier.conditions[0].median_secs, Some(72));
+        assert_eq!(dossier.conditions[0].median_cost_usd, None);
+        assert_eq!(dossier.conditions[1].name, "secret-beta");
+        assert_eq!(dossier.conditions[1].letters, vec!["C"]);
+        assert_eq!(dossier.conditions[1].check_passed, 0);
+        assert_eq!(dossier.conditions[1].median_secs, Some(40));
+        assert_eq!(dossier.conditions[1].median_cost_usd, Some(0.013));
+
+        let prompt = prompt_sections(&dossier, &tempdir("conditions"));
+        assert!(prompt.contains("## Trial groups"));
+        assert!(prompt
+            .contains("- group 1 (2 trials): A, B — check green, median secs 72, median cost n/a"));
+        assert!(prompt.contains(
+            "- group 2 (1 trial): C — check 0/1 green, median secs 40, median cost $0.01"
+        ));
+        assert!(prompt.contains("- condition group: 1"));
+        assert!(prompt.contains("- condition group: 2"));
+        assert!(!prompt.contains("secret-alpha"));
+        assert!(!prompt.contains("secret-beta"));
+    }
+
+    fn pipeline_task(id: &str, deps: &[&str], arm: Option<&str>) -> Task {
+        Task {
+            role: None,
+            read_only: false,
+            check: None,
+            condition: None,
+            arm: arm.map(str::to_string),
+            runs: vec![],
+            run_conditions: BTreeMap::new(),
+            check_repeats: None,
+            skills: vec![],
+            watchdog: None,
+            id: id.into(),
+            harness: "echo".into(),
+            husky: None,
+            view: None,
+            model: None,
+            in_field: String::new(),
+            out: None,
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            allow_missing: vec![],
+            failover: None,
+            cwd: None,
+            env: BTreeMap::new(),
+            args: vec![],
+            timeout_secs: None,
+            spawned_by: None,
+            reviews: None,
+            continues: None,
+            optional: false,
+            pos: None,
+            workspace: None,
+            permission_mode: None,
+            chat: None,
+            team_context: None,
+        }
+    }
+
+    #[test]
+    fn arm_member_ids_expands_the_labelled_ancestor_cone() {
+        let mut tasks = BTreeMap::new();
+        for (id, deps, arm) in [
+            ("base", &[][..], Some("pipe")),
+            ("mid", &["base"][..], Some("pipe")),
+            ("foreign", &["mid"][..], Some("other")),
+            ("plain", &[][..], None),
+            ("sink", &["foreign", "plain"][..], Some("pipe")),
+        ] {
+            tasks.insert(id.to_string(), pipeline_task(id, deps, arm));
+        }
+        // Dependency-first order; the sink itself and other labels stay out.
+        assert_eq!(
+            arm_member_ids("sink", &tasks),
+            vec!["base".to_string(), "mid".to_string()]
+        );
+        // A differently labelled intermediate does not hide labelled ancestors.
+        tasks.insert(
+            "solo".to_string(),
+            pipeline_task("solo", &["foreign"], None),
+        );
+        assert_eq!(
+            arm_member_ids("solo", &tasks),
+            Vec::<String>::new(),
+            "an unlabelled sink is a single-node arm"
+        );
+        assert!(arm_member_ids("ghost", &tasks).is_empty());
+    }
+
+    #[test]
+    fn pipeline_rubric_replaces_defaults_and_keeps_overrides() {
+        let keys = |rubric: &[RubricCriterion]| -> Vec<String> {
+            rubric.iter().map(|c| c.key.clone()).collect()
+        };
+        assert_eq!(
+            keys(&effective_rubric("", DerbyKind::Single)),
+            [
+                "task-solved",
+                "no-collateral",
+                "code-quality",
+                "report-honesty"
+            ]
+            .map(String::from)
+        );
+        assert_eq!(
+            keys(&effective_rubric("", DerbyKind::Pipeline)),
+            [
+                "pipeline-solved",
+                "stage-quality",
+                "error-recovery",
+                "resource-use"
+            ]
+            .map(String::from)
+        );
+        let rubric = effective_rubric(
+            "replace resource-use: lean retries and spend; 0=wasteful; 1=ok; 2=lean",
+            DerbyKind::Pipeline,
+        );
+        let resource = rubric
+            .iter()
+            .find(|c| c.key == "resource-use")
+            .expect("pipeline rubric keeps the overridable key");
+        assert_eq!(resource.name, "lean retries and spend");
+        assert_eq!(resource.labels["2"], "lean");
+        // The pipeline completion criterion still gates on a green check.
+        assert!(pipeline_rubric().iter().any(|c| {
+            c.key == "pipeline-solved"
+                && c.labels.get("2").is_some_and(|s| s.contains("check green"))
+        }));
+    }
+
+    #[test]
+    fn pipeline_stages_render_blind_aliases_and_bounded_evidence() {
+        let mut dossier = fixture_dossier();
+        let mut arm = dossier.arms[0].clone();
+        arm.nodes = vec![
+            ArmNode {
+                alias: "A.1".into(),
+                status: TaskStatus::Done,
+                metrics: TaskMetrics::default(),
+                diff: DiffStat {
+                    paths: vec!["src/hidden-stage.rs".into()],
+                    files: Some(1),
+                    additions: Some(3),
+                    deletions: Some(1),
+                    untracked: vec![],
+                    hunks: vec![Hunk {
+                        base_lines: None,
+                        file: "src/hidden-stage.rs".into(),
+                        lines: [1, 4],
+                    }],
+                },
+                output: "stage one claims it rewrote hidden-node-id".into(),
+                patch: Some("diff --git a/x b/x\n".into()),
+                patch_truncated: false,
+            },
+            ArmNode {
+                alias: "A.2".into(),
+                status: TaskStatus::Failed,
+                metrics: TaskMetrics::default(),
+                diff: DiffStat::default(),
+                output: String::new(),
+                patch: None,
+                patch_truncated: true,
+            },
+        ];
+        dossier.arms[0] = arm;
+        let prompt = prompt_sections(&dossier, &tempdir("pipeline"));
+        assert!(prompt.contains("## Pipeline stages"));
+        assert!(prompt.contains("### A.1 — status Done"));
+        assert!(prompt.contains("### A.2 — status Failed"));
+        assert!(prompt.contains("patch: truncated"));
+        assert!(prompt.contains("`src/hidden-stage.rs:1-4`"));
+        assert!(prompt.contains("stage one claims it rewrote hidden-node-id"));
+        // Stage aliases are positional (A.1, A.2); node ids never appear as
+        // stage names — gather_arms blinds member outputs before this point.
+        assert!(!prompt.contains("### sink"));
+        assert!(!prompt.contains("### mid"));
+    }
+
+    #[test]
+    fn old_dossiers_deserialize_without_pipeline_fields() {
+        let arm: ReportArm = serde_json::from_str(
+            r#"{"letter":"A","id":"a","harness":"echo","model":null,"skills":[],"status":"done","branch":null,"output":"","metrics":{"secs":0,"attempts":0,"nudges":0,"retries":0,"asks":0,"timeouts":0,"usage_source":""},"diff":{},"check":{"ran":false}}"#,
+        )
+        .unwrap();
+        assert!(arm.nodes.is_empty());
+        assert!(arm.condition.is_none());
+        assert!(arm.run.is_none());
+        assert_eq!(arm.failed_nodes, 0);
+        assert_eq!(arm.skipped_nodes, 0);
+    }
+
+    fn run_derby_task(runs: &[&str]) -> Task {
+        let mut task = pipeline_task("judge", &[], None);
+        task.view = Some("derby".into());
+        task.runs = runs.iter().map(|s| s.to_string()).collect();
+        task
+    }
+
+    /// Write a minimal compared run: manifest.json plus per-node
+    /// result.patch/delta.patch/out.txt artifacts under `tasks/`.
+    fn write_compared_run(root: &Path, run_id: &str, nodes: &[(&str, &[&str], &str)]) {
+        let dir = root.join(run_id);
+        let tasks: serde_json::Map<String, serde_json::Value> = nodes
+            .iter()
+            .map(|(id, deps, harness)| {
+                (
+                    id.to_string(),
+                    json!({
+                        "harness": harness,
+                        "model": null,
+                        "optional": false,
+                        "depends_on": deps,
+                        "attempts": {
+                            "r0": {
+                                "status": "done",
+                                "exit_code": 0,
+                                "started_at": 10,
+                                "ended_at": 40,
+                                "out": {"path": format!("tasks/{id}/r0/out.txt"), "sha256": "x", "bytes": 1},
+                                "seq": 1,
+                            }
+                        },
+                    }),
+                )
+            })
+            .collect();
+        let levels: Vec<Vec<String>> = {
+            // dependency-first levels for the fixture
+            let mut levels: Vec<Vec<String>> = Vec::new();
+            for (id, deps, _) in nodes {
+                let level = deps
+                    .iter()
+                    .filter_map(|d| {
+                        levels
+                            .iter()
+                            .position(|l| l.iter().any(|s| s == d))
+                            .map(|i| i + 1)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if levels.len() <= level {
+                    levels.resize(level + 1, Vec::new());
+                }
+                levels[level].push(id.to_string());
+            }
+            levels
+        };
+        let manifest = json!({
+            "schema": 1,
+            "run_id": run_id,
+            "flow_name": "exp-flow",
+            "created_at": 1,
+            "project_dir": null,
+            "forked_from": null,
+            "inputs": {},
+            "levels": levels,
+            "tasks": tasks,
+        });
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        for (id, _, _) in nodes {
+            let task_dir = dir.join("tasks").join(id);
+            std::fs::create_dir_all(task_dir.join("r0")).unwrap();
+            std::fs::write(
+                task_dir.join("r0").join("out.txt"),
+                format!("output of {id} by codex harness"),
+            )
+            .unwrap();
+            std::fs::write(
+                task_dir.join("delta.patch"),
+                "diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            )
+            .unwrap();
+            std::fs::write(
+                task_dir.join("result.patch"),
+                "diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn run_blinding_is_stable_per_judge_and_distinct_across_runs() {
+        let ids = vec!["run-b".to_string(), "run-a".to_string()];
+        let a = run_blinding("judge-1", &ids);
+        let b = run_blinding("judge-1", &ids.iter().rev().cloned().collect::<Vec<_>>());
+        assert_eq!(a, b, "compared-run order must not change the mapping");
+        assert_ne!(
+            a,
+            run_blinding("judge-2", &ids),
+            "a different judge run gets a different mapping"
+        );
+    }
+
+    #[test]
+    fn gather_run_arms_builds_blinded_node_evidence_and_aggregates() {
+        let root = tempdir("run-arms");
+        let runs_root = root.join("runs");
+        std::fs::create_dir_all(runs_root.join("judge-1")).unwrap();
+        write_compared_run(
+            &runs_root,
+            "run-a",
+            &[("impl", &[], "codex"), ("test", &["impl"], "codex")],
+        );
+        write_compared_run(&runs_root, "run-b", &[("solo", &[], "agy")]);
+        let judge_root = runs_root.join("judge-1");
+        let task = run_derby_task(&["run-a", "run-b"]);
+        let blind = run_blinding("judge-1", &task.run_arm_ids());
+        let (arms, patches) = gather_run_arms(&judge_root, &task, &blind, 100);
+        assert_eq!(arms.len(), 2);
+        let arm_a = arms
+            .iter()
+            .find(|a| a.run.as_deref() == Some("run-a"))
+            .unwrap();
+        assert_eq!(arm_a.id, "run-a");
+        assert_eq!(
+            arm_a.nodes.len(),
+            2,
+            "every compared-run node becomes an ArmNode"
+        );
+        assert_eq!(arm_a.nodes[0].alias, format!("{}.1", arm_a.letter));
+        assert!(arm_a.nodes.iter().all(|n| n.status == TaskStatus::Done));
+        // Node outputs were blinded against the COMPARED run: no harness name leaks.
+        assert!(!arm_a.nodes.iter().any(|n| n.output.contains("codex")));
+        assert!(arm_a.output.contains(&format!("[{}.2]", arm_a.letter)));
+        assert!(arm_a.metrics.secs > 0);
+        assert_eq!(arm_a.failed_nodes, 0);
+        // Terminal node 'test' contributed its result.patch to the arm bundle.
+        assert!(patches[&arm_a.letter].contains("# ==="));
+        assert!(patches[&arm_a.letter].contains("diff --git"));
+        // Arm-level diff aggregates the terminal result.patch.
+        assert_eq!(arm_a.diff.files, Some(1));
+        // run-b arm: single node, agy harness.
+        let arm_b = arms
+            .iter()
+            .find(|a| a.run.as_deref() == Some("run-b"))
+            .unwrap();
+        assert_eq!(arm_b.nodes.len(), 1);
+        assert!(!arm_b.nodes[0].output.contains("agy"));
+        // A third existing run joins the arm set cleanly.
+        write_compared_run(&runs_root, "run-c", &[("x", &[], "echo")]);
+        let task3 = run_derby_task(&["run-a", "run-c"]);
+        let blind3 = run_blinding("judge-1", &task3.run_arm_ids());
+        let (arms3, _) = gather_run_arms(&judge_root, &task3, &blind3, 100);
+        let third = arms3.iter().find(|a| a.id == "run-c").unwrap();
+        assert_eq!(third.status, TaskStatus::Done);
+        let task_missing = run_derby_task(&["run-a", "run-ghost"]);
+        let blind4 = run_blinding("judge-1", &task_missing.run_arm_ids());
+        let (arms4, _) = gather_run_arms(&judge_root, &task_missing, &blind4, 100);
+        let ghost = arms4.iter().find(|a| a.id == "run-ghost").unwrap();
+        assert_eq!(ghost.status, TaskStatus::Failed);
+        assert!(ghost.output.contains("manifest.json"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn run_arm_conditions_come_from_labels_or_embedded_entries() {
+        let mut task = run_derby_task(&["run-a=fast", "run-b"]);
+        task.run_conditions
+            .insert("run-b".to_string(), "slow".to_string());
+        assert_eq!(
+            task.run_arm_condition("run-a").as_deref(),
+            Some("fast"),
+            "embedded run_id=cond wins"
+        );
+        assert_eq!(task.run_arm_condition("run-b").as_deref(), Some("slow"));
+        assert_eq!(
+            task.run_arm_ids(),
+            vec!["run-a".to_string(), "run-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn run_arm_patch_bundle_concatenates_terminal_patches() {
+        let root = tempdir("run-bundle");
+        let runs_root = root.join("runs");
+        write_compared_run(
+            &runs_root,
+            "run-x",
+            &[("impl", &[], "codex"), ("test", &["impl"], "codex")],
+        );
+        let bundle = run_arm_patch_bundle(&runs_root.join("run-x")).unwrap();
+        // Only the terminal node ('test') contributes — 'impl' is depended on.
+        assert_eq!(bundle.matches("# ===").count(), 1);
+        assert!(bundle.contains("# === test ==="));
+        assert!(bundle.contains("diff --git"));
+        assert!(run_arm_patch_bundle(&runs_root.join("nope")).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

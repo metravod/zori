@@ -1,7 +1,7 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
-import { S, set, useNow, closeDerby, fetchDerby, fetchPatch, openDerbyCompare, focusNode, runNode } from './store.js';
+import { S, set, useNow, closeDerby, fetchDerby, fetchPatch, openDerbyCompare, focusNode, runNode, openRun } from './store.js';
 import { segments } from './compare.js';
-import { phoneBack, pushPhone, openPhoneNode } from './phone.js';
+import { phoneBack, pushPhone, openPhoneNode, openPhoneRun } from './phone.js';
 import { Icon, STATUS, nowSecs, clock, runSecs } from './icons.js';
 import MD from './md.js';
 
@@ -23,6 +23,7 @@ export const METRIC_ROWS = [
   ['usage_source', 'Usage source', 'text'],
   ['check.exit_code', 'Check exit', 'exit'],
   ['check.timed_out', 'Check timed out', 'text'],
+  ['check.flaky', 'Check flaky', 'text'],
   ['check.duration_secs', 'Check time', 'secs'],
   ['diff.files', 'Files changed', 'count'],
   ['diff.additions', 'Lines added', 'count'],
@@ -35,7 +36,7 @@ const TICKS = [10, 30, 60, 120, 300, 600, 1800, 3600];
 const NA = { value: null, display: 'n/a', na: true };
 const enc = encodeURIComponent;
 const range = ([a, b]) => (a === b ? String(a) : `${a}–${b}`);
-const armTitle = (arm) => `${arm.harness} · ${arm.model || 'default model'}`;
+export const armTitle = (arm) => (arm.run ? 'whole run' : `${arm.harness} · ${arm.model || 'default model'}`);
 const exact = (n) => n.toLocaleString('en-US');
 
 export const patchUrl = (run, node, arm) => `/api/runs/${enc(run)}/derby/${enc(node)}?part=patch&arm=${enc(arm)}`;
@@ -208,6 +209,7 @@ export function metricValue(arm, key) {
     return c.exit_code == null ? { ...NA } : numeric(c.exit_code, String(c.exit_code));
   }
   if (key === 'check.timed_out') return c.ran ? numeric(c.timed_out ? 1 : 0, c.timed_out ? 'timed out' : 'no') : { ...NA };
+  if (key === 'check.flaky') return c.ran ? { value: null, display: c.flaky ? 'flaky' : 'stable', na: false, text: true } : { ...NA };
   if (key === 'check.duration_secs') return c.ran && typeof c.duration_secs === 'number' ? numeric(c.duration_secs, fmtSecs(c.duration_secs), `${c.duration_secs}s`) : { ...NA };
   if (group === 'diff') { const v = arm.diff?.[name]; return typeof v === 'number' ? numeric(v, String(v)) : { ...NA }; }
   if (group === 'tokens') { const v = m.tokens?.[name]; return typeof v === 'number' ? numeric(v, fmtInt(v), exact(v)) : { ...NA }; }
@@ -308,10 +310,11 @@ export function normalizeReport(report) {
   return report && { ...report, arms: report.arms || [], rubric: report.rubric || [], approaches: report.approaches || [], scores: report.scores || [], verdicts: report.verdicts || [] };
 }
 
-function checkState(check) {
+export function checkState(check) {
   if (!check?.ran) return { ok: null, icon: '–', text: 'no check', title: check?.reason ? `check not run: ${check.reason}` : 'no check ran for this arm', log: '' };
   if (check.timed_out) return { ok: false, icon: '⏱', text: 'timed out', title: 'the check timed out', log: check.log_tail || '' };
-  return { ok: check.exit_code === 0, icon: check.exit_code === 0 ? '✓' : '✗', text: `exit ${check.exit_code}`, title: '', log: check.log_tail || '' };
+  const flaky = check.flaky ? ' · flaky' : '';
+  return { ok: check.exit_code === 0 && !check.flaky, icon: check.exit_code === 0 ? '✓' : '✗', text: `exit ${check.exit_code}${flaky}`, title: check.flaky ? 'check repeats disagreed' : '', log: check.log_tail || '' };
 }
 const tokensTitle = (m) => (!m.tokens ? `Tokens: n/a (usage source ${m.usage_source || 'none'})`
   : `in ${m.tokens.input ?? 'n/a'} · out ${m.tokens.output ?? 'n/a'}${m.tokens.cached != null ? ` · cached ${m.tokens.cached}` : ''}${m.tokens.reasoning != null ? ` · reasoning ${m.tokens.reasoning}` : ''} · usage source ${m.usage_source || 'none'}`);
@@ -361,7 +364,7 @@ function ApplyMenu({ arm, run, node, phone, anchor, onClose }) {
     </div>`;
 }
 
-function ArmCard({ s, report, arm, max, phone }) {
+export function ArmCard({ s, report, arm, max, phone }) {
   const d = s.derby;
   const verdict = report.verdicts.find((v) => v.arm === arm.letter);
   const c = checkState(arm.check), m = arm.metrics || {};
@@ -372,9 +375,10 @@ function ArmCard({ s, report, arm, max, phone }) {
     ${items.length ? html`<ul>${items.map((x) => html`<li key=${x}>${x}</li>`)}</ul>` : html`<div class="dim">none</div>`}</details>`;
   return html`<article class=${'db-card' + (verdict ? '' : ' unscored')} style=${{ '--arm': armColor(report, arm.letter) }}>
     <header class="db-card-h"><b class="db-letter">${arm.letter}</b>
-      <div class="db-card-id"><b title=${arm.id}>${arm.id}</b><span class="dim">${armTitle(arm)}</span></div>
+      <div class="db-card-id"><b title=${arm.id}>${arm.id}</b><span class="dim">${armTitle(arm)}</span>
+        ${arm.run && html`<button class="chip" title="Open the compared run" onClick=${() => (phone ? openPhoneRun(arm.run) : openRun(arm.run))}>run</button>`}</div>
       <i class=${'dot st-' + status} title=${status} /></header>
-    <div class="db-skills">${arm.skills?.length ? arm.skills.map((skill) => html`<span class="chip" key=${skill}>${skill}</span>`) : html`<span class="dim">No skills</span>`}</div>
+    <div class="db-skills">${arm.skills?.length ? arm.skills.map((skill) => html`<span class="chip" key=${skill}>${skill}</span>`) : html`<span class="dim">No skills</span>`}${arm.condition && html`<span class="chip" title="Experiment condition">${arm.condition}</span>`}</div>
     <div class="db-score">${verdict
       ? html`<b>${verdict.score}<small>/${max}</small></b><i class="db-track"><i class="db-fill" style=${{ width: `${max ? (Math.min(verdict.score, max) / max) * 100 : 0}%`, background: 'var(--arm)' }} /></i>`
       : html`<span class="dim">No verdict yet · ${status}</span>`}</div>
@@ -382,8 +386,16 @@ function ArmCard({ s, report, arm, max, phone }) {
       <span class=${'db-check ' + (c.ok === true ? 'ok' : c.ok === false ? 'bad' : 'none')} title=${c.title}>${c.icon} ${c.text}</span>
       <span title="Wall time, first spawn to settle">${typeof m.secs === 'number' ? fmtSecs(m.secs) : 'n/a'}</span>
       <span title=${tokensTitle(m)}><${Icon} n="tokens" s=${12} /> ${tokens == null ? 'n/a' : fmtInt(tokens)}</span>
+      ${arm.run && html`<span title="Failed / skipped nodes inside the compared run">${arm.failed_nodes || 0} failed · ${arm.skipped_nodes || 0} skipped</span>`}
     </div>
     ${c.log && html`<details class="db-log"><summary>Check log</summary><pre>${c.log}</pre></details>`}
+    ${arm.nodes?.length ? html`<details class="db-stages"><summary><${Icon} n="branch" s=${12} /> ${arm.run ? 'Run' : 'Pipeline'} · ${arm.nodes.length} ${arm.run ? 'node' : 'stage'}${arm.nodes.length === 1 ? '' : 's'}</summary>
+      <ul>${arm.nodes.map((n) => html`<li key=${n.alias}>
+        <div class="db-stage-h"><b>${n.alias}</b><i class=${'dot st-' + (n.status || '')} title=${n.status || ''} /><span class="dim">${n.status || ''}${typeof n.metrics?.secs === 'number' ? ` · ${fmtSecs(n.metrics.secs)}` : ''}${typeof n.metrics?.cost_usd === 'number' ? ` · $${n.metrics.cost_usd.toFixed(2)}` : ''}</span>
+          ${n.diff?.files != null && html`<span class="dim">${n.diff.files} files +${n.diff.additions ?? 0}/-${n.diff.deletions ?? 0}</span>`}
+          ${n.patch_truncated && html`<span class="dim" title="The stage patch exceeded the dossier budget">patch truncated</span>`}</div>
+        ${n.output && html`<pre class="db-stage-out">${n.output}</pre>`}
+      </li>`)}</ul></details>` : null}
     ${verdict && html`<div class="db-verdict">${list('✓', 'strength', 'strengths', verdict.strengths || [])}${list('✗', 'weakness', 'weaknesses', verdict.weaknesses || [])}</div>`}
     <footer class="db-card-f">
       <button class="btn" ref=${setButton} aria-expanded=${d.apply === arm.letter}
@@ -403,7 +415,7 @@ function Overview({ s, report, phone }) {
       ${delta.values.map(({ letter, label }) => html`<span class="db-delta-v" key=${letter}><b>${letter}</b> (${label})</span>`)}
       <button class="btn" title="Show these two arms side by side" onClick=${() => set({ derby: { ...S.derby, tab: 'code', arm: delta.pair, jump: null } })}>Compare in Code</button></div>`}
     <div class="db-check-cmd">${check?.command
-      ? html`<span><${Icon} n="logs" s=${12} /> Check <code>${check.command}</code></span><span class="dim">timeout ${fmtSecs(check.timeout_secs)} · ${report.arms.filter((arm) => arm.check?.ran).length}/${report.arms.length} arms checked</span>`
+      ? html`<span><${Icon} n="logs" s=${12} /> Check <code>${check.command}</code></span><span class="dim">timeout ${fmtSecs(check.timeout_secs)} · ${report.arms.filter((arm) => arm.check?.ran).length}/${report.arms.length} arms checked${check.repeats > 1 ? ` · ×${check.repeats} repeats` : ''}</span>`
       : html`<span class="dim">No check command on this derby node</span>`}</div>
     <div class="db-cards">${report.arms.map((arm) => html`<${ArmCard} key=${arm.letter} s=${s} report=${report} arm=${arm} max=${max} phone=${phone} />`)}</div>
     ${(report.analysis || report.difference) && html`<section class="db-judge">

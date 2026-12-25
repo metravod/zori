@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  DERBY_TABS, METRIC_ROWS, applyCommands, armColor, armFiles, deltaStrip, diffBlocks, evidenceView, fileDiff, findHunk,
-  heatmapModel, hunkLines, hunkRange, maxScore, metricValue, metricsMatrix, pairWith, parsePatch, patchUrl, scoreTint, synthesizeCompare, timelineModel,
+  DERBY_TABS, METRIC_ROWS, ArmCard, applyCommands, armColor, armFiles, armTitle, checkState, deltaStrip, diffBlocks, evidenceView, fileDiff, findHunk,
+  heatmapModel, hunkLines, hunkRange, maxScore, metricValue, metricsMatrix, normalizeReport, pairWith, parsePatch, patchUrl, scoreTint, synthesizeCompare, timelineModel,
 } from './derby.js';
+import { html, render } from './vendor/preact-htm.js';
 import { groupIdeas, segments } from './compare.js';
 import { S, set, openDerby, closeDerby, fetchDerby, fetchPatch, openDerbyCompare, fetchCompare } from './store.js';
 import { crumbLabel, initialPhoneNav, normalizePhoneNav, phonePushNav, phonePopNav, phoneTop, openPhoneNode } from './phone.js';
@@ -452,4 +453,259 @@ test('phone navigation accepts the derby view, labels its crumb and keeps it und
   assert.deepEqual([S.sel, S.m.stacks.runs], [['plain'], [...derby.stacks.runs, { v: 'node' }]]);
   openPhoneNode('missing');
   assert.equal(S.m.stacks.runs.length, 4);
+});
+
+const runArmA = {
+  letter: 'A',
+  id: 'run-alpha',
+  run: 'run-alpha',
+  harness: 'codex',
+  model: 'gpt-6.2-sol',
+  skills: [],
+  condition: 'fast-fleet',
+  status: 'done',
+  branch: null,
+  output: '[A.2]\nCompleted feature with 1 failed helper.\n',
+  failed_nodes: 1,
+  skipped_nodes: 2,
+  metrics: {
+    secs: 245,
+    attempts: 4,
+    nudges: 1,
+    retries: 1,
+    asks: 0,
+    timeouts: 0,
+    verdict: 'done',
+    tokens: { input: 18500, output: 3200, cached: 4000, reasoning: null },
+    cost_usd: 0.42,
+    usage_source: 'codex',
+  },
+  diff: { files: 3, additions: 48, deletions: 9, untracked: [], hunks: [] },
+  check: { ran: true, exit_code: 0, timed_out: false, flaky: true, duration_secs: 14, log_tail: 'run 1: ok\nrun 2: fail\nrun 3: ok' },
+  nodes: [
+    {
+      alias: 'A.1',
+      status: 'failed',
+      metrics: { secs: 65, cost_usd: 0.12 },
+      diff: { files: 1, additions: 10, deletions: 2 },
+      output: 'Initial attempt hit quota',
+      patch_truncated: false,
+    },
+    {
+      alias: 'A.2',
+      status: 'done',
+      metrics: { secs: 180, cost_usd: 0.3 },
+      diff: { files: 2, additions: 38, deletions: 7 },
+      output: 'Recovered and passed unit suite',
+      patch_truncated: true,
+    },
+  ],
+};
+
+const runArmB = {
+  letter: 'B',
+  id: 'run-beta',
+  run: 'run-beta',
+  harness: 'claude',
+  model: null,
+  skills: ['zori-tdd'],
+  condition: 'safe-fleet',
+  status: 'done',
+  branch: null,
+  output: '[B.1]\nClean single-pass run.\n',
+  failed_nodes: 0,
+  skipped_nodes: 0,
+  metrics: { secs: 120, attempts: 2, nudges: 0, retries: 0, asks: 0, timeouts: 0, verdict: 'done', tokens: { input: 9000, output: 1500 }, cost_usd: 0.19, usage_source: 'claude' },
+  diff: { files: 1, additions: 12, deletions: 3, untracked: [], hunks: [] },
+  check: { ran: false, reason: 'worktree-gone' },
+  nodes: [{ alias: 'B.1', status: 'done', metrics: { secs: 120 }, diff: { files: 1, additions: 12, deletions: 3 }, output: 'All green', patch_truncated: false }],
+};
+
+test('run-arm helpers cover normalizeReport, armTitle, checkState (flaky and worktree-gone) and metricValue', () => {
+  assert.equal(normalizeReport(null), null);
+  const minimal = normalizeReport({ state: 'ok' });
+  assert.deepEqual([minimal.arms, minimal.rubric, minimal.approaches, minimal.scores, minimal.verdicts], [[], [], [], [], []]);
+  const full = normalizeReport({ run: 'run-judge', node: 'judge', state: 'ok', arms: [runArmA, runArmB] });
+  assert.equal(full.arms[0].run, 'run-alpha');
+  assert.equal(full.arms[0].failed_nodes, 1);
+  assert.equal(full.arms[0].skipped_nodes, 2);
+  assert.equal(full.arms[0].condition, 'fast-fleet');
+  assert.equal(full.arms[0].nodes.length, 2);
+
+  assert.equal(armTitle(runArmA), 'whole run');
+  assert.equal(armTitle(runArmB), 'whole run');
+  assert.equal(armTitle({ harness: 'codex', model: 'gpt-6.2-sol' }), 'codex · gpt-6.2-sol');
+  assert.equal(armTitle({ harness: 'claude', model: null }), 'claude · default model');
+
+  assert.deepEqual(checkState({ ran: false, reason: 'worktree-gone' }), {
+    ok: null, icon: '–', text: 'no check', title: 'check not run: worktree-gone', log: '',
+  });
+  assert.deepEqual(checkState({ ran: true, timed_out: true, log_tail: 'hung' }), {
+    ok: false, icon: '⏱', text: 'timed out', title: 'the check timed out', log: 'hung',
+  });
+  assert.deepEqual(checkState({ ran: true, exit_code: 0, flaky: false, log_tail: 'ok' }), {
+    ok: true, icon: '✓', text: 'exit 0', title: '', log: 'ok',
+  });
+  assert.deepEqual(checkState(runArmA.check), {
+    ok: false, icon: '✓', text: 'exit 0 · flaky', title: 'check repeats disagreed', log: 'run 1: ok\nrun 2: fail\nrun 3: ok',
+  });
+  assert.deepEqual(checkState({ ran: true, exit_code: 1, flaky: true, log_tail: 'boom' }), {
+    ok: false, icon: '✗', text: 'exit 1 · flaky', title: 'check repeats disagreed', log: 'boom',
+  });
+
+  assert.equal(METRIC_ROWS.some(([key]) => key === 'check.flaky'), true);
+  assert.deepEqual(metricValue(runArmA, 'check.flaky'), { value: null, display: 'flaky', na: false, text: true });
+  assert.deepEqual(metricValue({ check: { ran: true, exit_code: 0, flaky: false } }, 'check.flaky'), { value: null, display: 'stable', na: false, text: true });
+  assert.equal(metricValue(runArmB, 'check.flaky').na, true);
+  assert.equal(metricValue(runArmB, 'check.flaky').display, 'n/a');
+  assert.equal(metricValue(runArmB, 'check.exit_code').title, 'check not run: worktree-gone');
+
+  const matrix = metricsMatrix([runArmA, runArmB]);
+  const cell = (key, letter) => matrix.rows.find((r) => r.key === key).cells[letter];
+  assert.equal(cell('check.flaky', 'A').display, 'flaky');
+  assert.equal(cell('check.flaky', 'B').display, 'n/a');
+  assert.equal(cell('secs', 'A').display, '4m 05s');
+  assert.equal(cell('cost_usd', 'A').display, '$0.42');
+  assert.equal(cell('diff.files', 'A').display, '3');
+});
+
+class MiniEl {
+  constructor(localName, data) {
+    Object.assign(this, { localName, data, childNodes: [], events: {}, style: { setProperty(k, v) { this[k] = v; } }, attrs: {}, onclick: null });
+  }
+  get firstChild() { return this.childNodes[0]; }
+  get nextSibling() { const a = this.parentNode?.childNodes; return a?.[a.indexOf(this) + 1]; }
+  get text() { return this.data ?? this.childNodes.map((c) => c.text).join(''); }
+  appendChild(node) { this.insertBefore(node, null); }
+  insertBefore(node, before) {
+    if (node.parentNode) node.parentNode.removeChild(node);
+    const i = before ? this.childNodes.indexOf(before) : -1;
+    if (i < 0) this.childNodes.push(node); else this.childNodes.splice(i, 0, node);
+    node.parentNode = this;
+    return node;
+  }
+  removeChild(node) {
+    const i = this.childNodes.indexOf(node);
+    if (i >= 0) this.childNodes.splice(i, 1);
+    node.parentNode = null;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'class') this.className = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; if (k === 'class') this.className = ''; }
+  addEventListener(type, fn) { (this.events[type] ||= []).push(fn); }
+  removeEventListener(type, fn) { this.events[type] = (this.events[type] || []).filter((f) => f !== fn); }
+  all(pred, out = []) {
+    if (pred(this)) out.push(this);
+    for (const c of this.childNodes) c.all?.(pred, out);
+    return out;
+  }
+}
+
+function mountMiniDom(t) {
+  globalThis.document = {
+    createElement: (tag) => new MiniEl(tag),
+    createElementNS: (_ns, tag) => new MiniEl(tag),
+    createTextNode: (data) => new MiniEl('#text', String(data)),
+  };
+  const root = new MiniEl('div');
+  t.after(() => { render(null, root); delete globalThis.document; });
+  return root;
+}
+
+test('ArmCard renders run-arm badge, whole run title, condition chip, flaky check, failed/skipped aggregates and db-stages nodes', async (t) => {
+  derbyState();
+  openDerby('judge');
+  const report = normalizeReport({
+    run: 'r/1',
+    node: 'judge',
+    state: 'ok',
+    arms: [runArmA, runArmB],
+    rubric: [{ key: 'run-completed', name: 'Run completed cleanly', scale: [0, 1, 2] }],
+    verdicts: [{ arm: 'A', score: 2, strengths: ['Recovered cleanly'], weaknesses: ['Flaky check'] }],
+  });
+
+  const root = mountMiniDom(t);
+  render(html`<${ArmCard} s=${S} report=${report} arm=${runArmA} max=${8} phone=${false} />`, root);
+
+  assert.match(root.text, /run-alpha/);
+  assert.match(root.text, /whole run/);
+  assert.match(root.text, /1 failed · 2 skipped/);
+
+  const runBtn = root.all((e) => e.localName === 'button' && e.attrs.title === 'Open the compared run')[0];
+  assert.ok(runBtn, 'run badge button rendered');
+  assert.equal(runBtn.text.trim(), 'run');
+  assert.equal(runBtn.className, 'chip');
+
+  const condChip = root.all((e) => e.localName === 'span' && e.attrs.title === 'Experiment condition')[0];
+  assert.ok(condChip, 'condition chip rendered');
+  assert.equal(condChip.text.trim(), 'fast-fleet');
+  assert.equal(condChip.className, 'chip');
+
+  const checkBadge = root.all((e) => String(e.className || '').includes('db-check'))[0];
+  assert.ok(checkBadge);
+  assert.equal(checkBadge.className, 'db-check bad');
+  assert.equal(checkBadge.attrs.title, 'check repeats disagreed');
+  assert.equal(checkBadge.text.trim(), '✓ exit 0 · flaky');
+
+  const stages = root.all((e) => e.localName === 'details' && e.className === 'db-stages')[0];
+  assert.ok(stages, 'db-stages details rendered');
+  const summary = stages.all((e) => e.localName === 'summary')[0];
+  assert.match(summary.text, /Run · 2 nodes/);
+  assert.match(stages.text, /A\.1/);
+  assert.match(stages.text, /failed · 1m 05s · \$0\.12/);
+  assert.match(stages.text, /1 files \+10\/-2/);
+  assert.match(stages.text, /Initial attempt hit quota/);
+  assert.match(stages.text, /A\.2/);
+  assert.match(stages.text, /done · 3m 00s · \$0\.30/);
+  assert.match(stages.text, /patch truncated/);
+  assert.match(stages.text, /Recovered and passed unit suite/);
+
+  // Clicking the run chip switches active run via openRun(arm.run)
+  const openedStreams = [];
+  const oldES = globalThis.EventSource;
+  globalThis.EventSource = class MockES {
+    constructor(url) { this.url = url; openedStreams.push(url); }
+    addEventListener() {}
+    close() {}
+  };
+  t.after(() => { if (oldES) globalThis.EventSource = oldES; else delete globalThis.EventSource; });
+  const fetched = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    fetched.push(url);
+    return json({ name: 'alpha', tasks: [] });
+  });
+  runBtn.events.click[0].call(runBtn, { type: 'click', stopPropagation() {} });
+  await Promise.resolve();
+  assert.equal(S.runId, 'run-alpha');
+  assert.equal(S.derby, null);
+  assert.equal(openedStreams[0], '/api/runs/run-alpha/ui-events');
+  assert.ok(fetched.includes('/api/runs/run-alpha/flow'));
+
+  // Phone mode run-chip navigates cleanly to the compared run graph
+  derbyState();
+  openDerby('judge');
+  set({ m: phonePushNav(phonePushNav(initialPhoneNav(), { v: 'run' }), { v: 'derby', node: 'judge' }) });
+  render(html`<${ArmCard} s=${S} report=${report} arm=${runArmB} max=${8} phone=${true} />`, root);
+  assert.match(root.text, /0 failed · 0 skipped/);
+  assert.match(root.text, /Run · 1 node(?!s)/);
+  const bCheck = root.all((e) => String(e.className || '').includes('db-check'))[0];
+  assert.equal(bCheck.className, 'db-check none');
+  assert.equal(bCheck.attrs.title, 'check not run: worktree-gone');
+  const phoneRunBtn = root.all((e) => e.localName === 'button' && e.attrs.title === 'Open the compared run')[0];
+  phoneRunBtn.events.click[0].call(phoneRunBtn, { type: 'click', stopPropagation() {} });
+  await Promise.resolve();
+  assert.equal(S.runId, 'run-beta');
+  assert.equal(S.derby, null);
+  assert.deepEqual(phoneTop(S.m), { v: 'run' });
+
+  // Pipeline arm (no arm.run) shows harness · model, Pipeline · 1 stage, and no run badge or failed/skipped aggregate
+  derbyState();
+  openDerby('judge');
+  const pipeArm = { ...runArmB, run: null, id: 'pipe-a', harness: 'codex', model: 'gpt-6.2-sol', condition: null };
+  render(html`<${ArmCard} s=${S} report=${report} arm=${pipeArm} max=${8} phone=${false} />`, root);
+  assert.match(root.text, /codex · gpt-6\.2-sol/);
+  assert.doesNotMatch(root.text, /whole run/);
+  assert.doesNotMatch(root.text, /failed · .*skipped/);
+  assert.equal(root.all((e) => e.localName === 'button' && e.attrs.title === 'Open the compared run').length, 0);
+  assert.match(root.all((e) => e.localName === 'details' && e.className === 'db-stages')[0].text, /Pipeline · 1 stage(?!s)/);
+  closeDerby();
 });

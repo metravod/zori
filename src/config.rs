@@ -5,7 +5,7 @@
 //! downstream tasks can consume it. Everything is driven by config, per the
 //! owner's brief: `{ in, harness, model, out }` plus `depends_on` to wire the DAG.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -724,6 +724,25 @@ pub struct Task {
     /// Objective check command used by a Derby node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
+    /// Derby experiment label shared by repeat trials of one condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// Derby pipeline label: tasks sharing it and wired into one judge
+    /// dependency form one multi-node arm (ADR derby-pipeline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm: Option<String>,
+    /// Run-derby arms: ids of whole runs this derby judge compares
+    /// (ADR run-derby). Mutually exclusive with `depends_on` arms; each entry
+    /// may carry `=condition` to label the run for trial grouping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<String>,
+    /// Optional per-run condition overrides for `runs` entries, keyed by run
+    /// id. Entries may also embed `run_id=condition` directly.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub run_conditions: BTreeMap<String, String>,
+    /// How many times a Derby node repeats its objective check per arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_repeats: Option<u32>,
     /// Per-task timeout in seconds; overrides `default_timeout_secs`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -1156,13 +1175,189 @@ pub(crate) fn validate_check(task: &Task) -> anyhow::Result<()> {
             task.id
         );
     }
+    if let Some(condition) = &task.condition {
+        let len = condition.chars().count();
+        anyhow::ensure!(
+            !condition.trim().is_empty() && (1..=200).contains(&len),
+            "task '{}': condition must contain 1–200 characters and cannot be blank",
+            task.id
+        );
+    }
+    if let Some(arm) = &task.arm {
+        let len = arm.chars().count();
+        anyhow::ensure!(
+            !arm.trim().is_empty() && (1..=100).contains(&len),
+            "task '{}': arm must contain 1–100 characters and cannot be blank",
+            task.id
+        );
+    }
+    if let Some(repeats) = task.check_repeats {
+        anyhow::ensure!(
+            (1..=10).contains(&repeats),
+            "task '{}': check_repeats must be between 1 and 10",
+            task.id
+        );
+    }
+    if task.view.as_deref() == Some("derby") && !task.runs.is_empty() {
+        anyhow::ensure!(
+            task.depends_on.is_empty(),
+            "task '{}': runs cannot be combined with depends_on arms — a run derby judges whole runs, not graph nodes",
+            task.id
+        );
+        anyhow::ensure!(
+            (2..=8).contains(&task.runs.len()),
+            "task '{}': runs must list 2–8 run ids",
+            task.id
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &task.runs {
+            let run_id = entry.split_once('=').map(|(id, _)| id).unwrap_or(entry);
+            let len = run_id.trim().chars().count();
+            anyhow::ensure!(
+                !run_id.trim().is_empty()
+                    && (1..=200).contains(&len)
+                    && !run_id.contains('/')
+                    && run_id != "."
+                    && run_id != "..",
+                "task '{}': invalid run id '{run_id}' in runs",
+                task.id
+            );
+            anyhow::ensure!(
+                seen.insert(run_id.to_string()),
+                "task '{}': duplicate run id '{run_id}' in runs",
+                task.id
+            );
+        }
+        for (run_id, condition) in &task.run_conditions {
+            let len = condition.chars().count();
+            anyhow::ensure!(
+                !condition.trim().is_empty() && (1..=200).contains(&len),
+                "task '{}': run_conditions.{run_id} must contain 1–200 characters",
+                task.id
+            );
+            anyhow::ensure!(
+                task.runs.iter().any(|entry| {
+                    entry.split_once('=').map(|(id, _)| id).unwrap_or(entry) == run_id
+                }),
+                "task '{}': run_conditions key '{run_id}' is not one of runs",
+                task.id
+            );
+        }
+    } else {
+        anyhow::ensure!(
+            task.runs.is_empty() && task.run_conditions.is_empty(),
+            "task '{}': runs/run_conditions are only valid on a view: derby judge",
+            task.id
+        );
+    }
     Ok(())
+}
+
+/// Warn when the same `arm:` label would feed two different arm sinks: a
+/// stage shared by two pipelines makes each sink's member cone ambiguous.
+/// The dossier still takes each sink's own cone; this keeps the smell visible
+/// at validation time (ADR derby-pipeline §1.1).
+pub fn arm_overlap_warnings(flow: &Flow) -> Vec<String> {
+    let by_id: std::collections::HashMap<&str, &Task> =
+        flow.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let sinks: BTreeSet<&str> = flow
+        .tasks
+        .iter()
+        .filter(|t| t.view.as_deref() == Some("derby"))
+        .flat_map(|t| t.depends_on.iter().map(String::as_str))
+        .collect();
+    if sinks.is_empty() {
+        return Vec::new();
+    }
+    // member node id -> the arm sinks whose same-label cone contains it.
+    let mut feeders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for sink in &sinks {
+        let Some(sink_task) = by_id.get(sink) else {
+            continue;
+        };
+        let Some(label) = sink_task.arm.as_deref() else {
+            continue;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<&str> = sink_task.depends_on.iter().map(String::as_str).collect();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(task) = by_id.get(id) else {
+                continue;
+            };
+            if task.arm.as_deref() == Some(label) {
+                feeders.entry(id).or_default().push(sink);
+            }
+            stack.extend(task.depends_on.iter().map(String::as_str));
+        }
+    }
+    let mut warnings = Vec::new();
+    for (member, sink_list) in &feeders {
+        let label = by_id
+            .get(member)
+            .and_then(|t| t.arm.as_deref())
+            .unwrap_or_default();
+        let mut sink_list = sink_list.clone();
+        sink_list.sort_unstable();
+        sink_list.dedup();
+        if sink_list.len() > 1 {
+            warnings.push(format!(
+                "arm '{}': stage '{}' is shared by arm sinks {} — each sink's pipeline cone claims it",
+                label,
+                member,
+                sink_list.join(", ")
+            ));
+        }
+        if sinks.contains(member) {
+            warnings.push(format!(
+                "arm '{}': '{}' is both an arm sink and a stage inside another arm's cone",
+                label, member
+            ));
+        }
+    }
+    warnings
 }
 
 impl Task {
     /// The `in` field, named to avoid the Rust keyword.
     pub fn in_text(&self) -> &str {
         &self.in_field
+    }
+
+    /// Bare run ids of a run-derby judge (`runs` entries may embed `=cond`).
+    pub fn run_arm_ids(&self) -> Vec<String> {
+        self.runs
+            .iter()
+            .map(|entry| {
+                entry
+                    .split_once('=')
+                    .map(|(id, _)| id)
+                    .unwrap_or(entry)
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The operator condition label for one run-derby arm, if any: an
+    /// embedded `run_id=cond` entry wins over `run_conditions`.
+    pub fn run_arm_condition(&self, run_id: &str) -> Option<String> {
+        for entry in &self.runs {
+            if let Some((id, cond)) = entry.split_once('=') {
+                if id.trim() == run_id {
+                    let cond = cond.trim();
+                    if !cond.is_empty() {
+                        return Some(cond.to_string());
+                    }
+                }
+            }
+        }
+        self.run_conditions
+            .get(run_id)
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
     }
 }
 
@@ -1476,6 +1671,46 @@ tasks:
         );
         assert!(FailoverTarget::parse("/model").is_err());
         assert!(FailoverTarget::parse("claude/").is_err());
+    }
+
+    #[test]
+    fn derby_condition_and_check_repeats_round_trip_and_validate() {
+        let yaml = r#"name: f
+tasks:
+  - id: arm-a
+    harness: echo
+    in: hi
+    condition: codex+skill
+  - id: judge
+    harness: echo
+    in: judge
+    depends_on: [arm-a]
+    view: derby
+    check: cargo test
+    check_repeats: 3
+"#;
+        let flow: Flow = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(flow.tasks[0].condition.as_deref(), Some("codex+skill"));
+        assert_eq!(flow.tasks[1].check_repeats, Some(3));
+        for task in &flow.tasks {
+            assert!(validate_check(task).is_ok(), "{}", task.id);
+        }
+        let out = serde_yaml::to_string(&flow).unwrap();
+        assert!(out.contains("condition: codex+skill"), "{out}");
+        assert!(out.contains("check_repeats: 3"), "{out}");
+
+        let mut bad = flow.tasks[0].clone();
+        bad.condition = Some("   ".into());
+        assert!(validate_check(&bad).is_err());
+        bad.condition = Some("x".repeat(201));
+        assert!(validate_check(&bad).is_err());
+        bad.condition = None;
+        bad.check_repeats = Some(0);
+        assert!(validate_check(&bad).is_err());
+        bad.check_repeats = Some(11);
+        assert!(validate_check(&bad).is_err());
+        bad.check_repeats = Some(10);
+        assert!(validate_check(&bad).is_ok());
     }
 
     #[test]

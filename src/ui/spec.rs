@@ -380,7 +380,8 @@ pub(super) async fn validate_flow(
             // A validate request carries no boot inputs, so every `${inputs.k}`
             // is reported here — the editor shows it yellow: legitimate if the
             // operator means to pass `--input`/Inputs at run time, fatal if not.
-            let warnings = missing_inputs(&flow, &[]);
+            let mut warnings = missing_inputs(&flow, &[]);
+            warnings.extend(crate::config::arm_overlap_warnings(&flow));
             Ok(Json(
                 json!({ "ok": true, "levels": plan.levels, "yaml": yaml, "warnings": warnings }),
             ))

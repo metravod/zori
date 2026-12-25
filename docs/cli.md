@@ -9,7 +9,7 @@ inspection command accepts `--json`.
 
 | group | commands | details |
 |---|---|---|
-| Run | `zori run <flow>`, `zori ui [flow]` | [Flow files](flows.md), [Console](console.md) |
+| Run | `zori run <flow>`, `zori ui [flow]`, `zori derby --runs …` | [Flow files](flows.md), [Console](console.md), [Compare and Derby](compare-and-derby.md#judge-whole-runs-with-zori-derby) |
 | Inventory | `zori harnesses`, `zori models [harness]`, `zori catalog`, `zori skills`, `zori fleet` | [Harnesses](harnesses.md), [Skills](skills.md) |
 | Runs and nodes (operator) | `zori runs …`, `zori node …`, `zori wait` | [below](#operator-commands) |
 | Orchestration approvals (operator) | `zori runs actions\|approve\|reject` | [Orchestration](orchestration.md#operator-approval-commands) |
@@ -53,6 +53,20 @@ that useful (notably after a provider quota reset) and does not consume the
 node's cross-pair `max_handoffs` budget. Plain `zori runs approve` / `reject`
 remain the operator approval commands for spawn, batch, feedback and review
 escalation actions.
+
+```bash
+zori derby --runs r1,r2[,r3…]                # judge whole pipeline runs blind
+  [--harness H] [--model M]                  # optional: a `derby` husky preset may supply them
+  [--check "cmd"] [--check-repeats N]        # optional objective check in each run's terminal worktree
+  [--in "brief / rubric overrides"]          # judge brief; default rubric otherwise
+  [--label run_id=condition …]               # optional trial-group labels
+  [--name experiment]                        # flow name run-derby:<name>
+```
+
+`zori derby` creates an ordinary pipeline run with a single `view: derby`
+judge node — no interactive prompt, so it fits scripts and cron. See
+[Compare and Derby](compare-and-derby.md#judge-whole-runs-with-zori-derby)
+for the evidence model and rubric.
 
 ## Agent commands & scoped tokens
 
