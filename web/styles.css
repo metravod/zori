@@ -2749,8 +2749,10 @@ dialog.zymi button:hover { background: #ffffff29; }
 .crew-integration.integrated { color: #72e5b4; border-color: #2f7d5f; background: #45f6aa10; }
 .crew-integration.conflict, .crew-integration.error { color: #ff9c7d; border-color: #9c5646; background: #ff884d12; }
 .crew-integration.discarded { color: #c3b6ff; border-color: #6c5aa8; background: #b592ff12; }
-.crew-branch { font: 11px/16px var(--mono); color: #aaa4c6; }
-.crew-branch.conflict { color: #ff9c7d; }
+.crew-ws { flex: none; padding: 0 5px; border: 1px solid var(--line-2); border-radius: 5px;
+  font: 10px/15px var(--mono); color: #aaa4c6; white-space: nowrap; }
+.crew-ws.conflict { color: #ff9c7d; border-color: #ff9c7d66; }
+.crew-ws.synced { color: #7f76a8; }
 .crew-workspace { display: flex; flex-direction: column; gap: 14px; padding-bottom: 8px; }
 .crew-workspace section { border-top: 1px solid var(--line); padding-top: 10px; }
 .crew-workspace h4 { margin: 0 0 8px; font-size: 13px; color: #d5c8ff; }

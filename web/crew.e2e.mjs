@@ -404,7 +404,7 @@ try {
   await page.locator('.crew-integration.conflict').first().waitFor({ timeout: 10000 });
   await page.locator('.crew-integration.integrated').first().waitFor({ timeout: 10000 });
   await page.locator('.crew-message', { hasText: 'INTEGRATION-FIXED-BY-' }).first().waitFor();
-  await page.locator('.canvas .crew-branch').first().waitFor({ timeout: 10000 });
+  await page.locator('.canvas .crew-ws').first().waitFor({ timeout: 10000 });
   const trunkBefore = await api(`/api/runs/${encodeURIComponent(wtRun)}/crew/trunk`);
   assert.ok(trunkBefore.diffstat.some(line => line.endsWith('\tconflict.txt')), `trunk diffstat: ${trunkBefore.diffstat}`);
   assert.equal(trunkBefore.members.length, 2);

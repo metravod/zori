@@ -145,21 +145,26 @@ function MemberCard({ n, sel, linked, flow, evs, spark, nowSec, onSettings }) {
   const role = n.role || n.task.role;
   const ws = S.crewTrunk?.members?.find(row => row.id === n.id);
   const integrationBlocker = S.snap?.crew?.integration_blockers?.[n.id];
+  const wsChip = integrationBlocker
+    ? { cls: 'conflict', text: '⎇ !', title: 'integration conflict — open Workspace for details' }
+    : ws?.exists && (ws.ahead > 0 || ws.behind > 0)
+      ? { cls: '', text: `⎇ +${ws.ahead} −${ws.behind}`, title: `${ws.branch} · ${ws.ahead} ahead, ${ws.behind} behind` }
+      : ws?.exists
+        ? { cls: 'synced', text: '⎇', title: `${ws.branch} · in sync with trunk` }
+        : null;
   const selected = S.crewCompose.to.includes(n.id);
   const metrics = [dur(runSecs(n, nowSec)), (n.turns_count ?? n.turns?.length ?? 0) + ' turns',
     usageLabel(n.metrics), size(n.progress?.bytes || n.output_len)].filter(Boolean).join(' · ');
   return html`<div class=${'card crew-card st-' + (status === 'idle' ? 'pending' : status) + (sel || selected ? ' sel' : '') + (linked ? ' crew-linked crew-linked-' + linked : '') + (flow ? ' flow' : '')} ...${evs}>
     <div class="card-top"><b class="card-title cut" title=${n.id}>@${n.id}</b>
       <span class="badge">${status}${queued > 0 && (status === 'queued' ? ' (' + queued + ')' : ' · +' + queued)}</span>
+      ${wsChip && html`<span class=${'crew-ws ' + wsChip.cls} title=${wsChip.title}>${wsChip.text}</span>`}
       ${!n.draft && html`<button class="crew-at" title="Toggle chat recipient" aria-label=${'Address @' + n.id}
         aria-pressed=${selected} onPointerDown=${e => e.stopPropagation()} onDblClick=${e => e.stopPropagation()}
         onClick=${e => { e.stopPropagation(); toggleRecipient(n.id); }}>@</button>`}</div>
     <div class="card-sub"><span class="card-pair cut" title=${n.model}><b class=${'hz-name hz-' + n.harness}>${n.harness}</b> / ${compactModelName(n.model)}</span>
       ${!flow && html`<button class="card-mode" aria-label=${'Settings for ' + n.id} onClick=${onSettings}><${Icon} n="sliders" s=${12} />${n.task.read_only ? 'read only' : n.permission_mode || 'settings'}</button>`}</div>
     <div class="crew-role cut" title=${role}>${role || 'No role set'}</div>
-    ${(ws || integrationBlocker) && html`<div class=${'crew-branch cut' + (integrationBlocker ? ' conflict' : '')}
-      title=${ws ? `${ws.branch} · ${ws.ahead} ahead, ${ws.behind} behind` : 'integration conflict'}>
-      ⎇ ${ws ? `${ws.branch} +${ws.ahead} −${ws.behind}` : 'integration conflict'}</div>`}
     <div class="card-act" title=${activity}><span class="cut">${activity}</span>
       ${n.resumable === false && html`<small class="crew-stateless" title="Stateless (rolling context)">stateless</small>`}</div>
     <div class="card-metrics cut" title=${metrics}>${metrics}</div>

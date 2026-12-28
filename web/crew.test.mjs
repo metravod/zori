@@ -208,6 +208,34 @@ test('workspace panel renders trunk diff, member divergence and posts conflict/l
   assert.deepEqual(calls[3], ['/api/runs/team%2F1/crew/workspace', { workspace:'worktree', abandon_trunk:false }]);
 });
 
+test('crew card shows a compact worktree chip, never the raw member path', async t => {
+  t.after(() => set({ crewTrunk: null }));
+  start();
+  const frame = snapshot(1, 0);
+  await applySnapshot(runId, frame);
+  const node = { ...members[0], task: members[0], status: 'done', resumable: false, questions: [] };
+  const trunkMember = over => ({ id: 'dev', branch: 'zori/team/1/dev', path: '/runs/team/1/worktrees/dev',
+    exists: true, ahead: 0, behind: 0, ...over });
+  set({ crewTrunk: { members: [trunkMember({ ahead: 2, behind: 1 }),
+    { id: 'qa_1', branch: 'zori/team/1/qa_1', path: '/runs/team/1/worktrees/qa_1', exists: false, ahead: 0, behind: 0 }] } });
+  const root = mount(t);
+  const chip = () => root.all().find(n => (n.attrs.class || '').split(' ').includes('crew-ws'));
+  render(html`<${Card} n=${node} />`, root);
+  assert.equal(chip().text.trim(), '⎇ +2 −1');
+  assert.match(chip().attrs.title, /zori\/team\/1\/dev · 2 ahead, 1 behind/);
+  assert.ok(!root.text.includes('zori/team/1/dev'), 'raw member path must not render on the card');
+  assert.ok(!root.text.includes('/runs/team/1/worktrees'), 'raw worktree cwd must not render on the card');
+  set({ crewTrunk: { members: [trunkMember({}), trunkMember({ id: 'qa_1', exists: false })] } });
+  render(html`<${Card} n=${node} />`, root);
+  assert.equal(chip().text.trim(), '⎇');
+  assert.ok((chip().attrs.class || '').includes('synced'));
+  set({ crewTrunk: { members: [trunkMember({})] },
+    snap: { ...S.snap, crew: { ...S.snap.crew, integration_blockers: { dev: { status: 'conflict' } } } } });
+  render(html`<${Card} n=${node} />`, root);
+  assert.ok((chip().attrs.class || '').includes('conflict'));
+  assert.equal(chip().text.trim(), '⎇ !');
+});
+
 // Minimal DOM adapter for the bundled Preact renderer. No external test
 // dependencies or backend are required to exercise hooks and tab switches.
 class Element {
