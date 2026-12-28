@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-12-25
-verified: 2026-12-25
+updated: 2026-12-28
+verified: 2026-12-28
 dreamed: 2026-12-08
 by: devin/swe-2-1-high
 ---
@@ -12,16 +12,18 @@ From running agents to engineering workflows: design, execute, observe and compa
 Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks across local CLI agents (**Codex**, **Claude Code**, **OpenCode**, **Coddy**, **pi**, **Qwen Code**, **Antigravity (`agy`)**, plus custom CLIs in `~/.zori/harnesses.yml`). Tasks run in isolated Git worktrees by default, pass outputs and patches downstream, and can be compared or blind-judged. See [README](../README.md) and the [docs index](../docs/README.md).
 
 ## Where it lives
-- [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-25
-- [Release v0.8.5](https://github.com/metravod/zori/releases/tag/v0.8.5), four native archives and SHA256SUMS · how: gh release view v0.8.5 --repo metravod/zori · seen 2026-12-25
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.5 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-25
+- [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-28
+- [Release v0.8.7](https://github.com/metravod/zori/releases/tag/v0.8.7), four native archives and SHA256SUMS · how: gh release view v0.8.7 --repo metravod/zori · seen 2026-12-28
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.7 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-28
 
 ## Now
-**Latest release: v0.8.5** on `main` (`5c4a320`, tag `v0.8.5`): scientific Derby (`condition` trial groups, repeated/flaky checks, shared panel blinding, dossier provenance), `arm`-labelled pipeline arms with bounded per-stage evidence and pipeline rubric, and `zori derby --runs` whole-run comparison with run-level evidence/rubric, terminal-worktree checks and console run-arm UI. Feature `aa3665c` plus test cleanup `4349950`; CI `51738839765`, Release `51739290575` (four native targets + publish after a GitHub aarch64-macOS runner-acquisition retry) and tap update `51747710417` are green; the published body is exactly the hand-written note, linux x86_64 checksum matches (`b3f9d122e020a4ad8aad087a570eb2778b8538566b63063f5ca839035eeffab8`), extracted `zori 0.8.5` passed smoke echo 5/5, and formula commit `a90e279` matches all four digests. Host binary reports `zori 0.8.4`; `zori update --check` sees v0.8.5, but updating/restarting the console service remains external to the child session. [Thread](threads/derby-experiments.md)
+**Latest release: v0.8.7** on `main` (`ba2e589`, tag `v0.8.7`): worktree-mode Crew member cards now use a compact `.crew-ws` chip (`⎇ +A −B` diverged, `⎇` synced, `⎇ !` conflict; details in tooltip) instead of rendering the raw `zori/<run>/<member>` branch/path row that crowded the fixed 300×146px card. Feature `ad63586`; CI `52235972063`, Release `52235994897` (four native targets + publish on attempt 1) and tap update `52239006092` are green; the published body exactly matches the hand-written note, linux x86_64 checksum matches (`b34602b574e9db723ce2d7bf6769bda2e00d1fae263f7598e54080fe9d5be322`), extracted `zori 0.8.7` passed smoke echo 5/5, and formula commit `339ec23` matches all four digests. Host binary reports `zori 0.8.6`; `zori update --check` sees v0.8.7, but updating/restarting the console service remains external to the child session. [Worktrees thread](threads/crew-worktrees.md)
 
-**Hotfix v0.8.6 tag published:** Crew worktree creation with the default relative `zori-runs` root created the trunk inside the project repo and failed before first use; the path fix is implemented, end-to-end verified and tagged as `v0.8.6`, and the failed creation artifacts are cleaned up. Release workflow `51782396901` was queued at tag push; artifact verification, tap update and console update/restart remain open. [Worktrees thread](threads/crew-worktrees.md)
+**Previous hotfix: v0.8.6** on `main` (`c0b617c`, tag `v0.8.6`): Crew worktree creation with a relative `zori-runs` root now absolutizes trunk/member worktree paths, fixing first-use bootstrap failure. Release `51782396901` and CI are green; during v0.8.7 preparation the evidence gap was closed — published body exactly matches the hand-written note, linux x86_64 checksum `2f01066e2259e3158db5718ad38f9ef43a97a66c4f0caf3e683711cd9f6db756` matched, extracted `zori 0.8.6` passed smoke echo 5/5, and scheduled tap update `51797100143` wrote formula commit `fd42fac` with all four digests matching. [Worktrees thread](threads/crew-worktrees.md)
 
-**Previous release: v0.8.4** on `main` (`4a702f3`, tag `v0.8.4`): ADR D20 fault tolerance — failure classification/retry policy, workspace-preserving `off|ask|auto` failover with handoff brief v2, in-place Skipped repair/`unblock`, desktop+phone failover UI, docs and regression coverage. Release evidence and the runner-acquisition retry are recorded in [log](log.md). [Thread](threads/fault-tolerance.md)
+**Earlier release: v0.8.5** on `main` (`5c4a320`, tag `v0.8.5`): scientific Derby, pipeline arms and whole-run `zori derby --runs`. Release and tap verification are green; full evidence is in [log](log.md). [Thread](threads/derby-experiments.md)
+
+**Earlier release: v0.8.4** on `main` (`4a702f3`, tag `v0.8.4`): ADR D20 fault tolerance — failure classification/retry policy, workspace-preserving `off|ask|auto` failover with handoff brief v2, in-place Skipped repair/`unblock`, desktop+phone failover UI, docs and regression coverage. Release evidence and the runner-acquisition retry are recorded in [log](log.md). [Thread](threads/fault-tolerance.md)
 
 **Earlier release: v0.8.3** on `main` (`41e0c05`, tag `v0.8.3`): Codex headless approval repair (`f49ae74`) and Crew canvas message links (`557e1c4`), with the docs restructure first packaged. CI `51281706445`, Release `51281710491` (four native targets + publish) and tap update `51284831627` are green; the published body is the hand-written note, linux x86_64 checksum matches, extracted `zori 0.8.3` passed smoke echo 5/5, and formula commit `95c849c` matches all four digests. Host binary reports `zori 0.8.2`; `zori update --check` sees v0.8.3, but updating/restarting the console service remains external to the child session. [Codex thread](threads/codex-harness.md) · [links thread](threads/crew-message-links.md) · [docs thread](threads/docs-restructure.md)
 
@@ -50,7 +52,7 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 CI gates every push/PR (`cargo fmt --check`, `clippy -D warnings`, Rust + web suites). Full release history is in [log.md](log.md) and [log-archive/2026-11.md](log-archive/2026-11.md).
 
 ## Next
-- Update/restart the console host onto v0.8.5 outside the child session, check the Crew phone layout on a physical device, observe the first real default-worktree Crew, and run the docs-only pilot with a real team. [Crew thread](threads/crew.md)
+- Update/restart the console host onto v0.8.7 outside the child session, check the Crew phone layout on a physical device, observe the first real default-worktree Crew, and run the docs-only pilot with a real team. [Crew thread](threads/crew.md)
 - Refresh `docs/img/console.png` (and add a Derby/Compare screenshot + GitHub social preview) before publishing social posts.
 - Extend permission-mode switching (D15) to a personal/global default and flow-aware `/api/harnesses`. [Thread](threads/agent-mode-toggle.md)
 - Smoke-test `pi` and `qwen` live with configured providers. [Thread](threads/harness-verification.md)

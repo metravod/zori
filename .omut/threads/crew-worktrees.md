@@ -127,5 +127,26 @@ Operator accepted all six recommendations of ADR §12; D19 is accepted.
   formula commit `80e0586` with matching digests. Console host update/restart
   remains outside the child session.
 
-**Next step:** None — released in v0.8.2. Operational observation of the first
-real default-worktree Crew is tracked from the brief and the main Crew thread.
+- 2026-12-28 · @release closed the v0.8.6 publication evidence gap while preparing
+  v0.8.7: Release `51782396901` had published all four archives + SHA256SUMS, the
+  body exactly matched the hand-written note, linux x86_64 checksum
+  `2f01066e2259e3158db5718ad38f9ef43a97a66c4f0caf3e683711cd9f6db756` matched,
+  the extracted binary (`9698bccd97d39ffaef6fc52e294c2d560206418902492a6c23a8ccdc3cf2d801`)
+  reported `zori 0.8.6` and passed smoke echo 5/5, and scheduled tap update
+  `51797100143` wrote formula commit `fd42fac` with all four digests matching.
+
+- 2026-12-28 · @release shipped v0.8.7 with the Crew card workspace-chip fix:
+  feature `ad63586`, release commit `ba2e589`, tag `v0.8.7`. Member cards no longer
+  render raw generated branch/worktree-like text as a full row; they show a compact
+  `.crew-ws` chip in the header (`⎇ +A −B`, `⎇`, or `⎇ !`) with details in the
+  tooltip. Local gates: fmt, final-tree clippy, final-tree `cargo test --locked`
+  704 lib + 1 ignored / 8 ACP + 1 ignored / 23 CLI, final debug build `zori 0.8.7`,
+  web units 94/94, real-server Chromium `crew.e2e.mjs` against embedded assets,
+  smoke echo 5/5. CI `52235972063`, Release `52235994897` (four native targets +
+  publish) and tap update `52239006092` are green; linux x86_64 checksum
+  `b34602b574e9db723ce2d7bf6769bda2e00d1fae263f7598e54080fe9d5be322` matched,
+  extracted binary `25cbdda62cda34f687aa7a14fcaf743799f6e997aa9ec0c8204f0d208f219393`
+  passed smoke echo 5/5, formula commit `339ec23` matches all four digests.
+
+**Next step:** Observe the first real default-worktree Crew after the console is
+updated/restarted onto v0.8.7; no code work is open in this thread.
