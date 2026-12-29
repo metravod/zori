@@ -4,7 +4,7 @@
 import { html, useEffect, useState, useLayoutEffect, useRef } from './vendor/preact-htm.js';
 import { S, set, isCrew, newCrew, select, nodes, attention, answer, rerun, rerunStale, applyProposal, activePlannerProposal, proposalStatus, approveAction, rejectAction,
   useNow, openRun, openAnalysis, closeAnalysis, openDerby, closeDerby, openPipeline, newCanvas, runDrafts, draftCount, hasPlannerNode, setOrchestration, stopRun, saveSettings, logout } from './store.js';
-import { crewBadge } from './desktop.js';
+import { crewBadge, filterRunsBySection } from './desktop.js';
 import { TeamChat, openAttempt } from './crew.js';
 import { MemberDrawer, Pipelines, Fleet, PlannerPanel, usePlannerComposer, NodePanel, RerunMenu, Reply } from './panels.js';
 import {
@@ -444,14 +444,21 @@ function useRunScroll(memory, key) {
   return ref;
 }
 
+const PHONE_RUN_SECTIONS = [
+  ['team', 'Teams'],
+  ['pipeline', 'Pipelines'],
+  ['research', 'Research'],
+];
+
 function PhoneRuns({ s, memory }) {
   const [q, search] = useState(memory.q || '');
+  const [section, pickSection] = useState(memory.section || 'pipeline');
   const [filter, choose] = useState(memory.filter || 'all');
   const scroll = useRunScroll(memory, 'index');
-  const runs = s.runs.filter(r => r.kind !== 'chat' && !r.chat_title);
-  const showDraft = !s.runId && (isCrew(s) || !!s.flow?.tasks?.length) && filter === 'all' && !q;
-  const items = runs.filter(r => (filter === 'all' || r.status === filter) &&
-    [r.flow_name,r.run_id].join(' ').toLowerCase().includes(q.trim().toLowerCase()));
+  const sectionRuns = filterRunsBySection(s.runs, section);
+  const draftSection = isCrew(s) ? 'team' : 'pipeline';
+  const showDraft = !s.runId && (isCrew(s) || !!s.flow?.tasks?.length) && section === draftSection && filter === 'all' && !q;
+  const items = filterRunsBySection(s.runs, section, q).filter((r) => filter === 'all' || r.status === filter);
   const relative = (ts) => {
     const d = Math.max(0, nowSecs() - ts);
     return !ts ? '' : d < 60 ? 'now' : d < 3600 ? Math.floor(d / 60) + 'm ago'
@@ -462,6 +469,8 @@ function PhoneRuns({ s, memory }) {
       <div class="crew-row"><button class="btn" aria-label="New Pipeline" onClick=${openPhoneDraft}>+ Pipeline</button>
       <button class="btn" aria-label="New Crew" onClick=${() => { newCrew(); showPhoneGraph(); }}>+ Crew</button></div>
     </div>
+    <div class="zr-sections" role="group" aria-label="Run sections">${PHONE_RUN_SECTIONS.map(([id, label]) =>
+      html`<button type="button" key=${id} aria-pressed=${section === id} onClick=${() => { memory.section = id; pickSection(id); }}>${label}</button>`)}</div>
     <label class="zr-search"><${Icon} n="search" s=${20} /><input type="search" placeholder="Search runs" aria-label="Search runs" value=${q} onInput=${e => { memory.q = e.target.value; search(memory.q); }} /></label>
     <div class="zr-filters">${['all','running','completed','failed'].map(k =>
       html`<button key=${k} aria-pressed=${filter === k} onClick=${() => { memory.filter = k; choose(k); }}>${k}</button>`)}</div>
@@ -470,12 +479,14 @@ function PhoneRuns({ s, memory }) {
         <span class="zr-icon"><${Icon} n="compose" s=${21} /></span><span><b>${runName(s)}</b><small>Draft · ${s.flow.tasks.length} nodes</small></span>
       </button>`}
       ${items.map(r => html`<button class="zr-row" key=${r.run_id} onClick=${() => openPhoneRun(r.run_id)}>
-        <span class=${'zr-icon zr-' + r.status}><${Icon} n="workflow" s=${23} /></span>
+        <span class=${'zr-icon zr-' + r.status}><${Icon} n=${section === 'team' ? 'teams' : section === 'research' ? 'research' : 'workflow'} s=${23} /></span>
         <span class="zr-info"><b>${r.flow_name || r.run_id}</b>
           <small><span class=${'zr-state zr-' + r.status}>${crewBadge(r) || r.status}</span> · ${r.nodes} ${r.nodes === 1 ? 'node' : 'nodes'}</small></span>
         <small>${relative(r.activity_at ?? r.updated_at)}</small><${Icon} n="chevR" s=${16} />
       </button>`)}
-      ${!showDraft && !items.length && html`<p class="empty">${runs.length ? 'No matching runs' : 'No runs yet'}</p>`}
+      ${!showDraft && !items.length && html`<p class="empty">${sectionRuns.length ? 'No matching runs'
+        : section === 'research' ? 'No research runs yet — run zori derby --runs a,b'
+        : section === 'team' ? 'No active teams yet' : 'No runs yet'}</p>`}
     </div>
   </section>`;
 }

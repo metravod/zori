@@ -8,7 +8,7 @@ import {
   setCenterView, setFocusCanvas, toggleRail, attention, urgent,
   activePlannerProposal, proposalStatus, draftCount, hasPlannerNode, setOrchestration,
   runDrafts, rerunStale, rerun, stopRun, openAnalysis, openDerby, showPlanner,
-  undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, openRun, savePipeline, saveSettings,
+  undoLast, removeSelected, focusNode, addNode, nodes, newCanvas, openRun, openPipeline, refreshPipelines, savePipeline, saveTeamTemplate, saveSettings,
 } from './store.js';
 import { effectiveHuskies } from './husky.js';
 import { FailoverPolicyEditor, openFailoverForNode, failureClassLabel, failoverVerdictLabel, pendingFailoverBlockers, formatPendingFailoverLabel } from './failover.js';
@@ -21,12 +21,13 @@ import { Version } from './version.js';
 import { showZymi } from './zymi.js';
 import {
   DESKTOP_RAIL_RANGE, DESKTOP_INSPECTOR_RANGE,
-  crewBadge, clampPaneWidth, desktopLayoutMode, runConfigSummary, filterRuns, specialViewNodes,
+  crewBadge, clampPaneWidth, desktopLayoutMode, runConfigSummary, filterRuns,
+  filterRunsBySection, filterFlowsForSection, normalizeLeftSection, specialViewNodes,
 } from './desktop.js';
 
 const TOOLS = {
-  left: [['runs', 'Runs', 1], ['pipelines', 'Pipelines', 2], ['fleet', 'Fleet · harness × model', 3], ['artifacts', 'Artifacts', 4]],
-  bottom: [['timeline', 'Timeline', 5], ['logs', 'Logs', 6]],
+  left: [['teams', 'Teams', 1], ['pipelines', 'Pipelines', 2], ['research', 'Research', 3], ['fleet', 'Fleet · harness × model', 4], ['artifacts', 'Artifacts', 5]],
+  bottom: [['timeline', 'Timeline', null], ['logs', 'Logs', 6]],
   right: [['node', 'Node', 7], ['planner', 'Planner (supermodel)', 8], ['inbox', 'Attention inbox', 9]],
 };
 const ALL = Object.entries(TOOLS).flatMap(([side, t]) => t.map(([id, title, k]) => ({ side, id, title, k })));
@@ -39,8 +40,15 @@ function persistSizes() {
       rail: S.size.rail,
       bottom: S.size.bottom,
       right: S.size.right,
+      left: normalizeLeftSection(S.left),
     }));
   } catch { /* ignore storage errors */ }
+}
+function openLeftSection(id) {
+  const next = normalizeLeftSection(id);
+  if (isCrew() && next === 'artifacts') return showCrewChat('Files');
+  set({ left: next, railCollapsed: false, focusCanvas: false });
+  persistSizes();
 }
 
 function useViewportWidth() {
@@ -289,21 +297,16 @@ const shortAgo = (t) => {
 function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
   const [query, setQuery] = useState('');
   const searchRef = useRef();
-  const runs = filterRuns(s.runs, query);
+  const teamRuns = filterRunsBySection(s.runs, 'team');
+  const teamTemplates = filterFlowsForSection(s.pipelines, 'teams');
+  const pipelineRuns = filterRunsBySection(s.runs, 'pipeline', query);
+  const researchRuns = filterRunsBySection(s.runs, 'research');
   const cwd = s.settings?.default_cwd;
-  const leftTool = ['fleet', 'pipelines', 'artifacts'].includes(s.left) ? s.left : 'runs';
+  const leftTool = normalizeLeftSection(s.left);
 
-  const openLeft = (id) => {
-    if (isCrew(s) && id === 'artifacts') return showCrewChat('Files');
-    if (id === 'runs') {
-      set({ left: 'runs', railCollapsed: false, focusCanvas: false });
-      return;
-    }
-    const next = s.left === id ? 'runs' : id;
-    set({ left: next, railCollapsed: false, focusCanvas: false });
-  };
+  const openLeft = (id) => openLeftSection(id);
   const focusSearch = () => {
-    set({ left: 'runs', railCollapsed: false, focusCanvas: false });
+    openLeftSection('pipelines');
     requestAnimationFrame(() => searchRef.current?.focus());
   };
 
@@ -327,54 +330,115 @@ function DesktopRail({ s, folded, onOpenFolder, inert = false }) {
     </div>
 
     <nav class="d-nav" aria-label="Primary navigation">
-      <button type="button" title="Runs  ⌥1" class=${leftTool === 'runs' ? 'active' : ''}
-        aria-current=${leftTool === 'runs' ? 'page' : undefined}
-        onClick=${() => openLeft('runs')}>
-        <${Icon} n="workflow" s=${18} /><span>Runs</span>
+      <button type="button" title="Teams  ⌥1" class=${leftTool === 'teams' ? 'active' : ''}
+        aria-current=${leftTool === 'teams' ? 'page' : undefined}
+        onClick=${() => openLeft('teams')}>
+        <${Icon} n="teams" s=${18} /><span>Teams</span>
       </button>
-      <button type="button" title="Fleet · harness × model  ⌥3" class=${leftTool === 'fleet' ? 'active' : ''}
-        aria-current=${leftTool === 'fleet' ? 'page' : undefined}
-        onClick=${() => openLeft('fleet')}>
-        <${Icon} n="fleet" s=${18} /><span>Fleet</span>
-      </button>
-      <button type="button" title="Saved Pipelines  ⌥2" class=${leftTool === 'pipelines' ? 'active' : ''}
+      <button type="button" title="Pipelines  ⌥2" class=${leftTool === 'pipelines' ? 'active' : ''}
         aria-current=${leftTool === 'pipelines' ? 'page' : undefined}
         onClick=${() => openLeft('pipelines')}>
         <${Icon} n="pipelines" s=${18} /><span>Pipelines</span>
       </button>
-      <button type="button" title="Run Artifacts  ⌥4" class=${leftTool === 'artifacts' ? 'active' : ''}
+      <button type="button" title="Research  ⌥3" class=${leftTool === 'research' ? 'active' : ''}
+        aria-current=${leftTool === 'research' ? 'page' : undefined}
+        onClick=${() => openLeft('research')}>
+        <${Icon} n="research" s=${18} /><span>Research</span>
+      </button>
+      <button type="button" title="Fleet · harness × model  ⌥4" class=${leftTool === 'fleet' ? 'active' : ''}
+        aria-current=${leftTool === 'fleet' ? 'page' : undefined}
+        onClick=${() => openLeft('fleet')}>
+        <${Icon} n="fleet" s=${18} /><span>Fleet</span>
+      </button>
+      <button type="button" title="Run Artifacts  ⌥5" class=${leftTool === 'artifacts' ? 'active' : ''}
         aria-current=${leftTool === 'artifacts' ? 'page' : undefined}
         onClick=${() => openLeft('artifacts')}>
         <${Icon} n="artifacts" s=${18} /><span>Artifacts</span>
       </button>
     </nav>
 
-    ${!folded && (leftTool === 'runs' ? html`<div class="d-recent">
-      <div class="d-recent-head">
-        <span>Recent runs</span>
-        <button type="button" class="d-icon sm" title="Search runs" aria-label="Search runs" onClick=${focusSearch}>
-          <${Icon} n="search" s=${14} />
-        </button>
+    ${!folded && (leftTool === 'teams' ? html`<div class="d-rail-split">
+      <div class="d-recent d-rail-sec">
+        <div class="d-recent-head"><span>Active</span></div>
+        <div class="d-recent-list">
+          ${teamRuns.map((r) => html`<button type="button" key=${r.run_id}
+            class=${'d-run-row' + (r.run_id === s.runId ? ' current' : '')}
+            title=${`${r.flow_name} · ${crewBadge(r) || r.status} · ${r.nodes} members`}
+            onClick=${() => openRun(r.run_id)}>
+            <i class=${'dot st-' + runSt(r.status)} />
+            <span class="cut">${r.flow_name}<small class="crew-label">${crewBadge(r)}</small></span>
+            <small>${shortAgo(r.activity_at ?? r.updated_at)}</small>
+          </button>`)}
+          ${!teamRuns.length && html`<div class="empty sm">No active teams yet</div>`}
+        </div>
       </div>
-      <div class="d-search-wrap">
-        <${Icon} n="search" s=${13} />
-        <input ref=${searchRef} type="search" class="d-search" placeholder="Search runs…" aria-label="Search runs"
-          value=${query} onInput=${(e) => setQuery(e.target.value)} />
+      <div class="d-recent d-rail-sec">
+        <div class="d-recent-head">
+          <span>Templates</span>
+          <button type="button" class="d-icon sm" title="Refresh templates" aria-label="Refresh team templates" onClick=${refreshPipelines}>
+            <${Icon} n="refresh" s=${13} />
+          </button>
+        </div>
+        <div class="d-recent-list">
+          ${teamTemplates.map((p) => html`<button type="button" key=${p.path}
+            class=${'d-run-row' + (s.pipelinePath === p.path && !s.runId ? ' current' : '')}
+            title=${p.path}
+            onClick=${() => openPipeline(p.path)}>
+            <${Icon} n="teams" s=${13} />
+            <span class="cut">${p.name.replace(/\.ya?ml$/, '')}</span>
+            <small>${shortAgo(p.modified)}</small>
+          </button>`)}
+          ${!teamTemplates.length && html`<div class="empty sm">No saved team templates</div>`}
+        </div>
       </div>
+    </div>` : leftTool === 'pipelines' ? html`<div class="d-rail-split">
+      <div class="d-recent d-rail-sec">
+        <div class="d-recent-head">
+          <span>Recent runs</span>
+          <button type="button" class="d-icon sm" title="Search runs" aria-label="Search runs" onClick=${focusSearch}>
+            <${Icon} n="search" s=${14} />
+          </button>
+        </div>
+        <div class="d-search-wrap">
+          <${Icon} n="search" s=${13} />
+          <input ref=${searchRef} type="search" class="d-search" placeholder="Search runs…" aria-label="Search runs"
+            value=${query} onInput=${(e) => setQuery(e.target.value)} />
+        </div>
+        <div class="d-recent-list">
+          ${pipelineRuns.map((r) => html`<button type="button" key=${r.run_id}
+            class=${'d-run-row' + (r.run_id === s.runId ? ' current' : '')}
+            title=${`${r.flow_name} · ${r.status} · ${r.nodes} nodes`}
+            onClick=${() => openRun(r.run_id)}>
+            <i class=${'dot st-' + runSt(r.status)} />
+            <span class="cut">${r.flow_name}</span>
+            <small>${shortAgo(r.activity_at ?? r.updated_at)}</small>
+          </button>`)}
+          ${!pipelineRuns.length && html`<div class="empty sm">${query ? 'No matching runs' : 'No runs yet'}</div>`}
+        </div>
+      </div>
+      <div class="d-rail-tool d-rail-sub-tool">
+        <${Pipelines} s=${s} title="Templates" />
+      </div>
+    </div>` : leftTool === 'research' ? html`<div class="d-recent">
+      <div class="d-recent-head"><span>Research</span></div>
       <div class="d-recent-list">
-        ${runs.map((r) => html`<button type="button" key=${r.run_id}
+        ${researchRuns.map((r) => html`<button type="button" key=${r.run_id}
           class=${'d-run-row' + (r.run_id === s.runId ? ' current' : '')}
-          title=${`${r.flow_name} · ${r.status} · ${r.nodes} nodes`}
+          title=${`${r.flow_name} · ${r.status}${r.origin?.runs?.length ? ` · ${r.origin.runs.length} runs` : ''}`}
           onClick=${() => openRun(r.run_id)}>
           <i class=${'dot st-' + runSt(r.status)} />
-          <span class="cut">${r.flow_name}${r.kind === 'crew' && html`<small class="crew-label">${crewBadge(r)}</small>`}</span>
+          <span class="cut">${r.flow_name}</span>
           <small>${shortAgo(r.activity_at ?? r.updated_at)}</small>
         </button>`)}
-        ${!runs.length && html`<div class="empty sm">${query ? 'No matching runs' : 'No runs yet'}</div>`}
+        ${!researchRuns.length && html`<div class="d-research-empty">
+          <p>Compare whole pipeline runs with a blind Derby judge:</p>
+          <code>zori derby --runs a,b</code>
+          <p><a href="https://github.com/metravod/zori/blob/main/docs/compare-and-derby.md" target="_blank" rel="noopener noreferrer">docs/compare-and-derby.md</a></p>
+          <small class="dim">Repeatable experiments arrive in P1.</small>
+        </div>`}
       </div>
     </div>` : html`<div class="d-rail-tool">
       ${leftTool === 'fleet' && html`<${Fleet} s=${s} />`}
-      ${leftTool === 'pipelines' && html`<${Pipelines} s=${s} />`}
       ${leftTool === 'artifacts' && html`<${Artifacts} s=${s} />`}
     </div>`)}
 
@@ -646,13 +710,16 @@ function Palette({ s, folded }) {
   const items = [
     { label: 'New Crew', icon: 'fleet', run: newCrew },
     { label: 'New Pipeline', icon: 'plus', run: () => { newCanvas(); setCenterView('graph'); } },
-    ...(isCrew(s) ? [{ label: 'Team Chat', icon: 'message', run: () => showCrewChat() }] : [
+    ...(isCrew(s) ? [
+      { label: 'Team Chat', icon: 'message', run: () => showCrewChat() },
+      ...(s.runId ? [{ label: 'Save as team template…', icon: 'teams', run: () => saveTeamTemplate() }] : []),
+    ] : [
       { label: `Run new nodes (${draftCount()})`, icon: 'play', run: () => runDrafts() },
       { label: 'Save canvas as pipeline', icon: 'artifacts', run: savePipeline },
       { label: 'Rerun stale', icon: 'refresh', run: rerunStale },
       { label: 'View: Graph', icon: 'steps', run: () => setCenterView('graph') },
       { label: 'View: List', icon: 'list', run: () => setCenterView('list') },
-      { label: 'View: Timeline', icon: 'timebar', hint: '⌥5', run: () => setCenterView('timeline') },
+      { label: 'View: Timeline', icon: 'timebar', run: () => setCenterView('timeline') },
     ]),
     { label: s.focusCanvas ? 'Restore workspace panels' : 'Focus canvas', icon: 'expand', run: () => setFocusCanvas(!S.focusCanvas) },
     { label: folded ? 'Show sidebar' : 'Collapse sidebar', icon: 'pane', run: () => toggleRail(!folded) },
@@ -664,8 +731,10 @@ function Palette({ s, folded }) {
     ...ALL.filter(t => !isCrew(s) || !['planner','timeline'].includes(t.id)).map((t) => ({
       label: `Toggle ${t.title}`,
       icon: t.id,
-      hint: `⌥${t.k}`,
-      run: () => (isCrew(s) && t.id === 'artifacts' ? showCrewChat('Files') : t.id === 'timeline' ? setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline') : toggle(t.side, t.id)),
+      hint: t.k ? `⌥${t.k}` : undefined,
+      run: () => (t.side === 'left' ? openLeftSection(t.id)
+        : t.id === 'timeline' ? setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline')
+        : toggle(t.side, t.id)),
     })),
     ...ns.map((n) => ({ label: `Go to node: ${n.id}`, icon: 'node', run: () => focusNode(n.id) })),
     ...filterRuns(s.runs).slice(0, 20).map((r) => ({ label: `Open run: ${r.flow_name} (${crewBadge(r) || r.status})`, icon: 'runs', run: () => openRun(r.run_id) })),
@@ -837,13 +906,13 @@ addEventListener('keydown', (e) => {
   }
   if (e.altKey && /^Digit[1-9]$/.test(e.code)) {
     const t = ALL.find((x) => x.k === +e.code.slice(5));
+    if (!t) return;
     e.preventDefault();
-    if (overlayInspector && t?.side !== 'right') return;
+    if (overlayInspector && t.side !== 'right') return;
     if (isCrew() && t.id === 'planner') return showCrewChat();
-    if (isCrew() && t.id === 'artifacts') return showCrewChat('Files');
+    if (t.side === 'left') return openLeftSection(t.id);
     if (isCrew() && t.id === 'timeline') return;
     if (t.id === 'timeline') return setCenterView(S.centerView === 'timeline' ? 'graph' : 'timeline');
-    if (t.id === 'runs') return set({ left: 'runs', railCollapsed: false, focusCanvas: false });
     return toggle(t.side, t.id);
   }
   if (typing) return;
@@ -864,6 +933,7 @@ try {
       bottom: typeof sz.bottom === 'number' && sz.bottom >= 160 ? sz.bottom : S.size.bottom,
       right: typeof sz.right === 'number' && sz.right >= 0 ? sz.right : 0,
     };
+    if (sz.left != null) S.left = normalizeLeftSection(sz.left);
   }
 } catch { /* default sizes */ }
 initPhoneMode();

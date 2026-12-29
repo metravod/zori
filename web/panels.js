@@ -9,7 +9,7 @@ import { Icon, STATUS, liveNode, dur, clock, size, nowSecs, runSecs, firstLine }
 import { CrewInspector } from './crew.js';
 import { isCrew, saveMember, validMemberId, crewAction, removeSelected, showCrewChat } from './store.js';
 import { PhoneDrawer, Reply, ServerArtifactPreview, DialogueComposer, Transcript, Report, AskCard, TurnBlock, TranscriptSkeleton, DetailLoadError, useFollowTail, useSheetFocus, nodeMetrics, attemptNote, composerState, FOLD_CHARS, pad } from './node-transcript.js';
-import { resolveNodeTab } from './desktop.js';
+import { resolveNodeTab, filterFlowsForSection, flowMode } from './desktop.js';
 import { showZymi } from './zymi.js';
 import {
   FailoverDecisionCard, FailedContinueBox, SkippedRepairBox,
@@ -39,16 +39,20 @@ export function Runs({ s, onOpenRun = openRun, onNewCanvas = newCanvas }) {
       ${!runs.length && html`<div class="empty">no runs yet</div>`}</div>`;
 }
 
-// ── left: Pipelines (saved flows) ──────────────────────────────────────────
-export function Pipelines({ s, onOpenPipeline = openPipeline }) {
-  return html`<${Head} title="Pipelines"><button class="ib" title="Refresh" onClick=${refreshPipelines}><${Icon} n="refresh" /></button>
+// ── left: Pipelines (saved pipeline flows) ─────────────────────────────────
+export function Pipelines({ s, onOpenPipeline = openPipeline, title = 'Templates' }) {
+  const flows = filterFlowsForSection(s.pipelines, 'pipelines');
+  return html`<${Head} title=${title}><button class="ib" title="Refresh" onClick=${refreshPipelines}><${Icon} n="refresh" /></button>
       <button class="ib" title="Save the canvas as a pipeline" onClick=${savePipeline}><${Icon} n="plus" /></button><//>
-    <div class="list">${s.pipelines.map((p) => html`
-      <div class=${'row' + (s.pipelinePath === p.path && !s.runId ? ' cur' : '')} onClick=${() => onOpenPipeline(p.path)} title=${p.path}>
-        <div class="row-t"><${Icon} n="pipelines" s=${13} /> ${p.name.replace(/\.ya?ml$/, '')}</div>
+    <div class="list">${flows.map((p) => {
+      const broken = flowMode(p) === null;
+      return html`<div class=${'row' + (s.pipelinePath === p.path && !s.runId ? ' cur' : '')} onClick=${() => onOpenPipeline(p.path)}
+        title=${broken ? `${p.path} — could not parse YAML` : p.path}>
+        <div class="row-t"><${Icon} n="pipelines" s=${13} /> ${p.name.replace(/\.ya?ml$/, '')}${broken && html` <span class="flow-warn" title="Could not parse flow YAML" aria-label="Unparseable YAML">⚠</span>`}</div>
         <div class="row-s">${ago(p.modified)}</div>
-      </div>`)}
-      ${!s.pipelines.length && html`<div class="empty">nothing saved yet — compose a canvas and press +</div>`}</div>`;
+      </div>`;
+    })}
+      ${!flows.length && html`<div class="empty">nothing saved yet — compose a canvas and press +</div>`}</div>`;
 }
 
 // ── left: Fleet (harness × model, draggable onto the canvas) ───────────────

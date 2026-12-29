@@ -2,7 +2,7 @@
 import { html, useEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
 import { S, set, nodes, useNow, api, addNode, createCrew, showCrewChat, crewAction, crewPath,
   crewLive, toggleRecipient, validMemberId, syncCrew, openQuestions, focusNode, retryNodeDetail,
-  syncCrewWorkspace, openCrewWorkspace, previewCrewMessage, clearCrewPreview } from './store.js';
+  syncCrewWorkspace, openCrewWorkspace, previewCrewMessage, clearCrewPreview, saveTeamTemplate } from './store.js';
 import { Icon, dur, nowSecs, size } from './icons.js';
 import { Card, usageLabel } from './canvas.js';
 import { TurnBlock, Transcript, Report, AskCard, stamp, useFollowTail, DialogueComposer,
@@ -537,6 +537,7 @@ export function CrewHeader({ s }) {
       ${s.runId && s.right !== 'crew-chat' && html`<${Pause} s=${s} />`}
       ${s.runId && html`<${StopAll} s=${s} />`}
       <button class="btn" onClick=${() => s.runId ? show(true) : showCrewChat()}>Config</button>
+      ${s.runId && html`<button type="button" class="btn" title="Save as team template…" onClick=${() => saveTeamTemplate()}>Save as team template…</button>`}
       ${s.runId && html`<button class="btn" onClick=${() => openCrewWorkspace(true)}>${s.snap?.crew?.workspace === 'worktree' ? 'Trunk' : 'Workspace'}</button>`}
       <button class="btn" data-panel-toggle="crew-chat" aria-pressed=${s.right === 'crew-chat'} onClick=${() => showCrewChat()}>Team Chat</button>
       <button class="ib" aria-label="Inbox" onClick=${() => set({ right: 'inbox', focusCanvas: false })}><${Icon} n="tray" />${openQuestions().length || ''}</button>
@@ -635,6 +636,7 @@ export function TeamChat({ s, phone = false, onDetails }) {
       ${sheet === 'Add member' ? html`<div class="crew-options">${memberChoices(s).map(item =>
         html`<button onClick=${() => { show(null); addNode(item.data); }}>${item.label}</button>`)}</div>`
         : html`<div class="crew-row"><button class="btn" onClick=${add}>+ Add member</button>
+          ${s.runId && html`<button type="button" class="btn" onClick=${() => { show(null); saveTeamTemplate(); }}>Save as team template…</button>`}
           <${StopAll} s=${s} /></div><${Config} s=${s} />`}
     <//>`}
   </section>`;

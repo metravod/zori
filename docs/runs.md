@@ -53,6 +53,26 @@ checkouts, `worktrees/.trunk/` is the Zori-owned integration trunk and
 
 Prompts can reference these paths — see [Flow files › References](flows.md#references-in-prompts).
 
+## Run provenance
+
+`state.json` may carry an `origin` object recording *how* the run was born:
+
+- `{"kind": "template", "path": "<file>"}` — booted from a flow file;
+  `path` is relative to the console's flows root when the file lives inside
+  it, otherwise the path as given. This covers saved pipelines, `mode: crew`
+  teams and [saved team templates](crew.md#saving-a-team).
+- `{"kind": "judge", "runs": ["<run-id>", …], "name": "<exp>"}` — a
+  `zori derby --runs` judge run comparing whole pipeline runs (see
+  [Compare and Derby](compare-and-derby.md)).
+
+Runs created on the canvas or from a manifest have no `origin`. For
+classification the console groups runs into **Teams** (Crew), **Pipelines**
+(everything else) and **Research** (judge runs, including legacy
+`run-derby:*` runs that predate `origin`). `GET /api/runs` exposes both
+fields on each summary: `origin` (omitted when absent) and `section`
+(`team` | `pipeline` | `research`); `GET /api/flows` reports each saved
+flow's `mode` (`pipeline` | `crew` | `experiment`, `null` when the file cannot be parsed).
+
 ## Metrics
 
 The run state API exposes `nodes[<id>].metrics` with elapsed wall seconds,

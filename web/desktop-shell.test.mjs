@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  CENTER_VIEWS, DESKTOP_RAIL_RANGE, DESKTOP_INSPECTOR_RANGE,
+  CENTER_VIEWS, LEFT_SECTIONS, DESKTOP_RAIL_RANGE, DESKTOP_INSPECTOR_RANGE,
   clampPaneWidth, desktopLayoutMode, resolveNodeTab,
-  runConfigSummary, filterRuns, specialViewNodes,
+  runConfigSummary, filterRuns, runSection, filterRunsBySection,
+  flowMode, filterFlowsForSection, normalizeLeftSection, specialViewNodes,
 } from './desktop.js';
 import {
   S, set, select, focusNode, toggle, setCenterView, setFocusCanvas,
-  toggleRail, showPlanner, newCanvas,
+  toggleRail, showPlanner, newCanvas, saveTeamTemplate, openPipeline,
 } from './store.js';
 
 test('desktop shell • runConfigSummary reflects real config without demo defaults', () => {
@@ -194,13 +195,14 @@ test('desktop shell • Option A navigation splits left rail from RunHeader righ
   const headSrc = app.slice(headStart, listStart);
 
   // Left rail contains only left-panel sections + Logs/⌘K and never drops active state on right drawer toggle.
-  for (const label of ['>Runs<', '>Fleet<', '>Pipelines<', '>Artifacts<', '>Logs<', '>⌘K<']) {
+  for (const label of ['>Teams<', '>Pipelines<', '>Research<', '>Fleet<', '>Artifacts<', '>Logs<', '>⌘K<']) {
     assert.ok(railSrc.includes(label), `DesktopRail includes ${label}`);
   }
+  assert.ok(!railSrc.includes('>Runs<'), 'Runs replaced by Teams / Pipelines / Research');
   assert.ok(!railSrc.includes('>Planner<'), 'Planner moved out of DesktopRail');
   assert.ok(!railSrc.includes('>Inbox<'), 'Inbox moved out of DesktopRail');
-  assert.ok(!railSrc.includes("s.right !== 'planner'"), 'Runs active state no longer resets on right panel');
-  assert.ok(railSrc.includes("class=${leftTool === 'runs' ? 'active' : ''}"), 'Runs active state tracks leftTool only');
+  assert.ok(!railSrc.includes("s.right !== 'planner'"), 'Active rail section no longer resets on right panel');
+  assert.ok(railSrc.includes("class=${leftTool === 'pipelines' ? 'active' : ''}"), 'Pipelines active state tracks leftTool only');
 
   // RunHeader hosts Planner (Polaris icon + proposal dot) and Inbox (badge + urgent state) in .d-head-drawers.
   assert.ok(headSrc.includes('class="d-head-sep"'), 'RunHeader separates run actions from drawer toggles');
@@ -210,8 +212,141 @@ test('desktop shell • Option A navigation splits left rail from RunHeader righ
   assert.ok(css.includes('.d-head-drawers') && css.includes('.d-drawer-btn') && css.includes('.d-head-sep'), 'header drawer styles defined');
 
   // Alt+1..9 and Cmd/Ctrl+K shortcuts remain intact.
+  assert.ok(app.includes("['teams', 'Teams', 1]") && app.includes("['pipelines', 'Pipelines', 2]") && app.includes("['research', 'Research', 3]") && app.includes("['fleet', 'Fleet · harness × model', 4]") && app.includes("['artifacts', 'Artifacts', 5]"));
   assert.ok(app.includes("['planner', 'Planner (supermodel)', 8]") && app.includes("['inbox', 'Attention inbox', 9]"));
   assert.ok(app.includes('/^Digit[1-9]$/') && app.includes("e.key.toLowerCase() === 'k'"));
+});
+
+test('desktop shell • Teams/Pipelines/Research section filters, left migration and flow mode filtering', () => {
+  // Legacy `left: 'runs'` migrates to `'pipelines'`
+  assert.deepEqual(LEFT_SECTIONS, ['teams', 'pipelines', 'research', 'fleet', 'artifacts']);
+  assert.equal(normalizeLeftSection('runs'), 'pipelines');
+  assert.equal(normalizeLeftSection(null), 'pipelines');
+  assert.equal(normalizeLeftSection('unknown'), 'pipelines');
+  for (const sec of LEFT_SECTIONS) assert.equal(normalizeLeftSection(sec), sec);
+
+  // Authoritative backend `section` wins; fallback covers pre-merge / legacy fixtures
+  const runs = [
+    { run_id: 't1', flow_name: 'dev-team', kind: 'crew', section: 'team', status: 'running' },
+    { run_id: 't2', flow_name: 'legacy-crew', kind: 'crew', status: 'completed' },
+    { run_id: 'p1', flow_name: 'deploy-app', kind: 'pipeline', section: 'pipeline', status: 'completed' },
+    { run_id: 'p2', flow_name: 'legacy-pipe', kind: 'pipeline', status: 'failed' },
+    { run_id: 'r1', flow_name: 'exp-judge', kind: 'pipeline', section: 'research', status: 'completed' },
+    { run_id: 'r2', flow_name: 'run-derby:alpha', kind: 'pipeline', status: 'completed' },
+    { run_id: 'r3', flow_name: 'custom-judge', kind: 'pipeline', origin: { kind: 'judge', runs: ['p1', 'p2'] }, status: 'completed' },
+    { run_id: 'c1', flow_name: 'planner', kind: 'chat', section: 'pipeline', status: 'waiting' },
+  ];
+  assert.equal(runSection(runs[0]), 'team');
+  assert.equal(runSection(runs[1]), 'team');
+  assert.equal(runSection(runs[4]), 'research');
+  assert.equal(runSection(runs[5]), 'research');
+  assert.equal(runSection(runs[6]), 'research');
+  assert.equal(runSection({ flow_name: 'run-derby:overridden', section: 'pipeline' }), 'pipeline');
+
+  assert.deepEqual(filterRunsBySection(runs, 'team').map((r) => r.run_id), ['t1', 't2']);
+  assert.deepEqual(filterRunsBySection(runs, 'pipeline').map((r) => r.run_id), ['p1', 'p2']);
+  assert.deepEqual(filterRunsBySection(runs, 'research').map((r) => r.run_id), ['r1', 'r2', 'r3']);
+  assert.deepEqual(filterRunsBySection(runs, 'pipeline', 'deploy').map((r) => r.run_id), ['p1']);
+
+  // Library flow `mode` filtering: crew -> Teams; pipeline/absent/null -> Pipelines; experiment -> hidden
+  const flows = [
+    { name: 'team.yml', path: '/flows/team.yml', mode: 'crew' },
+    { name: 'build.yml', path: '/flows/build.yml', mode: 'pipeline' },
+    { name: 'legacy.yml', path: '/flows/legacy.yml' },
+    { name: 'broken.yml', path: '/flows/broken.yml', mode: null },
+    { name: 'exp.yml', path: '/flows/exp.yml', mode: 'experiment' },
+  ];
+  assert.equal(flowMode(flows[0]), 'crew');
+  assert.equal(flowMode(flows[2]), 'pipeline');
+  assert.equal(flowMode(flows[3]), null);
+  assert.deepEqual(filterFlowsForSection(flows, 'teams').map((f) => f.name), ['team.yml']);
+  assert.deepEqual(filterFlowsForSection(flows, 'pipelines').map((f) => f.name), ['build.yml', 'legacy.yml', 'broken.yml']);
+});
+
+test('desktop shell • saveTeamTemplate handles prompt, 409 overwrite retry, refresh and opening crew templates', async (t) => {
+  newCanvas();
+  set({
+    runId: 'crew-run-1',
+    flow: { name: 'core-team', mode: 'crew', tasks: [{ id: 'dev', harness: 'codex', role: 'Dev' }] },
+    snap: { flow_name: 'core-team', kind: 'crew', nodes: {} },
+    pipelines: [],
+  });
+
+  // Cancel prompt does not call API
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, body: init?.body ? JSON.parse(init.body) : null });
+    return Response.json([]);
+  });
+  const cancelled = await saveTeamTemplate({ promptFn: () => null });
+  assert.deepEqual(cancelled, { ok: false, cancelled: true });
+  assert.equal(calls.length, 0);
+
+  // 409 conflict + user declines overwrite -> no retry, no flows refresh
+  calls.length = 0;
+  let promptedDefault = null;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, body: init?.body ? JSON.parse(init.body) : null });
+    if (url.endsWith('/crew/save')) {
+      return new Response(JSON.stringify({ error: 'already exists', code: 'flow_exists' }), { status: 409 });
+    }
+    return Response.json([]);
+  });
+  const declined = await saveTeamTemplate({
+    promptFn: (_msg, def) => { promptedDefault = def; return 'my-team'; },
+    confirmFn: () => false,
+  });
+  assert.equal(promptedDefault, 'core-team');
+  assert.deepEqual(declined, { ok: false, cancelled: true, conflict: true });
+  assert.deepEqual(calls, [{ url: '/api/runs/crew-run-1/crew/save', body: { name: 'my-team', overwrite: false } }]);
+
+  // 409 conflict + user confirms overwrite -> retries with overwrite:true and refreshes /api/flows
+  calls.length = 0;
+  let saveAttempts = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    calls.push({ url, body });
+    if (url.endsWith('/crew/save')) {
+      saveAttempts++;
+      if (saveAttempts === 1) {
+        return new Response(JSON.stringify({ error: 'already exists', code: 'flow_exists' }), { status: 409 });
+      }
+      return Response.json({ path: '/flows/my-team.yml' });
+    }
+    if (url === '/api/flows') {
+      return Response.json([{ name: 'my-team.yml', path: '/flows/my-team.yml', mode: 'crew', modified: 100 }]);
+    }
+    return Response.json({});
+  });
+  const overwritten = await saveTeamTemplate({
+    promptFn: () => 'my-team',
+    confirmFn: () => true,
+  });
+  assert.deepEqual(overwritten, { ok: true, path: '/flows/my-team.yml', overwritten: true });
+  assert.deepEqual(calls, [
+    { url: '/api/runs/crew-run-1/crew/save', body: { name: 'my-team', overwrite: false } },
+    { url: '/api/runs/crew-run-1/crew/save', body: { name: 'my-team', overwrite: true } },
+    { url: '/api/flows', body: null },
+  ]);
+  assert.equal(S.pipelines.length, 1);
+  assert.equal(S.pipelines[0].mode, 'crew');
+
+  // Opening a saved crew template opens New Crew draft with crew-chat on the right
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.startsWith('/api/flows/open')) {
+      return Response.json({
+        flow: { name: 'my-team', mode: 'crew', tasks: [{ id: 'dev', harness: 'codex', role: 'Dev' }] },
+      });
+    }
+    return Response.json({});
+  });
+  await openPipeline('/flows/my-team.yml');
+  assert.equal(S.runId, null);
+  assert.equal(S.flow.mode, 'crew');
+  assert.equal(S.right, 'crew-chat');
+  assert.equal(S.pipelinePath, '/flows/my-team.yml');
+
+  newCanvas();
 });
 
 test('desktop shell • New Pipeline and New Crew share equal primary style, icons and folded centering', () => {

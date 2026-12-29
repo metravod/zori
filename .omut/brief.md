@@ -17,6 +17,8 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 - [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.7 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-28
 
 ## Now
+**In work: Teams / Pipelines / Research P0** (ADR `docs/design/teams-pipelines-research.md`, contract `docs/design/teams-pipelines-research-p0.md`): @backend (§B1–B4) and @frontend (§F1–F4) are implemented and gated in the uncommitted working tree; handed off to @qa for end-to-end verification before landing. [Thread](threads/teams-pipelines-research.md)
+
 **Latest release: v0.8.7** on `main` (`ba2e589`, tag `v0.8.7`): worktree-mode Crew member cards now use a compact `.crew-ws` chip (`⎇ +A −B` diverged, `⎇` synced, `⎇ !` conflict; details in tooltip) instead of rendering the raw `zori/<run>/<member>` branch/path row that crowded the fixed 300×146px card. Feature `ad63586`; CI `52235972063`, Release `52235994897` (four native targets + publish on attempt 1) and tap update `52239006092` are green; the published body exactly matches the hand-written note, linux x86_64 checksum matches (`b34602b574e9db723ce2d7bf6769bda2e00d1fae263f7598e54080fe9d5be322`), extracted `zori 0.8.7` passed smoke echo 5/5, and formula commit `339ec23` matches all four digests. Host binary reports `zori 0.8.6`; `zori update --check` sees v0.8.7, but updating/restarting the console service remains external to the child session. [Worktrees thread](threads/crew-worktrees.md)
 
 **Previous hotfix: v0.8.6** on `main` (`c0b617c`, tag `v0.8.6`): Crew worktree creation with a relative `zori-runs` root now absolutizes trunk/member worktree paths, fixing first-use bootstrap failure. Release `51782396901` and CI are green; during v0.8.7 preparation the evidence gap was closed — published body exactly matches the hand-written note, linux x86_64 checksum `2f01066e2259e3158db5718ad38f9ef43a97a66c4f0caf3e683711cd9f6db756` matched, extracted `zori 0.8.6` passed smoke echo 5/5, and scheduled tap update `51797100143` wrote formula commit `fd42fac` with all four digests matching. [Worktrees thread](threads/crew-worktrees.md)
@@ -52,6 +54,7 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 CI gates every push/PR (`cargo fmt --check`, `clippy -D warnings`, Rust + web suites). Full release history is in [log.md](log.md) and [log-archive/2026-11.md](log-archive/2026-11.md).
 
 ## Next
+- Teams / Pipelines / Research split of Runs (draft ADR, P0 independent of experiment details; P1/P2 wait for the operator's experiments). [Thread](threads/teams-pipelines-research.md)
 - Update/restart the console host onto v0.8.7 outside the child session, check the Crew phone layout on a physical device, observe the first real default-worktree Crew, and run the docs-only pilot with a real team. [Crew thread](threads/crew.md)
 - Refresh `docs/img/console.png` (and add a Derby/Compare screenshot + GitHub social preview) before publishing social posts.
 - Extend permission-mode switching (D15) to a personal/global default and flow-aware `/api/harnesses`. [Thread](threads/agent-mode-toggle.md)

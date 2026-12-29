@@ -784,6 +784,9 @@ fn run_state_from_manifest(dir: &Path, m: &artifacts::Manifest) -> RunState {
         updated_at: 0,
         activity_at: None,
         rev: 0,
+        // Manifest-only runs predate `origin`; the section() fallback still
+        // files legacy `run-derby:*` judges under research.
+        origin: None,
     };
     state.recompute_status();
     state

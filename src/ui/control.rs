@@ -1652,7 +1652,7 @@ pub(super) async fn boot_flow(
     );
     let mut flow: Flow = serde_yaml::from_str(flow_text).context("parsing flow YAML")?;
     if flow.mode == crate::config::FlowMode::Crew {
-        return super::crew::boot_crew_flow(state, flow, extra_inputs).await;
+        return super::crew::boot_crew_flow(state, flow, extra_inputs, flow_path).await;
     }
     crate::husky::expand(&mut flow).map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
     validate_harness_presence(&flow)?;
@@ -1744,6 +1744,9 @@ pub(super) async fn boot_flow(
         })
         .collect();
     let is_chat = flow_path.is_none();
+    let template_origin = flow_path
+        .as_deref()
+        .map(|p| crate::state::RunOrigin::template(&state.flows_root, p));
     let flow_path = match flow_path {
         Some(_) if flow.tasks.iter().any(|task| task.husky.is_some()) => {
             let path = run_dir.join("flow.yml");
@@ -1777,6 +1780,7 @@ pub(super) async fn boot_flow(
     }
     run_state.orchestration = flow.orchestration.clone();
     run_state.is_chat = is_chat;
+    run_state.origin = template_origin;
     run_state.kind = if is_chat {
         crate::state::RunKind::Chat
     } else {

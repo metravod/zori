@@ -21,7 +21,7 @@ export let S = {
   version: null, updating: false,
   chat: null, chatSnap: null, plannerPick: null, proposalEdits: null,
   sel: [], selEdge: null, nodeTabRequest: null, view: { x: 80, y: 80, k: 1 }, glide: false,
-  left: 'runs', bottom: null, right: null, size: { rail: 0, left: 268, bottom: 232, right: 0 },
+  left: 'pipelines', bottom: null, right: null, size: { rail: 0, left: 268, bottom: 232, right: 0 },
   centerView: 'graph', focusCanvas: false, railCollapsed: null,
   inbox: false, palette: null, analysis: null, analysisData: null, analysisError: null, quick: null, drag: null, toast: null,
   derby: null, derbyData: null, derbyError: null, derbyPatches: {},
@@ -1166,11 +1166,34 @@ export function newCanvas() {
 export async function openPipeline(path) {
   try {
     const { flow } = await api(`/api/flows/open?path=${enc(path)}`);
+    const crewFlow = flow?.mode === 'crew';
+    const nextFlow = crewFlow ? {
+      ...flow,
+      cwd: flow.cwd || S.settings?.default_cwd || '',
+      permission_mode: flow.permission_mode || 'bypass',
+      max_parallel: flow.max_parallel ?? 2,
+      crew: {
+        max_parallel: 2, max_autonomous_hops: 12, max_ask_depth: 6,
+        max_queue_per_member: 32, history_window: 5, skill: true,
+        ...(flow.crew || {}),
+      },
+    } : flow;
     closeStream();
     writeHash('');
     undo.length = 0;
-    set({ ...clearCrew(), ...(isCrew() && { right: null }), runId: null, snap: null, analysis: null, analysisData: null, analysisError: null, derby: null, derbyData: null, derbyError: null, derbyPatches: {}, flow, drafts: {}, details: {}, pos: layout(flow.tasks, flow.mode === 'crew'), sel: [], selEdge: null, nodeTabRequest: null, logs: [], conn: 'idle', pipelinePath: path });
-    requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
+    set({
+      ...clearCrew(),
+      right: crewFlow ? 'crew-chat' : (isCrew() ? null : S.right),
+      ...(crewFlow ? { centerView: 'graph', focusCanvas: false } : {}),
+      runId: null, snap: null, analysis: null, analysisData: null, analysisError: null,
+      derby: null, derbyData: null, derbyError: null, derbyPatches: {},
+      flow: nextFlow, drafts: {}, details: {},
+      pos: layout(nextFlow.tasks, crewFlow),
+      sel: [], selEdge: null, nodeTabRequest: null, logs: [], conn: 'idle', pipelinePath: path,
+    });
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => import('./canvas.js').then((c) => c.fitView()));
+    }
   } catch (e) { fail(e); }
 }
 
@@ -1543,6 +1566,46 @@ export async function savePipeline() {
     toast(`Saved ${r.path}`);
     refreshPipelines();
   } catch (e) { showLaunchError(e.message, tasks); }
+}
+export async function saveTeamTemplate({
+  runId = S.runId,
+  name,
+  overwrite = false,
+  promptFn = typeof prompt === 'function' ? prompt : null,
+  confirmFn = typeof confirm === 'function' ? confirm : null,
+} = {}) {
+  if (!runId) return { ok: false, error: 'No active crew run' };
+  const defaultName = S.flow?.name || S.snap?.flow_name || runId;
+  let chosen = name;
+  if (chosen === undefined) {
+    if (!promptFn) return { ok: false, cancelled: true };
+    const entered = promptFn('Save as team template:', defaultName);
+    if (entered == null) return { ok: false, cancelled: true };
+    chosen = entered.trim() || defaultName;
+  }
+  const submit = (ov) => api(`/api/runs/${enc(runId)}/crew/save`, { name: chosen, overwrite: ov });
+  try {
+    const r = await submit(!!overwrite);
+    toast(`Saved team template ${r.path}`);
+    await refreshPipelines();
+    return { ok: true, path: r.path, overwritten: !!overwrite };
+  } catch (e) {
+    if (e?.status === 409 && !overwrite) {
+      const ok = confirmFn ? confirmFn(`Team template "${chosen}" already exists. Overwrite it?`) : false;
+      if (!ok) return { ok: false, cancelled: true, conflict: true };
+      try {
+        const r = await submit(true);
+        toast(`Saved team template ${r.path}`);
+        await refreshPipelines();
+        return { ok: true, path: r.path, overwritten: true };
+      } catch (e2) {
+        fail(e2);
+        return { ok: false, error: e2?.message || String(e2) };
+      }
+    }
+    fail(e);
+    return { ok: false, error: e?.message || String(e) };
+  }
 }
 export async function rerun(id, task, mode = 'restart') {
   const runId = S.runId;

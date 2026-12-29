@@ -16,6 +16,10 @@ pub(super) struct RunSummary {
     crew_active: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     crew_paused: Option<bool>,
+    /// Teams / Pipelines / Research provenance (ADR teams-pipelines-research).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<crate::state::RunOrigin>,
+    section: crate::state::RunSection,
 }
 
 pub(super) async fn list_runs(
@@ -70,6 +74,8 @@ pub(super) async fn list_runs(
                             .then(|| s.crew.as_ref().map_or(0, |c| c.active_invocation_count())),
                         crew_paused: (s.kind == crate::state::RunKind::Crew)
                             .then(|| s.crew.as_ref().is_some_and(|c| c.auto_paused)),
+                        origin: s.origin.clone(),
+                        section: s.section(),
                     },
                 )
             })

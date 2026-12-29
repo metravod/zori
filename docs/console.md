@@ -26,7 +26,7 @@ restarts. The centre switches between **Graph**, **List** and **Timeline** views
 
 | strip | windows |
 |---|---|
-| left, top | **New Pipeline** / **New Crew** buttons · **Runs** (history) · **Pipelines** (saved flows) · **Fleet** (**Harness** and **Huskies** tabs) · **Artifacts** |
+| left, top | **New Pipeline** / **New Crew** buttons · **Teams** (active Crews and team templates) · **Pipelines** (run history and saved pipeline flows) · **Research** (Derby judge runs) · **Fleet** (**Harness** and **Huskies** tabs) · **Artifacts** |
 | left, bottom | **Timeline** (attempts per node, watchdog marks) · **Logs** (status changes of this session) |
 | right | **Node** (**Transcript**, **Brief** and **Artifacts** tabs; chat with that agent) · **Planner** (chat with the supermodel) · **Inbox** (questions, failures, stale nodes, spawn/iteration approvals) |
 

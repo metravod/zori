@@ -136,6 +136,22 @@ adds the authorization/validation codes `missing_invocation_claim`,
   made in the member workspace during a turn are captured as `changes.diff`
   without touching your real Git index — including in a dirty tree.
 
+## Saving a team
+
+A live Crew can be kept as a reusable team template: `POST
+/api/runs/:id/crew/save` with `{"name": "<slug>", "overwrite": false}` reads
+the run's `flow.yml` snapshot, forces `mode: crew`, validates it and writes
+`<flows-root>/<name>.yml` (the name defaults to the crew's flow name,
+slugified like a saved pipeline). The console's **Save team** action uses the
+same endpoint. The file opens like any `mode: crew` flow — **New ▸ New Crew**
+from it — and boots with a `template` [origin](runs.md#run-provenance).
+
+Errors are structured: `flow_exists` (409, unless `overwrite`), `not_crew`
+(400), `no_flow_snapshot` (400), `invalid_flow_snapshot` (400) and
+`invalid_crew_spec` (400). The saved file is a clean re-serialisation of the
+parsed flow — runtime keys and the snapshot's `# zori run:` header do not
+carry over.
+
 ## Steering and safety
 
 - **Pause / Resume** freezes autonomous traffic (asks, handoffs, replies)

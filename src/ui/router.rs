@@ -335,6 +335,7 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
             get(super::crew::crew_artifact_content),
         )
         .route("/api/runs/:id/crew/pause", post(super::crew::crew_pause))
+        .route("/api/runs/:id/crew/save", post(super::crew::crew_save_team))
         .route("/api/runs/:id/crew/trunk", get(super::crew::crew_trunk))
         .route(
             "/api/runs/:id/crew/workspace",

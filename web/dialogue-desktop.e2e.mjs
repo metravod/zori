@@ -805,9 +805,9 @@ try {
     await page.locator('.d-rail').waitFor();
     await page.waitForTimeout(80);
 
-    // Left rail contains only Runs, Fleet, Pipelines, Artifacts (+ Logs, ⌘K in subnav); Planner & Inbox live in RunHeader.
+    // Left rail contains Teams, Pipelines, Research, Fleet, Artifacts (+ Logs, ⌘K in subnav); Planner & Inbox live in RunHeader.
     const railLabels = await page.locator('.d-rail .d-nav button').allInnerTexts();
-    assert.deepEqual(railLabels.map((t) => t.trim()), ['Runs', 'Fleet', 'Pipelines', 'Artifacts']);
+    assert.deepEqual(railLabels.map((t) => t.trim()), ['Teams', 'Pipelines', 'Research', 'Fleet', 'Artifacts']);
     const subnavLabels = await page.locator('.d-rail .d-subnav button').allInnerTexts();
     assert.deepEqual(subnavLabels.map((t) => t.trim()), ['Logs', '⌘K']);
     assert.equal(await page.locator('.d-rail').getByRole('button', { name: /Planner|Inbox/ }).count(), 0);
@@ -838,17 +838,25 @@ try {
     assert.equal(await page.locator('.d-head-actions .d-head-sep').count(), 1);
 
     // Opening Planner or Inbox on the right must NOT drop active state in the left rail.
-    const runsBtn = page.locator('.d-rail .d-nav button', { hasText: 'Runs' });
+    const pipelinesBtn = page.locator('.d-rail .d-nav button', { hasText: 'Pipelines' });
+    const teamsBtn = page.locator('.d-rail .d-nav button', { hasText: 'Teams' });
+    const researchBtn = page.locator('.d-rail .d-nav button', { hasText: 'Research' });
     const fleetBtn = page.locator('.d-rail .d-nav button', { hasText: 'Fleet' });
-    assert.equal(await runsBtn.evaluate((el) => el.classList.contains('active')), true);
+    assert.equal(await pipelinesBtn.evaluate((el) => el.classList.contains('active')), true);
     await plannerBtn.click();
     assert.equal(await plannerBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(await runsBtn.evaluate((el) => el.classList.contains('active')), true, 'Runs stays active when Planner opens');
+    assert.equal(await pipelinesBtn.evaluate((el) => el.classList.contains('active')), true, 'Pipelines stays active when Planner opens');
     await fleetBtn.click();
     assert.equal(await fleetBtn.evaluate((el) => el.classList.contains('active')), true);
     await inboxBtn.click();
     assert.equal(await inboxBtn.getAttribute('aria-pressed'), 'true');
     assert.equal(await fleetBtn.evaluate((el) => el.classList.contains('active')), true, 'Fleet stays active when Inbox opens');
+    await teamsBtn.click();
+    assert.equal(await teamsBtn.evaluate((el) => el.classList.contains('active')), true);
+    await researchBtn.click();
+    assert.equal(await researchBtn.evaluate((el) => el.classList.contains('active')), true);
+    assert.match(await page.locator('.d-research-empty').innerText(), /zori derby --runs/);
+    await pipelinesBtn.click();
 
     // Equal New Pipeline / New Crew rail buttons: identical primary styling and centered content at default, 200px min, and folded 68px.
     const checkCreatePair = async (phase) => {
@@ -919,11 +927,17 @@ try {
     await plannerBtn.click();
     assert.equal(await page.locator('.planner-desktop').count(), 1);
 
-    // Keyboard shortcuts Alt+9 (Inbox), Alt+8 (Planner), Alt+1 (Runs), Ctrl+K (Palette) work.
+    // Keyboard shortcuts Alt+9 (Inbox), Alt+8 (Planner), Alt+1 (Teams), Alt+2 (Pipelines), Alt+3 (Research), Ctrl+K (Palette) work.
     await page.keyboard.press('Alt+Digit9');
     assert.equal(await inboxBtn.getAttribute('aria-pressed'), 'true');
     await page.keyboard.press('Alt+Digit8');
     assert.equal(await plannerBtn.getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('Alt+Digit1');
+    assert.equal(await teamsBtn.evaluate((el) => el.classList.contains('active')), true);
+    await page.keyboard.press('Alt+Digit3');
+    assert.equal(await researchBtn.evaluate((el) => el.classList.contains('active')), true);
+    await page.keyboard.press('Alt+Digit2');
+    assert.equal(await pipelinesBtn.evaluate((el) => el.classList.contains('active')), true);
     await page.keyboard.press('Control+k');
     await page.locator('.picker.palette').waitFor();
     await page.keyboard.press('Escape');

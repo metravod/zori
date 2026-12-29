@@ -227,10 +227,31 @@ pub(super) async fn list_flows(
             "name": p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             "path": p.to_string_lossy(),
             "modified": modified,
+            // Teams / Pipelines / Research split (ADR §1.2): the top-level
+            // `mode:` key, "pipeline" when absent, null when the file does
+            // not parse — the record is still listed either way.
+            "mode": flow_mode_of(&p),
         }));
     }
     out.sort_by_key(|v| std::cmp::Reverse(v.get("modified").and_then(|x| x.as_u64()).unwrap_or(0)));
     Ok(Json(out))
+}
+
+/// The top-level `mode:` scalar of a saved flow file. Deliberately shallow —
+/// `serde_yaml::Value` on the document root only, no husky expansion — so a
+/// broken file still lists with `mode: null` instead of disappearing.
+fn flow_mode_of(path: &std::path::Path) -> serde_json::Value {
+    let read = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok());
+    match read.as_ref().and_then(|v| v.get("mode")) {
+        None if read.is_some() => json!("pipeline"),
+        Some(mode) => mode
+            .as_str()
+            .map(|m| json!(m))
+            .unwrap_or(serde_json::Value::Null),
+        None => serde_json::Value::Null,
+    }
 }
 
 /// Read and parse a flow file for editing. Reading any path is the same trust

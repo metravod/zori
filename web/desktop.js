@@ -3,7 +3,56 @@
 // and downstream canvas/inspector work can share one authoritative contract.
 
 export const CENTER_VIEWS = ['graph', 'list', 'timeline'];
+export const LEFT_SECTIONS = ['teams', 'pipelines', 'research', 'fleet', 'artifacts'];
+export const RUN_SECTIONS = ['team', 'pipeline', 'research'];
 export const NODE_TABS = ['Transcript', 'Brief', 'Artifacts'];
+
+// Migrate legacy `left: 'runs'` persisted state to `'pipelines'` and clamp any
+// unknown value to the default section.
+export function normalizeLeftSection(left) {
+  if (left === 'runs') return 'pipelines';
+  return LEFT_SECTIONS.includes(left) ? left : 'pipelines';
+}
+
+// Authoritative backend `section` wins; fallback handles pre-merge servers or
+// legacy fixtures that omit `section`.
+export function runSection(run) {
+  if (!run || typeof run !== 'object') return 'pipeline';
+  if (RUN_SECTIONS.includes(run.section)) return run.section;
+  if (run.kind === 'crew') return 'team';
+  if (run.origin?.kind === 'judge' || String(run.flow_name || '').startsWith('run-derby:')) return 'research';
+  return 'pipeline';
+}
+
+// Filter non-chat runs to one section (`team` | `pipeline` | `research`) plus
+// optional case-insensitive search.
+export function filterRunsBySection(runs, section, query = '') {
+  const base = filterRuns(runs, query);
+  if (!RUN_SECTIONS.includes(section)) return base;
+  return base.filter((r) => runSection(r) === section);
+}
+
+// Top-level YAML mode from `/api/flows`: `'crew' | 'pipeline' | 'experiment' | null`.
+// Absent `mode` falls back to `'pipeline'`; explicit `null` means unparseable YAML.
+export function flowMode(flow) {
+  if (!flow || typeof flow !== 'object') return 'pipeline';
+  return flow.mode === undefined ? 'pipeline' : flow.mode;
+}
+
+// Filter `/api/flows` templates for the Teams or Pipelines rail section.
+export function filterFlowsForSection(flows, section) {
+  const list = Array.isArray(flows) ? flows : [];
+  if (section === 'teams' || section === 'team') {
+    return list.filter((f) => flowMode(f) === 'crew');
+  }
+  if (section === 'pipelines' || section === 'pipeline') {
+    return list.filter((f) => {
+      const m = flowMode(f);
+      return m !== 'crew' && m !== 'experiment';
+    });
+  }
+  return [];
+}
 export const DESKTOP_RAIL_RANGE = [200, 420];
 export const DESKTOP_INSPECTOR_RANGE = [340, 720];
 export const DESKTOP_AUTO_FOLD_WIDTH = 1130;

@@ -115,11 +115,14 @@ fn require_crew_coordinator(
 }
 
 /// Boot a validated Crew-mode [`Flow`], registering its [`CrewCoordinator`]
-/// without auto-launching any member tasks.
+/// without auto-launching any member tasks. `template_path` is the saved
+/// flow file this crew was booted from (`None` for canvas-created crews) —
+/// recorded as `RunOrigin::Template` provenance.
 pub(super) async fn boot_crew_flow(
     state: Arc<AppState>,
     mut flow: Flow,
     extra_inputs: Vec<(String, String)>,
+    template_path: Option<PathBuf>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
     anyhow::ensure!(
@@ -209,6 +212,9 @@ pub(super) async fn boot_crew_flow(
     );
     run_state.kind = RunKind::Crew;
     run_state.is_chat = false;
+    run_state.origin = template_path
+        .as_deref()
+        .map(|p| crate::state::RunOrigin::template(&state.flows_root, p));
     let initial_paused = flow.crew.as_ref().is_some_and(|c| c.auto_paused);
     run_state.crew = Some(CrewState::from_config(resolved_cfg, initial_paused));
 
@@ -293,7 +299,7 @@ pub(super) async fn create_crew(
     })?;
     flow.mode = FlowMode::Crew;
     apply_crew_workspace_default(&mut flow);
-    let run_id = boot_crew_flow(state, flow, Vec::new())
+    let run_id = boot_crew_flow(state, flow, Vec::new(), None)
         .await
         .map_err(|e| CrewApiError {
             status: StatusCode::BAD_REQUEST,
@@ -307,6 +313,99 @@ pub(super) async fn create_crew(
             "kind": "crew",
         })),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SaveTeamReq {
+    /// Template file name (slugified like `save_flow`; defaults to the
+    /// crew's flow name).
+    #[serde(default)]
+    name: Option<String>,
+    /// Replace an existing template file of the same name.
+    #[serde(default)]
+    overwrite: bool,
+}
+
+/// `POST /api/runs/:id/crew/save` — persist a live Crew as a reusable team
+/// template in the flows library (Teams / Pipelines / Research P0, ADR
+/// teams-pipelines-research §1.2). The run's `flow.yml` snapshot is parsed
+/// back into a [`Flow`] — which drops any runtime keys the snapshot may
+/// carry — forced to `mode: crew`, validated and written under `flows_root`.
+pub(super) async fn crew_save_team(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    extensions: Extensions,
+    Json(req): Json<SaveTeamReq>,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    require_operator(&extensions)?;
+    let m = lookup(&state, &id)?;
+    let snap = m.emitter.persistence_snapshot();
+    if !snap.kind.is_crew() {
+        return Err(CrewApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "not_crew",
+            message: format!("run '{id}' is not a Crew run"),
+        });
+    }
+    let Some(run_dir) = snap.out_dir.clone() else {
+        return Err(CrewApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "no_flow_snapshot",
+            message: format!("run '{id}' has no run directory"),
+        });
+    };
+    let snapshot_path = run_dir.join("flow.yml");
+    let text = tokio::fs::read_to_string(&snapshot_path)
+        .await
+        .map_err(|e| CrewApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "no_flow_snapshot",
+            message: format!("reading {}: {e}", snapshot_path.display()),
+        })?;
+    let mut flow: Flow = serde_yaml::from_str(&text).map_err(|e| CrewApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "invalid_flow_snapshot",
+        message: format!("parsing {}: {e}", snapshot_path.display()),
+    })?;
+    flow.mode = FlowMode::Crew;
+    validate_flow_spec(&flow).map_err(|errs| CrewApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "invalid_crew_spec",
+        message: errs.join("; "),
+    })?;
+    let base = slug(req.name.as_deref().unwrap_or(&flow.name));
+    let path = state.flows_root.join(format!("{base}.yml"));
+    if path.exists() && !req.overwrite {
+        return Err(CrewApiError {
+            status: StatusCode::CONFLICT,
+            code: "flow_exists",
+            message: format!("{} already exists", path.display()),
+        });
+    }
+    tokio::fs::create_dir_all(&state.flows_root)
+        .await
+        .map_err(|e| CrewApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "write_failed",
+            message: format!("creating {}: {e}", state.flows_root.display()),
+        })?;
+    // Re-serialise rather than copying the snapshot verbatim: the parse
+    // above already dropped runtime keys, and the output is a clean template
+    // (the "# zori run: expanded task presets" snapshot header goes with it).
+    let yaml = serde_yaml::to_string(&flow).map_err(|e| CrewApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "write_failed",
+        message: format!("serialising team template: {e}"),
+    })?;
+    let yaml = format!("# zori team — saved from crew run {id}\n{yaml}");
+    tokio::fs::write(&path, yaml)
+        .await
+        .map_err(|e| CrewApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "write_failed",
+            message: format!("writing {}: {e}", path.display()),
+        })?;
+    Ok(Json(json!({ "path": path.to_string_lossy() })))
 }
 
 /// `GET /api/runs/:id/crew/state` (§4.2.4).

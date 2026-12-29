@@ -1590,7 +1590,10 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .phone .zr-title h1 { font: 660 29px/1.25 var(--font-sans); letter-spacing: -1px; gap: 10px; }
 .phone .zr-title .z-lead { width: 40px; height: 40px; background-image: url("./brand/zori-emblem.webp?v=7"); }
 .phone .zr-title button { background: var(--bg-2); border-radius: 50%; color: var(--text); }
-.phone .zr-search { gap: 10px; color: var(--dim); background: #202024; border-radius: 16px; padding: 0 13px; margin: 19px 0 12px; }
+.phone .zr-sections { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 4px; margin: 14px 0 0; border-radius: 14px; background: #202024; border: 1px solid var(--line); }
+.phone .zr-sections button { min-height: 36px; border-radius: 10px; font: 560 13.5px/1 var(--font-sans); color: var(--dim); }
+.phone .zr-sections button[aria-pressed="true"] { background: #36304e; color: #e6e1ff; font-weight: 620; }
+.phone .zr-search { gap: 10px; color: var(--dim); background: #202024; border-radius: 16px; padding: 0 13px; margin: 12px 0 12px; }
 .phone .zr-search input { flex: 1; width: 0; min-height: 46px; border: 0; background: none; color: var(--text); font: 16px var(--font-sans); }
 .phone .zr-search input::placeholder { color: var(--dim); }
 .phone .zr-filters { gap: 6px; overflow-x: auto; scrollbar-width: none; margin-bottom: 10px; }
@@ -1983,6 +1986,25 @@ h1.editable { cursor: text; } h1.editable .dim { font-size: 11px; }
 .d-run-row small { margin-left: auto; color: var(--faint); font-size: 11px; flex: none; font-variant-numeric: tabular-nums; }
 
 /* Embedded left tool inside rail (Fleet, Pipelines, Artifacts) */
+.d-rail-split {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+.d-rail-sec { flex: 1 1 52%; min-height: 0; }
+.d-rail-sub-tool { flex: 1 1 48%; min-height: 148px; }
+.d-rail-sub-tool .ph { height: 34px; }
+.d-rail-sub-tool .row { padding: 6px 10px; }
+.d-research-empty {
+  padding: 12px 10px; display: flex; flex-direction: column; gap: 8px;
+  font-size: 12.5px; line-height: 1.45; color: var(--dim);
+}
+.d-research-empty p { margin: 0; }
+.d-research-empty code {
+  display: block; padding: 7px 9px; border-radius: 8px; background: #202026;
+  border: 1px solid var(--line); color: var(--text); font: 11.5px/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+.d-research-empty a { color: #c8beff; text-decoration: underline; text-underline-offset: 2px; }
+.flow-warn { color: var(--amber); font-size: 12px; margin-left: 4px; flex: none; }
 .d-rail-tool {
   flex: 1; min-height: 0; border-top: 1px solid var(--line);
   margin: 0 -12px; display: flex; flex-direction: column; overflow: hidden;

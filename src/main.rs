@@ -1027,7 +1027,20 @@ async fn real() -> Result<()> {
                 return runner::dry_run(&flow, &plan, &inputs, !interactive);
             }
 
-            run_in_terminal(flow, plan, path, &inputs, interactive).await
+            run_in_terminal(
+                flow,
+                plan,
+                path.clone(),
+                &inputs,
+                interactive,
+                // `zori run` has no --flows-root flag; the console default
+                // `zori-flows/` is the same directory a saved template lives in.
+                Some(zori::state::RunOrigin::template(
+                    &PathBuf::from("zori-flows"),
+                    &path,
+                )),
+            )
+            .await
         }
         Command::Derby {
             runs,
@@ -1684,7 +1697,36 @@ async fn cmd_derby(
     zori::ui::validate_harness_presence(&flow)?;
     let plan = runner::plan(&flow)?;
     let interactive = io::stdin().is_terminal();
-    run_in_terminal(flow, plan, PathBuf::from("<run-derby>"), &[], interactive).await
+    // Judge provenance: the compared run ids (without any `=cond` suffix) and
+    // the operator-facing --name, so the console can file this under Research.
+    let judge_runs: Vec<String> = runs
+        .iter()
+        .map(|entry| {
+            entry
+                .split_once('=')
+                .map(|(id, _)| id)
+                .unwrap_or(entry)
+                .trim()
+                .to_string()
+        })
+        .collect();
+    let judge_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string);
+    run_in_terminal(
+        flow,
+        plan,
+        PathBuf::from("<run-derby>"),
+        &[],
+        interactive,
+        Some(zori::state::RunOrigin::Judge {
+            runs: judge_runs,
+            name: judge_name,
+        }),
+    )
+    .await
 }
 
 async fn run_in_terminal(
@@ -1693,6 +1735,7 @@ async fn run_in_terminal(
     path: PathBuf,
     inputs: &[(String, String)],
     interactive: bool,
+    origin: Option<zori::state::RunOrigin>,
 ) -> Result<()> {
     let wanted = zori::artifacts::new_run_id(&flow.name);
     let (out_dir, run_id) =
@@ -1738,6 +1781,7 @@ async fn run_in_terminal(
         }
     }
     state.orchestration = flow.orchestration.clone();
+    state.origin = origin;
     state.recompute_status();
     let emitter = Emitter::new(state).with_event_handler(|event| match event {
         RunEvent::Notice(..) => eprintln!("{event}"),

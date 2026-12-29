@@ -7177,3 +7177,160 @@ async fn crew_http_api_security_patch_update_attempt_details_and_symlink_protect
     super::router::settle_shutdown(&state2).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn teams_pipelines_research_p0_origin_sections_modes_and_save_team() {
+    let dir = std::env::temp_dir().join(crate::artifacts::new_run_id("tpr-p0"));
+    std::fs::create_dir_all(dir.join("flows")).unwrap();
+    std::fs::create_dir_all(dir.join("runs")).unwrap();
+    let state = orchestration_test_state(&dir);
+
+    // 1. Pipeline booted from a file inside flows_root records a Template
+    //    origin (path relativized to the flows root) in the pipeline section.
+    let flow_yaml = "name: pipe\ntasks:\n  - {id: a, harness: echo, in: hi}\n";
+    let flow_path = dir.join("flows").join("pipe.yml");
+    std::fs::write(&flow_path, flow_yaml).unwrap();
+    let pipe_run = boot_flow(state.clone(), flow_yaml, Some(flow_path), vec![], None)
+        .await
+        .unwrap();
+    let pipe_handle = lookup(&state, &pipe_run).unwrap();
+    {
+        let snap = pipe_handle.emitter.snapshot();
+        assert_eq!(
+            snap.origin,
+            Some(crate::state::RunOrigin::Template {
+                path: "pipe.yml".into()
+            })
+        );
+        assert_eq!(snap.section(), crate::state::RunSection::Pipeline);
+    }
+    wait_node_status(&pipe_handle, "a", TaskStatus::Done).await;
+
+    // 2. Canvas-created crew: team section, no origin.
+    let (status, created) = super::crew::create_crew(
+        State(state.clone()),
+        axum::http::Extensions::new(),
+        Json(json!({
+            "name": "squad",
+            "cwd": dir,
+            "tasks": [{ "id": "dev", "harness": "echo", "in": "" }]
+        })),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("create_crew failed: {}", e.into_response().status()));
+    assert_eq!(status, StatusCode::CREATED, "{}", created.0);
+    let crew_run = created.0["run_id"].as_str().unwrap().to_string();
+    let crew_handle = lookup(&state, &crew_run).unwrap();
+    {
+        let snap = crew_handle.emitter.snapshot();
+        assert_eq!(snap.section(), crate::state::RunSection::Team);
+        assert_eq!(snap.origin, None);
+    }
+
+    // 3. Save team: writes a mode:crew template, 409s without overwrite,
+    //    honours overwrite, and the file round-trips through validation and
+    //    a real crew boot (the "open template -> New Crew" path).
+    let save = |name: Option<&str>, overwrite: bool| {
+        let req = serde_json::from_value::<super::crew::SaveTeamReq>(json!({
+            "name": name,
+            "overwrite": overwrite
+        }))
+        .unwrap();
+        super::crew::crew_save_team(
+            State(state.clone()),
+            AxPath(crew_run.clone()),
+            axum::http::Extensions::new(),
+            Json(req),
+        )
+    };
+    let saved = save(None, false)
+        .await
+        .unwrap_or_else(|e| panic!("crew_save_team failed: {}", e.into_response().status()));
+    let saved_path = dir.join("flows").join("squad.yml");
+    assert_eq!(
+        saved.0["path"].as_str().unwrap(),
+        saved_path.to_string_lossy()
+    );
+    let saved_yaml = std::fs::read_to_string(&saved_path).unwrap();
+    assert!(saved_yaml.contains("mode: crew"), "{saved_yaml}");
+    let saved_flow: Flow = serde_yaml::from_str(&saved_yaml).unwrap();
+    assert_eq!(saved_flow.mode, crate::config::FlowMode::Crew);
+    validate_flow_spec(&saved_flow).expect("saved team must validate");
+
+    let conflict = save(Some("squad"), false)
+        .await
+        .expect_err("second save must conflict");
+    assert_eq!(
+        axum::response::IntoResponse::into_response(conflict).status(),
+        StatusCode::CONFLICT
+    );
+    let _ = save(Some("squad"), true)
+        .await
+        .unwrap_or_else(|e| panic!("overwrite save failed: {}", e.into_response().status()));
+
+    // Boot the saved template as a crew run — provenance becomes Template.
+    let template_run = boot_flow(
+        state.clone(),
+        &saved_yaml,
+        Some(saved_path.clone()),
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
+    let template_handle = lookup(&state, &template_run).unwrap();
+    {
+        let snap = template_handle.emitter.snapshot();
+        assert!(snap.kind.is_crew());
+        assert_eq!(
+            snap.origin,
+            Some(crate::state::RunOrigin::Template {
+                path: "squad.yml".into()
+            })
+        );
+        assert_eq!(snap.section(), crate::state::RunSection::Team);
+    }
+
+    // 4. /api/flows reports mode; /api/runs reports origin + section.
+    std::fs::write(
+        dir.join("flows").join("exp.yml"),
+        "name: exp\nmode: experiment\ntasks: []\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("flows").join("bad.yml"), "foo: [unclosed\n").unwrap();
+    let flows = list_flows(State(state.clone())).await.unwrap().0;
+    let mode_of = |file: &str| {
+        flows
+            .iter()
+            .find(|f| f["name"] == file)
+            .unwrap_or_else(|| panic!("{file} missing from /api/flows"))["mode"]
+            .clone()
+    };
+    assert_eq!(mode_of("pipe.yml"), json!("pipeline"));
+    assert_eq!(mode_of("squad.yml"), json!("crew"));
+    assert_eq!(mode_of("exp.yml"), json!("experiment"));
+    assert_eq!(mode_of("bad.yml"), serde_json::Value::Null);
+
+    let runs_json = serde_json::to_value(list_runs(State(state.clone())).await.0).unwrap();
+    let runs = runs_json.as_array().unwrap();
+    let row_of = |run_id: &str| {
+        runs.iter()
+            .find(|r| r["run_id"] == run_id)
+            .unwrap_or_else(|| panic!("{run_id} missing from /api/runs"))
+            .clone()
+    };
+    let pipe_row = row_of(&pipe_run);
+    assert_eq!(pipe_row["section"], json!("pipeline"));
+    assert_eq!(pipe_row["origin"]["kind"], json!("template"));
+    assert_eq!(pipe_row["origin"]["path"], json!("pipe.yml"));
+    assert_eq!(row_of(&crew_run)["section"], json!("team"));
+    assert!(row_of(&crew_run).get("origin").is_none());
+    let template_row = row_of(&template_run);
+    assert_eq!(template_row["section"], json!("team"));
+    assert_eq!(template_row["origin"]["path"], json!("squad.yml"));
+
+    let _ = (pipe_handle, crew_handle, template_handle);
+    super::router::interrupt_runs(&state);
+    super::router::settle_shutdown(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

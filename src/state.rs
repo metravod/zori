@@ -1337,6 +1337,10 @@ pub struct RunState {
     /// legacy API representation; every mutation increments it under the state lock.
     #[serde(skip)]
     pub rev: u64,
+    /// Provenance for the Teams / Pipelines / Research split; `None` on runs
+    /// booted before the field existed or from the canvas without a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RunOrigin>,
 }
 
 #[derive(Deserialize)]
@@ -1366,6 +1370,8 @@ struct RunStateWire {
     updated_at: u64,
     #[serde(default)]
     activity_at: Option<u64>,
+    #[serde(default)]
+    origin: Option<RunOrigin>,
 }
 
 impl From<RunStateWire> for RunState {
@@ -1389,9 +1395,69 @@ impl From<RunStateWire> for RunState {
             updated_at: raw.updated_at,
             activity_at: raw.activity_at,
             rev: 0,
+            origin: raw.origin,
         };
         st.normalize_kind();
         st
+    }
+}
+
+/// Where a run came from (Teams / Pipelines / Research split, ADR
+/// teams-pipelines-research §1.1). Additive provenance: legacy runs have
+/// `None` and are classified by [`RunState::section`]'s fallback rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RunOrigin {
+    /// Booted from a saved flow file (team or pipeline template). `path` is
+    /// relative to the console's flows root when the file lives inside it,
+    /// otherwise the absolute path as given.
+    Template { path: String },
+    /// A `zori derby --runs` judge run comparing whole pipeline runs.
+    Judge {
+        runs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+
+impl RunOrigin {
+    /// Template origin for a boot-from-file path: stored relative to
+    /// `flows_root` when the file lives inside it, else as given.
+    pub fn template(flows_root: &Path, path: &Path) -> Self {
+        let display = match relativize_to_root(flows_root, path) {
+            Some(rel) => rel,
+            None => path.to_string_lossy().into_owned(),
+        };
+        Self::Template { path: display }
+    }
+}
+
+/// `path` relative to `root` when both resolve under it, else `None`.
+fn relativize_to_root(root: &Path, path: &Path) -> Option<String> {
+    let root_abs = std::path::absolute(root).ok()?;
+    let path_abs = std::path::absolute(path).ok()?;
+    let rel = path_abs.strip_prefix(&root_abs).ok()?;
+    (!rel.as_os_str().is_empty()).then(|| rel.to_string_lossy().into_owned())
+}
+
+/// The first-level console section a run belongs to: Teams (crew),
+/// Pipelines (pipeline/chat runs) and Research (derby judges, including
+/// legacy `run-derby:*` runs booted before `origin` existed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunSection {
+    Team,
+    Pipeline,
+    Research,
+}
+
+impl RunSection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Team => "team",
+            Self::Pipeline => "pipeline",
+            Self::Research => "research",
+        }
     }
 }
 
@@ -1549,7 +1615,24 @@ impl RunState {
             updated_at: now,
             activity_at: Some(now),
             rev: 0,
+            origin: None,
         }
+    }
+
+    /// The console section this run belongs to (see [`RunSection`]). The
+    /// legacy fallback classifies pre-`origin` `run-derby:*` judges as
+    /// research so old judge runs do not fall into Pipelines.
+    pub fn section(&self) -> RunSection {
+        if self.kind.is_crew() {
+            return RunSection::Team;
+        }
+        if matches!(self.origin, Some(RunOrigin::Judge { .. })) {
+            return RunSection::Research;
+        }
+        if self.origin.is_none() && self.flow_name.starts_with("run-derby:") {
+            return RunSection::Research;
+        }
+        RunSection::Pipeline
     }
 
     /// Recompute the overall run status from node statuses. A run is `Completed`
@@ -5320,6 +5403,66 @@ mod tests {
         assert_eq!(st.nodes.len(), 2);
         assert_eq!(st.nodes["a"].status, TaskStatus::Pending);
         assert_eq!(st.nodes["a"].harness, "echo");
+    }
+
+    #[test]
+    fn section_classifies_team_pipeline_and_research() {
+        let mut st = state();
+        assert_eq!(st.section(), RunSection::Pipeline);
+        st.kind = RunKind::Crew;
+        assert_eq!(st.section(), RunSection::Team);
+        st.kind = RunKind::Pipeline;
+        st.origin = Some(RunOrigin::Judge {
+            runs: vec!["a".into(), "b".into()],
+            name: None,
+        });
+        assert_eq!(st.section(), RunSection::Research);
+        // Legacy judge runs predating `origin` still classify as research.
+        let mut legacy = state();
+        legacy.flow_name = "run-derby:exp".into();
+        assert_eq!(legacy.section(), RunSection::Research);
+        // A template-booted run is never research, even with a derby-ish name.
+        let mut templated = state();
+        templated.flow_name = "run-derby:exp".into();
+        templated.origin = Some(RunOrigin::Template {
+            path: "x.yml".into(),
+        });
+        assert_eq!(templated.section(), RunSection::Pipeline);
+        // Planner chats file under pipelines.
+        let mut chat = state();
+        chat.kind = RunKind::Chat;
+        assert_eq!(chat.section(), RunSection::Pipeline);
+    }
+
+    #[test]
+    fn origin_template_relativizes_within_flows_root() {
+        let root = Path::new("zori-flows");
+        match RunOrigin::template(root, Path::new("zori-flows/team.yml")) {
+            RunOrigin::Template { path } => assert_eq!(path, "team.yml"),
+            other => panic!("unexpected origin: {other:?}"),
+        }
+        match RunOrigin::template(root, Path::new("/tmp/elsewhere/x.yml")) {
+            RunOrigin::Template { path } => assert!(path.starts_with('/'), "{path}"),
+            other => panic!("unexpected origin: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn origin_survives_state_json_round_trip() {
+        let mut st = state();
+        st.origin = Some(RunOrigin::Judge {
+            runs: vec!["r1".into(), "r2".into()],
+            name: Some("exp".into()),
+        });
+        let json = serde_json::to_string(&st).unwrap();
+        let back: RunState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.origin, st.origin);
+        assert_eq!(back.section(), RunSection::Research);
+        // Pre-origin state.json has no `origin` key and reads as None.
+        let legacy = serde_json::to_string(&state()).unwrap();
+        assert!(!legacy.contains("\"origin\""));
+        let back: RunState = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(back.origin, None);
     }
 
     fn legacy_terminal_state() -> RunState {

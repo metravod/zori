@@ -310,6 +310,9 @@ async function mountApp(context, { onApi } = {}) {
 
   await page.goto('http://derby.test/');
   await page.locator('.phone-tabs button', { hasText: 'Runs' }).click();
+  // Run-derby judge belongs in the Research segment, not Pipelines
+  assert.equal(await page.locator('.zr-index button', { hasText: 'run-derby:fleet-exp' }).count(), 0);
+  await page.locator('.zr-sections button', { hasText: 'Research' }).click();
   await page.locator('.zr-index button', { hasText: 'run-derby:fleet-exp' }).click();
   await page.locator('.zr-node', { hasText: 'judge' }).click();
   await page.getByRole('button', { name: 'Open derby' }).click();
