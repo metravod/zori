@@ -1,7 +1,7 @@
 ---
 status: done
 created: 2026-12-23
-updated: 2026-12-23
+updated: 2026-12-30
 by: devin/swe-2-1-high
 ---
 # Fault tolerance: failure classes, failover, Skipped repair
@@ -51,11 +51,15 @@ The two Medium UI follow-ups from `art-181` (`msg-192`) are now closed by @front
 
 Shipped as **v0.8.4** (`4a702f3`, tag `v0.8.4`, hand-written notes `docs/release-notes/v0.8.4.md`). Main CI `51430932598` green; Release `51430936288` green across all four native targets plus publish. The first release attempt lost both macOS jobs to GitHub runner acquisition after 15 minutes with zero executed steps; rerunning only the failed jobs acquired runners and preserved the successful Linux evidence. GitHub Release `v0.8.4` is non-draft/non-prerelease with four archives and `SHA256SUMS`, and its body exactly matches the hand-written note. Linux x86_64 archive checksum matches (`d7c62a7ae2587d7430bff5113143afdfd9f360b608a598eb415b7183e3acce0b`), the extracted binary reports `zori 0.8.4`, and `examples/smoke-echo.yml` passed 5/5. Homebrew tap update `51438310113` committed `Formula/zori.rb` (`381d05a`) with all four v0.8.4 URLs/digests matching `SHA256SUMS`; `/srv/dev/homebrew-tap` fast-forwarded. Host binary reports `zori 0.8.3` and `zori update --check` sees v0.8.4; updating/restarting the console service remains external to the child session.
 
+## Follow-up release v0.8.9
+
+The provider-reset-hint visibility follow-up shipped as **v0.8.9** (`7d4db5c` feature, `c4e867c` release, tag `v0.8.9`): a process-local exact `(harness, model)` reset registry is fed from classified `FailureInfo.retry_after` at both runner failure sites; compact run frames publish `rate_limited_until`; pipeline and Crew cards show an hourglass countdown chip with reset-time tooltip and hide it at expiry. This is an operator hint only — retry/failover scheduling policy is unchanged. Release `52850734671` passed all four native targets plus publish on the first attempt; the published body exactly matches `docs/release-notes/v0.8.9.md`, all four asset digests match `SHA256SUMS`, linux x86_64 checksum `39f33c6188f8c2cd77a39d1ed8328072b5787833b5af375e7e1b81751a1edb50` matched, extracted `zori 0.8.9` passed echo smoke 5/5, and tap update `52854888292` wrote formula commit `5638faf` with matching digests. Host binary reports `zori 0.8.8` and `zori update --check` sees v0.8.9; service update/restart remains external.
+
 ## Deferred follow-ups (non-blocking)
 
 - Low UI cosmetics: hardcoded reject-reason text and node id in the NodePanel failover card header.
 - Operator may still override ADR §9 defaults.
-- Out of scope for this implementation: retry-after-reset timer, Crew member auto-failover, Fleet pair health score.
+- Out of scope for this implementation: automatic retry-after-reset scheduling, Crew member auto-failover, Fleet pair health score.
 
 ## Next step
 

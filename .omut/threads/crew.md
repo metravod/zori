@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-22
-updated: 2026-12-23
+updated: 2026-12-30
 by: devin/swe-2-1-high
 ---
 # Zori Crew (standing teams with Team Chat)
@@ -112,4 +112,4 @@ patch.
 - Archiving/deleting a Crew from the UI and rotating `crew.messages` into a JSONL journal.
 - Voice input / push notifications on mobile.
 
-**Next step:** update/restart the console host outside the child session, then observe the first real default-worktree Crew and run the physical-device/docs-only pilots listed above.
+**Next step:** update/restart the console host onto v0.8.9 outside the child session, then observe the first real default-worktree Crew and run the physical-device/docs-only pilots listed above.

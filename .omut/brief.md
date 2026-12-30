@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-12-29
-verified: 2026-12-29
+updated: 2026-12-30
+verified: 2026-12-30
 dreamed: 2026-12-08
 by: devin/swe-2-1-high
 ---
@@ -13,11 +13,13 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-28
-- [Release v0.8.8](https://github.com/metravod/zori/releases/tag/v0.8.8), four native archives and SHA256SUMS · how: gh release view v0.8.8 --repo metravod/zori · seen 2026-12-29
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.8 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-29
+- [Release v0.8.9](https://github.com/metravod/zori/releases/tag/v0.8.9), four native archives and SHA256SUMS · how: gh release view v0.8.9 --repo metravod/zori · seen 2026-12-30
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.9 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-30
 
 ## Now
-**Latest release: v0.8.8** on `main` (`f921df6`, tag `v0.8.8`): Teams / Pipelines / Research P0 — additive run provenance (`Template`/`Judge` plus computed `section`), `/api/flows` mode, save-as-team-template API/UI, desktop rail split into Teams · Pipelines · Research · Fleet · Artifacts, phone three-section runs, docs and regression coverage. Feature `67f3e66`; CI `52629402217`, Release `52629407627` (all four native targets + publish) and tap update `52633885227` are green; the published body exactly matches the hand-written note, all four `SHA256SUMS` entries match asset digests, linux x86_64 checksum `1633306b1c0133a5309f58032a1df93bd2b3d8c7008dc0e5eafd4166d87c5cae` matched, extracted `zori 0.8.8` passed smoke echo 5/5, and formula commit `77af8ce` matches all four digests. Host binary reports `zori 0.8.7`; `zori update --check` sees v0.8.8, but updating/restarting the console service remains external to the child session. [Thread](threads/teams-pipelines-research.md)
+**Latest release: v0.8.9** on `main` (`c4e867c`, tag `v0.8.9`): provider rate-limit countdown badges — a process-local exact harness/model reset registry fed from `FailureInfo.retry_after`, compact-frame publication, and hourglass card chips with live countdown/reset tooltip for pipeline nodes and Crew members. Feature `7d4db5c`; CI `52850728228`, Release `52850734671` (all four native targets + publish on the first attempt) and tap update `52854888292` are green; the published body exactly matches the hand-written note, all four `SHA256SUMS` entries match asset digests, linux x86_64 checksum `39f33c6188f8c2cd77a39d1ed8328072b5787833b5af375e7e1b81751a1edb50` matched, extracted `zori 0.8.9` passed smoke echo 5/5, and formula commit `5638faf` matches all four digests. Host binary reports `zori 0.8.8`; `zori update --check` sees v0.8.9, but updating/restarting the console service remains external to the child session. [Thread](threads/fault-tolerance.md)
+
+**Previous release: v0.8.8** on `main` (`f921df6`, tag `v0.8.8`): Teams / Pipelines / Research P0 — additive run provenance (`Template`/`Judge` plus computed `section`), `/api/flows` mode, save-as-team-template API/UI, desktop rail split into Teams · Pipelines · Research · Fleet · Artifacts, phone three-section runs, docs and regression coverage. Feature `67f3e66`; CI `52629402217`, Release `52629407627` (all four native targets + publish) and tap update `52633885227` are green; the published body exactly matches the hand-written note, all four `SHA256SUMS` entries match asset digests, linux x86_64 checksum `1633306b1c0133a5309f58032a1df93bd2b3d8c7008dc0e5eafd4166d87c5cae` matched, extracted `zori 0.8.8` passed smoke echo 5/5, and formula commit `77af8ce` matches all four digests. [Thread](threads/teams-pipelines-research.md)
 
 **Previous patch: v0.8.7** on `main` (`ba2e589`, tag `v0.8.7`): worktree-mode Crew member cards now use a compact `.crew-ws` chip (`⎇ +A −B` diverged, `⎇` synced, `⎇ !` conflict; details in tooltip) instead of rendering the raw `zori/<run>/<member>` branch/path row that crowded the fixed 300×146px card. Feature `ad63586`; CI `52235972063`, Release `52235994897` (four native targets + publish on attempt 1) and tap update `52239006092` are green; the published body exactly matches the hand-written note, linux x86_64 checksum matches (`b34602b574e9db723ce2d7bf6769bda2e00d1fae263f7598e54080fe9d5be322`), extracted `zori 0.8.7` passed smoke echo 5/5, and formula commit `339ec23` matches all four digests. [Worktrees thread](threads/crew-worktrees.md)
 
@@ -55,7 +57,7 @@ CI gates every push/PR (`cargo fmt --check`, `clippy -D warnings`, Rust + web su
 
 ## Next
 - Research experiment specifications and repeatable P1/P2 experiment runs (the P0 Teams / Pipelines / Research split shipped in v0.8.8; P1/P2 wait for the operator's real experiments). [Thread](threads/teams-pipelines-research.md)
-- Update/restart the console host onto v0.8.8 outside the child session, check the Crew phone layout on a physical device, observe the first real default-worktree Crew, and run the docs-only pilot with a real team. [Crew thread](threads/crew.md)
+- Update/restart the console host onto v0.8.9 outside the child session, check the Crew phone layout on a physical device, observe the first real default-worktree Crew, and run the docs-only pilot with a real team. [Crew thread](threads/crew.md)
 - Refresh `docs/img/console.png` (and add a Derby/Compare screenshot + GitHub social preview) before publishing social posts.
 - Extend permission-mode switching (D15) to a personal/global default and flow-aware `/api/harnesses`. [Thread](threads/agent-mode-toggle.md)
 - Smoke-test `pi` and `qwen` live with configured providers. [Thread](threads/harness-verification.md)
