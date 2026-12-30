@@ -236,6 +236,23 @@ test('crew card shows a compact worktree chip, never the raw member path', async
   assert.equal(chip().text.trim(), '⎇ !');
 });
 
+test('crew card shows a rate-limit badge only while the window is open', async t => {
+  start();
+  await applySnapshot(runId, snapshot(1, 0));
+  const node = { ...members[0], task: members[0], status: 'queued', resumable: false, questions: [] };
+  const root = mount(t);
+  const limit = () => root.all().find(n => (n.attrs.class || '').split(' ').includes('card-limit'));
+  render(html`<${Card} n=${node} />`, root);
+  assert.equal(limit(), undefined, 'no badge without a mark');
+  const until = Math.floor(Date.now() / 1000) + 1900;
+  render(html`<${Card} n=${{ ...node, rate_limited_until: until }} />`, root);
+  assert.ok(limit(), 'active limit shows the badge');
+  assert.match(limit().text, /\d+m/);
+  assert.match(limit().attrs.title, /Rate limited/);
+  render(html`<${Card} n=${{ ...node, rate_limited_until: Math.floor(Date.now() / 1000) - 5 }} />`, root);
+  assert.equal(limit(), undefined, 'expired limit hides the badge');
+});
+
 // Minimal DOM adapter for the bundled Preact renderer. No external test
 // dependencies or backend are required to exercise hooks and tab switches.
 class Element {

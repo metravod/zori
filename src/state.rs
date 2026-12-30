@@ -4258,6 +4258,10 @@ pub(crate) fn compact_node_json(state: &RunState, node: &TaskNode) -> serde_json
     put(&mut obj, "compare", &node.compare);
     put(&mut obj, "derby", &node.derby);
     put(&mut obj, "metrics", &node.metrics);
+    if let Some(until) = crate::limits::active_for(&node.harness, node.model.as_deref(), now_secs())
+    {
+        put(&mut obj, "rate_limited_until", &until);
+    }
     put(&mut obj, "attempts", &node.attempts);
     put(&mut obj, "nudges", &node.nudges);
     put(&mut obj, "turns_count", &node.turns_count());
@@ -5403,6 +5407,24 @@ mod tests {
         assert_eq!(st.nodes.len(), 2);
         assert_eq!(st.nodes["a"].status, TaskStatus::Pending);
         assert_eq!(st.nodes["a"].harness, "echo");
+    }
+
+    #[test]
+    fn compact_node_json_surfaces_active_rate_limit_until() {
+        let mut st = state();
+        st.nodes.get_mut("a").unwrap().harness = "limit-probe".into();
+        let absent = compact_node_json(&st, &st.nodes["a"]);
+        assert!(absent.get("rate_limited_until").is_none());
+
+        let until = now_secs() + 600;
+        crate::limits::note("limit-probe", None, until, now_secs());
+        let present = compact_node_json(&st, &st.nodes["a"]);
+        assert_eq!(present["rate_limited_until"].as_u64(), Some(until));
+
+        // A different model on the same harness stays unmarked.
+        st.nodes.get_mut("a").unwrap().model = Some("other".into());
+        let other = compact_node_json(&st, &st.nodes["a"]);
+        assert!(other.get("rate_limited_until").is_none());
     }
 
     #[test]

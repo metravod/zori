@@ -56,6 +56,7 @@ const P = {
   space: '<rect x="3" y="3" width="18" height="18" rx="5"/><path d="m7.5 9 3 3-3 3m5 0h4"/>',
   tray: '<path d="M2.5 13 6 5h12l3.5 8v5a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2zM3 13h5l2 3h4l2-3h5"/>',
   timebar: '<path d="M3 5h7M7 10h8m-4 5h7m-2 5h5"/>',
+  hourglass: '<path d="M6 2h12M6 22h12"/><path d="M8 2v3.5c0 3 8 4 8 6.5s-8 3.5-8 6.5V22"/><path d="M16 2v3.5c0 3-8 4-8 6.5s8 3.5 8 6.5V22"/>',
 };
 export const Icon = ({ n, s = 14, w = 1.8, cls = '' }) => html`<svg class=${'ic ' + cls} width=${s} height=${s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=${w} stroke-linecap="round" stroke-linejoin="round" dangerouslySetInnerHTML=${{ __html: P[n] || '' }} />`;
 

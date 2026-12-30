@@ -1117,6 +1117,9 @@ impl<'a> ExecutionCore<'a> {
                     &verdict,
                 )
             });
+            if let Some(failure) = &failure_info {
+                crate::limits::note_failure(&task.harness, task.model.as_deref(), failure);
+            }
             self.persist_attempt(
                 task,
                 &nonce,
@@ -1682,6 +1685,9 @@ impl<'a> ExecutionCore<'a> {
                 &verdict,
             )
         });
+        if let Some(failure) = &failure_info {
+            crate::limits::note_failure(&task.harness, task.model.as_deref(), failure);
+        }
         self.persist_attempt(
             task,
             &nonce,

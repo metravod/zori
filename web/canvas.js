@@ -140,6 +140,24 @@ export function memberStatus(n, crew) {
     : status === 'idle' ? 'Ready for a message' : status === 'queued' ? 'In queue' : n.draft ? 'Ready to join' : activityOf(n);
   return { status, activity, queued };
 }
+// Provider rate-limit badge: the harness/model pair is marked until
+// `until` (unix seconds). The chip ticks itself so it disappears the moment
+// the window ends even when no newer frame arrives.
+function LimitBadge({ until }) {
+  const active = !!until && until * 1000 > Date.now();
+  const now = useNow(active);
+  if (!active) return null;
+  const nowSec = now ? Math.floor(now / 1000) : Math.floor(Date.now() / 1000);
+  const secs = Math.max(0, until - nowSec);
+  const left = secs >= 3600
+    ? `${Math.floor(secs / 3600)}h${Math.floor((secs % 3600) / 60) ? ` ${Math.floor((secs % 3600) / 60)}m` : ''}`
+    : secs >= 60 ? `${Math.floor(secs / 60)}m` : `${secs}s`;
+  const at = new Date(until * 1000);
+  const clock = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  return html`<span class="card-limit" title=${`Rate limited — provider resets at ${clock} (in ${left})`}>
+    <${Icon} n="hourglass" s=${11} w=${2} /><span>${left}</span></span>`;
+}
+
 function MemberCard({ n, sel, linked, flow, evs, spark, nowSec, onSettings }) {
   const { status, activity, queued } = memberStatus(n, S.snap?.crew);
   const role = n.role || n.task.role;
@@ -159,6 +177,7 @@ function MemberCard({ n, sel, linked, flow, evs, spark, nowSec, onSettings }) {
     <div class="card-top"><b class="card-title cut" title=${n.id}>@${n.id}</b>
       <span class="badge">${status}${queued > 0 && (status === 'queued' ? ' (' + queued + ')' : ' · +' + queued)}</span>
       ${wsChip && html`<span class=${'crew-ws ' + wsChip.cls} title=${wsChip.title}>${wsChip.text}</span>`}
+      ${n.rate_limited_until && html`<${LimitBadge} until=${n.rate_limited_until} />`}
       ${!n.draft && html`<button class="crew-at" title="Toggle chat recipient" aria-label=${'Address @' + n.id}
         aria-pressed=${selected} onPointerDown=${e => e.stopPropagation()} onDblClick=${e => e.stopPropagation()}
         onClick=${e => { e.stopPropagation(); toggleRecipient(n.id); }}>@</button>`}</div>
@@ -241,7 +260,8 @@ export function Card({ n, sel, single, target, linked = false, pendingBlockers =
       <button type="button" title="Delete (⌫)" onClick=${removeSelected}><${Icon} n="trash" s=${12} /></button>
     </div>`}
     <div class="card-top"><b class="card-title" title=${n.id}>${n.id}</b>
-      <span class="badge"><${Icon} n=${badgeIcon} s=${12} w=${2.3} /><span>${badgeLabel}</span></span></div>
+      <span class="badge"><${Icon} n=${badgeIcon} s=${12} w=${2.3} /><span>${badgeLabel}</span></span>
+      ${n.rate_limited_until && html`<${LimitBadge} until=${n.rate_limited_until} />`}</div>
     ${flow
       ? html`<div class="card-sub"><span class=${'hz hz-' + n.harness}>${n.harness}</span><span class="card-model" title=${fullModel}>${fullModel}</span>${huskyTag}${modeTag}${iterationTag}${verdictTag}${n.optional ? html`<em>optional</em>` : ''}</div>`
       : html`<div class="card-sub">

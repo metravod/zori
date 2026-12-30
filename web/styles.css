@@ -2775,6 +2775,9 @@ dialog.zymi button:hover { background: #ffffff29; }
   font: 10px/15px var(--mono); color: #aaa4c6; white-space: nowrap; }
 .crew-ws.conflict { color: #ff9c7d; border-color: #ff9c7d66; }
 .crew-ws.synced { color: #7f76a8; }
+.card-limit { flex: none; display: inline-flex; align-items: center; gap: 3px; padding: 0 5px;
+  border: 1px solid #d9a44155; border-radius: 5px; font: 10px/15px var(--mono);
+  color: #e8b95a; white-space: nowrap; }
 .crew-workspace { display: flex; flex-direction: column; gap: 14px; padding-bottom: 8px; }
 .crew-workspace section { border-top: 1px solid var(--line); padding-top: 10px; }
 .crew-workspace h4 { margin: 0 0 8px; font-size: 13px; color: #d5c8ff; }

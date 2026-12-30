@@ -85,6 +85,12 @@ available through the CLI/API (see [Runtime CLI](cli.md#operator-commands)).
 Downstream cards remain pending while the decision is open instead of being
 skipped.
 
+When a provider error names a reset time (`resets at …`, `resets in …`,
+`try again in …`, or a 429 with a reset hint), the harness/model pair is
+marked rate-limited until that moment. Every node on the pair — in any run
+or Crew — shows an hourglass badge with the remaining time, and the badge
+clears itself when the window ends.
+
 The console persists run state on disk and reloads it after a restart; open any
 earlier run from **Runs**. An open failover decision is restored with its
 `waiting` node and pending downstream consumers rather than being crash-marked

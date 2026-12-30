@@ -27,6 +27,7 @@ pub mod derby;
 pub mod fleet;
 pub mod gc;
 pub mod husky;
+pub mod limits;
 pub mod models;
 pub mod proposal;
 pub mod runner;
