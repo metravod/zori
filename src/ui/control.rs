@@ -1569,7 +1569,7 @@ fn run_flow_yaml(flow: &Flow) -> Result<String, ApiError> {
 /// saved-builder YAML. Every run gets its own effective-graph snapshot at
 /// `<run>/flow.yml`; two runs booted from the same source file must recover
 /// their independent edits, not overwrite each other's shared boot file.
-fn persist_task_edit_flow(m: &RunHandle, operation: &str) {
+pub(super) fn persist_task_edit_flow(m: &RunHandle, operation: &str) {
     // Serialize the read-modify-write of the effective flow with task/graph
     // admissions. Two concurrent node edits can otherwise persist in the wrong
     // order: the loser may write a snapshot that does not yet contain the

@@ -260,6 +260,15 @@ function Stop({ inv, chain }) {
     setBusy(false);
   }}>${inv ? 'Stop' : 'Stop chain'}</button>`;
 }
+function Retry({ inv }) {
+  const [busy, setBusy] = useState(false);
+  return html`<button class="crew-link" disabled=${busy} title="Re-run this invocation (edit the member's harness/model in Details → Settings first to fail over)"
+    onClick=${async () => {
+      setBusy(true);
+      await crewAction('invocations/' + enc(inv.id) + '/retry');
+      setBusy(false);
+    }}>Retry</button>`;
+}
 function Work({ inv, chain, details }) {
   const tick = useNow(inv.status === 'running');
   const elapsed = inv.started_at && (inv.ended_at || Math.floor(tick / 1000) || nowSecs()) - inv.started_at;
@@ -313,11 +322,13 @@ function Message({ msg, s, inv, childrenInv, chain, details, reply, phone, paren
         ${(msg.invocation || nonce) && html`<button class="crew-link" onClick=${() => details(inv?.member || msg.author, msg.invocation, nonce)}>Details</button>`}
         ${canReply && html`<button class="crew-link" onClick=${() => reply(msg)}>Reply</button>`}
         ${inv && crewLive(inv) && html`<${Stop} inv=${inv} />`}
+        ${inv?.status === 'failed' && html`<${Retry} inv=${inv} />`}
         ${chain && !childrenInv.some(crewLive) && html`<${Stop} chain=${chain} />`}
       </div>
       ${childrenInv.map(i => crewLive(i) ? html`<${Work} key=${i.id} inv=${i} chain=${chain} details=${details} />`
         : (!i.result_message || i.error) && html`<div class="crew-row"><small>@${i.member} · ${i.status} ${i.error}</small>
-          ${i.attempt_nonce && html`<button class="crew-link" onClick=${() => details(i.member, i.id, i.attempt_nonce)}>Details</button>`}</div>`)}
+          ${i.attempt_nonce && html`<button class="crew-link" onClick=${() => details(i.member, i.id, i.attempt_nonce)}>Details</button>`}
+          ${i.status === 'failed' && html`<${Retry} inv=${i} />`}</div>`)}
     </div>
   </article>`;
 }

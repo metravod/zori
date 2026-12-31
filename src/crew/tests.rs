@@ -4340,3 +4340,145 @@ async fn crew_default_shared_mode_still_uses_original_checkout_without_trunk() {
     let _ = bg.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --------------------------------------------------------------------------
+// Crew failover: operator retry of a failed invocation with pair swap
+// --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn crew_retry_failed_invocation_swaps_pair_and_requeues() {
+    let dir = temp_dir("retry-inv");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let mut flow = crew_flow(
+        "retry-failover",
+        Some(work),
+        vec![crew_task("m1", "bad", Some("M1"), true)],
+    );
+    flow.harnesses
+        .insert("bad".into(), sh_override("echo quota >&2; exit 1"));
+    flow.harnesses
+        .insert("good".into(), sh_override("echo recovered"));
+
+    let run_dir = dir.join("run");
+    let (emitter, tracked, coord) = build_crew_runtime(flow, &run_dir);
+    let bg = tokio::spawn(coord.clone().run_loop());
+
+    let (msg, _, invs) = coord
+        .send_user_message(vec!["m1".into()], "do work".into(), None, false)
+        .unwrap();
+    let failed_id = invs[0].id.clone();
+
+    wait_until(Duration::from_secs(10), || {
+        emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&failed_id))
+                .is_some_and(|i| i.status == InvocationStatus::Failed)
+        })
+    })
+    .await;
+
+    // Pause dispatch so the retried invocation stays Queued for assertions.
+    coord.set_paused(true).unwrap();
+
+    // Retry with a harness swap: member pair updates through the ordinary
+    // pending-task edit path and the new invocation records the new pair.
+    let retried = coord
+        .retry_invocation(
+            &failed_id,
+            Some(crate::crew::scheduler::CrewRetryPair {
+                harness: Some("good".into()),
+                model: None,
+            }),
+        )
+        .unwrap();
+    assert_ne!(retried.id, failed_id);
+    assert_eq!(retried.status, InvocationStatus::Queued);
+    assert_eq!(retried.member, "m1");
+    assert_eq!(retried.trigger_message, msg.id);
+    assert_eq!(retried.chain_id, invs[0].chain_id);
+    assert_eq!(retried.harness, "good");
+    assert!(retried.fresh_session);
+    assert!(retried.operator_forced);
+    assert_eq!(
+        tracked.task("m1").unwrap().harness,
+        "good",
+        "pair swap must update the member's effective task"
+    );
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        assert_eq!(st.nodes["m1"].harness, "good");
+        assert!(crew.queues["m1"].contains(&retried.id));
+        assert!(st.nodes["m1"].session.is_none());
+        assert!(crew
+            .messages
+            .iter()
+            .any(|m| { m.kind == CrewMessageKind::System && m.body.contains("retried on good") }));
+        // The failed invocation itself stays Failed — history is preserved.
+        assert_eq!(
+            crew.invocation(&failed_id).unwrap().status,
+            InvocationStatus::Failed
+        );
+    });
+
+    // A second retry of the same trigger is rejected while one is in flight.
+    let dup = coord.retry_invocation(&failed_id, None);
+    assert!(matches!(
+        dup,
+        Err(crate::crew::CrewError::Conflict {
+            code: "retry_in_flight",
+            ..
+        })
+    ));
+
+    // An unknown harness is rejected before anything is queued.
+    let bad_pair = coord.retry_invocation(
+        &failed_id,
+        Some(crate::crew::scheduler::CrewRetryPair {
+            harness: Some("nope".into()),
+            model: None,
+        }),
+    );
+    assert!(matches!(
+        bad_pair,
+        Err(crate::crew::CrewError::BadRequest {
+            code: "invalid_pair",
+            ..
+        })
+    ));
+
+    // Unknown invocation id → not_found.
+    let missing = coord.retry_invocation("inv-999999", None);
+    assert!(matches!(
+        missing,
+        Err(crate::crew::CrewError::NotFound {
+            code: "unknown_invocation",
+            ..
+        })
+    ));
+
+    // Resume dispatch: the retried invocation runs on the new pair and
+    // completes, posting its result back through the normal finalize path.
+    coord.set_paused(false).unwrap();
+    wait_until(Duration::from_secs(10), || {
+        emitter.read(|st| {
+            st.crew
+                .as_ref()
+                .and_then(|c| c.invocation(&retried.id))
+                .is_some_and(|i| i.status == InvocationStatus::Done)
+        })
+    })
+    .await;
+    emitter.read(|st| {
+        let crew = st.crew.as_ref().unwrap();
+        let inv = crew.invocation(&retried.id).unwrap();
+        assert!(inv.result_message.is_some());
+        assert_eq!(st.nodes["m1"].status, TaskStatus::Done);
+    });
+
+    tracked.shutdown();
+    let _ = bg.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

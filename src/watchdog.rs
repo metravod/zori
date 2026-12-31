@@ -297,24 +297,69 @@ fn retry_after_from(text: &str, now: u64) -> Option<u64> {
             continue;
         };
         let rest = &lower[pos + marker.len()..];
-        let mut parts = rest.split_whitespace();
-        let value = parts.next()?.trim_matches(|c: char| !c.is_ascii_digit());
-        let Ok(amount) = value.parse::<u64>() else {
-            continue;
-        };
-        let unit = parts.next().unwrap_or_default();
-        let secs = if unit.starts_with("minute") {
-            amount.saturating_mul(60)
-        } else if unit.starts_with("hour") {
-            amount.saturating_mul(60 * 60)
-        } else if unit.starts_with("day") {
-            amount.saturating_mul(24 * 60 * 60)
-        } else {
-            amount
-        };
-        return Some(now.saturating_add(secs));
+        if let Some(secs) = parse_compact_duration(rest) {
+            return Some(now.saturating_add(secs));
+        }
     }
     None
+}
+
+/// Parse a provider reset delay: `2 hours`, `1h30m`, `36h30m38s`, `45m`,
+/// or a bare `30` (seconds, matching the historical fallback). Scans
+/// `<number><unit>` pairs left to right and sums them, so `1 hour 30
+/// minutes` and `1h30m` both work. Returns `None` when the text does not
+/// start with a number.
+fn parse_compact_duration(rest: &str) -> Option<u64> {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut total: u64 = 0;
+    let mut matched = false;
+    loop {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let Ok(amount) = rest[start..i].parse::<u64>() else {
+            break;
+        };
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let ustart = j;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let unit = &rest[ustart..j].to_ascii_lowercase();
+        let secs = if unit.is_empty() {
+            // A bare number keeps the historical seconds reading, but only
+            // as the final token — `1.5 hours` must not degrade to 1s.
+            if bytes[j..].iter().any(|b| b.is_ascii_digit()) {
+                break;
+            }
+            amount
+        } else if unit.starts_with('h') {
+            amount.saturating_mul(3_600)
+        } else if unit.starts_with('m') {
+            amount.saturating_mul(60)
+        } else if unit.starts_with('s') {
+            amount
+        } else if unit.starts_with('d') {
+            amount.saturating_mul(86_400)
+        } else {
+            break;
+        };
+        total = total.saturating_add(secs);
+        matched = true;
+        i = j;
+    }
+    matched.then_some(total)
 }
 
 fn has_any(haystack: &str, needles: &[&str]) -> bool {
@@ -1243,6 +1288,43 @@ mod tests {
         let retry_after = info.retry_after.expect("relative reset parsed");
         assert!(retry_after >= now + 7100, "{retry_after} vs {now}");
         assert!(retry_after <= now + 7300, "{retry_after} vs {now}");
+    }
+
+    #[test]
+    fn failure_retry_after_parses_compact_reset_durations() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // The real agy wording from the omut-crew run: `36h30m38s` used to
+        // parse as nothing at all.
+        for (stderr, secs) in [
+            (
+                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 36h30m38s.",
+                36 * 3600 + 30 * 60 + 38,
+            ),
+            ("usage limit reached; resets in 4h13m23s", 4 * 3600 + 13 * 60 + 23),
+            ("slow down; try again in 45m", 45 * 60),
+            ("quota; resets in 1h 30m", 90 * 60),
+        ] {
+            let info = classify_failure(
+                "agy",
+                None,
+                Some(1),
+                false,
+                None,
+                stderr,
+                &Verdict::Retry("exit 1".into()),
+            )
+            .unwrap();
+            let retry_after = info.retry_after.unwrap_or_else(|| {
+                panic!("compact reset duration not parsed: {stderr}")
+            });
+            assert!(
+                retry_after >= now + secs - 5 && retry_after <= now + secs + 5,
+                "{stderr}: {retry_after} vs {now} + {secs}"
+            );
+        }
     }
 
     #[test]

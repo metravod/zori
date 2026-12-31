@@ -1072,3 +1072,49 @@ pub(super) async fn crew_reset_session(
         "session_cleared": true,
     })))
 }
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RetryInvocationReq {
+    /// Optional harness override; absent keeps the member's current harness.
+    #[serde(default)]
+    harness: Option<String>,
+    /// Optional model override; absent keeps the current model, `null` clears it.
+    #[serde(default, deserialize_with = "double_option_string")]
+    model: Option<Option<String>>,
+}
+
+fn double_option_string<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// `POST /api/runs/:id/crew/invocations/:inv_id/retry` (operator-only).
+/// Re-arms a failed invocation with its original trigger message, chain and
+/// ask linkage; optional `harness`/`model` in the body swap the member's pair
+/// first (crew failover after provider quota/account failures).
+pub(super) async fn crew_retry_invocation(
+    State(state): State<Arc<AppState>>,
+    AxPath((id, inv_id)): AxPath<(String, String)>,
+    extensions: Extensions,
+    body: Option<Json<RetryInvocationReq>>,
+) -> Result<Json<serde_json::Value>, CrewApiError> {
+    require_operator(&extensions)?;
+    let (m, coord) = require_crew_coordinator(&state, &id)?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let pair = if req.harness.is_none() && req.model.is_none() {
+        None
+    } else {
+        Some(crate::crew::scheduler::CrewRetryPair {
+            harness: req.harness,
+            model: req.model,
+        })
+    };
+    let pair_changed = pair.is_some();
+    let invocation = coord.retry_invocation(&inv_id, pair)?;
+    if pair_changed {
+        super::control::persist_task_edit_flow(&m, "crew invocation retry");
+    }
+    Ok(Json(json!({ "invocation": invocation })))
+}

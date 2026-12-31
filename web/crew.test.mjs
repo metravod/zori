@@ -548,3 +548,31 @@ test('invocation growth reads the cursor before reconciling older work and late 
   const catalog = { out:{ kind:'output',name:'output.md' }, patch:{kind:'diff',name:'changes.diff'} };
   assert.deepEqual(messageFiles({ kind:'ask' }, catalog, rows[0]), [catalog.patch]);
 });
+
+test('Team Chat retries a failed invocation through the crew endpoint', async t => {
+  start();
+  await applySnapshot(runId, snapshot(1, 2));
+  const failed = { id: 'inv-9', member: 'dev', status: 'failed', error: 'provider quota',
+    chain_id: 'chain-1', trigger_message: 'msg-1', harness: 'bad', attempt_nonce: 'r0',
+    queued_at: 1, started_at: 1, ended_at: 2 };
+  S.crewCursor.invocations = [failed];
+  S.crewCursor.artifacts = {};
+  S.crewCursor.messages = [
+    { id: 'msg-1', seq: 1, author: 'user', to: ['dev'], kind: 'user', body: 'do work',
+      artifacts: [], invocation: null, chain_id: 'chain-1', created_at: 1 },
+    { id: 'msg-2', seq: 2, author: 'dev', to: ['user'], kind: 'result',
+      body: '(failed: provider quota)', artifacts: [], invocation: 'inv-9',
+      chain_id: 'chain-1', created_at: 2, metrics: null, integration: null, reply_to: 'msg-1' },
+  ];
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push(url);
+    return response({ invocation: { ...failed, id: 'inv-10', status: 'queued' } });
+  });
+  const root = mount(t);
+  render(html`<${TeamChat} s=${S} />`, root);
+  assert.ok(root.all().filter(n => n.localName === 'button' && n.text.includes('Retry')).length >= 1,
+    'failed invocation offers a Retry action');
+  await root.click('Retry');
+  assert.ok(calls.includes('/api/runs/team%2F1/crew/invocations/inv-9/retry'), JSON.stringify(calls));
+});

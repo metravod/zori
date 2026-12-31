@@ -152,6 +152,37 @@ Errors are structured: `flow_exists` (409, unless `overwrite`), `not_crew`
 parsed flow — runtime keys and the snapshot's `# zori run:` header do not
 carry over.
 
+## Retrying a failed invocation
+
+When a member fails on provider quota, account or connectivity errors, the
+operator can re-arm the same work instead of retyping it: `POST
+/api/runs/:id/crew/invocations/:inv_id/retry` (operator-only). Only
+`failed` invocations qualify — `done`, `stopped` and `cancelled` return 409
+`invocation_not_failed`, an unknown id 404 `unknown_invocation`, a busy
+member 409 `member_busy` and a stopped chain 409 `chain_stopped`.
+
+The retry clones the failed invocation's trigger message, chain, hop index
+and `fulfills_ask_id`, so ask routing and hop accounting stay intact — when
+it completes, its reply reaches the original asker through the normal
+`reply` path. It always starts a fresh session and is queued at the head of
+the member's queue; a second retry of the same trigger is rejected with a 409
+conflict while one is queued or running (`retry_in_flight`, or `member_busy`
+once the retried member is active). A `system` message records the retry in
+Team Chat.
+
+An optional JSON body swaps the member's harness/model first — the crew
+failover path for "the subscription ran out":
+
+```json
+{"harness": "claude", "model": "sonnet"}
+```
+
+Absent fields keep the member's current pair; `"model": null` clears it. The
+pair is validated like any member edit (`invalid_pair`, 400) and applied
+through the ordinary pending-task update — the member's session is reset and
+the run's `flow.yml` snapshot is persisted, so the new pair survives a
+restart.
+
 ## Steering and safety
 
 - **Pause / Resume** freezes autonomous traffic (asks, handoffs, replies)

@@ -87,6 +87,15 @@ impl CrewError {
     }
 }
 
+/// Optional harness/model override for
+/// [`CrewCoordinator::retry_invocation`]. Absent fields keep the member's
+/// current pair; `model: Some(None)` clears the model.
+#[derive(Debug, Clone, Default)]
+pub struct CrewRetryPair {
+    pub harness: Option<String>,
+    pub model: Option<Option<String>>,
+}
+
 /// Result returned by [`CrewCoordinator::agent_say`].
 #[derive(Debug, Clone)]
 pub struct AgentSayResult {
@@ -2574,6 +2583,198 @@ impl CrewCoordinator {
             outcome = Ok(());
             true
         });
+        outcome
+    }
+
+    /// Operator retry of a failed invocation (crew failover): re-arms the same
+    /// trigger message, chain and ask linkage as a fresh `Queued` invocation,
+    /// optionally after swapping the member's harness/model. Unlike
+    /// `send_user_message` this preserves `fulfills_ask_id`/`chain_id`/`hop_index`
+    /// so ask routing and hop accounting stay intact; the retried turn always
+    /// starts a fresh session (a provider failure may have poisoned the resume
+    /// state, and a pair swap makes the old session meaningless anyway).
+    pub fn retry_invocation(
+        &self,
+        inv_id: &str,
+        pair: Option<CrewRetryPair>,
+    ) -> Result<CrewInvocation, CrewError> {
+        // Validate and snapshot the failed invocation before mutating.
+        let (failed_inv, current_pair) = self.emitter.read(|st| {
+            let Some(crew) = st.crew.as_ref() else {
+                return Err(CrewError::bad("not_crew", "run has no Crew state"));
+            };
+            let Some(inv) = crew.invocation(inv_id) else {
+                return Err(CrewError::not_found(
+                    "unknown_invocation",
+                    format!("no invocation '{inv_id}'"),
+                ));
+            };
+            if inv.status != InvocationStatus::Failed {
+                return Err(CrewError::conflict(
+                    "invocation_not_failed",
+                    format!(
+                        "invocation '{inv_id}' is {}, only failed invocations can be retried",
+                        inv.status.as_str()
+                    ),
+                ));
+            }
+            let Some(node) = st.nodes.get(&inv.member) else {
+                return Err(CrewError::not_found(
+                    "unknown_member",
+                    format!("no crew member '{}'", inv.member),
+                ));
+            };
+            if node.status.is_active() {
+                return Err(CrewError::conflict(
+                    "member_busy",
+                    format!(
+                        "member '@{}' is {} — wait for it or stop it before retrying",
+                        inv.member,
+                        node.status.label()
+                    ),
+                ));
+            }
+            if crew
+                .chains
+                .get(&inv.chain_id)
+                .is_some_and(|c| c.status == ChainStatus::Stopped)
+            {
+                return Err(CrewError::conflict(
+                    "chain_stopped",
+                    "the chain that produced this invocation is stopped",
+                ));
+            }
+            let current_pair = (node.harness.clone(), node.model.clone());
+            Ok((inv.clone(), current_pair))
+        })?;
+        let member = failed_inv.member.clone();
+
+        // Optional harness/model swap goes through the ordinary pending-task
+        // edit path so session reset, node fields and flow persistence behave
+        // exactly like a member edit. Absent fields keep the member's current
+        // pair; `model: null` clears it.
+        if let Some(p) = pair {
+            let harness = p.harness.unwrap_or_else(|| current_pair.0.clone());
+            let model = p.model.unwrap_or_else(|| current_pair.1.clone());
+            let conn =
+                crate::connectors::resolve(&harness, self.tracked.flow.harnesses.get(&harness))
+                    .map_err(|e| CrewError::bad("invalid_pair", e.to_string()))?;
+            if !conn.is_agent || (model.is_some() && !conn.supports_model) {
+                return Err(CrewError::bad(
+                    "invalid_pair",
+                    format!("'{}' is not a valid agent harness/model pair", harness),
+                ));
+            }
+            let mut task = self.tracked.task(&member).ok_or_else(|| {
+                CrewError::not_found("unknown_member", format!("no crew member '{member}'"))
+            })?;
+            task.harness = harness;
+            task.model = model;
+            self.tracked
+                .update_pending_task(&self.emitter, task, self.tracked.flow.permission_mode)
+                .map_err(|e| CrewError::bad("member_edit_rejected", e))?;
+        }
+
+        let mut outcome: Result<CrewInvocation, CrewError> =
+            Err(CrewError::Internal("uninitialized".into()));
+        self.emitter.mutate_control_if_changed(|st| {
+            let Some(crew) = st.crew.as_mut() else {
+                outcome = Err(CrewError::bad("not_crew", "run is not a Crew"));
+                return false;
+            };
+            // Re-check inside the mutation: the member may have been re-activated
+            // or the chain stopped between the read pass and now.
+            if st.nodes.get(&member).is_some_and(|n| n.status.is_active())
+                || crew
+                    .chains
+                    .get(&failed_inv.chain_id)
+                    .is_some_and(|c| c.status == ChainStatus::Stopped)
+            {
+                outcome = Err(CrewError::conflict(
+                    "member_busy",
+                    format!("member '@{member}' changed state before the retry could be queued"),
+                ));
+                return false;
+            }
+            let retry_in_flight = crew.invocations.iter().any(|i| {
+                i.member == member
+                    && i.trigger_message == failed_inv.trigger_message
+                    && !i.status.is_terminal()
+            });
+            if retry_in_flight {
+                outcome = Err(CrewError::conflict(
+                    "retry_in_flight",
+                    format!("a retry of invocation '{inv_id}' is already queued or running"),
+                ));
+                return false;
+            }
+
+            let now = now_secs();
+            let inv_seq = crew.alloc_seq();
+            let mut inv = failed_inv.clone();
+            inv.id = format!("inv-{inv_seq}");
+            inv.seq = inv_seq;
+            inv.attempt_nonce = None;
+            inv.status = InvocationStatus::Queued;
+            inv.queued_at = now;
+            inv.started_at = None;
+            inv.ended_at = None;
+            inv.result_message = None;
+            inv.error = None;
+            inv.tokens = None;
+            inv.cost_usd = None;
+            inv.artifacts = Vec::new();
+            inv.explicit_reply_message = None;
+            inv.reserved_ask_resume = false;
+            inv.paused_by_gate = false;
+            inv.operator_forced = true;
+            inv.fresh_session = true;
+            inv.team_updates = None;
+            inv.workspace_note = None;
+            inv.integration = None;
+            if let Some(node) = st.nodes.get(&member) {
+                inv.harness = node.harness.clone();
+                inv.model = node.model.clone();
+            }
+            let pair_desc = format!(
+                "{}{}",
+                inv.harness,
+                inv.model
+                    .as_deref()
+                    .map(|m| format!("/{m}"))
+                    .unwrap_or_default()
+            );
+            crew.queues
+                .entry(member.clone())
+                .or_default()
+                .insert(0, inv.id.clone());
+            crew.invocations.push(inv.clone());
+            let msg_seq = crew.alloc_seq();
+            crew.messages.push(CrewMessage {
+                id: format!("msg-{msg_seq}"),
+                seq: msg_seq,
+                author: "system".to_string(),
+                to: Vec::new(),
+                reply_to: None,
+                kind: CrewMessageKind::System,
+                body: format!(
+                    "@{member}: failed invocation {} retried on {pair_desc}.",
+                    failed_inv.id
+                ),
+                artifacts: Vec::new(),
+                invocation: Some(inv.id.clone()),
+                chain_id: inv.chain_id.clone(),
+                created_at: now,
+                metrics: None,
+                integration: None,
+            });
+            crew.bump_version();
+            outcome = Ok(inv);
+            true
+        });
+        if outcome.is_ok() {
+            self.wake();
+        }
         outcome
     }
 

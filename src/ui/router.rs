@@ -355,6 +355,10 @@ pub(super) fn build_router(state: std::sync::Arc<AppState>) -> Router {
             post(super::crew::crew_stop_invocation),
         )
         .route(
+            "/api/runs/:id/crew/invocations/:inv_id/retry",
+            post(super::crew::crew_retry_invocation),
+        )
+        .route(
             "/api/runs/:id/crew/chains/:chain_id/stop",
             post(super::crew::crew_stop_chain),
         )
