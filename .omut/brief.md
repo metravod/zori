@@ -1,7 +1,7 @@
 ---
 status: active
-updated: 2026-12-30
-verified: 2026-12-30
+updated: 2026-12-31
+verified: 2026-12-31
 dreamed: 2026-12-08
 by: devin/swe-2-1-high
 ---
@@ -13,11 +13,13 @@ Zori is a local-first Rust CLI and embedded web console. A DAG connects tasks ac
 
 ## Where it lives
 - [Public repository](https://github.com/metravod/zori), default branch main · how: gh repo view metravod/zori · seen 2026-12-28
-- [Release v0.8.9](https://github.com/metravod/zori/releases/tag/v0.8.9), four native archives and SHA256SUMS · how: gh release view v0.8.9 --repo metravod/zori · seen 2026-12-30
-- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.9 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-30
+- [Release v0.8.10](https://github.com/metravod/zori/releases/tag/v0.8.10), four native archives and SHA256SUMS · how: gh release view v0.8.10 --repo metravod/zori · seen 2026-12-31
+- [Homebrew formula](https://github.com/metravod/homebrew-tap/blob/main/Formula/zori.rb), version 0.8.10 · how: gh api repos/metravod/homebrew-tap/contents/Formula/zori.rb · seen 2026-12-31
 
 ## Now
-**Latest release: v0.8.9** on `main` (`c4e867c`, tag `v0.8.9`): provider rate-limit countdown badges — a process-local exact harness/model reset registry fed from `FailureInfo.retry_after`, compact-frame publication, and hourglass card chips with live countdown/reset tooltip for pipeline nodes and Crew members. Feature `7d4db5c`; CI `52850728228`, Release `52850734671` (all four native targets + publish on the first attempt) and tap update `52854888292` are green; the published body exactly matches the hand-written note, all four `SHA256SUMS` entries match asset digests, linux x86_64 checksum `39f33c6188f8c2cd77a39d1ed8328072b5787833b5af375e7e1b81751a1edb50` matched, extracted `zori 0.8.9` passed smoke echo 5/5, and formula commit `5638faf` matches all four digests. Host binary reports `zori 0.8.8`; `zori update --check` sees v0.8.9, but updating/restarting the console service remains external to the child session. [Thread](threads/fault-tolerance.md)
+**Latest release: v0.8.10** on `main` (`09bb5e2`, tag `v0.8.10`): operator retry for failed Crew invocations — the retry preserves trigger/chain/hop/ask linkage, uses a fresh session at the queue head, supports an optional validated harness/model failover swap persisted to `flow.yml`, exposes Team Chat retry controls, and teaches watchdog compact provider reset durations such as `36h30m38s`. Feature `c3f4f61`; CI `52951284091`, Release `52951286161` (all four native targets + publish on the first attempt) and tap update `52954706405` are green; the published body exactly matches the hand-written note, all four `SHA256SUMS` entries match asset digests, linux x86_64 checksum `def2018fac5a9f7357f25c1a4908226d88957cbee3e67ee54da0740c5bf106a4` matched, extracted `zori 0.8.10` passed smoke echo 5/5, and formula commit `e3c9d5f` matches all four digests. Host binary reports `zori 0.8.9`; `zori update --check` sees v0.8.10, but updating/restarting the console service remains external to the child session. [Thread](threads/fault-tolerance.md)
+
+**Previous release: v0.8.9** on `main` (`c4e867c`, tag `v0.8.9`): provider rate-limit countdown badges — a process-local exact harness/model reset registry fed from `FailureInfo.retry_after`, compact-frame publication, and hourglass card chips with live countdown/reset tooltip for pipeline nodes and Crew members. Feature `7d4db5c`; CI `52850728228`, Release `52850734671` (all four native targets + publish on the first attempt) and tap update `52854888292` are green; the published body exactly matches the hand-written note, all four `SHA256SUMS` entries match asset digests, linux x86_64 checksum `39f33c6188f8c2cd77a39d1ed8328072b5787833b5af375e7e1b81751a1edb50` matched, extracted `zori 0.8.9` passed smoke echo 5/5, and formula commit `5638faf` matches all four digests. Host binary reports `zori 0.8.8`; `zori update --check` sees v0.8.9, but updating/restarting the console service remains external to the child session. [Thread](threads/fault-tolerance.md)
 
 **Previous release: v0.8.8** on `main` (`f921df6`, tag `v0.8.8`): Teams / Pipelines / Research P0 — additive run provenance (`Template`/`Judge` plus computed `section`), `/api/flows` mode, save-as-team-template API/UI, desktop rail split into Teams · Pipelines · Research · Fleet · Artifacts, phone three-section runs, docs and regression coverage. Feature `67f3e66`; CI `52629402217`, Release `52629407627` (all four native targets + publish) and tap update `52633885227` are green; the published body exactly matches the hand-written note, all four `SHA256SUMS` entries match asset digests, linux x86_64 checksum `1633306b1c0133a5309f58032a1df93bd2b3d8c7008dc0e5eafd4166d87c5cae` matched, extracted `zori 0.8.8` passed smoke echo 5/5, and formula commit `77af8ce` matches all four digests. [Thread](threads/teams-pipelines-research.md)
 
